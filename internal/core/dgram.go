@@ -1011,6 +1011,10 @@ func (s *Session) DeliverDatagram(p PendingDatagram, drop bool) bool {
 // onDatagram processes a received DATAGRAM, from a carrier datagram
 // channel when ch is set.
 func (s *Session) onDatagram(p *Pipe, f *wire.Frame, buf *Buf, ch bool) *wire.Error {
+	if s.feat.LegacyFlows {
+		s.dropRecv(1)
+		return nil
+	}
 	data := f.Data
 	d := s.dgState()
 	var seq, flow, context uint64

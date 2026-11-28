@@ -254,6 +254,9 @@ func (b *CapacityBatch) CommitWithRetirement(admit func([]uint64) error) ([]Memb
 	}
 	pending := false
 	for _, m := range b.added {
+		if b.s.memberLost(m) {
+			return nil, ErrUnknownMember
+		}
 		if !b.s.memberReady(m, len(b.drain) != 0) {
 			pending = true
 		}
@@ -276,6 +279,21 @@ func (b *CapacityBatch) CommitWithRetirement(admit func([]uint64) error) ([]Memb
 	}
 	b.finish()
 	return slices.Clone(b.drain), nil
+}
+
+// memberLost reports that a member can never become ready: it was
+// forgotten, or one of its attachments failed or retired. A batch holding
+// it then ends at once instead of waiting for its deadline.
+func (s *Session) memberLost(m *Member) bool {
+	if s.member(m.ID) != m {
+		return true
+	}
+	for _, p := range m.pipes {
+		if p.retired() || p.mp != nil && !p.mp.alive() {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Session) memberReady(m *Member, requireStable bool) bool {

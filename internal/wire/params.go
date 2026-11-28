@@ -129,6 +129,11 @@ type Params struct {
 	SessionNonce [16]byte
 	LaneKey      [16]byte
 	SecretFlags  uint8
+	// LegacyFlows (decoding only): the peer sent the retired
+	// zmux_datagram_flows of an earlier datagram encoding. Its datagrams
+	// cannot be interpreted, so neither end uses them; the rest of the
+	// session is unaffected.
+	LegacyFlows bool
 }
 
 // IsZmux reports whether the parameters identify a zmux endpoint.
@@ -166,7 +171,14 @@ func DecodeParams(b []byte, p *Params) *Error {
 			return ErrParam("truncated parameter block")
 		}
 		if id == ParamRetiredDatagramFlows {
-			return ErrParam("retired zmux_datagram_flows")
+			if p.LegacyFlows {
+				return ErrParam("duplicate parameter")
+			}
+			if len(v) != 0 {
+				return ErrParam("non-empty flag parameter")
+			}
+			p.LegacyFlows = true
+			continue
 		}
 		if isProhibited(id) {
 			return ErrParam("prohibited QUIC parameter")
@@ -189,6 +201,13 @@ func DecodeParams(b []byte, p *Params) *Error {
 		if seenUnknown[i] == seenUnknown[i-1] {
 			return ErrParam("duplicate parameter")
 		}
+	}
+	if p.LegacyFlows {
+		// The legacy parameter identified the same family; its datagram
+		// encoding differs, so no datagram is sent to this peer.
+		p.Has |= HasDatagramFamily
+		p.Has &^= HasDatagram
+		p.MaxDatagramFrameSize = 0
 	}
 	return p.validate()
 }

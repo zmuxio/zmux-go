@@ -30,6 +30,9 @@ func (s State) String() string { return stateNames[s] }
 // Features are the features in use.
 type Features struct {
 	Role, GoAway, Preamble, Priority, DatagramFamily, Multipath, PipeAck, Resume bool
+	// LegacyFlows: the peer uses the retired datagram encoding; its
+	// datagrams are dropped and none is sent to it.
+	LegacyFlows bool
 	// LanesOut: lanes available toward the peer (we may open them).
 	LanesOut bool
 	// LanesIn: lanes available toward us (the peer may open them).
@@ -458,8 +461,9 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	f.GoAway = both(wire.HasGoAway)
 	f.Preamble = both(wire.HasPreamble)
 	f.Priority = both(wire.HasPriority)
-	f.DatagramFamily = both(wire.HasDatagramFamily)
-	f.CarrierDatagrams = both(wire.HasCarrierDatagrams) && l.Has&wire.HasDatagram != 0
+	f.LegacyFlows = p.LegacyFlows
+	f.DatagramFamily = both(wire.HasDatagramFamily) && !f.LegacyFlows
+	f.CarrierDatagrams = both(wire.HasCarrierDatagrams) && l.Has&wire.HasDatagram != 0 && !f.LegacyFlows
 	f.CarrierDatagramPadding = f.CarrierDatagrams && both(wire.HasCarrierDatagramPadding)
 	if both(wire.HasMultipath) {
 		const sources = wire.SecretExporter | wire.SecretPSK
