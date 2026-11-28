@@ -197,7 +197,12 @@ func TestSplicePacketsMalformed(t *testing.T) {
 }
 
 // dropLimiter refuses datagrams of one size and allows everything else.
-type dropLimiter struct{ size int }
+// dropLimiter refuses a datagram of size bytes and reports each refusal on
+// refused, when set.
+type dropLimiter struct {
+	refused chan struct{}
+	size    int
+}
 
 func (dropLimiter) MaxBurstBytes() int64 { return -1 }
 
@@ -206,6 +211,9 @@ func (l dropLimiter) Acquire(_ context.Context, _, maxBytes int64) (int64, error
 }
 func (l dropLimiter) TryAcquire(_, maxBytes int64) (int64, error) {
 	if maxBytes == int64(l.size) {
+		if l.refused != nil {
+			l.refused <- struct{}{}
+		}
 		return 0, errors.New("refused")
 	}
 	return maxBytes, nil
@@ -219,7 +227,8 @@ func TestSpliceDatagramDropCauses(t *testing.T) {
 	client, rin, rout, server := packetRelayEnv(t, "tls")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	opts := &SpliceOptions{AtoB: dropLimiter{size: 200}}
+	refused := make(chan struct{}, 1)
+	opts := &SpliceOptions{AtoB: dropLimiter{size: 200, refused: refused}}
 	cs, ss, done := relayStreams(t, ctx, client, rin, rout, server,
 		func(ctx context.Context, a, b *Stream) (SpliceResult, error) { return Splice(ctx, a, b, opts) })
 	// Fits the first hop, not the second (TLS records).
@@ -227,10 +236,21 @@ func TestSpliceDatagramDropCauses(t *testing.T) {
 	if len(big) > cs.MaxDatagramPayload(0) {
 		t.Fatalf("bounds %d, %d", cs.MaxDatagramPayload(0), ss.MaxDatagramPayload(0))
 	}
-	for _, p := range [][]byte{big, make([]byte, 200), []byte("last")} {
+	for _, p := range [][]byte{big, make([]byte, 200)} {
 		if err := cs.SendDatagram(0, p); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// A capsule that follows a downgraded group yields to reliable input
+	// already waiting: "last" goes out only after the limiter has priced
+	// the 200-byte datagram.
+	select {
+	case <-refused:
+	case <-ctx.Done():
+		t.Fatal("the limiter never saw the 200-byte datagram")
+	}
+	if err := cs.SendDatagram(0, []byte("last")); err != nil {
+		t.Fatal(err)
 	}
 	if _, p, err := ss.ReceiveDatagram(ctx); err != nil || string(p) != "last" {
 		t.Fatalf("forwarded datagram %q, %v", p, err)
