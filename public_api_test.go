@@ -88,6 +88,7 @@ func (endOnlyMessages) ReadMessage(int) (ReceivedMessage, error) {
 	return ReceivedMessage{}, io.ErrUnexpectedEOF
 }
 
+//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 func TestPrefixedMessagePipeReplaysAStandaloneEnd(t *testing.T) {
 	src := endOnlyMessages{io.Discard}
 	end := errors.New("replayed end")

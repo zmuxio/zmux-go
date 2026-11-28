@@ -470,6 +470,8 @@ type unitReader struct {
 }
 
 // fill reads once: a whole message on a message carrier, some bytes on a byte stream.
+//
+//goland:noinspection GoDfaErrorMayBeNotNil // ReadMessage returns a message with its terminal status
 func (u *unitReader) fill() error {
 	if u.end != nil {
 		return u.end
@@ -481,7 +483,6 @@ func (u *unitReader) fill() error {
 			return errors.New("seal: Records framing needs a MessageReader")
 		}
 		var msg zmux.ReceivedMessage
-		//goland:noinspection GoDfaErrorMayBeNotNil // ReadMessage returns a message with its terminal status
 		msg, err = mr.ReadMessage(zmux.MaxRecordSize)
 		if msg.Len() > zmux.MaxRecordSize {
 			msg.Release()

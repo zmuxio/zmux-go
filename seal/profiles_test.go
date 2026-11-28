@@ -32,6 +32,8 @@ func establishProfile(t *testing.T, ctx context.Context, cc *seal.ClientConfig, 
 }
 
 // echo1 moves one record each way over an established pair.
+//
+//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 func echo1(t *testing.T, cp, sp zmux.PipeIO) {
 	t.Helper()
 	msg := []byte("record over the carrier")
@@ -42,7 +44,6 @@ func echo1(t *testing.T, cp, sp zmux.PipeIO) {
 			t.Fatal("not a message carrier")
 		}
 		go func() { _ = w.WriteMessage(msg) }()
-		//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 		got, err := r.ReadMessage(zmux.MaxRecordSize)
 		if err != nil || !bytes.Equal(got.Bytes(), msg) {
 			t.Fatalf("read %q: %v", got.Bytes(), err)

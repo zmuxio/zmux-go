@@ -402,6 +402,8 @@ func pipePair(t *testing.T) (srv, cli zmux.PipeIO) {
 
 // A message is a record as it was written; a close frame is the end, a
 // connection that ends without one, and a text message, a failure.
+//
+//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 func TestCarrier(t *testing.T) {
 	srv, cli := pipePair(t)
 	w, r := cli.W.(zmux.MessageWriter), srv.R.(zmux.MessageReader)
@@ -409,7 +411,6 @@ func TestCarrier(t *testing.T) {
 		if err := w.WriteMessage(m); err != nil {
 			t.Fatal(err)
 		}
-		//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 		got, err := r.ReadMessage(zmux.MaxRecordSize)
 		if err != nil || !bytes.Equal(got.Bytes(), m) {
 			t.Fatalf("read %d bytes, %v", got.Len(), err)
@@ -434,7 +435,6 @@ func TestCarrier(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 	got, err := lr.ReadMessage(64)
 	if err != nil || got.Len() != 64 {
 		t.Fatalf("read %d bytes, %v", got.Len(), err)

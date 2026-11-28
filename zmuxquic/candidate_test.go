@@ -3,7 +3,7 @@ package zmuxquic
 import (
 	"testing"
 
-	zmux "github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go"
 )
 
 func TestCandidateKind(t *testing.T) {

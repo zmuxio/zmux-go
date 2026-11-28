@@ -347,6 +347,8 @@ func TestAdmissionDeferredUpgradeEdges(t *testing.T) {
 }
 
 // HS-19.
+//
+//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 func TestHeadTakeoverUpgradesBeforeHandoff(t *testing.T) {
 	ctx := testContext(t)
 	e := newDeferEnv(t, 0, 0, &zmux.Admission{Decide: func(_ context.Context, info zmux.CarrierInfo, _ []byte) zmux.Decision {
@@ -373,7 +375,6 @@ func TestHeadTakeoverUpgradesBeforeHandoff(t *testing.T) {
 	if err = p.W.(zmux.MessageWriter).WriteMessage(takeMark); err != nil {
 		t.Fatal(err)
 	}
-	//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 	reply, err := p.R.(zmux.MessageReader).ReadMessage(64)
 	defer reply.Release()
 	if err != nil || !bytes.Equal(reply.Bytes(), takeMark) {

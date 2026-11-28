@@ -346,8 +346,8 @@ func (s *Session) TakeSpliceDatagram(st *Stream, maxPayload int, budget SpliceRe
 		in.TooLarge, in.Backing, in.Data = true, nil, nil
 	} else if b := e.buf; b != nil {
 		a := s.conn.rx.accountFor(b)
-		//goland:noinspection GoMaybeNil // a is dereferenced only when lease != nil, which needs a != nil
 		lease := a.spliceLease(b)
+		//goland:noinspection GoMaybeNil // a is dereferenced only when lease != nil, which needs a != nil
 		if lease == nil {
 			s.dg.spliceBorrowRefused++
 		} else if used := a.loaned.Load(); used > 0 {

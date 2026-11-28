@@ -88,12 +88,13 @@ func (m *ReceivedMessage) delivery(err error) (ReceivedMessage, error) {
 
 // readMessage puts the terminal status of a complete message in its end field.
 // An error return carries no message ownership.
+//
+//goland:noinspection GoDfaErrorMayBeNotNil // ReadMessage returns a message with its terminal status
 func readMessage(r io.Reader, limit int) (ReceivedMessage, error) {
 	mr, ok := r.(MessageReader)
 	if !ok {
 		return ReceivedMessage{}, errors.New("zmux: Records framing needs a MessageReader")
 	}
-	//goland:noinspection GoDfaErrorMayBeNotNil // ReadMessage returns a message with its terminal status
 	m, end := mr.ReadMessage(limit)
 	if end != nil && !m.Present() {
 		return ReceivedMessage{}, end

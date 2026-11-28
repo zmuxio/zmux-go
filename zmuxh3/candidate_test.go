@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	zmux "github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go"
 )
 
 func TestCandidateKinds(t *testing.T) {

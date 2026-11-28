@@ -53,6 +53,7 @@ type byteReadState struct {
 	staged   bool
 }
 
+//goland:noinspection GoDfaErrorMayBeNotNil // a view arrives with its terminal status
 func (r *byteReadState) read(src io.Reader) (int, core.Input, error) {
 	if !r.replayed {
 		if first := takeBytePrefix(src); first != nil {
@@ -68,7 +69,6 @@ func (r *byteReadState) read(src io.Reader) (int, core.Input, error) {
 	}
 	if r.nested != nil {
 		r.staged = true
-		//goland:noinspection GoDfaErrorMayBeNotNil // a view arrives with its terminal status
 		v, borrowed, end := r.nested(core.RecvBlockSize)
 		n := v.Len()
 		added := r.spans.Append(v, borrowed)
