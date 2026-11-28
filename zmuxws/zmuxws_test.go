@@ -409,6 +409,7 @@ func TestCarrier(t *testing.T) {
 		if err := w.WriteMessage(m); err != nil {
 			t.Fatal(err)
 		}
+		//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 		got, err := r.ReadMessage(zmux.MaxRecordSize)
 		if err != nil || !bytes.Equal(got.Bytes(), m) {
 			t.Fatalf("read %d bytes, %v", got.Len(), err)
@@ -433,6 +434,7 @@ func TestCarrier(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 	got, err := lr.ReadMessage(64)
 	if err != nil || got.Len() != 64 {
 		t.Fatalf("read %d bytes, %v", got.Len(), err)

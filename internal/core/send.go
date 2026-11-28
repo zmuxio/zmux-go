@@ -564,10 +564,6 @@ func (s *Session) cancelUnopened(st *Stream) {
 	st.snd.q.drop()
 	s.heldLeave(st, h)
 	s.sched.remove(st)
-	t := typeIndex(st.bidi)
-	if s.loc[t].reserved > 0 {
-		s.loc[t].reserved--
-	}
 	s.wakeOpeners()
 }
 

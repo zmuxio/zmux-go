@@ -433,6 +433,7 @@ func (d *spliceRelay) refundDatagramGrant(amount int64) {
 	}
 }
 
+//goland:noinspection GoMaybeNil // g is never nil; the directDG comparison is an identity check
 func (d *spliceRelay) queueDatagramCapsules(ctx context.Context, g *spliceGroup) {
 	if d.fin || d.preferSource && d.source.Ready != 0 {
 		d.dropGroup(g, SpliceDropBlocked)

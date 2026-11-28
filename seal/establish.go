@@ -481,6 +481,7 @@ func (u *unitReader) fill() error {
 			return errors.New("seal: Records framing needs a MessageReader")
 		}
 		var msg zmux.ReceivedMessage
+		//goland:noinspection GoDfaErrorMayBeNotNil // ReadMessage returns a message with its terminal status
 		msg, err = mr.ReadMessage(zmux.MaxRecordSize)
 		if msg.Len() > zmux.MaxRecordSize {
 			msg.Release()

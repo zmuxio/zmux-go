@@ -42,6 +42,7 @@ func echo1(t *testing.T, cp, sp zmux.PipeIO) {
 			t.Fatal("not a message carrier")
 		}
 		go func() { _ = w.WriteMessage(msg) }()
+		//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 		got, err := r.ReadMessage(zmux.MaxRecordSize)
 		if err != nil || !bytes.Equal(got.Bytes(), msg) {
 			t.Fatalf("read %q: %v", got.Bytes(), err)

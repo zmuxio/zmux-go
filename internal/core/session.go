@@ -214,7 +214,7 @@ type sessionCounters struct {
 
 type localCount struct {
 	next            uint64 // next stream index to allocate
-	reserved        uint64 // streams opened by the application (credit reserved)
+	reserved        uint64 // provisional streams: opened by the application, no identifier yet
 	limit           uint64 // peer's MAX_STREAMS
 	blocked         uint64 // limit at which STREAMS_BLOCKED was queued (+1)
 	blockedReported uint64

@@ -286,7 +286,7 @@ func (s *Session) OpenStream(bidi bool) (*Stream, error) {
 	}
 	t := typeIndex(bidi)
 	if s.peerSeen {
-		if s.loc[t].reserved >= s.loc[t].limit {
+		if !s.openRoom(t) {
 			s.markStreamsBlocked(t)
 			return nil, ErrStreamLimit
 		}
@@ -341,12 +341,17 @@ func removeSig(l []*Signal, sig *Signal) []*Signal {
 	return l
 }
 
+// openRoom reports whether the peer's stream count admits one more
+// reservation: the limit counts identifiers ever opened, so the allocated
+// ones and the reserved provisional ones are both below it.
+func (s *Session) openRoom(t int) bool { return s.loc[t].next+s.loc[t].reserved < s.loc[t].limit }
+
 // wakeOpeners is the one entry of the open waiters: while credit is left
 // it wakes the first waiter (FIFO), which re-checks; the next one is woken
 // when the first leaves the queue (CancelOpenWait), opened or not.
 func (s *Session) wakeOpeners() {
 	for t := range 2 {
-		if s.loc[t].reserved < s.loc[t].limit && len(s.openW[t]) > 0 {
+		if s.openRoom(t) && len(s.openW[t]) > 0 {
 			s.wake(s.openW[t][0])
 		}
 	}
@@ -530,6 +535,11 @@ func (s *Session) PinID(st *Stream) (uint64, error) {
 	if !s.peerSeen {
 		return 0, ErrNotEstablished
 	}
+	if t := typeIndex(st.bidi); s.loc[t].next >= s.loc[t].limit {
+		// Opened before the peer's limit was known: it waits for credit.
+		s.markStreamsBlocked(t)
+		return 0, ErrStreamLimit
+	}
 	if !s.allocID(st) {
 		return 0, st.snd.errState
 	}
@@ -564,7 +574,7 @@ func (s *Session) Flush(st *Stream) (uint64, error) {
 		if st.cancelled {
 			return 0, sp.errState
 		}
-		if s.peerSeen {
+		if t := typeIndex(st.bidi); s.peerSeen && s.loc[t].next < s.loc[t].limit {
 			if _, err := s.PinID(st); err != nil {
 				return 0, err
 			}
@@ -704,6 +714,7 @@ func (s *Session) dropProvisional(st *Stream) {
 		copy(s.provisional[i:], s.provisional[i+1:])
 		s.provisional[len(s.provisional)-1] = nil
 		s.provisional = s.provisional[:len(s.provisional)-1]
+		s.loc[typeIndex(st.bidi)].reserved--
 		if s.ga.closeWhenDone {
 			s.ga.recheck = true
 		}

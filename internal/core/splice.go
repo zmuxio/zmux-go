@@ -164,6 +164,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	}
 	for i, view := range views {
 		member := members[i]
+		//goland:noinspection GoDfaErrorMayBeNotNil // DatagramQueued carries a nil error
 		candidate := outDgram{data: view, st: r.Stream, n: len(member.Payload), opts: plan.options, deadline: plan.deadline, at: s.now}
 		if ready, _ := candidate.ready(); ready && s.datagramPathFor(&candidate, true).late {
 			return DatagramRefused, s.rejectDatagram(DatagramDropDeadline)
@@ -345,6 +346,7 @@ func (s *Session) TakeSpliceDatagram(st *Stream, maxPayload int, budget SpliceRe
 		in.TooLarge, in.Backing, in.Data = true, nil, nil
 	} else if b := e.buf; b != nil {
 		a := s.conn.rx.accountFor(b)
+		//goland:noinspection GoMaybeNil // a is dereferenced only when lease != nil, which needs a != nil
 		lease := a.spliceLease(b)
 		if lease == nil {
 			s.dg.spliceBorrowRefused++

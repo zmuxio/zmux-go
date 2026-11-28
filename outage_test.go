@@ -2,10 +2,11 @@ package zmux
 
 import (
 	"errors"
-	"github.com/zmuxio/zmux-go/internal/core"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/zmuxio/zmux-go/internal/core"
 )
 
 type outageRig struct {

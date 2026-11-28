@@ -42,3 +42,17 @@ func TestMemoryPrefixStoreRetiredIDs(t *testing.T) {
 		t.Fatalf("installed a new ID after reaching capacity: %v", err)
 	}
 }
+
+func TestNewPrefixScheduleRejectsOverlap(t *testing.T) {
+	if _, err := NewPrefixSchedule(1, []PrefixGeneration{{FirstSlot: 0, LastSlot: 9}, {FirstSlot: 10, LastSlot: 19}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range [][]PrefixGeneration{
+		{{FirstSlot: 0, LastSlot: 10}, {FirstSlot: 10, LastSlot: 19}},
+		{{FirstSlot: 5, LastSlot: 4}},
+	} {
+		if _, err := NewPrefixSchedule(1, g); err == nil {
+			t.Fatalf("accepted %v", g)
+		}
+	}
+}

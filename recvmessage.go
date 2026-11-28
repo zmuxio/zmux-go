@@ -93,6 +93,7 @@ func readMessage(r io.Reader, limit int) (ReceivedMessage, error) {
 	if !ok {
 		return ReceivedMessage{}, errors.New("zmux: Records framing needs a MessageReader")
 	}
+	//goland:noinspection GoDfaErrorMayBeNotNil // ReadMessage returns a message with its terminal status
 	m, end := mr.ReadMessage(limit)
 	if end != nil && !m.Present() {
 		return ReceivedMessage{}, end

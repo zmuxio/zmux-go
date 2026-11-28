@@ -185,6 +185,7 @@ func (s *Server) originAllowed(r *http.Request) bool {
 // Upgrade accepts a WebTransport CONNECT request served by s. The caller
 // owns the session and may dispatch it with Serve.
 func (s *Server) Upgrade(w http.ResponseWriter, r *http.Request) (*Session, error) {
+	//goland:noinspection GoDfaErrorMayBeNotNil // state describes the failed upgrade
 	sess, state, err := upgradeWithin(r.Context(), s, w, r)
 	if err == nil {
 		return sess, nil

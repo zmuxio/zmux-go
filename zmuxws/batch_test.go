@@ -109,6 +109,7 @@ func TestWriteMessages(t *testing.T) {
 	go func() { written <- cli.W.(zmux.MessageBatchWriter).WriteMessages(msgs) }()
 	r := srv.R.(zmux.MessageReader)
 	for _, m := range msgs {
+		//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 		got, err := r.ReadMessage(zmux.MaxRecordSize)
 		if err != nil || !bytes.Equal(got.Bytes(), m) {
 			t.Fatalf("read %d bytes, %v", got.Len(), err)

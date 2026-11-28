@@ -373,6 +373,7 @@ func TestHeadTakeoverUpgradesBeforeHandoff(t *testing.T) {
 	if err = p.W.(zmux.MessageWriter).WriteMessage(takeMark); err != nil {
 		t.Fatal(err)
 	}
+	//goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 	reply, err := p.R.(zmux.MessageReader).ReadMessage(64)
 	defer reply.Release()
 	if err != nil || !bytes.Equal(reply.Bytes(), takeMark) {

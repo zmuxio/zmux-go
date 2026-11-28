@@ -671,11 +671,6 @@ func (s *Session) maybeDiscard(st *Stream) {
 				s.wakeAllWriters()
 			}
 		}
-	} else {
-		t := typeIndex(st.bidi)
-		if s.loc[t].reserved > 0 {
-			s.loc[t].reserved--
-		}
 	}
 	s.endStreamDgrams(st) // a datagram waiter sees the end; the queue stays
 	// A graceful shutdown closes once its last stream is gone: checked by

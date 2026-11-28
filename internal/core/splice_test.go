@@ -160,6 +160,7 @@ func TestSpliceGroupCopiesCountOnlyAtCommit(t *testing.T) {
 	s, _, _ := quietWriterPipes()
 	s.feat.DatagramFamily = true
 	s.peerMaxDgram, s.gates.MaxDatagram = 100, 100
+	s.loc[0].limit = 1
 	st := s.newStream(true, true)
 	const initial = 5
 	copied := uint64(initial)
