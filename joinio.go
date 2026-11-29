@@ -1247,6 +1247,11 @@ func (w *sealedWriter) CarrierSampler() *carrierstats.Sampler {
 	return carrierstats.SocketSampler(w.lower.W)
 }
 
+// CarrierSampleConn names the carrier below the seal, so that its socket
+// properties (a low-water mark, the unsent count, the minimum RTT) reach
+// the sealed pipe as they reach a sealed join.
+func (w *sealedWriter) CarrierSampleConn() any { return w.lower.W }
+
 func (w *sealedWriter) MaxRecord() int { return SealedMaxRecord }
 
 func (w *sealedWriter) framedOverhead() int {

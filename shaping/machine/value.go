@@ -224,6 +224,19 @@ func parseValue(x any, f family, t *tables, allowPipe bool, what string) (value,
 	return v, nil
 }
 
+// reachable visits the inclusive ranges that a draw can produce.
+func (v *value) reachable(yield func(lo, hi uint64) bool) {
+	if v.segs == nil {
+		yield(v.c, v.c)
+		return
+	}
+	for _, s := range v.segs {
+		if s.w != 0 && !yield(s.lo, s.hi) {
+			return
+		}
+	}
+}
+
 // lower is the least value v can state, segments of weight 0 included.
 func (v *value) lower() uint64 {
 	if v.segs == nil {

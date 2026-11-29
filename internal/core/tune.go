@@ -15,13 +15,17 @@ const (
 type tuner struct {
 	rates   [4]float64  // arrival-rate samples, bytes/s
 	rttSeen [4]Duration // multipath: largest pipe_min_rtt per rate interval
-	idx     int
-	n       int // samples taken (up to 4 counted)
-	t0      Time
-	off0    uint64
-	started bool
-	pend    [tunePendMax]tunePending
-	ph, pn  int // FIFO head and length
+	// loopSeen is the smallest blocked credit-loop sample per rate
+	// interval (0 = none): a round trip with none of this scope's data
+	// queued at the sender, so a queue cannot raise it.
+	loopSeen [4]Duration
+	idx      int
+	n        int // samples taken (up to 4 counted)
+	t0       Time
+	off0     uint64
+	started  bool
+	pend     [tunePendMax]tunePending
+	ph, pn   int // FIFO head and length
 }
 
 type tunePending struct {
@@ -95,8 +99,25 @@ func (s *Session) pipeMinRTT(p *Pipe) (Duration, bool) {
 	return best, ok
 }
 
-// tuneRTT is autotune_rtt(scope).
+// tuneRTT is autotune_rtt(scope): the scope's base RTT, raised to its
+// recent blocked credit-loop round trip. A base minimum older than a path
+// change (the path grew longer) would otherwise hold the window below the
+// path's BDP, and the window-limited arrival rate would never raise it.
 func (s *Session) tuneRTT(t *tuner) (Duration, bool) {
+	d, ok := s.tuneBaseRTT(t)
+	var loop Duration
+	for _, v := range t.loopSeen {
+		if v > 0 && (loop == 0 || v < loop) {
+			loop = v
+		}
+	}
+	if loop > d {
+		return loop, true
+	}
+	return d, ok
+}
+
+func (s *Session) tuneBaseRTT(t *tuner) (Duration, bool) {
 	if s.mp != nil {
 		var m Duration
 		ok := false
@@ -131,8 +152,14 @@ func (s *Session) tuneScopeData(t *tuner, off uint64) {
 			p.blocked = true
 			break
 		}
-		if p.blocked && s.mp == nil {
-			s.tn.loopMin.update(now.Sub(p.sentAt), now)
+		if p.blocked {
+			d := now.Sub(p.sentAt)
+			if s.mp == nil {
+				s.tn.loopMin.update(d, now)
+			}
+			if v := t.loopSeen[t.idx]; d > 0 && (v == 0 || d < v) {
+				t.loopSeen[t.idx] = d
+			}
 		}
 		t.ph = (t.ph + 1) % tunePendMax
 		t.pn--
@@ -149,6 +176,7 @@ func (s *Session) tuneScopeData(t *tuner, off uint64) {
 		t.idx = (t.idx + 1) % len(t.rates)
 		t.rates[t.idx] = float64(off-t.off0) * 1e9 / float64(el)
 		t.rttSeen[t.idx] = 0
+		t.loopSeen[t.idx] = 0
 		t.n++
 		t.t0, t.off0 = now, off
 	}
@@ -181,7 +209,11 @@ func (s *Session) tuneGrow(t *tuner, window, maxWindow, allowance uint64) uint64
 	if target <= float64(window) {
 		return window
 	}
-	w := uint64(target)
+	// At most double per update: one sample that is not a round trip of
+	// the path (a credit loop that waited on a stalled sender) then moves
+	// the window one step, not to the budget, while a path that grew
+	// longer still reaches its BDP in a few round trips.
+	w := min64(uint64(target), 2*window)
 	if maxWindow > 0 {
 		w = min64(w, maxWindow)
 	}

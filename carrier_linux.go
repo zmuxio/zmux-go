@@ -11,7 +11,13 @@ import (
 
 const tcpNotsentLowat = 25 // TCP_NOTSENT_LOWAT
 
+// setNotsentLowat sets TCP_NOTSENT_LOWAT to n, at most the send buffer:
+// a mark above it would let the buffer, not the mark, bound the unsent
+// bytes.
 func setNotsentLowat(fd uintptr, n int) error {
+	if sb, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF); err == nil && sb > 0 && n > sb {
+		n = sb
+	}
 	return syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpNotsentLowat, n)
 }
 
@@ -25,6 +31,9 @@ func tcpMinRTT(fd uintptr) (time.Duration, bool) {
 	us := binary.NativeEndian.Uint32(buf[148:])
 	return time.Duration(us) * time.Microsecond, us > 0
 }
+
+// tcpBacklog: the platform counts a socket's unsent bytes (tcpUnsent).
+const tcpBacklog = true
 
 const siocOutqNSD = 0x894B // SIOCOUTQNSD: bytes in the send queue not yet sent
 

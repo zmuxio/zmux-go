@@ -6,13 +6,18 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
+	"github.com/zmuxio/zmux-go/internal/core"
 )
 
-// Low-water marks of TCP carriers:
-// 128 KiB on a single pipe, 32 KiB per pipe of a multipath session.
+// Low-water marks of TCP carriers: floors of 128 KiB on a single pipe and
+// 32 KiB per pipe of a multipath session, raised to R_p x RTT_min_p / 8
+// (core NotsentLowat) and never above the socket's send buffer.
 const (
 	singleLowWater = 128 << 10
 	multiLowWater  = 32 << 10
+	// lowWaterRetune: a pipe's mark changes at most this often, and only
+	// by more than 25 %.
+	lowWaterRetune = 20 * core.Millisecond
 )
 
 // tcpInfo is the TCP socket under a carrier, when there is one: its
@@ -52,6 +57,18 @@ func (q *tcpQuery) run(rc syscall.RawConn, f func(uintptr)) (uint64, time.Durati
 		return 0, 0, false
 	}
 	return q.n, q.d, q.ok
+}
+
+// lowWaterChange reports whether a mark of want replaces one of set: a
+// change by more than 25 %, so that rate noise does not reset the socket
+// at every write.
+func lowWaterChange(set, want uint64) bool { return want*4 > set*5 || want*4 < set*3 }
+
+// socketShared reports a half whose socket also carries other traffic
+// (CarrierSocketShared, for internal use by zmux modules).
+func socketShared(x any) bool {
+	s, ok := unprefixed(x).(interface{ CarrierSocketShared() bool })
+	return ok && s.CarrierSocketShared()
 }
 
 func tcpOf(x any) tcpInfo {

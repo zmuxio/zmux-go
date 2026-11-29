@@ -13,9 +13,10 @@ import (
 // SizeLimits.MaxSlots is 0.
 const DefaultMaxSlots = 4096
 
-// SizeLimits bound a candidate. Zero values: unbounded, except MaxSlots.
+// SizeLimits bound a candidate or the session budget. Zero values are
+// unbounded, except MaxSlots.
 type SizeLimits struct {
-	MaxBytes       int // JSON bytes of the candidate and the tables it references
+	MaxBytes       int // JSON bytes of the definition and the tables it references
 	MaxMachines    int
 	MaxStates      int // per machine
 	MaxActions     int // per state
@@ -42,9 +43,9 @@ func (l SizeLimits) maxSlots() int64 {
 // zero value is valid.
 type Options struct {
 	// NewSource returns a random source: one for compilation, one per pipe,
-	// one per pool policy and one for the handshake shaper, which guards it
-	// with a lock. nil: generators seeded from crypto/rand, and the runtime's
-	// own generator in the handshake shaper.
+	// one per pool policy and one each for the handshake shaper and session
+	// budget function, which guard their sources with a lock. With nil, sources
+	// are seeded from crypto/rand and handshakes use the runtime generator.
 	NewSource func() rand.Source
 }
 
@@ -85,10 +86,10 @@ type unitValues struct {
 	set                     bool
 }
 
-// Candidate is a validated candidate of a kind: handshakes, machines, limits
+// Candidate is a validated candidate of a kind: handshakes, machines
 // and pool, each possibly absent. It is immutable.
 type Candidate struct {
-	budget         *budgetDef
+	gate           shaping.Budget // rate certificate only
 	pool           *poolDef
 	machines       []machineDef
 	hs             [len(handshakeOrder)]unitValues
@@ -107,7 +108,7 @@ func ParseCandidate(b []byte, t map[string]json.RawMessage, l SizeLimits) (*Cand
 	if err != nil {
 		return nil, err
 	}
-	o, err := members(x, "candidate", "requires", "handshakes", "machines", "budget", "pool", "include_control")
+	o, err := members(x, "candidate", "requires", "handshakes", "machines", "pool", "include_control")
 	if err != nil {
 		return nil, err
 	}
@@ -129,19 +130,12 @@ func ParseCandidate(b []byte, t map[string]json.RawMessage, l SizeLimits) (*Cand
 			return nil, err
 		}
 	}
-	if v := o.get("budget"); v != nil {
-		if c.budget, err = parseBudget(v, tt); err != nil {
-			return nil, err
-		}
-	}
 	if v := o.get("pool"); v != nil {
 		if c.pool, err = parsePool(v, tt); err != nil {
 			return nil, err
 		}
 	}
-	if err := c.checkGates(); err != nil {
-		return nil, err
-	}
+	c.gate = c.gateCertificate()
 	return c, nil
 }
 
@@ -223,22 +217,6 @@ func (c *Candidate) Compile(o Options) *Compiled {
 	return cc
 }
 
-// Budget returns the function for the direction policy, which draws the
-// values of scope session at each call; nil without a budget.
-func (c *Compiled) budget() func() shaping.Budget {
-	b := c.c.budget
-	if b == nil {
-		return nil
-	}
-	var mu sync.Mutex
-	src := c.o.source()
-	return func() shaping.Budget {
-		mu.Lock()
-		defer mu.Unlock()
-		return b.draw(src)
-	}
-}
-
 // Handshake returns the shaper of handshake messages. Values of scope each
 // are drawn at each call; a message without an entry leaves the plan zero.
 func (c *Compiled) handshake() shaping.HandshakeShaper {
@@ -269,11 +247,6 @@ func (c *Compiled) handshake() shaping.HandshakeShaper {
 		}
 		if e.dly.set {
 			p.Delay = micros(draw(&e.dly))
-			profile := shaping.Lightweight()
-			if b := c.c.budget; b != nil && b.profile != nil {
-				profile = *b.profile
-			}
-			p.Delay = min(p.Delay, profile.MaxAddedDelay)
 		}
 		return true
 	}

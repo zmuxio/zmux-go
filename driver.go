@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"runtime/pprof"
 	"sync"
@@ -56,15 +57,23 @@ type pipeDrv struct {
 	writer                    laneWriter     // lane zero
 	sendCarrier, recvCarrier  CarrierID
 	id                        uint64
-	maxRec                    int // the pipe's local record limit (carrierRecordLimit), applied to every lane
-	chOnce                    sync.Once
-	channelAccountingClosed   bool // guarded by Conn.chIn.mu
-	hasCarrierSlot            bool
-	physicalReserved          bool
-	retiring                  bool // under the session lock: the carrier close has claimed the lanes.
-	shutReq                   bool // under the session lock: lane 0's shutdown was requested (sticky)
-	framing                   Framing
-	dead                      bool // guarded by the session lock: replaced (early-data restart), its goroutines report nothing
+	// The socket's low-water mark: lowFloor its floor (0: none set),
+	// lowSet the value in force, lowAt when it was last set.
+	lowFloor, lowSet        uint64
+	lowAt                   core.Time
+	maxRec                  int // the pipe's local record limit (carrierRecordLimit), applied to every lane
+	chOnce                  sync.Once
+	channelAccountingClosed bool // guarded by Conn.chIn.mu
+	hasCarrierSlot          bool
+	physicalReserved        bool
+	retiring                bool // under the session lock: the carrier close has claimed the lanes.
+	shutReq                 bool // under the session lock: lane 0's shutdown was requested (sticky)
+	framing                 Framing
+	// sharedSocket: the socket carries other traffic (an HTTP/2
+	// connection), so its low-water mark and unsent count are not the
+	// pipe's; its minimum RTT still is the path's.
+	sharedSocket bool
+	dead         bool // guarded by the session lock: replaced (early-data restart), its goroutines report nothing
 	// wstop (session lock): the lane-0 writer stops before writing again
 	// (an early-data restart on the same halves).
 	wstop    bool
@@ -282,7 +291,7 @@ func carrierInfo(p PipeIO, tcp tcpInfo, lowWater bool) core.CarrierInfo {
 	_, half := p.W.(CloseWriter)
 	half = half || p.R == nil || p.W == nil || !carrierio.SameHalf(p.R, p.W)
 	info := core.CarrierInfo{HalfClose: half, Framing: core.Framing(p.Framing), TLS: isTLS, MinRTT: tcp.hasMinRTT(),
-		Lanes: lanes, QueueBound: lowWater, WriteOverhead: p.WriteOverhead, MaxRecord: carrierRecordLimit(p)}
+		Lanes: lanes, LowWater: lowWater, WriteOverhead: p.WriteOverhead, MaxRecord: carrierRecordLimit(p)}
 	if sealed, ok := unprefixed(p.W).(*sealedWriter); ok {
 		info.SealSuffix = sealTag
 		if !sealed.msgs {
@@ -329,8 +338,14 @@ func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPi
 		a.pd.tcp = tcpOf(raw.W)
 		a.pd.sampler = primeCarrierSample(p.W)
 		a.carrier, a.outer = carrierIdentity(p)
-		low := lowWater > 0 && a.pd.tcp.setLowWater(lowWater)
+		a.pd.sharedSocket = socketShared(raw.W)
+		low := lowWater > 0 && !a.pd.sharedSocket && a.pd.tcp.setLowWater(lowWater)
+		if low {
+			a.pd.lowFloor, a.pd.lowSet = uint64(lowWater), uint64(lowWater)
+		}
 		a.info = carrierInfo(p, a.pd.tcp, low)
+		_, reports := p.W.(UnsentReporter)
+		a.info.Backlog = reports || a.pd.tcp.rc != nil && !a.pd.sharedSocket && tcpBacklog
 		liveness, err := p.Liveness.core()
 		if err != nil {
 			return err
@@ -830,7 +845,7 @@ func (c *Conn) writeLoop(start writerStart) {
 	var unsentOf func() (uint64, bool)
 	if u, ok := w.(UnsentReporter); ok {
 		unsentOf = u.Unsent
-	} else if lo == nil && pd.tcp.rc != nil {
+	} else if lo == nil && pd.tcp.rc != nil && !pd.sharedSocket {
 		unsentOf = pd.tcp.unsent
 	}
 
@@ -847,6 +862,7 @@ func (c *Conn) writeLoop(start writerStart) {
 			unsent, unsentOK = unsentOf()
 		}
 		var shutdown <-chan struct{}
+		var lowWant uint64 // a low-water mark to set outside the lock
 		produced, stop, wait := false, false, false
 		func() {
 			c.lock()
@@ -883,6 +899,14 @@ func (c *Conn) writeLoop(start writerStart) {
 			if unsentOK {
 				c.s.SetCarrierUnsent(pd.id, lane, unsent, now)
 			}
+			if pd.lowFloor > 0 && lane == 0 && now.Sub(pd.lowAt) >= lowWaterRetune {
+				lowWant = c.s.NotsentLowat(pd.id, pd.lowFloor)
+				if lowWaterChange(pd.lowSet, lowWant) {
+					pd.lowSet, pd.lowAt = lowWant, now
+				} else {
+					lowWant = 0
+				}
+			}
 			if reported {
 				reported = false
 				c.s.WriteDone(b, written, werr, now, fault)
@@ -904,6 +928,9 @@ func (c *Conn) writeLoop(start writerStart) {
 				wait = true
 			}
 		}()
+		if lowWant > 0 {
+			pd.tcp.setLowWater(int(min(lowWant, uint64(math.MaxInt32))))
+		}
 		if stop {
 			return
 		}

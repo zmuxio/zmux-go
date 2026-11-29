@@ -175,7 +175,7 @@ func (e *simEnd) deliver(now Time, in *simLink, sc simCfg) {
 // server over sc and reports the client's estimates.
 func runSim(t testing.TB, sc simCfg) simResult {
 	t.Helper()
-	info := CarrierInfo{Framing: sc.framing, QueueBound: sc.queueBound, MaxRecord: sc.maxRecord}
+	info := CarrierInfo{Framing: sc.framing, LowWater: sc.queueBound, MaxRecord: sc.maxRecord}
 	t0 := Time(Second)
 	ccfg := DefaultConfig()
 	scfg := DefaultConfig()

@@ -118,7 +118,7 @@ func (r *runner) listenerUp(st map[string]any) error {
 			p := &rpipe{id: 0, lanes: map[uint64]*rlane{}, writable: true}
 			p.in, p.out = true, true
 			r.pipes[0] = p
-			ci := core.CarrierInfo{QueueBound: true, MinRTT: true}
+			ci := core.CarrierInfo{LowWater: true, MinRTT: true}
 			r.s.AttachBootstrap(ci, ci, nil)
 			r.drainEvents()
 		}
@@ -138,7 +138,7 @@ func (r *runner) listenerUp(st map[string]any) error {
 }
 
 func (r *runner) carrierInfo(c *rcarrier) core.CarrierInfo {
-	return core.CarrierInfo{QueueBound: true, Framing: c.framing, MinRTT: true, Lanes: c.conn != "", Channel: c.channel}
+	return core.CarrierInfo{LowWater: true, Framing: c.framing, MinRTT: true, Lanes: c.conn != "", Channel: c.channel}
 }
 
 func (r *runner) coreCarrier(c *rcarrier) core.Carrier {
@@ -746,7 +746,7 @@ func (r *runner) addPipe(args map[string]any) (map[string]any, error) {
 	o.RecvPriority = getU(args, "receive_priority")
 	o.RecvStandby = getB(args, "receive_standby")
 	o.Weight = getU(args, "weight")
-	ci := core.CarrierInfo{QueueBound: true, MinRTT: true}
+	ci := core.CarrierInfo{LowWater: true, MinRTT: true}
 	o.In, o.Out = ci, ci
 	p := &rpipe{id: id, lanes: map[uint64]*rlane{}, writable: true, joining: true}
 	p.in, p.out = dir != "out", dir != "in"

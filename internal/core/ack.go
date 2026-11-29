@@ -60,6 +60,9 @@ type pipeSend struct {
 	rttAt               Time   // last RTT sample
 	elicitEnd           uint64 // send order after the last ack-eliciting byte
 	prevOK              bool
+	// gated: the carrier, which reports a backlog but has no low-water
+	// mark, holds a mark's worth unsent; pace is the re-check (gateRoom).
+	gated bool
 }
 
 // sendSeg maps lane positions [pos, end) to send order from so.

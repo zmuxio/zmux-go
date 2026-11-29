@@ -597,6 +597,23 @@ func (ol *outLane) freshUnsent(q *pathQuality, now Time) bool {
 	return ok && now.Sub(at) < rateWindow
 }
 
+// NotsentLowat is the low-water mark the carrier of a pipe should use now:
+// max(floor, R_p x RTT_min_p / 8), the floor
+// 32 KiB in a multipath session and 128 KiB on a single pipe. Without a
+// measured rate or a minimum RTT (a single pipe without pipe
+// acknowledgement among them) the floor.
+func (s *Session) NotsentLowat(pipe, floor uint64) uint64 {
+	p := s.pipe(pipe)
+	if p == nil || p.out == nil || s.ack == nil || !p.out.snd.re.measured {
+		return floor
+	}
+	r := p.rtt()
+	if r == nil || !r.has || r.min <= 0 {
+		return floor
+	}
+	return max64(floor, uint64(p.out.snd.re.value()*float64(r.min)/1e9/8))
+}
+
 // SetCarrierUnsent records the bytes the carrier of a lane holds unsent,
 // as its adapter reports them (an optional capability).
 func (s *Session) SetCarrierUnsent(pipe, lane, n uint64, now Time) {
@@ -797,14 +814,22 @@ func (s *Session) writeParams(w *recWriter, ol *outLane) {
 		return
 	}
 	n := varint.SizeVarint(wire.TypeTransportParams) + varint.SizeVarint(uint64(len(block))) + len(block)
-	if !w.frame(n, true, func(b []byte) []byte { return wire.AppendTransportParams(b, block) }) {
-		// Held by a shaping delay of the first record: the parameters
-		// still lead the pipe once it ends (nothing else goes before).
+	written := w.frame(n, true, func(b []byte) []byte { return wire.AppendTransportParams(b, block) })
+	if w.sh != nil && w.sh.caps&shaping.CapPlan != 0 {
+		// Leave the TP to the ordinary planned-record finalizer. This
+		// handoff ends before active frames, even if they already fit.
+		// If TP is delayed or lacks room, nothing smaller may pass it.
+		w.closed, w.laneOnly = true, true
+	}
+	if !written {
 		return
 	}
 	ol.tpSent = true
 	if !ol.info.MinRTT && !s.cfg.Test.Enabled && s.ping.outstanding == 0 {
 		s.ping.requestFirst = true
+	}
+	if w.laneOnly {
+		s.wakePipe(w.sh.p)
 	}
 }
 

@@ -168,3 +168,37 @@ func TestCompactPagesShareCapacityAndMoveOnce(t *testing.T) {
 		t.Fatal("a compact page stayed charged after its last range")
 	}
 }
+
+// TestCompactionAllocatesNothingOnceWarm: copied-out pieces go to pooled
+// size-class blocks and reuse the interval nodes and roots, so a steady
+// compaction cycle allocates nothing. AllocsPerRun's own first call warms
+// the pools, so the count does not depend on earlier tests.
+func TestCompactionAllocatesNothingOnceWarm(t *testing.T) {
+	var m recvMemory
+	var queues [8]recvBuf
+	for i := range queues {
+		queues[i].memory = &m
+	}
+	var dst [1]byte
+	n := testing.AllocsPerRun(100, func() {
+		for i := range queues {
+			source := GetRecvBuf(4096)
+			source.B[0] = byte(i)
+			queues[i].insert(0, source, 0, 1)
+			source.Unref()
+		}
+		before := m.compacted
+		m.compact(nil)
+		if m.compacted != before+uint64(len(queues)) {
+			panic("compaction did not copy the sparse pieces")
+		}
+		for i := range queues {
+			if n, _, err := queues[i].consume(0, dst[:], 1, false); n != 1 || err != nil || dst[0] != byte(i) {
+				panic("compacted piece unreadable")
+			}
+		}
+	})
+	if n != 0 {
+		t.Fatalf("%g allocations per compaction cycle", n)
+	}
+}

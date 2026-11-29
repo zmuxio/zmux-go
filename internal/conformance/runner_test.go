@@ -503,7 +503,7 @@ func (r *runner) pipeUp(st map[string]any) error {
 	dir := st["dir"].(string)
 	p.in, p.out = dir != "out", dir != "in"
 	r.pipes[id] = p
-	ci := core.CarrierInfo{QueueBound: true, Framing: p.framing, MinRTT: true, Lanes: conn != "", Channel: p.channel}
+	ci := core.CarrierInfo{LowWater: true, Framing: p.framing, MinRTT: true, Lanes: conn != "", Channel: p.channel}
 	if raw, ok := st["remembered_plain"].(map[string]any); ok {
 		cfg := *r.s.Config()
 		remembered := paramsFromMap(raw)
@@ -682,7 +682,7 @@ func (r *runner) drainEvents() {
 				p.lane(0).closed = "abort"
 			}
 		case core.ActOpenLane:
-			r.s.LaneOpened(a.Pipe, core.CarrierInfo{QueueBound: true, MinRTT: true, Lanes: true}, nil)
+			r.s.LaneOpened(a.Pipe, core.CarrierInfo{LowWater: true, MinRTT: true, Lanes: true}, nil)
 		case core.ActResetLane:
 			if l := p.lane(a.Lane); l.closed == "" {
 				l.closed = "abort"
@@ -1393,7 +1393,7 @@ func (r *runner) carrierSend(c *rcarrier, st map[string]any) error {
 			c.buf = nil
 			return nil //nolint:nilerr // a malformed carrier is the scenario's reject, not a step failure
 		}
-		if !r.s.AcceptLane(c.conn, f.PipeID, f.Lane, core.CarrierInfo{QueueBound: true, MinRTT: true, Lanes: true}) {
+		if !r.s.AcceptLane(c.conn, f.PipeID, f.Lane, core.CarrierInfo{LowWater: true, MinRTT: true, Lanes: true}) {
 			c.rejected = r.s.State() < core.StateClosing
 			c.buf = nil
 			r.drainEvents()

@@ -103,9 +103,14 @@ func (c *Compiled) factory() zmux.ShaperFactory {
 	return func(zmux.ShapedPipe) shaping.Shaper { return m.newShaper() }
 }
 
-// Policy returns the plans and their shared direction budget for atomic installation.
+// Policy returns the candidate plans and their rate certificate. When installing
+// a bundle, use its direction budget for the complete set of selected candidates.
 func (c *Compiled) Policy() *zmux.ShapingPolicy {
-	return &zmux.ShapingPolicy{Factory: c.factory(), Handshake: c.handshake(), Budget: c.budget()}
+	p := &zmux.ShapingPolicy{Factory: c.factory(), Handshake: c.handshake()}
+	if gate := c.c.gate; gate.MinGateRate != 0 {
+		p.Budget = func() shaping.Budget { return gate }
+	}
+	return p
 }
 
 type mstate struct {

@@ -7,7 +7,50 @@ package core
 // multipath session, or the single pipe with pipe acknowledgement), when
 // its carrier has neither a low-water mark nor an unsent count.
 func (s *Session) paced(p *Pipe) bool {
-	return s.ack != nil && p.out != nil && !p.out.lanes[0].info.QueueBound
+	return s.ack != nil && p.out != nil && !p.out.lanes[0].info.LowWater && !p.out.lanes[0].info.Backlog
+}
+
+// backlogBound reports a carrier that reports its unsent bytes but has no
+// low-water mark: the core bounds it as the mark would,
+// handing it at most the mark beyond what it holds.
+func backlogBound(p *Pipe) bool {
+	return p.out != nil && p.out.lanes[0].info.Backlog && !p.out.lanes[0].info.LowWater
+}
+
+// lowWaterFloor is the floor of a carrier's low-water mark: 32 KiB per
+// pipe of a multipath session, 128 KiB on a single pipe.
+func (s *Session) lowWaterFloor() uint64 {
+	if s.mp != nil {
+		return 32 << 10
+	}
+	return 128 << 10
+}
+
+// gateRoom is the room a backlog-bound carrier has: the mark less what it
+// holds (its last unsent count plus the write call in progress, which no
+// count includes yet, so a stale count never lets it take more). With no
+// room the pipe is gated until a re-check, scheduled when about half the
+// mark should have drained at R_p (1 to 20 ms): the writer is woken then
+// and the driver reads the count again.
+func (s *Session) gateRoom(p *Pipe) int64 {
+	ps := &p.out.snd
+	mark := s.NotsentLowat(p.id, s.lowWaterFloor())
+	q := s.queuedOn(p)
+	if q < mark {
+		if ps.gated {
+			ps.gated = false
+			s.paceTimers.Cancel(&ps.pace)
+		}
+		return int64(min(mark-q, 1<<40))
+	}
+	wait := 20 * Millisecond
+	if r := ps.re.value(); r > 0 {
+		wait = Duration(float64(q-mark/2) / r * 1e9)
+	}
+	ps.gated = true
+	ps.pace.Value = p
+	s.paceTimers.Set(&ps.pace, s.now.Add(min(max(wait, Millisecond), 20*Millisecond)))
+	return 0
 }
 
 // limInFlight is the bytes in flight as the limiter counts them: the
@@ -66,6 +109,9 @@ func (s *Session) srttOf(p *Pipe) Duration {
 func (s *Session) paceRoom(p *Pipe) int64 {
 	l := s.limiterOf(p)
 	if l == nil {
+		if backlogBound(p) {
+			return s.gateRoom(p)
+		}
 		return -1
 	}
 	pp := s.limParams()
@@ -74,9 +120,10 @@ func (s *Session) paceRoom(p *Pipe) int64 {
 	return int64(r)
 }
 
-// limHeld reports whether the limiter holds p back now.
+// limHeld reports whether the limiter, or the bound of a backlog-bound
+// carrier, holds p back now.
 func (s *Session) limHeld(p *Pipe) bool {
-	return p.out != nil && p.out.snd.lim != nil && p.out.snd.lim.held
+	return p.out != nil && (p.out.snd.lim != nil && p.out.snd.lim.held || p.out.snd.gated)
 }
 
 // paceAck feeds an acknowledgement that advanced p's cumulative point.
@@ -159,6 +206,15 @@ func (s *Session) paceTimeout(now Time) {
 	for d := s.paceTimers.PopDue(now); d != nil; d = s.paceTimers.PopDue(now) {
 		p := d.Value
 		l := p.out.snd.lim
+		if l == nil && p.out.snd.gated && !p.out.failed {
+			// The re-check of a gated carrier: the woken writer reads its
+			// count again, and the next write opportunity recomputes the room.
+			p.out.snd.gated = false
+			s.wakePrefix()
+			s.routeDatagrams()
+			s.wakeAllWriters()
+			continue
+		}
 		if l == nil || p.out.failed {
 			continue
 		}

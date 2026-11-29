@@ -2,10 +2,11 @@
 //
 // A bundle is one JSON document holding, per carrier kind, a list of
 // candidates; the first whose requires are all known is chosen. A candidate
-// holds handshake plans, record machines, session limits and a pool policy
+// holds handshake plans, record machines and a pool policy
 // (package machine). Only what is chosen is looked into, so a document may
 // hold candidates for readers that know more.
 //
+// Session budgets apply across all selected candidates in each send direction.
 // This package takes bytes and does no I/O.
 package bundle
 
@@ -18,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/shaping/machine"
 )
 
@@ -65,7 +67,8 @@ type ParseOptions struct {
 	// Features are the names a candidate's requires may hold. A candidate
 	// that requires another is skipped.
 	Features []string
-	// Size bounds each chosen candidate. Zero values: unbounded.
+	// Size bounds each chosen candidate and the session budget, including
+	// their referenced tables.
 	Size machine.SizeLimits
 	// MaxBytes bounds the bundle's bytes; 0 is DefaultMaxBytes and a
 	// negative value is no bound.
@@ -102,6 +105,7 @@ type Bundle struct {
 	generatedAt time.Time
 	nextChange  time.Time
 	byKind      map[zmux.CarrierKind]*Entry
+	budgets     map[string]*machine.SessionBudget
 	def         *Entry
 	names       []string
 	unshaped    []string
@@ -121,6 +125,14 @@ func (b *Bundle) Raw() []byte { return bytes.Clone(b.raw) }
 
 // Kinds returns the names of the kinds with an entry, in a fixed order.
 func (b *Bundle) Kinds() []string { return append([]string(nil), b.names...) }
+
+// DirectionBudget returns the budget function for the client's send direction
+// ("up") or the server's ("down"). Each call to the returned function draws a
+// session budget. It is nil for an unknown direction, or when neither a budget
+// nor a rate certificate is present.
+func (b *Bundle) DirectionBudget(dir string, o machine.Options) func() shaping.Budget {
+	return b.budgets[dir].Compile(o)
+}
 
 // Lookup returns the entry the bundle lists for k, and whether it lists
 // one, without falling back to DefaultKind.
@@ -184,7 +196,7 @@ func Parse(b []byte, o ParseOptions) (*Bundle, error) {
 			} else {
 				bu.nextChange = t
 			}
-		case "tables", "kinds":
+		case "tables", "kinds", "session_budget":
 		default:
 			return nil, bad("unknown_member", "%s", k)
 		}
@@ -203,6 +215,7 @@ func Parse(b []byte, o ParseOptions) (*Bundle, error) {
 	if d, ok := kinds[DefaultKind]; !ok || string(d) == "null" {
 		return nil, bad("no_default", "kinds.default")
 	}
+	var selected []*machine.Candidate
 	for _, name := range append([]string{DefaultKind}, kindNames[:]...) {
 		raw, ok := kinds[name]
 		if !ok || string(raw) == "null" {
@@ -219,6 +232,7 @@ func Parse(b []byte, o ParseOptions) (*Bundle, error) {
 			bu.unshaped = append(bu.unshaped, name)
 			continue
 		}
+		selected = append(selected, e.Candidate)
 		bu.names = append(bu.names, name)
 		if name == DefaultKind {
 			bu.def = e
@@ -226,6 +240,11 @@ func Parse(b []byte, o ParseOptions) (*Bundle, error) {
 			bu.byKind[kindByName[name]] = e
 		}
 	}
+	budgets, err := machine.CompileSessionBudgets(top["session_budget"], tables, o.Size, selected)
+	if err != nil {
+		return nil, err
+	}
+	bu.budgets = budgets
 	return bu, nil
 }
 

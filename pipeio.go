@@ -252,7 +252,11 @@ type Aborter interface{ Abort(cause error) }
 // UnsentReporter is a sending half (or a lane's writer) that counts the
 // bytes its write calls took that the carrier has not yet transmitted; ok
 // false when it cannot tell. The driver queries it outside the session
-// lock before each write (PipeStats.QueuedBytes, the scheduler's Q_p).
+// lock before each write, so a count is at most one write opportunity old
+// (PipeStats.QueuedBytes, the scheduler's Q_p, the limiter's base RTT).
+// A backlog alone does not bound the carrier: such a pipe stays paced;
+// only a low-water mark lets the carrier bound
+// itself.
 type UnsentReporter interface{ Unsent() (n uint64, ok bool) }
 
 // FailureReporter is a half whose carrier reports its own failure:

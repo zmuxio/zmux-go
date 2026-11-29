@@ -253,7 +253,7 @@ type recWriter struct {
 	traffic                                              bool // a traffic frame: an activity frame but QX_PING
 	onlyPing                                             bool // records so far carry only QX_PING requests and PADDING
 	closed                                               bool // nothing else: CONNECTION_CLOSE written, or laneOnly
-	laneOnly                                             bool // the first record of a lane: PIPE_LANE only
+	laneOnly                                             bool // only the lane's first record (TP or PIPE_LANE), without shutdown
 	retain                                               bool
 	newData                                              bool // new stream data was written (idle copy)
 	revalPing                                            bool // the PIPE_PING of a revalidation was written

@@ -710,7 +710,15 @@ func (w *httpReqWriter) CarrierSampler() *carrierstats.Sampler {
 }
 
 func (w *httpReqWriter) CarrierSampleConn() any { return w.connection() }
-func (w *httpReqWriter) PhysicalCarrier() any   { return w.call.physicalCarrier() }
+
+// CarrierSocketShared is for internal use by zmux modules: an HTTP/2
+// connection carries other streams, so its socket's low-water mark and
+// unsent count are not this carrier's.
+func (w *httpReqWriter) CarrierSocketShared() bool {
+	c := w.connection()
+	return c == nil || c.ConnectionState().NegotiatedProtocol != "http/1.1"
+}
+func (w *httpReqWriter) PhysicalCarrier() any { return w.call.physicalCarrier() }
 
 // HandshakeContext waits until the current hop's request headers went out
 // (or the request ended): a transport names the connection before then.
@@ -1169,6 +1177,10 @@ type httpRespWriter struct {
 }
 
 func (h *httpRespWriter) CarrierSampleConn() any { return h.conn }
+
+// CarrierSocketShared is for internal use by zmux modules: only an
+// HTTP/1.1 connection is the carrier's alone (h.close).
+func (h *httpRespWriter) CarrierSocketShared() bool { return !h.close }
 
 func (h *httpRespWriter) PhysicalCarrier() any {
 	if h.conn != nil {

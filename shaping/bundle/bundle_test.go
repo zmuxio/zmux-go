@@ -1,12 +1,14 @@
 package bundle
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/shaping/machine"
 )
 
@@ -24,11 +26,11 @@ func bundleJSON(next string) string {
 	if next != "" {
 		n = `"` + next + `"`
 	}
-	return fmt.Sprintf(`{"generated_at":"2026-01-01T00:00:00Z","next_change":%s,"kinds":{`+
-		`"websocket":[{"machines":%s,"budget":%s,"pool":%s}],`+
+	return fmt.Sprintf(`{"generated_at":"2026-01-01T00:00:00Z","next_change":%s,"session_budget":{"up":%s,"down":{"wire":{"ceiling":0}}},"kinds":{`+
+		`"websocket":[{"machines":%s,"pool":%s}],`+
 		`"quic":[{"machines":%s}],`+
 		`"split":[{}],`+
-		`"default":[{"machines":%s,"budget":{"wire":{"ceiling":0}}}]}}`, n, defA, session, pool, defB, defB)
+		`"default":[{"machines":%s}]}}`, n, session, defA, pool, defB, defB)
 }
 
 func TestParseValid(t *testing.T) {
@@ -49,8 +51,9 @@ func TestParseValid(t *testing.T) {
 	if ws == nil || !ws.Candidate.HasMachines() || !ws.Candidate.HasPool() {
 		t.Fatalf("websocket entry %+v", ws)
 	}
-	if ws.Candidate.Compile(machine.Options{}).Policy().Budget == nil {
-		t.Error("no budget")
+	up := b.DirectionBudget("up", machine.Options{})()
+	if up.Wire == nil || up.Wire.Ceiling != 2000 || up.Wire.Initial != 1000 || up.Profile == nil || up.Profile.MaxAddedDelay != 5*time.Millisecond {
+		t.Errorf("up budget %+v", up)
 	}
 	if e := b.Entry(zmux.CarrierSplit); e == nil || e.Candidate.HasMachines() || e.Candidate.HasPool() {
 		t.Errorf("split entry %+v: a listed empty kind does not fall back", e)
@@ -59,14 +62,53 @@ func TestParseValid(t *testing.T) {
 	if b.Entry(zmux.CarrierHTTP3) != def || b.Entry(0) != def || def == nil {
 		t.Error("default fallback")
 	}
-	if def.Candidate.Compile(machine.Options{}).Policy().Budget == nil {
-		t.Error("default budget")
+	down := b.DirectionBudget("down", machine.Options{})()
+	if down.Wire == nil || down.Wire.Ceiling != 0 || down.Profile != nil {
+		t.Errorf("down budget %+v", down)
 	}
 	if _, ok := b.Lookup(zmux.CarrierHTTP3); ok {
 		t.Error("Lookup falls back")
 	}
 	if !strings.Contains(string(b.Raw()), `"quic"`) {
 		t.Error("raw")
+	}
+}
+
+func TestDirectionGateBoundary(t *testing.T) {
+	const kinds = `"kinds":{"default":[{}],"quic":[{"machines":[{"start":0,"states":[{"enter":[{"op":"rate","rate":%d,"burst":64}]}]}]}]}`
+	for _, budget := range []string{"", `"session_budget":{"up":{}},`, `"session_budget":{"up":` + session + `,"down":{"wire":{"ceiling":0}}},`} {
+		for _, rate := range []int{4_080_000, 4_079_999} {
+			raw := fmt.Sprintf("{"+budget+kinds+"}", rate)
+			b, err := Parse([]byte(raw), ParseOptions{})
+			if rate == 4_079_999 { // 8160 B needs 2001 us after rounding up
+				if fe, ok := errors.AsType[*machine.FormatError](err); !ok || fe.Class != "conflict" || b != nil {
+					t.Fatalf("rate %d, %s: got %v, want conflict", rate, budget, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{"up", "down"} {
+				draw := b.DirectionBudget(dir, machine.Options{})
+				if draw == nil {
+					t.Fatalf("missing %s gate certificate", dir)
+				}
+				if got := draw(); got.RequiredGateWait != 2*time.Millisecond || got.MinGateRate != uint64(rate) {
+					t.Errorf("%s: certificate %+v", dir, got)
+				}
+			}
+		}
+	}
+	// An explicit profile in both directions admits the same slow carrier.
+	raw := fmt.Sprintf(`{"session_budget":{"up":%s,"down":%s},`+kinds+"}", session, session, 4_079_999)
+	b, err := Parse([]byte(raw), ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := b.DirectionBudget("down", machine.Options{})()
+	if gate.RequiredGateWait != 2001*time.Microsecond || gate.Fits(shaping.Limits{Profile: &shaping.ProfileLimits{MaxAddedDelay: 2 * time.Millisecond}}) {
+		t.Fatalf("certificate passed to engine: %+v", gate)
 	}
 }
 

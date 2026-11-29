@@ -1,9 +1,7 @@
 package machine
 
 import (
-	"fmt"
 	"testing"
-	"time"
 
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/shaping"
@@ -17,17 +15,12 @@ func TestOutboundMachineContract(t *testing.T) {
 	    {"record":{"pad":11},"enter":[{"op":"inject","after":0,"len":9}],
 	     "next":[{"on":"outbound","to":2}]},
 	    {"enter":[{"op":"inject","after":0,"len":5}],
-	     "next":[{"on":"injection_rejected","to":1}]}]}],
-	  "budget":{"wire":{"ceiling":100,"initial":20},"profile":{"extra_bytes_ppm":50000,"window_seconds":10,"floor_bytes":0,"max_added_delay":250}}
+	     "next":[{"on":"injection_rejected","to":1}]}]}]
 	}`), nil, SizeLimits{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := c.Compile(Options{})
-	b := p.Policy().Budget()
-	if b.Wire.Ceiling != 100 || b.Wire.Initial != 20 || b.Profile.MaxAddedDelay != 250*time.Microsecond {
-		t.Fatalf("budget %+v %+v", *b.Wire, *b.Profile)
-	}
 	sh := p.Policy().Factory(zmux.ShapedPipe{})
 	if need := shaping.CapOutbound | shaping.CapIncludeControl | shaping.CapDatagramPlan; sh.Capabilities()&need != need {
 		t.Fatalf("capabilities %#x", sh.Capabilities())
@@ -63,32 +56,11 @@ func TestInvalidShapingAccounts(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{
-		`{"budget":{"wire":{"ceiling":{"t":[[1,2,3]]},"initial":{"t":[[1,1,3]]}}}}`,
 		`{"machines":[{"start":0,"states":[{"next":[{"on":"record_in","to":0}]}]}]}`,
 		`{"machines":[{"start":0,"states":[{"next":[{"on":"record_out","to":0}]}]}]}`,
 	} {
 		if _, err := ParseCandidate([]byte(raw), nil, SizeLimits{}); err == nil {
 			t.Errorf("accepted %s", raw)
-		}
-	}
-}
-
-func TestReachableRateFitsDelay(t *testing.T) {
-	for _, us := range []int{0, 1999, 2000} {
-		raw := fmt.Sprintf(`{"machines":[{"start":0,"states":[{"enter":[{"op":"rate","rate":32000,"burst":64},{"op":"pause","after":3000}]}]}],"budget":{"profile":{"window_seconds":3,"floor_bytes":0,"extra_bytes_ppm":0,"max_added_delay":%d}}}`, us)
-		c, err := ParseCandidate([]byte(raw), nil, SizeLimits{})
-		if us < 2000 {
-			if limitClass(err) != "conflict" {
-				t.Fatalf("%d: %v", us, err)
-			}
-			continue
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		b := c.Compile(Options{}).Policy().Budget()
-		if b.RequiredGateWait != 2*time.Millisecond || b.Fits(shaping.Limits{Profile: &shaping.ProfileLimits{WindowSeconds: 1, MaxAddedDelay: 1999 * time.Microsecond}}) {
-			t.Fatalf("invalid certificate %+v", b)
 		}
 	}
 }

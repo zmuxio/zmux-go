@@ -1,21 +1,21 @@
 package machine
 
 import (
+	"bytes"
+	"encoding/json"
 	"math"
 	"math/rand/v2"
-	"time"
+	"sync"
 
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
-type budgetDef struct {
-	requiredWait time.Duration
-	minRate      uint64
-	profile      *shaping.ProfileLimits
-	wire         [4]value
-	hasWire      bool
-	noInjection  bool
+// SessionBudget holds a direction's validated settings and gate certificate.
+type SessionBudget struct {
+	base    shaping.Budget
+	wire    [4]value
+	hasWire bool
 }
 
 var budgetFields = [4]struct {
@@ -50,10 +50,13 @@ func parseAccount(x any, t *tables) ([4]value, error) {
 			return fields, err
 		}
 	}
-	ceiling := fields[0].lower()
-	initial := fields[1].c
-	for _, seg := range fields[1].segs {
-		initial = max(initial, seg.hi)
+	ceiling := uint64(math.MaxUint64)
+	for lo := range fields[0].reachable {
+		ceiling = min(ceiling, lo)
+	}
+	var initial uint64
+	for _, hi := range fields[1].reachable {
+		initial = max(initial, hi)
 	}
 	if initial > ceiling {
 		return fields, fail("range", "initial exceeds ceiling")
@@ -103,41 +106,98 @@ func profileNumber(o *jobject, key string, limit uint64) (uint64, error) {
 	return uint64(n), nil
 }
 
-func parseBudget(x any, t *tables) (*budgetDef, error) {
-	o, err := members(x, "budget", "wire", "profile", "no_injection")
-	if err != nil {
-		return nil, err
-	}
-	b := &budgetDef{}
-	if v := o.get("wire"); v != nil {
-		b.hasWire = true
-		saved := t.budget
-		t.budget = true
-		b.wire, err = parseAccount(v, t)
-		t.budget = saved
+// CompileSessionBudgets validates both sending directions against every selected
+// candidate. A missing direction still carries any required rate certificate.
+func CompileSessionBudgets(raw json.RawMessage, refs map[string]json.RawMessage, limits SizeLimits, selected []*Candidate) (map[string]*SessionBudget, error) {
+	t := &tables{raw: refs, l: limits, budget: true}
+	directions := [...]string{"up", "down"}
+	var dirs *jobject
+	if len(raw) != 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if err := t.useBytes(len(raw)); err != nil {
+			return nil, err
+		}
+		x, err := decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		dirs, err = members(x, "session_budget", directions[:]...)
 		if err != nil {
 			return nil, err
 		}
 	}
+	var gate shaping.Budget
+	for _, c := range selected {
+		gate.RequiredGateWait = max(gate.RequiredGateWait, c.gate.RequiredGateWait)
+		if rate := c.gate.MinGateRate; rate != 0 && (gate.MinGateRate == 0 || rate < gate.MinGateRate) {
+			gate.MinGateRate = rate
+		}
+	}
+	// Both directions may send on every chosen carrier.
+	gate = gate.WithPreamble(wire.MaxPreambleSize)
+	budgets := make(map[string]*SessionBudget, len(directions))
+	for _, dir := range directions {
+		b := &SessionBudget{base: gate}
+		if dirs != nil && dirs.get(dir) != nil {
+			if err := b.parse(dirs.get(dir), t); err != nil {
+				return nil, err
+			}
+		} else if gate.MinGateRate == 0 {
+			continue
+		}
+		if !b.base.Fits(shaping.Limits{}) {
+			limit := shaping.Lightweight().MaxAddedDelay
+			if p := b.base.Profile; p != nil {
+				limit = p.MaxAddedDelay
+			}
+			return nil, fail("conflict", "%s: rate and burst require %v of added delay, limit %v", dir, gate.RequiredGateWait, limit)
+		}
+		budgets[dir] = b
+	}
+	return budgets, nil
+}
+
+func (b *SessionBudget) parse(x any, t *tables) error {
+	o, err := members(x, "budget", "wire", "profile", "no_injection")
+	if err != nil {
+		return err
+	}
+	if v := o.get("wire"); v != nil {
+		b.hasWire = true
+		if b.wire, err = parseAccount(v, t); err != nil {
+			return err
+		}
+	}
 	if v := o.get("profile"); v != nil {
-		if b.profile, err = parseProfile(v); err != nil {
-			return nil, err
+		if b.base.Profile, err = parseProfile(v); err != nil {
+			return err
 		}
 	}
 	if v := o.get("no_injection"); v != nil {
-		if b.noInjection, err = boolean(v, "no_injection"); err != nil {
-			return nil, err
+		if b.base.NoInjection, err = boolean(v, "no_injection"); err != nil {
+			return err
 		}
 	}
-	return b, nil
+	return nil
 }
 
-func (b *budgetDef) draw(src rand.Source) shaping.Budget {
-	out := shaping.Budget{RequiredGateWait: b.requiredWait, MinGateRate: b.minRate, NoInjection: b.noInjection, Profile: b.profile}
-	if b.hasWire {
-		out.Wire = drawAccount(&b.wire, src)
+// Compile returns a concurrent-safe function that draws one budget per session
+// from its own source. A nil receiver yields a nil function.
+func (b *SessionBudget) Compile(o Options) func() shaping.Budget {
+	if b == nil {
+		return nil
 	}
-	return out.Clone()
+	if !b.hasWire {
+		return b.base.Clone
+	}
+	var mu sync.Mutex
+	src := o.source()
+	return func() shaping.Budget {
+		out := b.base.Clone()
+		mu.Lock()
+		defer mu.Unlock()
+		out.Wire = drawAccount(&b.wire, src)
+		return out
+	}
 }
 
 func drawAccount(a *[4]value, src rand.Source) *shaping.Account {
@@ -186,66 +246,43 @@ func ParseLimits(b []byte) (shaping.Limits, error) {
 	return l, nil
 }
 
-// checkGates checks all reachable rates without enumerating individual draws.
-// With a fixed burst the recovery time decreases between quantum changes.
-// The first following multiple of 1000 attains the worst one-ms quantum wait.
-func (c *Candidate) checkGates() error {
-	var required time.Duration
-	var slowest uint64
+// gateCertificate covers all reachable rates without enumerating individual draws.
+func (c *Candidate) gateCertificate() shaping.Budget {
+	var gate shaping.Budget
 	for _, m := range c.machines {
 		for _, st := range m.states {
-			for _, a := range st.enter {
-				if a.op != opRate {
-					continue
-				}
-				burst := a.b.c
-				if burst == 0 {
-					burst = wire.MaxRecordSize
-				}
-				if a.b.segs != nil {
-					burst = 0
-					for _, v := range a.b.segs {
-						if v.w != 0 {
-							burst = max(burst, v.hi)
-							if v.lo == 0 {
-								burst = max(burst, wire.MaxRecordSize)
-							}
-						}
-					}
-				}
-				check := func(lo, hi uint64) {
-					if hi == 0 {
-						return
-					}
-					lo = max(lo, 1)
-					if slowest == 0 || lo < slowest {
-						slowest = lo
-					}
-					required = max(required, shaping.GateWait(lo, burst, 0))
-					if next := (lo + 999) / 1000 * 1000; next <= hi {
-						required = max(required, shaping.GateWait(next, burst, 0))
-					}
-				}
-				if a.a.segs == nil {
-					check(a.a.c, a.a.c)
-				}
-				for _, v := range a.a.segs {
-					if v.w != 0 {
-						check(v.lo, v.hi)
-					}
+			for i := range st.enter {
+				a := &st.enter[i]
+				if a.op == opRate {
+					a.certifyRate(&gate)
 				}
 			}
 		}
 	}
-	if required == 0 {
-		return nil
+	return gate
+}
+
+func (a *action) certifyRate(gate *shaping.Budget) {
+	var burst uint64
+	for lo, hi := range a.b.reachable {
+		burst = max(burst, hi)
+		if lo == 0 {
+			burst = max(burst, wire.MaxRecordSize)
+		}
 	}
-	if c.budget == nil {
-		c.budget = &budgetDef{}
+	for lo, hi := range a.a.reachable {
+		if hi == 0 {
+			continue
+		}
+		lo = max(lo, 1)
+		if gate.MinGateRate == 0 || lo < gate.MinGateRate {
+			gate.MinGateRate = lo
+		}
+		// At fixed burst the quantum wait decreases until the next multiple
+		// of 1000, where it can reach one millisecond.
+		gate.RequiredGateWait = max(gate.RequiredGateWait, shaping.GateWait(lo, burst, 0))
+		if next := (lo + 999) / 1000 * 1000; next <= hi {
+			gate.RequiredGateWait = max(gate.RequiredGateWait, shaping.GateWait(next, burst, 0))
+		}
 	}
-	c.budget.requiredWait, c.budget.minRate = required, slowest
-	if !(shaping.Budget{Profile: c.budget.profile, RequiredGateWait: required}).Fits(shaping.Limits{}) {
-		return fail("conflict", "rate and burst require %v of added delay", required)
-	}
-	return nil
 }
