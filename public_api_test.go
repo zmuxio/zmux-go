@@ -84,7 +84,7 @@ type endOnlyMessages struct{ io.Writer }
 func (endOnlyMessages) Close() error { return nil }
 
 func (endOnlyMessages) Read([]byte) (int, error) { return 0, io.EOF }
-func (endOnlyMessages) ReadMessage(int) (ReceivedMessage, error) {
+func (endOnlyMessages) ReadMessage(_ int) (ReceivedMessage, error) {
 	return ReceivedMessage{}, io.ErrUnexpectedEOF
 }
 

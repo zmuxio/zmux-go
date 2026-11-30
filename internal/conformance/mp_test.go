@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net/netip"
 	"strconv"
 
@@ -93,6 +94,21 @@ func (r *runner) peerRole() join.Role {
 func (r *runner) listenerUp(st map[string]any) error {
 	name := st["carrier"].(string)
 	c := &rcarrier{name: name, via: "listener", dir: st["dir"].(string), channel: getB(st, "channel")}
+	if _, ok := st["handshake"]; ok {
+		// Not classified or paired before its handshake completes; it
+		// counts against the listener's bounds as a carrier of its own.
+		c.up = maps.Clone(st)
+		r.carriers[name] = c
+		if src, ok := st["source"].(string); ok {
+			slot, _, res := r.pending.Enter(traceSource(src))
+			if res != core.EnterOK {
+				c.rejected, c.up = true, nil
+				return nil
+			}
+			c.slot, c.deadline = slot, r.now.Add(core.DefaultFirstRecordTimeout)
+		}
+		return nil
+	}
 	if f, _ := st["framing"].(string); f == "records" {
 		c.framing = core.FramingRecords
 	}
@@ -344,7 +360,7 @@ func (r *runner) peerJoin(st map[string]any) error {
 		return err
 	}
 	pl := join.HelloPayload{Pipe: join.Pipe{ID: num(st["pipe"]), Direction: dirByName[st["direction"].(string)],
-		FateGroup: getU(st, "fate_group"), Priority: getU(st, "priority"), Standby: getB(st, "standby")}}
+		FateGroup: getU(st, "fate_group"), Priority: getU(st, "priority"), Status: helloStatus(st)}}
 	if fs, ok := st["batch"]; ok {
 		pl.FirstBatch = r.enc.encodeBody(fs)
 	}
@@ -489,7 +505,7 @@ func (r *runner) readHello(p *rpipe) (*join.Hello, *join.HelloPayload, error) {
 	if r.peerRole() == join.RoleResponder {
 		localRole = join.RoleInitiator
 	}
-	acc, pl, err := join.Accept(h, joinFraming(p.framing), r.joinPSKOf(localRole, r.ep.latest(h.Phase)), nil, func(uint64) bool { return true })
+	acc, pl, err := join.Accept(h, joinFraming(p.framing), r.joinPSKOf(localRole, r.ep.latest(h.Phase)), nil, func(uint64) bool { return true }, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("pipe %d: Hello does not verify: %w", p.id, err)
 	}
@@ -515,7 +531,7 @@ func (r *runner) expectJoinHello(st map[string]any) error {
 	}
 	got := pl.Pipe
 	if got.ID != p.id || dirNames[got.Direction] != st["direction"] || got.FateGroup != getU(st, "fate_group") ||
-		got.Priority != getU(st, "priority") || got.Standby != getB(st, "standby") {
+		got.Priority != getU(st, "priority") || got.Status != helloStatus(st) {
 		return fmt.Errorf("hello fields %+v", got)
 	}
 	if !bytes.Equal(h.Locator, hexb(st["locator"])) {
@@ -889,4 +905,15 @@ func traceSource(name string) netip.Prefix {
 	var a [4]byte
 	binary.BigEndian.PutUint32(a[:], h.Sum32())
 	return netip.PrefixFrom(netip.AddrFrom4(a), 32)
+}
+
+// helloStatus is a trace's join pipe Status: "status", else "standby".
+func helloStatus(st map[string]any) uint8 {
+	if v, ok := st["status"]; ok {
+		return uint8(num(v))
+	}
+	if getB(st, "standby") {
+		return join.StatusStandby
+	}
+	return join.StatusAvailable
 }

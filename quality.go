@@ -70,34 +70,34 @@ func (c *Conn) SetQualityBand(b QualityBand) error {
 	if b != (QualityBand{}) {
 		p = &cb
 	}
-	c.lock()
-	defer c.unlock()
-	_ = c.s.SetQualityBand(-1, p)
-	return nil
+	return lockedError(c, func() error {
+		_ = c.s.SetQualityBand(-1, p)
+		return nil
+	})
 }
 
 // QualityBand returns the default band of the session's pipes, the zero
 // QualityBand when none is set. It does not fail or wait.
 func (c *Conn) QualityBand() QualityBand {
-	c.lock()
-	defer c.unlock()
-	b := c.s.DefaultQualityBand()
-	if b == nil {
-		return QualityBand{}
-	}
-	return QualityBand{RTT: time.Duration(b.RTT), RateRatio: b.RateRatio, MinInterval: time.Duration(b.MinInterval)}
+	return lockedValue(c, func() QualityBand {
+		b := c.s.DefaultQualityBand()
+		if b == nil {
+			return QualityBand{}
+		}
+		return QualityBand{RTT: time.Duration(b.RTT), RateRatio: b.RateRatio, MinInterval: time.Duration(b.MinInterval)}
+	})
 }
 
 // CapacityFloor returns the capacity floor of the outbound direction, the
 // zero CapacityFloor when none is set. It does not fail or wait.
 func (c *Conn) CapacityFloor() CapacityFloor {
-	c.lock()
-	defer c.unlock()
-	f := c.s.CapacityFloor()
-	if f == nil {
-		return CapacityFloor{}
-	}
-	return CapacityFloor{Rate: rateBytes(f.Rate), RecoveryRatio: f.RateRatio}
+	return lockedValue(c, func() CapacityFloor {
+		f := c.s.CapacityFloor()
+		if f == nil {
+			return CapacityFloor{}
+		}
+		return CapacityFloor{Rate: rateBytes(f.Rate), RecoveryRatio: f.RateRatio}
+	})
 }
 
 // validRatio reports whether r is a valid ratio of a QualityBand or a
@@ -114,8 +114,8 @@ func (c *Conn) SetCapacityFloor(f CapacityFloor) error {
 	if !validRatio(f.RecoveryRatio) {
 		return fmt.Errorf("%w: CapacityFloor.RecoveryRatio %v", ErrInvalidConfig, f.RecoveryRatio)
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.SetCapacityFloor(core.CapacityFloor{Rate: float64(f.Rate), RateRatio: f.RecoveryRatio})
-	return nil
+	return lockedError(c, func() error {
+		c.s.SetCapacityFloor(core.CapacityFloor{Rate: float64(f.Rate), RateRatio: f.RecoveryRatio})
+		return nil
+	})
 }

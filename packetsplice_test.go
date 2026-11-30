@@ -72,7 +72,8 @@ func relayStreams(t *testing.T, ctx context.Context, client, rin, rout, server *
 	return cs, ss, done
 }
 
-// TestSplicePacketsConvertsDatagrams: datagrams that the second hop
+// TestSplicePacketsConvertsDatagrams (lock 9: off, and tls = record-only,
+// which is dropped, never converted): datagrams that the second hop
 // cannot carry arrive as capsules, those it can stay datagrams; capsules
 // and an unknown capsule type pass through unchanged.
 func TestSplicePacketsConvertsDatagrams(t *testing.T) {
@@ -145,15 +146,17 @@ func testSplicePacketsConverts(t *testing.T, hop2 string) {
 	}
 	res := <-done
 	ab := res.AtoB
-	enc, dropped, sent := uint64(0), uint64(0), uint64(len(dg)+5)
+	// DATAGRAM capsule payload counts as datagram bytes, the unknown
+	// capsule's Value as Bytes, no capsule header in either.
+	enc, dropped, sent := uint64(0), uint64(0), uint64(len(dg)+5+7)
 	switch hop2 {
 	case "off":
 		enc = 2
 	case "tls":
-		dropped, sent = 1, 5
+		dropped, sent = 1, 5+7
 	}
 	if ab.End.Kind != SpliceFinished || res.BtoA.End.Kind != SpliceFinished || ab.DatagramsAsCapsules != enc ||
-		ab.DatagramBytes != sent || spliceTestDropCount(ab.Drops) != dropped {
+		ab.DatagramBytes != sent || ab.Bytes != 3 || spliceTestDropCount(ab.Drops) != dropped {
 		t.Fatalf("result %+v", res)
 	}
 }
@@ -218,7 +221,7 @@ func (l dropLimiter) TryAcquire(_, maxBytes int64) (int64, error) {
 	}
 	return maxBytes, nil
 }
-func (dropLimiter) Refund(int64) {}
+func (dropLimiter) Refund(_ int64) {}
 
 // TestSpliceDatagramDropCauses: Splice counts a datagram too large for the
 // next hop and one its limiter refused apart, within DatagramsDropped.
@@ -274,11 +277,11 @@ type failLimiter struct{}
 
 func (failLimiter) MaxBurstBytes() int64 { return -1 }
 
-func (failLimiter) Acquire(context.Context, int64, int64) (int64, error) {
+func (failLimiter) Acquire(_ context.Context, _, _ int64) (int64, error) {
 	return 0, errors.New("budget exhausted")
 }
-func (failLimiter) TryAcquire(int64, int64) (int64, error) { return 0, errors.New("budget exhausted") }
-func (failLimiter) Refund(int64)                           {}
+func (failLimiter) TryAcquire(_, _ int64) (int64, error) { return 0, errors.New("budget exhausted") }
+func (failLimiter) Refund(_ int64)                       {}
 
 // TestSpliceLimiterFailed: a failed Acquire ends its direction
 // SpliceLimiterFailed, resetting the downstream and stopping the upstream
@@ -372,4 +375,63 @@ func spliceTestDropCount(counts map[SpliceDropReason]uint64) (n uint64) {
 		n += count
 	}
 	return n
+}
+
+// Lock 9, peer-bound and order: a datagram above the second hop peer's
+// negotiated structural bound, with datagrams still on, is converted to a
+// DATAGRAM capsule at a capsule boundary (DatagramsAsCapsules, no drop),
+// and arrives between the reliable capsules written before and after it.
+func TestSplicePacketsPeerBoundConversionOrder(t *testing.T) {
+	leakcheck.Check(t)
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &Config{EnableDatagrams: true, DatagramQueueDelay: -1}
+		a1, b1 := net.Pipe()
+		client, rin := pair(t, a1, b1, cfg, cfg)
+		peer := *cfg
+		peer.DatagramFrameSize = 1200
+		a2, b2 := net.Pipe()
+		rout, server := pair(t, a2, b2, cfg, &peer)
+		ctx := t.Context()
+		cs, ss, done := relayStreams(t, ctx, client, rin, rout, server,
+			func(ctx context.Context, a, b *Stream) (SpliceResult, error) { return SplicePackets(ctx, a, b, nil) })
+		so := mustPackets(t, cs, &PacketOptions{Policy: PacketStreamOnly})
+		do := mustPackets(t, cs, &PacketOptions{Policy: PacketDatagramOnly})
+		r := mustPackets(t, ss, nil)
+		big := bytes.Repeat([]byte{0x5a}, 4000)
+		if len(big) > cs.MaxDatagramPayload(2) {
+			t.Fatalf("first hop bound %d", cs.MaxDatagramPayload(2))
+		}
+		if err := so.WritePacket(ctx, 1, []byte("X")); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if err := do.WritePacket(ctx, 2, big); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if err := so.WritePacket(ctx, 3, []byte("Y")); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []struct {
+			data []byte
+			cx   uint64
+		}{{[]byte("X"), 1}, {big, 2}, {[]byte("Y"), 3}} {
+			pk, err := r.ReadPacket(ctx, nil)
+			if err != nil || pk.ContextID != want.cx || pk.Datagram || !bytes.Equal(pk.Data, want.data) {
+				t.Fatalf("packet cx %d datagram %v %d bytes, %v; want cx %d", pk.ContextID, pk.Datagram, len(pk.Data), err, want.cx)
+			}
+		}
+		_ = cs.Close()
+		if _, err := r.ReadPacket(ctx, nil); !errors.Is(err, io.EOF) {
+			t.Fatalf("after FIN: %v", err)
+		}
+		_ = ss.Close()
+		if _, err := io.ReadAll(cs); err != nil {
+			t.Fatal(err)
+		}
+		ab := (<-done).AtoB
+		if ab.DatagramsAsCapsules != 1 || spliceTestDropCount(ab.Drops) != 0 || ab.DatagramBytes != uint64(len(big))+2 {
+			t.Fatalf("result %+v", ab)
+		}
+	})
 }

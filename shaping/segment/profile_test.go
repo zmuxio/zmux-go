@@ -7,10 +7,15 @@ import (
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
-func TestCompileRejectsOtherVersions(t *testing.T) {
-	for _, v := range []uint32{0, 2} {
-		if _, err := Compile(v, shaping.ProfileLimits{}, nil); !errors.Is(err, ErrVersion) {
-			t.Fatalf("Compile(%d): %v", v, err)
-		}
+func TestCompileSegmentTable(t *testing.T) {
+	limits := shaping.ProfileLimits{WindowSeconds: 10, ExtraBytesPPM: 50000}
+	ranges := []Range{{Kind: shaping.NativeDatagram, Lo: 64, Hi: 100, Plan: shaping.UnitPlan{Pad: 12}}}
+	p, err := Compile(limits, ranges)
+	if err != nil || p.Plan(64).Pad != 12 || p.Plan(100).Pad != 0 {
+		t.Fatalf("profile %v, %v", p, err)
+	}
+	ranges[0].Hi = 64
+	if _, err := Compile(limits, ranges); !errors.Is(err, ErrRange) {
+		t.Fatalf("empty range: %v", err)
 	}
 }

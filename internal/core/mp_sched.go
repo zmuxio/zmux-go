@@ -1163,7 +1163,7 @@ func (s *Session) TakePick(req *PickRequest) bool {
 	req.Gen = mp.pickGen
 	g := s.buildGate(&mp.gateBuf)
 	for _, p := range s.pipes {
-		if p.mp == nil || p.out == nil || p.mp.hs || !p.mp.liveOut() {
+		if p.mp == nil || p.out == nil || p.mp.gated() || !p.mp.liveOut() {
 			continue
 		}
 		pr, sb := p.mp.effPrio()

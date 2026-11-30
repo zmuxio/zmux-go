@@ -70,3 +70,55 @@ func TestBacklogBoundCarrier(t *testing.T) {
 		t.Fatalf("drained carrier: room %d, want %d", got, mark)
 	}
 }
+
+// An acknowledgement on a gated backlog-bound carrier keeps the gate's
+// re-check: the pipe has no limiter, and dropping the deadline they share
+// left the gate shut with data waiting and no writer to wake.
+func TestBacklogGateSurvivesAck(t *testing.T) {
+	s, _ := statsMP()
+	s.feat.Multipath, s.ack = true, newAckState(s)
+	p := s.pipes[0]
+	p.out.lanes[0].info.Backlog = true
+	setPathTime(s, Second)
+	mark := s.NotsentLowat(p.id, s.lowWaterFloor())
+	s.SetCarrierUnsent(p.id, 0, mark+1, s.now)
+	if got := s.paceRoom(p); got != 0 || !s.limHeld(p) {
+		t.Fatalf("full carrier: room %d, held %v", got, s.limHeld(p))
+	}
+	at := s.paceTimers.Next()
+	s.paceAck(p, &limAck{}) // the ack path asks for p's limiter
+	if s.paceTimers.Next() != at {
+		t.Fatal("the gate's re-check was cancelled")
+	}
+	s.SetCarrierUnsent(p.id, 0, 0, s.now)
+	s.SetNow(at)
+	s.paceTimeout(at)
+	if s.limHeld(p) {
+		t.Fatal("still gated after the re-check")
+	}
+}
+
+// TestLowWaterCarrierIsNeverPaced locks the invariant the scope of the
+// carrier queue limiter depends on: a pipe whose carrier has a low-water
+// mark is never paced, with or without a backlog count, in a session with
+// or without acknowledgement; it gets no limiter and no bound of the core.
+func TestLowWaterCarrierIsNeverPaced(t *testing.T) {
+	for _, backlog := range []bool{false, true} {
+		for _, acked := range []bool{false, true} {
+			s, _ := statsMP()
+			if acked {
+				s.feat.Multipath, s.ack = true, newAckState(s)
+			} else {
+				s.ack = nil
+			}
+			p := s.pipes[0]
+			p.out.lanes[0].info.LowWater, p.out.lanes[0].info.Backlog = true, backlog
+			if backlog {
+				s.SetCarrierUnsent(p.id, 0, 1<<30, s.now)
+			}
+			if s.paced(p) || s.paceRoom(p) != -1 || p.out.snd.lim != nil || s.limHeld(p) {
+				t.Fatalf("backlog %v acked %v: a low-water pipe is paced or bounded", backlog, acked)
+			}
+		}
+	}
+}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/poolhost"
+	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
@@ -32,7 +33,7 @@ func (c *closeCountConn) Close() error {
 
 // A carrier handed to zmux is closed by it, exactly once, whatever the
 // failure: an invalid configuration, a missing secret source, a server
-// without a Listener, a secure first pipe with a PipeAuth source.
+// without a Listener.
 func TestOwnershipOnFailure(t *testing.T) {
 	psk := bytes.Repeat([]byte{1}, 32)
 	for _, c := range []struct {
@@ -41,6 +42,14 @@ func TestOwnershipOnFailure(t *testing.T) {
 	}{
 		{name: "invalid config", start: func(ctx context.Context, nc net.Conn) error {
 			_, err := Client(ctx, nc, &Config{JoinTimeout: -1})
+			return err
+		}},
+		{name: "short PSK", start: func(ctx context.Context, nc net.Conn) error {
+			_, err := Client(ctx, nc, &Config{PipeAuth: PipeAuth{PSK: []byte{1}}})
+			return err
+		}},
+		{name: "static and deferred PSK", start: func(ctx context.Context, nc net.Conn) error {
+			_, err := Client(ctx, nc, &Config{PipeAuth: PipeAuth{PSK: psk, DeferredPSK: true}})
 			return err
 		}},
 		{name: "multipath without a source", start: func(ctx context.Context, nc net.Conn) error {
@@ -65,18 +74,6 @@ func TestOwnershipOnFailure(t *testing.T) {
 		}},
 		{name: "RoleAuto with SteadyAttachments", start: func(ctx context.Context, nc net.Conn) error {
 			_, err := Start(ctx, NetPipe(nc), RoleAuto, &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: PipeAuth{PSK: psk}})
-			return err
-		}},
-		{name: "secure first pipe with a PSK", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Start(ctx, secureTestPipe(nc), RoleClient, &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: PipeAuth{PSK: psk}})
-			return err
-		}},
-		{name: "secure first pipe with a deferred PSK", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Start(ctx, secureTestPipe(nc), RoleClient, &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: PipeAuth{DeferredPSK: true}})
-			return err
-		}},
-		{name: "secure first pipe with the exporter", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Start(ctx, secureTestPipe(nc), RoleClient, &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: PipeAuth{Exporter: true}})
 			return err
 		}},
 	} {
@@ -107,28 +104,32 @@ func secureTestPipe(nc net.Conn) PipeIO {
 	return PipeIO{R: s, W: s, Framing: FramingRecords}
 }
 
-// On a secure first pipe, PipeAuth sets no source and EndToEnd is
-// accepted: multipath runs on the secure carrier's secret.
-func TestSecureFirstPipeEndToEnd(t *testing.T) {
-	for _, auth := range []PipeAuth{{}, {EndToEnd: true}} {
-		cfg := &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: auth}
+// Multipath uses the secure carrier's secret after Establish.
+func TestSecureFirstPipeIgnoresConfiguredSource(t *testing.T) {
+	for _, auth := range []PipeAuth{{}, {EndToEnd: true}, {PSK: make([]byte, 16), Exporter: true}, {PSK: []byte{1}}, {PSK: []byte{1}, DeferredPSK: true, Exporter: true}} {
+		cfg := &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: auth, ReturnBeforeEstablished: true}
 		cc, err := cfg.coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if err != nil {
 			t.Fatal(err)
 		}
 		a, b := net.Pipe()
+		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 		p := secureTestPipe(a)
 		c, err := setupCore(t.Context(), p, cfg, cc, nil, nil, nil, nil)
-		if errors.Is(err, ErrInvalidConfig) {
+		if c == nil || err != nil {
 			t.Fatalf("%+v: %v", auth, err)
 		}
-		_ = b.Close()
-		if c != nil {
-			_ = c.Close()
-			_ = c.Wait()
-		} else {
-			ClosePipeIO(p)
+		c.peek(func() {
+			if got := c.s.Config(); got.PSK != nil || got.DeferredPSK || got.Local.SecretFlags != wire.SecretExporter {
+				t.Errorf("configured secret source survived Establish: %+v", got.Local.SecretFlags)
+			}
+		})
+		if err := c.SetJoinSecret(make([]byte, 16)); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("SetJoinSecret on secure bootstrap: %v", err)
 		}
+		_ = b.Close()
+		_ = c.Close()
+		_ = c.Wait()
 	}
 }
 
@@ -204,7 +205,7 @@ func TestJoinPendingText(t *testing.T) {
 func TestLoggerContainedPanics(t *testing.T) {
 	rec := &logRecorder{}
 	l := slog.New(rec)
-	_, _ = (&ShapingPolicy{Budget: func() shaping.Budget { panic("budget") }}).resolve(l)
+	_, _ = (&ShapingPolicy{Budget: func() shaping.Budget { panic("budget") }}).resolve(l, core.RoleInitiator)
 	poolhost.ReportRejected(l, func(error) { panic("rejected") }, ErrInvalidConfig)
 	for _, w := range []string{"ShapingPolicy.Budget", "DecisionRejected"} {
 		found := false

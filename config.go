@@ -1,6 +1,7 @@
 package zmux
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"log/slog"
@@ -58,6 +59,10 @@ const MaxStreamCredit int64 = 1 << 60
 // peer's parameters arrive, and always on a TLS carrier.
 const DefaultMaxRecordSize = wire.DefaultMaxRecordSize
 
+// DefaultDatagramStreamBytes is the default Config.DatagramStreamBytes,
+// the per-stream, per-direction datagram and packet budget.
+const DefaultDatagramStreamBytes = core.DefaultDatagramStreamBytes
+
 // Config configures a session; nil *Config means all defaults. Its fields
 // follow the Settings rules of the package documentation: the zero value
 // selects the stated default, a negative value is the off, none, no
@@ -65,6 +70,14 @@ const DefaultMaxRecordSize = wire.DefaultMaxRecordSize
 // (ErrInvalidConfig) otherwise, and a Switch turns off a feature that is on
 // by default. A value out of range is an error, never corrected.
 type Config struct {
+	// RTTEvidenceValidity and MinRTTEvidenceValidity are the lifetimes of
+	// current and minimum protocol RTT evidence. Zero uses 30 s and 300 s
+	// respectively. Negative durations are invalid.
+	RTTEvidenceValidity    time.Duration
+	MinRTTEvidenceValidity time.Duration
+	// QueueDelayWindow is the sliding ACK Time window. Zero uses 30 s.
+	// Negative durations are invalid.
+	QueueDelayWindow time.Duration
 	// DatagramLimiter polices datagrams in each direction: a datagram
 	// passes when TryAcquire(n, n) grants its payload of n bytes (refunded
 	// when it is then not queued); otherwise it is dropped and counted.
@@ -87,14 +100,36 @@ type Config struct {
 	RecordPolicy RecordPolicy
 	// AllowRecordMode is the acceptor's check of a Hello's mode; nil passes only Sealed.
 	AllowRecordMode AllowRecordMode
-	// JoinOutcome reports each authorized incoming join and each outgoing
-	// carrier exactly once. A nil error means peer attachment. Calls can
-	// overlap and run outside session locks on goroutines independent of
+	// JoinReport reports each authorized incoming join and each outgoing
+	// carrier exactly once, failures between authorization and attachment
+	// included. A nil error means peer attachment; for an incoming join it
+	// is reported after BeforeActive released the pipe. Calls can overlap
+	// and run outside session locks on goroutines independent of
 	// Conn.Wait. NextEvent and HandleEvents release a successful pipe's
 	// events after its hook returns. Tracer may deliver earlier and drop
 	// events. A hook can close and wait for its session. Draining its own
 	// held event keys requires returning from the hook first.
-	JoinOutcome func(c *Conn, pipe PipeID, err error)
+	JoinReport func(c *Conn, r JoinReport)
+	// BeforeActive, when set, runs once for each pipe this endpoint accepts
+	// by Join and for the bootstrap pipe of a responder, after attachment
+	// and before the first record other than the Join messages and the
+	// local transport parameters. While it runs, zmux neither reads nor
+	// writes that carrier (CONNECTION_CLOSE included), so the host can write
+	// its own bytes below the PipeIO. For a Join, attachment is the verified
+	// Confirm; for the bootstrap pipe, the written local parameters and the
+	// processed parameters of the peer. A nil return releases the pipe. An
+	// error retires a Join pipe, whose JoinReport carries ErrJoinRefused
+	// wrapping it, or ends a bootstrap session; no record is written on the
+	// pipe. ctx ends when the session ends or BeforeActiveTimeout passes,
+	// not when a listener closes; zmux still waits for the return. The
+	// held pipe is not waited for by Close and Wait, so the callback may
+	// call them; it must not wait for this session's sends. The pipe's
+	// local liveness timers start at release, so the callback should be
+	// short: the peer already sees the pipe attached.
+	BeforeActive func(ctx context.Context, p ActivePoint) error
+	// BeforeActiveTimeout bounds each BeforeActive call by cancelling its
+	// context: 0 selects 10 s, negative is unbounded.
+	BeforeActiveTimeout time.Duration
 	// Tracer receives session events on a goroutine of its own, through a
 	// backlog of 256 events per session that is not configurable.
 	Tracer *Tracer
@@ -136,7 +171,6 @@ type Config struct {
 	// SchedulerParams tune the scheduler and failure detection.
 	SchedulerParams SchedulerParams
 	Accounting      AccountingPolicy
-	StabilityPolicy StabilityPolicy
 	// HandshakeTimeout bounds establishment: the peer's transport
 	// parameters must arrive within it. Zero is 10 s; a negative value is
 	// no timeout. It does not bound joins (JoinTimeout).
@@ -216,15 +250,17 @@ type Config struct {
 	DatagramReceiveQueue int
 	DatagramStreamQueue  int
 	DatagramReceiveBytes int64
-	// DatagramStreamBytes bounds the payload bytes of each stream's
-	// datagram queue, per direction of receipt, beside DatagramStreamQueue:
-	// a datagram that would exceed either drops the oldest of that queue
-	// until both hold, each counted as dropped; a single datagram larger
-	// than it is kept alone. Zero is 512 KiB; a negative value is
-	// unlimited, leaving the count as the only bound. DatagramReceiveBytes
-	// does not include the stream queues, so with the defaults a session's
-	// received datagrams are bounded by about MaxIncomingStreams x
-	// DatagramStreamBytes (256 x 512 KiB) beside it.
+	// DatagramStreamBytes bounds the payload bytes each stream holds per
+	// direction: its received datagram queue, and on the send side its
+	// queued and in-flight datagrams together with its PacketStream
+	// capsules not yet written. A packet that would exceed it drops the
+	// oldest droppable entries until it fits, each counted as dropped; a
+	// single packet larger than it is kept alone. Zero is
+	// DefaultDatagramStreamBytes (512 KiB); a negative value is unlimited,
+	// leaving the counts and the session limits as the bounds.
+	// DatagramReceiveBytes does not include the stream queues, so with the
+	// defaults a session's received datagrams are bounded by about
+	// MaxIncomingStreams x DatagramStreamBytes (256 x 512 KiB) beside it.
 	DatagramStreamBytes int64
 	// DatagramQueueDelay is the target queueing delay of every datagram
 	// queue (the send queue, the session receive queue and each stream's):
@@ -261,6 +297,8 @@ type Config struct {
 	// 8 KiB; a negative value sends no first batch. Larger batches outgrow
 	// the first congestion window and delay both the Hello and the Reply.
 	JoinEarlyHello int
+	// PeerQuality negotiates peer reports of receive-direction quality.
+	PeerQuality bool
 	// ReturnBeforeEstablished returns the bootstrap handle while current peer parameters are pending.
 	ReturnBeforeEstablished bool
 	EpochAfterFirstPipe     Switch
@@ -315,7 +353,8 @@ type EarlyData struct {
 
 // PipeAuth configures the secret sources of joins. EndToEnd is no source:
 // it says the bootstrap carrier ends at the peer, which the exporter and a
-// deferred PSK need to be trusted.
+// deferred PSK need to be trusted. A secure first pipe supplies its own
+// join secret after Establish and ignores PipeAuth.
 type PipeAuth struct {
 	// PSK is a pre-shared key of at least 16 bytes.
 	PSK []byte
@@ -400,7 +439,7 @@ const (
 )
 
 // On reports whether a feature that is on by default is on.
-func (s Switch) On() bool { return s >= 0 }
+func (x Switch) On() bool { return x >= 0 }
 
 // checkProbeInterval reports a probe interval that is neither 0 (the
 // default), negative (off) nor at least 1 s.
@@ -429,12 +468,26 @@ func checkLimits(l *shaping.Limits) error {
 }
 
 // resolve draws the direction budget before entering the session owner.
-func (p *ShapingPolicy) resolve(l *slog.Logger) (shaping.Budget, error) {
+func (p *ShapingPolicy) resolve(l *slog.Logger, transport core.Role) (shaping.Budget, error) {
 	var b shaping.Budget
 	if p == nil {
 		return b, nil
 	}
-	if p.Budget != nil && !safeLog(l, "ShapingPolicy.Budget", func() { b = p.Budget() }) {
+	draw := p.Budget
+	if draw == nil && p.DirectionBudget != nil {
+		var role Role
+		switch transport {
+		case core.RoleInitiator:
+			role = RoleClient
+		case core.RoleResponder:
+			role = RoleServer
+		case core.RoleAuto: // the direction is not known yet
+		}
+		if role != 0 && !safeLog(l, "ShapingPolicy.DirectionBudget", func() { draw = p.DirectionBudget(role) }) {
+			return b, fmt.Errorf("%w: shaping direction budget callback failed", ErrInvalidConfig)
+		}
+	}
+	if draw != nil && !safeLog(l, "ShapingPolicy.Budget", func() { b = draw() }) {
 		return b, fmt.Errorf("%w: shaping budget callback failed", ErrInvalidConfig)
 	}
 	if b.Profile == nil {
@@ -451,9 +504,25 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	}
 	cc := core.DefaultConfig()
 	cc.Role, cc.TransportRole = role, transport
+	if c.RTTEvidenceValidity < 0 || c.MinRTTEvidenceValidity < 0 {
+		return cc, fmt.Errorf("%w: negative RTT evidence validity", ErrInvalidConfig)
+	}
+	if c.RTTEvidenceValidity != 0 {
+		cc.RTTEvidenceValidity = core.Duration(c.RTTEvidenceValidity)
+	}
+	if c.MinRTTEvidenceValidity != 0 {
+		cc.MinRTTEvidenceValidity = core.Duration(c.MinRTTEvidenceValidity)
+	}
 	cc.PathAdvice = c.Tracer != nil && c.Tracer.Event != nil
 	cc.TraceStreams = c.Tracer != nil && c.Tracer.Event != nil && c.Tracer.StreamEvents
 	l := &cc.Local
+	if c.PeerQuality {
+		l.Has |= wire.HasPeerQuality
+	}
+	if c.QueueDelayWindow < 0 {
+		return cc, fmt.Errorf("%w: negative QueueDelayWindow", ErrInvalidConfig)
+	}
+	cc.QueueDelayWindow = core.Duration(c.QueueDelayWindow)
 	p := &c.SchedulerParams
 	if c.LatencyBudget < 0 || c.InitialStreamReceiveWindow < 0 || c.MaxStreamReceiveWindow < 0 ||
 		c.InitialConnectionReceiveWindow < 0 || c.MaxConnectionReceiveWindow < 0 || c.ReceiveLoanBudget < 0 || c.SendBuffer < 0 || c.SendBufferMax < 0 ||
@@ -475,14 +544,6 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	}
 	if c.Accounting.SourceLimit < 0 {
 		return cc, fmt.Errorf("%w: negative AccountingPolicy.SourceLimit", ErrInvalidConfig)
-	}
-	hold, holdSet := c.StabilityPolicy.HoldFor.get()
-	if hold < 0 {
-		return cc, fmt.Errorf("%w: negative StabilityPolicy.HoldFor", ErrInvalidConfig)
-	}
-	cc.StabilityHold = core.Duration(hold)
-	if holdSet && hold == 0 {
-		cc.StabilityHold = -1
 	}
 	cc.HandshakeTimeout = core.Duration(c.handshakeTimeout())
 	cc.JoinTimeout = core.Duration(c.joinTimeout())
@@ -638,7 +699,7 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 		return cc, err
 	}
 	cc.ShapeLimits = c.ShapingLimits.Clone()
-	cc.ShapeBudget, err = c.Shaping.resolve(c.Logger)
+	cc.ShapeBudget, err = c.Shaping.resolve(c.Logger, transport)
 	if err != nil {
 		return cc, err
 	}
@@ -646,16 +707,13 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	if cc.Local.Has&wire.HasPreamble != 0 {
 		checked = cc.ShapeBudget.WithPreamble(wire.MaxPreambleSize)
 	}
-	if !checked.Fits(cc.ShapeLimits) || !cc.ShapeBudget.Wire.Valid() || !cc.ShapeBudget.Profile.Valid() || cc.ShapeBudget.Boundary > shaping.BoundaryCarrierInterface {
+	if !checked.Fits(cc.ShapeLimits) || !cc.ShapeBudget.Wire.Valid() || !cc.ShapeBudget.Grant.Valid() || !cc.ShapeBudget.Profile.Valid() || cc.ShapeBudget.Boundary > shaping.BoundaryCarrierInterface {
 		return cc, fmt.Errorf("%w: invalid shaping budget", ErrInvalidConfig)
 	}
 	if c.Scheduler != nil {
 		cc.Policy = c.Scheduler.policy()
 	}
 	a := &c.PipeAuth
-	if a.DeferredPSK && len(a.PSK) > 0 {
-		return cc, fmt.Errorf("%w: DeferredPSK with a PSK", ErrInvalidConfig)
-	}
 	cc.Declared = a.EndToEnd
 	cc.JoinEarlyHello = 8 << 10
 	switch {
@@ -665,12 +723,9 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 		cc.JoinEarlyHello = c.JoinEarlyHello
 	}
 	cc.DeferredPSK = a.DeferredPSK
-	if len(a.PSK) > 0 && len(a.PSK) < 16 {
-		return cc, fmt.Errorf("%w: PSK shorter than 16 bytes", ErrInvalidConfig)
-	}
 	cc.PSK = a.PSK
 	if cc.SessionPolicy.Limits.SteadyAttachments > 1 || cc.Resume > 0 {
-		l.Has |= wire.HasMultipath | wire.HasSessionCrypto
+		l.Has |= wire.HasMultipath | wire.HasSessionCrypto | wire.HasPipeHold
 		l.SessionCrypto = join.LocalCrypto()
 		if a.Exporter {
 			l.SecretFlags |= wire.SecretExporter

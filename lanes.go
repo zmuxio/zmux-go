@@ -59,7 +59,7 @@ func HandleLane(ctx context.Context, p PipeIO) error {
 // handleLaneOn is HandleLane on clk.
 func handleLaneOn(ctx context.Context, clk timeshim.Clock, p PipeIO) error {
 	p = owned(p)
-	first, cls, err := readFirstWithin(ctx, context.Background(), clk, DefaultFirstRecordTimeout, p)
+	first, cls, err := readFirstWithin(ctx, context.Background(), clk, DefaultFirstRecordTimeout, p, nil)
 	if err != nil || cls != core.ClassLane {
 		closePipe(p)
 		if err == nil {
@@ -178,78 +178,86 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 		return nil, err
 	}
 	defer func() { flight.release() }()
-	c.lock()
-	pd := c.pipes[pipe]
-	var account *accountHalf
-	source := p.ReceiveSource
-	if pd != nil && source == (CarrierHalfSource{}) && pd.hc.io.LanesShareSource {
-		source = pd.hc.io.ReceiveSource
-	}
-	if pd != nil && pd.end.accounting != nil {
-		if err := pd.end.accounting.checkSources(source, CarrierHalfSource{}, true, false); err != nil {
-			c.unlock()
-			closePipe(p)
-			return nil, err
+	var closeLane func()
+	var startRead func()
+	err = lockedError(c, func() error {
+		pd := c.pipes[pipe]
+		var account *accountHalf
+		source := p.ReceiveSource
+		if pd != nil && source == (CarrierHalfSource{}) && pd.hc.io.LanesShareSource {
+			source = pd.hc.io.ReceiveSource
 		}
-	}
-	info := core.CarrierInfo{Framing: core.Framing(p.Framing), Lanes: true}
-	if pd == nil || pd.retiring || c.closing || c.s.Err() != nil || !wait.commitCarrier(ctx, func() bool { return c.s.AcceptLane(conn, pipe, lane, info) }) {
-		c.unlock()
-		closePipe(p)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, errRejected
-	}
-	releasePipe(p, nil)
-	if pd.accountSegment != nil {
-		account = pd.accountSegment.startHalf(source, false, lane)
-	}
-	// The reverse half of a bidirectional stream used as a lane is
-	// unused: it ends at once.
-	r := p.R
-	var unused io.Closer
-	var half io.Closer = r
-	if carrierio.SameHalf(unprefixed(r), unprefixed(p.W)) {
-		half = p.W
-	} else if p.W != nil {
-		unused = p.W
-	}
-	// The reader, the pipe and a standalone HandleLane share this close.
-	closeLane := sync.OnceFunc(func() {
-		carrierio.CloseHalf(half)
-	})
-	child := &inboundLane{owner: wait, half: half, unused: unused, close: closeLane, workers: 1}
-	if pd.inLanes == nil {
-		pd.inLanes = make(map[*inboundLane]struct{})
-	}
-	pd.inLanes[child] = struct{}{}
-	finished := func() {
-		c.peek(func() {
-			child.workers--
-			if child.workers == 0 {
-				delete(pd.inLanes, child)
+		if pd != nil && pd.end.accounting != nil {
+			if err := pd.end.accounting.checkSources(source, CarrierHalfSource{}, true, false); err != nil {
+				return err
 			}
+		}
+		info := core.CarrierInfo{Framing: core.Framing(p.Framing), Lanes: true}
+		if pd == nil || pd.retiring || c.closing || c.s.Err() != nil || !wait.commitCarrier(ctx, func() bool { return c.s.AcceptLane(conn, pipe, lane, info) }) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return errRejected
+		}
+		releasePipe(p, nil)
+		if pd.accountSegment != nil {
+			account = pd.accountSegment.startHalf(source, false, lane)
+		}
+		// The reverse half of a bidirectional stream used as a lane is
+		// unused: it ends at once.
+		r := p.R
+		var unused io.Closer
+		var half io.Closer = r
+		if carrierio.SameHalf(unprefixed(r), unprefixed(p.W)) {
+			half = p.W
+		} else if p.W != nil {
+			unused = p.W
+		}
+		// The reader, the pipe and a standalone HandleLane share this close.
+		closeLane = sync.OnceFunc(func() {
+			carrierio.CloseHalf(half)
 		})
-		wait.release()
-	}
-	if unused != nil {
-		child.workers++
+		child := &inboundLane{owner: wait, half: half, unused: unused, close: closeLane, workers: 1}
+		if pd.inLanes == nil {
+			pd.inLanes = make(map[*inboundLane]struct{})
+		}
+		pd.inLanes[child] = struct{}{}
+		finished := func() {
+			c.peek(func() {
+				child.workers--
+				if child.workers == 0 {
+					delete(pd.inLanes, child)
+				}
+			})
+			wait.release()
+		}
+		if unused != nil {
+			child.workers++
+			wait.reserve()
+			pd.worker("lane-unused", func() { defer finished(); carrierio.CloseHalf(unused) })
+		}
+		c.side.add()
+		pd.gs.add()
 		wait.reserve()
-		pd.worker("lane-unused", func() { defer finished(); carrierio.CloseHalf(unused) })
-	}
-	c.side.add()
-	pd.gs.add()
-	wait.reserve()
-	held := flight
-	flight = receiveFlight{}
-	c.unlock()
-	labels.Go(pd.lctx, "lane-read", func() {
-		defer pd.gs.done()
-		defer finished()
-		defer held.release()
-		c.readLoop(pd, lane, r, closeLane, account)
+		held := flight
+		flight = receiveFlight{}
+		startRead = func() {
+			labels.Go(pd.lctx, "lane-read", func() {
+				defer pd.gs.done()
+				defer finished()
+				defer held.release()
+				c.readLoop(pd, lane, r, closeLane, account)
+			})
+		}
+		return nil
 	})
+	if startRead != nil {
+		startRead()
+	}
+	if err != nil {
+		closePipe(p)
+		return nil, err
+	}
 	return closeLane, nil
 }
 

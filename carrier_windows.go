@@ -28,7 +28,7 @@ func tcpMinRTT(fd uintptr) (time.Duration, bool) {
 	return time.Duration(us) * time.Microsecond, us > 0 && us != ^uint32(0)
 }
 
-// tcpUnsent: the platform reports no count of unsent bytes alone.
-const tcpBacklog = false
+// countsUnsent: the platform reports no count of unsent bytes alone.
+func (tcpInfo) countsUnsent() bool { return false }
 
 func tcpUnsent(uintptr) (uint64, bool) { return 0, false }

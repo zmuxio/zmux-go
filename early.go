@@ -36,14 +36,122 @@ type EarlyClientCarrier interface {
 
 // EarlyServerCarrier is the optional capability of a server carrier that
 // accepted early data, on the W half: with EarlyData.Replayable, streams
-// opened before HandshakeComplete is closed report Stream.Replayable.
+// that arrived in the carrier's early data report Stream.Replayable.
 //
-// A carrier may add HandshakeFailed() <-chan struct{}, closed when the
-// handshake can no longer complete: a reader waiting for it then ends
-// at once rather than at Config.HandshakeTimeout.
+// zmux reads nothing of a carrier whose half has HandshakeComplete before
+// that channel is closed (SPEC.md Section 6.1, carrier handshake
+// completion): the carrier holds its early bytes within its own early-data
+// limit until then. A carrier may add HandshakeFailed() <-chan struct{},
+// closed when the handshake can no longer complete, so that the wait ends
+// at once rather than at Config.HandshakeTimeout, and ReadEarly() bool,
+// which reports whether what the last Read returned arrived before
+// completion; without it only what the first Read returns counts as early
+// data.
 type EarlyServerCarrier interface {
 	UsedEarlyData() bool
 	HandshakeComplete() <-chan struct{}
+}
+
+// handshakeCarrier is a carrier half whose own handshake may still run.
+type handshakeCarrier interface {
+	HandshakeComplete() <-chan struct{}
+}
+
+// earlyReader reports whether the last Read returned early bytes
+// (EarlyServerCarrier).
+type earlyReader interface {
+	ReadEarly() bool
+}
+
+// pendingHandshakes returns the halves of p whose handshake has not
+// completed yet.
+func pendingHandshakes(p PipeIO) []handshakeCarrier {
+	var out []handshakeCarrier
+	for i, h := range []any{p.W, p.R} {
+		if h == nil || i == 1 && p.W != nil && carrierio.SameHalf(h, p.W) {
+			continue
+		}
+		hc, ok := h.(handshakeCarrier)
+		if !ok {
+			continue
+		}
+		select {
+		case <-hc.HandshakeComplete():
+		default:
+			out = append(out, hc)
+		}
+	}
+	return out
+}
+
+// awaitCarrierHandshake is the one gate on carrier input (SPEC.md Section
+// 6.1, carrier handshake completion, rule 1): it returns once every half of
+// p has completed its handshake, ErrHandshakeFailed once one can no longer
+// complete, or the cause of ctx. A carrier without a handshake of its own
+// is complete.
+func awaitCarrierHandshake(ctx context.Context, p PipeIO) error {
+	for _, hc := range pendingHandshakes(p) {
+		var failed <-chan struct{}
+		if f, ok := hc.(interface{ HandshakeFailed() <-chan struct{} }); ok {
+			failed = f.HandshakeFailed()
+		}
+		select {
+		case <-hc.HandshakeComplete():
+		case <-failed:
+			select {
+			case <-hc.HandshakeComplete(): // completed, then ended
+			default:
+				return ErrHandshakeFailed
+			}
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+	return nil
+}
+
+// carrierHandshakeIncomplete reports whether a carrier that failed had
+// not completed its own handshake: its failure is a handshake failure.
+func carrierHandshakeIncomplete(p PipeIO) bool {
+	return tlsSetupFailed(p) || len(pendingHandshakes(p)) > 0
+}
+
+// earlyEnd follows the replayable period of the bootstrap reader: the
+// bytes a carrier held from before its handshake completed.
+type earlyEnd struct {
+	pender earlyReader
+	reads  int
+	open   bool
+}
+
+func newEarlyEnd(c *Conn, pd *pipeDrv, lane uint64) earlyEnd {
+	if !c.earlyIn || pd.id != 0 || lane != 0 {
+		return earlyEnd{}
+	}
+	e := earlyEnd{open: true}
+	for _, h := range []any{pd.hc.io.W, pd.hc.io.R} {
+		if ep, ok := h.(earlyReader); ok {
+			e.pender = ep
+			break
+		}
+	}
+	return e
+}
+
+// ended reports, for a read that returned bytes, whether the replayable
+// period ended before them (under the session lock, before they are
+// processed). The first read always counts: a listener replays early
+// bytes it read to classify the carrier in it.
+func (e *earlyEnd) ended() bool {
+	if !e.open {
+		return false
+	}
+	e.reads++
+	if e.reads == 1 || e.pender != nil && e.pender.ReadEarly() {
+		return false
+	}
+	e.open = false
+	return true
 }
 
 // RememberedParameters returns the plain QMux peer's parameters for a
@@ -52,17 +160,17 @@ func (c *Conn) RememberedParameters() []byte {
 	if c == nil {
 		return nil
 	}
-	c.lock()
-	defer c.unlock()
-	p, ok := c.s.PeerParams()
-	if !ok || p.IsZmux() {
-		return nil
-	}
-	b, err := wire.AppendParams(nil, p)
-	if err != nil {
-		return nil
-	}
-	return b
+	return lockedValue(c, func() []byte {
+		p, ok := c.s.PeerParams()
+		if !ok || p.IsZmux() {
+			return nil
+		}
+		b, err := wire.AppendParams(nil, p)
+		if err != nil {
+			return nil
+		}
+		return b
+	})
 }
 
 func decodeRemembered(b []byte) *wire.Params {
@@ -81,19 +189,6 @@ func (c *Conn) watchEarly(p PipeIO) {
 	if ec, ok := earlyCarrier(p, &c.cfg.EarlyData); ok {
 		c.side.add()
 		labels.Go(c.lctx, "early-verdict", func() { c.earlyVerdict(ec, p) })
-	}
-	if es, ok := earlyIn(p); ok {
-		c.side.add()
-		labels.Go(c.lctx, "early-watch", func() {
-			defer c.side.done()
-			select {
-			case <-es.HandshakeComplete():
-				c.locked(func() {
-					c.s.CarrierHandshakeDone()
-				})
-			case <-c.done:
-			}
-		})
 	}
 }
 
@@ -161,18 +256,19 @@ func (c *Conn) earlyVerdict(ec EarlyClientCarrier, boot PipeIO) {
 	}
 	// What the carrier is given from here on follows the restart: the
 	// bootstrap writer stops before RestartEarly is called.
-	c.lock()
-	old := c.pipes[0]
+	var old *pipeDrv
 	var wdone chan struct{}
-	if old != nil && !old.dead {
-		old.wstop = true
-		old.writer.wake.FireLocked()
-		if old.writer.running {
-			old.wdone = make(chan struct{})
-			wdone = old.wdone
+	c.locked(func() {
+		old = c.pipes[0]
+		if old != nil && !old.dead {
+			old.wstop = true
+			old.writer.wake.FireLocked()
+			if old.writer.running {
+				old.wdone = make(chan struct{})
+				wdone = old.wdone
+			}
 		}
-	}
-	c.unlock()
+	})
 	if wdone != nil {
 		select {
 		case <-wdone:
@@ -233,45 +329,45 @@ func (c *Conn) earlyVerdict(ec EarlyClientCarrier, boot PipeIO) {
 			closePipe(p)
 		}
 	}()
-	c.lock()
-	defer c.unlock()
-	if c.closing || old == nil || old.retiring || c.pipes[0] != old {
-		discard = true
-		return
-	}
-	if sameR || sameW {
-		// The same carrier past its handshake: its reader goes on, its
-		// writer starts again on the restarted session.
-		if !sameR || !sameW || p.Framing != boot.Framing || !c.s.RestartEarly(info, &old.writer.poll, false, c.clk.now()) {
+	c.locked(func() {
+		if c.closing || old == nil || old.retiring || c.pipes[0] != old {
 			discard = true
-			c.failRestartLocked(old, "early data restart failed")
 			return
 		}
-		old.wstop = false
-		c.queuePipeWriterLocked(old)
-		return
-	}
-	if acct := old.end.accounting; acct != nil && acct.checkSources(p.ReceiveSource, p.SendSource, true, true) != nil {
-		discard = true
-		c.failRestartLocked(old, "early carrier accounting sources")
-		return
-	}
-	if !c.s.CanAcquireCarriers(pd.physical) {
-		discard = true
-		c.failRestartLocked(old, "early carrier capacity exhausted")
-		return
-	}
-	if !c.s.RestartEarly(info, &pd.writer.poll, true, c.clk.now()) {
-		// The verdict contradicts what the early carrier delivered (the
-		// peer's parameters arrived on it): fail rather than mix carriers.
-		discard = true
-		c.failRestartLocked(old, "early data rejected after the peer's parameters")
-		return
-	}
-	old.dead = true // its goroutines no longer report to the core
-	old.accountSegment.retire()
-	pd.end = old.end // a handle of pipe 0 follows the restart
-	pd.end.drv.Store(pd)
-	c.startPipeLocked(pd, true, true, a.carrier, &flight)
-	old.worker("early-close", old.closeAll) // its reader ends with its carrier
+		if sameR || sameW {
+			// The same carrier past its handshake: its reader goes on, its
+			// writer starts again on the restarted session.
+			if !sameR || !sameW || p.Framing != boot.Framing || !c.s.RestartEarly(info, &old.writer.poll, false, c.clk.now()) {
+				discard = true
+				c.failRestartLocked(old, "early data restart failed")
+				return
+			}
+			old.wstop = false
+			c.queuePipeWriterLocked(old)
+			return
+		}
+		if acct := old.end.accounting; acct != nil && acct.checkSources(p.ReceiveSource, p.SendSource, true, true) != nil {
+			discard = true
+			c.failRestartLocked(old, "early carrier accounting sources")
+			return
+		}
+		if !c.s.CanAcquireCarriers(pd.physical) {
+			discard = true
+			c.failRestartLocked(old, "early carrier capacity exhausted")
+			return
+		}
+		if !c.s.RestartEarly(info, &pd.writer.poll, true, c.clk.now()) {
+			// The verdict contradicts what the early carrier delivered (the
+			// peer's parameters arrived on it): fail rather than mix carriers.
+			discard = true
+			c.failRestartLocked(old, "early data rejected after the peer's parameters")
+			return
+		}
+		old.dead = true // its goroutines no longer report to the core
+		old.accountSegment.retire()
+		pd.end = old.end // a handle of pipe 0 follows the restart
+		pd.end.drv.Store(pd)
+		c.startPipeLocked(pd, true, true, a.carrier, &flight)
+		old.worker("early-close", old.closeAll) // its reader ends with its carrier
+	})
 }

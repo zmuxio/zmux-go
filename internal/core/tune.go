@@ -380,7 +380,9 @@ func (s *Session) applyConnWindow(w uint64) {
 		return
 	}
 	if s.cfg.receiveHold != 0 {
-		w = c.win + c.rx.account.memory.grow(w-c.win)
+		// Growth is optional; opening a local stream is not: growth leaves
+		// the funding of the next local open in the budget.
+		w = c.win + c.rx.account.memory.grow(w-c.win, s.openFunding())
 		if w == c.win {
 			return
 		}

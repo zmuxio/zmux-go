@@ -150,9 +150,9 @@ func TestChannelSendFallback(t *testing.T) {
 
 type nopShaper struct{}
 
-func (nopShaper) Capabilities() shaping.Caps                    { return shaping.CapPlan }
-func (nopShaper) Plan(*shaping.RecordView, *shaping.RecordPlan) {}
-func (nopShaper) OnEvent(*shaping.Event, *shaping.Effects)      {}
+func (nopShaper) Capabilities() shaping.Caps                        { return shaping.CapPlan }
+func (nopShaper) Plan(_ *shaping.RecordView, _ *shaping.RecordPlan) {}
+func (nopShaper) OnEvent(_ *shaping.Event, _ *shaping.Effects)      {}
 
 func TestChannelReceive(t *testing.T) {
 	frame := func(data string) []byte {

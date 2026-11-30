@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/admit"
 	"github.com/zmuxio/zmux-go/internal/httpx"
@@ -298,7 +300,7 @@ func (h *ExchangeHandler) readBody(ctx context.Context, a *zmux.Arrival, w http.
 func (h *ExchangeHandler) readDeadline(w http.ResponseWriter, deadline time.Time) (stop func() bool) {
 	rc := http.NewResponseController(w)
 	done := make(chan struct{})
-	t := h.l.Adapter().Clock().AfterFunc(deadline.Sub(h.l.Adapter().Clock().Now()), func() {
+	t := timeshim.AfterFuncAt(h.l.Adapter().Clock(), deadline, func() {
 		defer close(done)
 		_ = rc.SetReadDeadline(time.Now())
 	})
@@ -646,6 +648,7 @@ type exAssign struct {
 	buf  *exBuf
 	data []byte
 	fin  bool
+	sent bool // a response took it at least once
 }
 
 func newExServer(h *ExchangeHandler, cid [exCIDLen]byte, key *exKey) *exServer {
@@ -964,6 +967,9 @@ func (c *exServer) down(w http.ResponseWriter, r *http.Request, q *exReq, expire
 		if held {
 			c.nheld--
 		}
+		if a != nil {
+			a.sent = true
+		}
 		if a != nil && a.buf != nil {
 			a.buf.ref() // the response's own: the piece may be released meanwhile
 		}
@@ -1129,6 +1135,26 @@ func (w *exServerWriter) Write(p []byte) (int, error) {
 		c.coalesceLocked(time.Now())
 	}
 	return total, nil
+}
+
+// Unsent is the bytes Write took that no response carried yet: the open
+// piece and the assigned pieces no response has taken (UnsentReporter). A
+// piece sent again after a failed response is not counted again.
+func (w *exServerWriter) Unsent() (uint64, bool) {
+	c := w.c
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.unsentLocked(), true
+}
+
+func (c *exServer) unsentLocked() uint64 {
+	n := uint64(c.curLen)
+	for _, a := range c.pieces {
+		if !a.sent {
+			n += uint64(len(a.data))
+		}
+	}
+	return n
 }
 
 // Close ends the downlink gracefully: the last piece carries FIN.

@@ -156,7 +156,7 @@ func (s *Session) onPipeFrame(p *Pipe, f *wire.Frame) *wire.Error {
 		wire.KindStopSending, wire.KindMaxData, wire.KindMaxStreamData, wire.KindMaxStreams,
 		wire.KindDataBlocked, wire.KindStreamDataBlocked, wire.KindStreamsBlocked, wire.KindClose,
 		wire.KindDatagram, wire.KindDatagramAck, wire.KindTransportParams, wire.KindPing, wire.KindGoAway,
-		wire.KindPriorityUpdate, wire.KindPipeAck, wire.KindPipeLane, wire.KindSessionEpoch:
+		wire.KindPriorityUpdate, wire.KindPipeAck, wire.KindPipeLane, wire.KindSessionEpoch, wire.KindPipeQuality:
 		// Not a pipe frame; dispatch routes only the three above here.
 	}
 	return nil

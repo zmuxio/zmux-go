@@ -76,3 +76,27 @@ func TestMemberRotationCountsCompletedRecordPrefix(t *testing.T) {
 		t.Fatalf("rotation counted %d bytes, want %d", got, want)
 	}
 }
+
+func TestTryReserveOpenerOwnsCapacity(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SessionPolicy.Limits = CapacityLimits{SteadyAttachments: 1, LocalCarriers: 2, PendingPeerJoins: 1}
+	s := New(cfg, 0)
+	defer s.Discard()
+	_, changed := s.WatchCapacity()
+	if !s.TryReserveOpener() || s.Openers() != 1 {
+		t.Fatal("first reservation failed")
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("reservation did not notify capacity waiters")
+	}
+	if s.TryReserveOpener() || s.Openers() != 1 {
+		t.Fatal("openers exceeded the attachment envelope")
+	}
+	s.ReleaseOpener()
+	if !s.TryReserveOpener() {
+		t.Fatal("released slot was unavailable")
+	}
+	s.ReleaseOpener()
+}

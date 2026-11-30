@@ -32,7 +32,7 @@ func (f *fixedPlan) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	case shaping.EventTimer:
 		if f.inject > 0 {
 			r.Set = shaping.EffectInject
-			r.Injection = shaping.Injection{ID: 1, At: e.Now, PadBytes: f.inject}
+			r.Injection = shaping.Injection{ID: 1, NotBefore: e.Now, PadBytes: f.inject}
 		}
 	case shaping.EventInjectionAccepted:
 		f.injected++
@@ -85,7 +85,7 @@ func TestAccompanyingNeverRefused(t *testing.T) {
 	if len(sizes) == 0 || sizes[0] < 190 {
 		t.Fatalf("sizes %v", sizes)
 	}
-	if got := s.ShapingStats(); got.WireSpent != 0 || s.ShapeMeters().ConsumedBytes == 0 || got.InjectionRejected != 0 {
+	if got := s.ShapingStats(); got.WireSpent != 0 || s.ShapeMeters().ConsumedBytes == 0 || got.Injections.Rejected != 0 {
 		t.Fatalf("stats %+v", got)
 	}
 	if l := s.shp.acct.left(); l != 1 {
@@ -111,7 +111,7 @@ func TestInjectionCharged(t *testing.T) {
 	s.SetNow(now)
 	s.shapeTimeout(now)
 	poll(t, s, p, DefaultBatch, now)
-	if f.injected != 1 || s.shp.acct.left() >= 600 || s.ShapingStats().InjectionAccepted != 1 {
+	if f.injected != 1 || s.shp.acct.left() >= 600 || s.ShapingStats().Injections.Accepted != 1 {
 		t.Fatalf("injected %d left %d", f.injected, s.shp.acct.left())
 	}
 	// merged into the open record: refused before anything changes
@@ -143,15 +143,15 @@ func TestInjectionCharged(t *testing.T) {
 // A shaper that keeps a refused injection is not asked again at once.
 type keepInject struct{ events int }
 
-func (k *keepInject) Capabilities() shaping.Caps                    { return 0 }
-func (k *keepInject) Plan(*shaping.RecordView, *shaping.RecordPlan) {}
+func (k *keepInject) Capabilities() shaping.Caps                        { return 0 }
+func (k *keepInject) Plan(_ *shaping.RecordView, _ *shaping.RecordPlan) {}
 func (k *keepInject) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	switch e.Kind {
 	case shaping.EventStart:
 		r.Set, r.HasWake, r.Wake = shaping.EffectWake, true, e.Now+time.Microsecond
 	case shaping.EventTimer:
 		r.Set = shaping.EffectInject
-		r.Injection = shaping.Injection{ID: 1, At: e.Now, PadBytes: 100}
+		r.Injection = shaping.Injection{ID: 1, NotBefore: e.Now, PadBytes: 100}
 	default:
 	}
 	if e.Kind == shaping.EventInjectionRejected {

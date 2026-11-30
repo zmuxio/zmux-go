@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
@@ -194,7 +197,8 @@ func TestJoinSecretHoldTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 		var read atomic.Int64
-		counted := countingConn{Conn: nc, n: &read}
+		got := &recorded{}
+		counted := countingConn{Conn: nc, n: &read, got: got}
 		start := time.Now()
 		if _, err := e.client.AddPipe(ctx, NetPipe(counted), PipeOptions{}); err == nil {
 			t.Fatal("held join was accepted")
@@ -202,8 +206,12 @@ func TestJoinSecretHoldTimeout(t *testing.T) {
 		if d := time.Since(start); d != scfg.JoinTimeout {
 			t.Fatalf("held join ended after %v, want %v", d, scfg.JoinTimeout)
 		}
-		if n := read.Load(); n != 0 {
-			t.Fatalf("the held join was answered with %d bytes", n)
+		// The listener's parameters lead the carrier (SPEC.md Section 13.2
+		// rule 7); nothing answers the held join after them.
+		if b := got.bytes(); len(b) > 0 {
+			if cl, n := core.Classify(b, MaxRecordSize); cl != core.ClassSession || n != len(b) {
+				t.Fatalf("the held join was answered with %d bytes beyond the parameters", len(b)-n)
+			}
 		}
 		if st := e.server.ConnectionStats(); st.JoinPending != 1 || st.JoinAuthFailures != 0 {
 			t.Fatalf("stats %+v", st)
@@ -213,13 +221,35 @@ func TestJoinSecretHoldTimeout(t *testing.T) {
 
 type countingConn struct {
 	net.Conn
-	n *atomic.Int64
+	n   *atomic.Int64
+	got *recorded // may be nil
 }
 
 func (c countingConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	c.n.Add(int64(n))
+	if c.got != nil {
+		c.got.add(b[:n])
+	}
 	return n, err
+}
+
+// recorded collects what a countingConn read.
+type recorded struct {
+	b  []byte
+	mu sync.Mutex
+}
+
+func (r *recorded) add(b []byte) {
+	r.mu.Lock()
+	r.b = append(r.b, b...)
+	r.mu.Unlock()
+}
+
+func (r *recorded) bytes() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.b)
 }
 
 // Configuration errors.

@@ -163,6 +163,20 @@ type SpliceOptions struct {
 	// They must return promptly and must not wait for this splice.
 	// Event observers run on the direction owner. A panic detaches the observer.
 	OnEventAtoB, OnEventBtoA func(SpliceEvent)
+	// OnProgress, when set, receives cumulative completion snapshots of
+	// both directions: after each completion that adds to a direction's
+	// Bytes or DatagramBytes, and once with Final set, carrying the
+	// direction result's values, when the direction ends. A byte or
+	// datagram is complete when the target stream accepts it (into its
+	// send buffer or datagram queue; for a capsule, its last byte), not on
+	// delivery; bytes accepted and then discarded by a reset still count.
+	// Calls for one direction are serialized and run outside session
+	// locks; the two directions may run concurrently. Splice,
+	// SplicePackets and SpliceController.Wait return after every call
+	// returned. It must return promptly and must not wait for this
+	// splice; a panic detaches it from that direction. Setting it alone
+	// keeps the direct forwarding path.
+	OnProgress func(SpliceProgress)
 	// TagA and TagB are application labels for the splice endpoints.
 	TagA, TagB string
 	// Hooks are frozen when the splice starts.
@@ -189,9 +203,15 @@ type SpliceDirection struct {
 	End                   SpliceEnd // how the direction ended
 	InputBytes, HookCalls uint64
 	WaitTime              time.Duration
-	Bytes                 uint64 // stream bytes forwarded
-	CompleteOutputBytes   uint64 // reliable bytes through the last complete output unit
-	DatagramBytes         uint64 // datagram payload bytes forwarded
+	// Bytes counts the reliable payload forwarded: the stream bytes of
+	// Splice; for SplicePackets the Values of capsules other than
+	// DATAGRAM, without any capsule header.
+	Bytes               uint64
+	CompleteOutputBytes uint64 // reliable bytes on the wire through the last complete output unit
+	// DatagramBytes counts the payload of the datagrams forwarded, as
+	// datagrams or as DATAGRAM capsules (once written whole, without the
+	// capsule header).
+	DatagramBytes uint64
 	// Drops counts one reason per locally discarded datagram group.
 	Drops                                                                            map[SpliceDropReason]uint64
 	QueuedBytes, DelayedDatagrams, FallbackGroups, GroupPeakBytes, OutputDescriptors int
@@ -375,44 +395,55 @@ func splice(ctx context.Context, a, b *Stream, opts *SpliceOptions) (SpliceResul
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var reliable, datagrams sync.WaitGroup
-	var result, dgResult [2]SpliceDirection
+	var result [2]SpliceDirection
+	// side holds each direction's datagram counts and its progress
+	// accumulator, which the reliable and datagram workers share.
+	var side [2]struct {
+		prog spliceProgress
+		dg   SpliceDirection
+	}
 	for i, direction := range directions {
 		r, w := direction.r, direction.w
+		prog := &side[i].prog
+		*prog = newSpliceProgress(SpliceRoute(i), o.OnProgress)
 		if !r.h.c.ConnectionState().SupportsDatagrams.Local {
-			reliable.Go(func() { result[i] = spliceDir(ctx, r, w, o.Chunk) })
+			reliable.Go(func() { result[i] = spliceDir(ctx, r, w, o.Chunk, prog) })
 			continue
 		}
 		dgCtx, stopDatagrams := context.WithCancel(ctx)
 		reliable.Go(func() {
-			result[i] = spliceDir(ctx, r, w, o.Chunk)
+			result[i] = spliceDir(ctx, r, w, o.Chunk, prog)
 			if result[i].End.Kind != SpliceFinished {
 				stopDatagrams()
 			}
 		})
 		datagrams.Go(func() {
 			defer stopDatagrams()
-			spliceDatagramDir(dgCtx, r, w, &dgResult[i], direction.options, o.MaxPacketPayload, limits.BackingBytes)
+			spliceDatagramDir(dgCtx, r, w, &side[i].dg, prog, direction.options, o.MaxPacketPayload, limits.BackingBytes)
 		})
 	}
 	reliable.Wait()
 	cancel()
 	datagrams.Wait()
+	// The join point: every worker has exited, so the final notifications
+	// come after every count.
 	for i := range result {
-		result[i].mergeDatagrams(&dgResult[i])
+		result[i].mergeDatagrams(&side[i].dg)
+		result[i].Bytes, result[i].DatagramBytes = side[i].prog.finish()
 	}
 	return SpliceResult{AtoB: result[0], BtoA: result[1]}, nil
 }
 
 // mergeDatagrams copies the datagram counts of d into the direction.
 func (d *SpliceDirection) mergeDatagrams(from *SpliceDirection) {
-	d.DatagramBytes, d.Drops = from.DatagramBytes, from.Drops
+	d.Drops = from.Drops
 	d.DatagramsAsCapsules = from.DatagramsAsCapsules
 	d.PayloadCopyBytes += from.PayloadCopyBytes
 }
 
 // spliceDir is the static byte forwarding path. It probes credit before
 // borrowing a chunk and transfers that reference straight to the target.
-func spliceDir(ctx context.Context, r, w *Stream, chunk int) SpliceDirection {
+func spliceDir(ctx context.Context, r, w *Stream, chunk int, prog *spliceProgress) SpliceDirection {
 	var d SpliceDirection
 	for {
 		if err := ctx.Err(); err != nil {
@@ -440,7 +471,7 @@ func spliceDir(ctx context.Context, r, w *Stream, chunk int) SpliceDirection {
 		ch, err := r.h.readChunk(ctx, max(1, int(min(uint64(chunk), n))))
 		if len(ch.Data) != 0 {
 			wrote, werr := w.h.writeChunkProgress(ctx, ch)
-			d.Bytes += uint64(wrote)
+			prog.addBytes(uint64(wrote))
 			if werr != nil {
 				spliceWriteErr(ctx, r, w, werr)
 				d.Cause = werr
@@ -556,7 +587,7 @@ func (h *handle) waitReadable(ctx context.Context, w *handle) (uint64, bool, err
 }
 
 // spliceDatagramDir transfers each owned datagram directly to the target.
-func spliceDatagramDir(ctx context.Context, r, w *Stream, d *SpliceDirection, opts DatagramSendOptions, maxPayload, backing int) {
+func spliceDatagramDir(ctx context.Context, r, w *Stream, d *SpliceDirection, prog *spliceProgress, opts DatagramSendOptions, maxPayload, backing int) {
 	for ctx.Err() == nil {
 		var in core.SpliceDatagramInput
 		err := r.h.waitDatagram(ctx, func() bool {
@@ -590,7 +621,7 @@ func spliceDatagramDir(ctx context.Context, r, w *Stream, d *SpliceDirection, op
 			in.Backing.Unref()
 		}
 		if admission == core.DatagramQueued {
-			d.DatagramBytes += uint64(n)
+			prog.addDatagram(uint64(n))
 			continue
 		}
 		d.countDrop(spliceDropFor(err))

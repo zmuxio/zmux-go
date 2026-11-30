@@ -73,6 +73,10 @@ func (e *corpusEntry) gates() Gates {
 			g.Multipath = true
 		case "zmux_pipe_ack":
 			g.PipeAck = true
+		case "zmux_peer_quality":
+			g.PeerQuality = true
+		case "zmux_pipe_hold":
+			g.Hold = true
 		case "zmux_max_lanes":
 			g.Lanes = true
 		}
@@ -81,16 +85,23 @@ func (e *corpusEntry) gates() Gates {
 		g.MaxDatagram = v
 	}
 	g.Lanes = g.Lanes && (g.Multipath || g.PipeAck)
+	g.PeerQuality = g.PeerQuality && (g.Multipath || g.PipeAck)
+	g.Hold = g.Hold && g.Multipath
 	g.DatagramAck = family && g.MaxDatagram > 0
 	return g
 }
 
+// syntax is the negotiated frame syntax the entry's gates imply.
+func (e *corpusEntry) syntax() Syntax {
+	return Syntax{AckTime: slices.Contains(e.Gates, "zmux_ack_time")}
+}
+
 // processFrames decodes a record's frames the way a receiver does for a
 // record that is not the first of a bootstrap pipe.
-func processFrames(b []byte, g *Gates) *Error {
+func processFrames(b []byte, g *Gates, syn Syntax) *Error {
 	var f Frame
 	for len(b) > 0 {
-		n, err := DecodeFrame(b, &f)
+		n, err := DecodeFrameWith(Parts{Head: b}, &f, syn)
 		if err != nil {
 			return err
 		}
@@ -118,7 +129,7 @@ func processEntry(e *corpusEntry) *Error {
 	case "frame":
 		b, _ := hex.DecodeString(e.Hex)
 		var f Frame
-		n, err := DecodeFrame(b, &f)
+		n, err := DecodeFrameWith(Parts{Head: b}, &f, e.syntax())
 		if err != nil {
 			return err
 		}
@@ -146,7 +157,7 @@ func processEntry(e *corpusEntry) *Error {
 				return ErrFrame("truncated record")
 			}
 			rec := b[n : n+int(size)]
-			if err := processFrames(rec, &g); err != nil {
+			if err := processFrames(rec, &g, e.syntax()); err != nil {
 				return err
 			}
 			b = b[n+int(size):]
@@ -157,7 +168,7 @@ func processEntry(e *corpusEntry) *Error {
 			if uint64(len(b)) > limit {
 				return ErrFrame("message above max_record_size")
 			}
-			if err := processFrames(b, &g); err != nil {
+			if err := processFrames(b, &g, e.syntax()); err != nil {
 				return err
 			}
 		}

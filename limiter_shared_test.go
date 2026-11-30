@@ -192,14 +192,14 @@ type badLimiter struct {
 	refunded int64
 }
 
-func (l *badLimiter) Acquire(context.Context, int64, int64) (int64, error) {
+func (l *badLimiter) Acquire(_ context.Context, _, _ int64) (int64, error) {
 	if l.panics {
 		panic("acquire")
 	}
 	return l.grant, nil
 }
 
-func (l *badLimiter) TryAcquire(int64, int64) (int64, error) {
+func (l *badLimiter) TryAcquire(_, _ int64) (int64, error) {
 	if l.panics {
 		panic("try")
 	}

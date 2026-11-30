@@ -30,7 +30,10 @@ type JoinOptions struct {
 	Mode         join.Mode
 	Dir          uint8 // pipe direction: 0 up, 1 down, 2 bidi (joiner's view)
 	RecvStandby  bool
-	Kind         uint8 // the carrier's kind (SetPipeKind)
+	// Hold joins the attachment held (Hello Status 2, no first batch);
+	// ErrNotNegotiated when holding is not negotiated.
+	Hold bool
+	Kind uint8 // the carrier's kind (SetPipeKind)
 }
 
 // AddPipeResult says what happened to a local join.
@@ -118,7 +121,7 @@ func (s *Session) AddPipe(o JoinOptions) (uint64, AddPipeResult, error) {
 	if m.keysPending {
 		return 0, 0, s.joinPendingErr()
 	}
-	if m.ep.join == nil || len(m.ep.join.peer) == 0 {
+	if m.ep.join == nil || len(m.ep.join.peer) == 0 || o.Hold && !s.feat.Hold {
 		return 0, 0, ErrNotNegotiated
 	}
 	s.prepareAdditional()
@@ -163,6 +166,7 @@ func (s *Session) AddPipe(o JoinOptions) (uint64, AddPipeResult, error) {
 	s.drawProbe(a, nil, false)
 	a.sendPrio, a.sendStandby = o.SendPriority, o.SendStandby
 	a.recvPrio, a.recvStandby = o.RecvPriority, o.RecvStandby
+	a.keepaliveLocal = o.Hold
 	p.mp = a
 	if o.Dir != 1 { // up or bidi: we write
 		p.out = &outDir{lanes: []*outLane{{info: o.Out, confirmed: true}}, sig: o.OutSig}
@@ -183,6 +187,9 @@ func (s *Session) AddPipe(o JoinOptions) (uint64, AddPipeResult, error) {
 	s.pipes = append(s.pipes, p)
 	s.addMemberPipe(o.Member, p, directionsOf(p.in != nil, p.out != nil))
 	s.emitPipeState(p)
+	if o.Hold {
+		s.emit(Event{Kind: EvPipeHold, Pipe: id, Saturated: true, Code: uint64(a.heldBy())})
+	}
 	return id, res, nil
 }
 
@@ -289,16 +296,16 @@ func (s *Session) JoinHello(id uint64, f Framing, over int, plan *JoinWrite) ([]
 		return nil, 0, err
 	}
 	a.joinEpoch, a.joinEpochKnown = ep.n, true
-	pl := join.HelloPayload{Pipe: join.Pipe{ID: id, Direction: a.dir, FateGroup: a.fate, Priority: a.recvPrio, Standby: a.recvStandby}, KeyShare: j.KeyShare()}
+	pl := join.HelloPayload{Pipe: join.Pipe{ID: id, Direction: a.dir, FateGroup: a.fate, Priority: a.recvPrio, Status: helloStatus(a)}, KeyShare: j.KeyShare()}
 	if a.dir == 0 {
-		pl.Pipe.Priority, pl.Pipe.Standby = 0, false
+		pl.Pipe.Priority, pl.Pipe.Status = 0, join.StatusAvailable
 	}
 	plain, err := join.HelloPlainLen(pl)
 	if err != nil {
 		return nil, 0, err
 	}
 	var own uint64
-	if a.early && p.out != nil && s.ack != nil {
+	if a.early && p.out != nil && s.ack != nil && holdAdmits(a, sendData) {
 		target := 0
 		if plan != nil && s.ShapeLimitsInForce().Profile == nil {
 			target = plan.PadTo
@@ -326,7 +333,7 @@ func (s *Session) JoinHello(id uint64, f Framing, over int, plan *JoinWrite) ([]
 			padding = join.ItemSize(v)
 		}
 	}
-	plan.prepare(s, padding, j.HelloWire(0)-suite.TagLen())
+	plan.prepare(s, id, padding, j.HelloWire(0)-suite.TagLen())
 	hello, err := j.WriteHello(nil, pl)
 	if err != nil {
 		plan.Complete(0, false)
@@ -406,6 +413,9 @@ func (s *Session) firstBatch(limit int) ([]byte, uint64) {
 		if have == 0 || off == 0 && have < sp.preLen {
 			continue
 		}
+		if off == 0 && sp.sent == 0 && s.shp != nil {
+			s.firstFrameOut(st.id, nil) // the Hello carries our first frame
+		}
 		out = wire.AppendStreamHeader(out, st.id, off, int(have), false, true)
 		for n := uint64(0); n < have; {
 			c, _ := sp.q.peek(off+n, int(have-n))
@@ -443,7 +453,7 @@ func (s *Session) applyBatch(b []byte) {
 	var f wire.Frame
 	s.rxPipe = nil
 	for len(b) > 0 {
-		n, e := wire.DecodeFrame(b, &f)
+		n, e := wire.DecodeFrameWith(wire.Parts{Head: b}, &f, s.syntax())
 		if e != nil {
 			s.stats.JoinBatchDropped++
 			return
@@ -607,7 +617,7 @@ func (s *Session) JoinFinish(id uint64, over int, plan *JoinWrite) (confirm []by
 	if a.mode == join.Trusted {
 		prefix, _ = a.reply.joiner.ConfirmWire()
 	}
-	plan.prepare(s, zeros, prefix)
+	plan.prepare(s, id, zeros, prefix)
 	if confirm, err = a.reply.joiner.WriteConfirm(nil, zeros); err != nil {
 		plan.Complete(0, false)
 		return fail(err)
@@ -670,6 +680,8 @@ type Carrier struct {
 	Kind          uint8 // the carrier's kind (SetPipeKind)
 	// Refuse: the join would run over its own session.
 	Refuse bool
+	// HoldActive keeps the attached pipe without I/O until ReleaseActive.
+	HoldActive bool
 }
 
 // PeerJoin is an authenticated Hello: Unconfirmed once Claim has set its bit. It
@@ -698,12 +710,20 @@ type FirstBatchInfo struct {
 	Malformed                               bool
 }
 
+// syntax is the frame syntax of the session the Hello joins.
+func (pj *PeerJoin) syntax() wire.Syntax {
+	if pj.owner == nil {
+		return wire.Syntax{}
+	}
+	return pj.owner.syntax()
+}
+
 func (pj *PeerJoin) FirstBatchInfo() (info FirstBatchInfo) {
 	b := pj.pl.FirstBatch
 	info.EncodedBytes = len(b)
 	var f wire.Frame
 	for len(b) > 0 {
-		n, err := wire.DecodeFrame(b, &f)
+		n, err := wire.DecodeFrameWith(wire.Parts{Head: b}, &f, pj.syntax())
 		if err != nil {
 			info.Malformed = true
 			break
@@ -757,7 +777,7 @@ func (s *Session) OpenHello(h join.Hello, f Framing, binding []byte) (*PeerJoin,
 	if f == FramingRecords {
 		jf = join.Message
 	}
-	acc, pl, err := join.Accept(h, jf, psk, binding, func(g uint64) bool { return slices.Contains(m.usableGroups, g) })
+	acc, pl, err := join.Accept(h, jf, psk, binding, func(g uint64) bool { return slices.Contains(m.usableGroups, g) }, s.feat.Hold)
 	if err != nil || e == nil {
 		s.stats.JoinAuthFailures++
 		s.emit(Event{Kind: EvJoinAuthFailed, Reason: joinAuthReason(err)})
@@ -772,7 +792,7 @@ func (s *Session) OpenHello(h join.Hello, f Framing, binding []byte) (*PeerJoin,
 		s.stats.JoinReplays++
 		return nil, JoinClose
 	}
-	return &PeerJoin{owner: s, epoch: e.n, authGeneration: s.policy.AuthGeneration, Pipe: pl.Pipe, Mode: h.Mode, acc: acc, pl: pl}, JoinAccepted
+	return &PeerJoin{owner: s, epoch: e.n, authGeneration: s.authGeneration, Pipe: pl.Pipe, Mode: h.Mode, acc: acc, pl: pl}, JoinAccepted
 }
 
 // peerJoinKey can authenticate the first Hello without preparing attachment
@@ -826,7 +846,7 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 		return nil, JoinClose, nil
 	}
 	s.EndPeerAuthorization(pj)
-	if pj.authGeneration != s.policy.AuthGeneration {
+	if pj.authGeneration != s.authGeneration {
 		return nil, JoinAuthorizationChanged, nil
 	}
 	m := s.mp
@@ -871,7 +891,7 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 			padding = join.ItemSize(v)
 		}
 	}
-	plan.prepare(s, padding, pj.acc.ReplyPayloadOffset())
+	plan.prepare(s, pj.Pipe.ID, padding, pj.acc.ReplyPayloadOffset())
 	reply, err = pj.acc.WriteReply(nil, rp)
 	if err != nil {
 		plan.Complete(0, false)
@@ -924,7 +944,7 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 	if !s.DropPeerJoin(pj) {
 		return JoinClose
 	}
-	if pj.authGeneration != s.policy.AuthGeneration {
+	if pj.authGeneration != s.authGeneration {
 		return JoinAuthorizationChanged
 	}
 	if s.isClosing() || s.mp == nil || s.mp.ep.joinEpoch(pj.epoch, s.now) == nil {
@@ -942,7 +962,7 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 	s.stats.PipesAdded++
 	s.epochJoined()
 	a := &attach{out: OutNone, in: InNone, dir: j.Direction, fate: j.FateGroup, attachedAt: s.now, liveAt: s.now, lastAdvance: s.now,
-		lastRecord: s.now, weight: 1, peerPrio: j.Priority, peerStandby: j.Standby, probOpt: -1, mode: pj.Mode, joinEpoch: pj.epoch, joinEpochKnown: true}
+		lastRecord: s.now, weight: 1, peerPrio: j.Priority, peerStandby: j.Status == join.StatusStandby, keepalivePeer: j.Status == join.StatusHeld, probOpt: -1, mode: pj.Mode, joinEpoch: pj.epoch, joinEpochKnown: true}
 	a.group, _ = join.LookupGroup(pj.pl.KeyShare.Group)
 	a.rtt = s.initialRTT(id)
 	a.ownFail = c.HasOut && c.Out.OwnFailure || c.HasIn && c.In.OwnFailure
@@ -971,12 +991,18 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 	if p.member != nil {
 		p.member.peer, p.member.generation = true, pj.authGeneration
 	}
-	if p.out != nil {
+	a.activeHeld = c.HoldActive
+	if p.out != nil && !a.activeHeld {
 		s.startProbation(p)
 		s.startReinjectHold(p)
 	}
 	s.emitPipeState(p)
-	if p.out != nil {
+	// A pipe held for activation reports its hold when the host releases
+	// it, so a Join the host then refuses never reports one.
+	if a.keepalivePeer && !a.activeHeld {
+		s.emit(Event{Kind: EvPipeHold, Pipe: id, Saturated: true, Code: uint64(a.heldBy())})
+	}
+	if p.out != nil && !a.activeHeld {
 		s.requestPoll(p.id, 0, c.OutSig)
 	}
 	s.checkTakeover()
@@ -1010,12 +1036,9 @@ func (s *Session) emitPipeState(p *Pipe) {
 	s.pickChanged()
 	s.noteDatagramPath() // the primary pipe may have changed
 	o, i, _ := s.PipeState(p.id)
-	var cause error
-	switch {
-	case p.mp.resLimited && p.mp.peer != peerObserved:
+	cause := p.mp.failCause
+	if p.mp.resLimited && p.mp.peer != peerObserved {
 		cause = ErrJoinRefused
-	case errors.Is(p.mp.failCause, ErrJoinTimeout):
-		cause = ErrJoinTimeout
 	}
 	if p.out != nil {
 		s.emit(Event{Kind: EvPipeState, Pipe: p.id, Dir: DirOut, OutState: o, Carrier: p.carrier, Cause: cause})
@@ -1262,4 +1285,15 @@ func (s *Session) JoinBackoffLeft(now Time) Duration {
 		return 0
 	}
 	return s.mp.backoffUntil.Sub(now)
+}
+
+// helloStatus is the Status of a's Hello: held, else its standby request.
+func helloStatus(a *attach) uint8 {
+	switch {
+	case a.keepaliveLocal:
+		return join.StatusHeld
+	case a.recvStandby:
+		return join.StatusStandby
+	}
+	return join.StatusAvailable
 }

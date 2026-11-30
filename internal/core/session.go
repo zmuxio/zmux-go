@@ -30,9 +30,16 @@ func (s State) String() string { return stateNames[s] }
 // Features are the features in use.
 type Features struct {
 	Role, GoAway, Preamble, Priority, DatagramFamily, Multipath, PipeAck, Resume bool
-	// LegacyFlows: the peer uses the retired datagram encoding; its
-	// datagrams are dropped and none is sent to it.
-	LegacyFlows bool
+	// Hold: zmux_pipe_hold negotiated (MULTIPATH.md Section 9.1).
+	Hold bool
+	// LegacyDatagrams: the peer is an earlier endpoint of the family
+	// (wire.Params.LegacyDatagrams); its datagrams are dropped and none
+	// is sent to it.
+	LegacyDatagrams bool
+	// AckTime: PIPE_ACK carries ACK Time (both sent zmux_ack_time and
+	// PIPE_ACK is in use, MULTIPATH.md Section 6.2).
+	AckTime     bool
+	PeerQuality bool
 	// LanesOut: lanes available toward the peer (we may open them).
 	LanesOut bool
 	// LanesIn: lanes available toward us (the peer may open them).
@@ -75,6 +82,8 @@ type Session struct {
 	bcast            *Signal // session-level broadcast for waits that watch state
 	rxPipe           *Pipe   // the pipe of the record being processed
 	sendMemory       *budgetAllowance
+	pkts             []*packetQueue // packet streams with an open capsule queue
+	pktDue           []*packetQueue // queues to dispatch at the end of the turn
 	flightMemory     *budgetAllowance
 	datagramMemory   *budgetAllowance
 	shp              *shapeSess // nil until a Shaper is set
@@ -103,6 +112,7 @@ type Session struct {
 	acceptQ          [2]streamFIFO
 	closeFr          closeFrame
 	policy           SessionPolicy
+	authGeneration   uint64
 	ga               goawayState
 	ping             pingState
 	peer             wire.Params
@@ -147,9 +157,13 @@ type Session struct {
 	secretSet         bool // SetJoinSecret supplied the deferred PSK
 	declared          bool // pipe 0 is known end to end
 	greaseFirst       bool
+	paramsPresented   bool // PresentParams fixed the parameters
 	closedEmitted     bool
 	preSuspend        State // the state before the suspension, restored at its end
 	firstHeld         bool  // pipe 0 writes nothing until ReleaseFirstFlight
+	bootHeld          bool  // pipe 0 writes only its parameters until ReleaseActive
+	bootSetup         bool  // the record with pipe 0's parameters was written
+	bootDue           bool  // the bootstrap activation point was reported
 	earlyAccepted     bool
 	carrierEarlyIn    bool // the bootstrap carrier delivers early data not yet confirmed by its handshake
 	copyMaxData       bool
@@ -166,6 +180,7 @@ type Stats struct {
 
 // sessionCounters are the counters kept inline on every session.
 type sessionCounters struct {
+	QualityDeliveryDiscarded                           uint64
 	BytesSent, BytesReceived                           uint64
 	RecordsSent, RecordsReceived                       uint64
 	StreamsOpenedLocal                                 uint64
@@ -173,6 +188,8 @@ type sessionCounters struct {
 	DatagramsSent                                      uint64
 	DatagramsReceived                                  uint64
 	DatagramsDroppedSend                               uint64
+	CapsulesSent, CapsuleBytesSent                     uint64
+	CapsulesDroppedSend                                CapsuleDrops
 	DatagramsDroppedRecv                               uint64
 	DatagramDuplicatesDropped                          uint64
 	DatagramStaleDropped                               uint64
@@ -206,6 +223,7 @@ type sessionCounters struct {
 	PipeFailures           uint64
 	JoinAuthFailures       uint64
 	JoinReplays            uint64
+	HeldArrivals           uint64 // frames other than a held direction's that arrived on a held attachment
 	JoinPending            uint64 // peer joins held for the join keys
 	JoinBatchDropped       uint64 // first batch frames dropped
 	JoinRefusals           uint64 // own joins refused with ZMUX_PIPE_RESOURCE_LIMIT
@@ -461,9 +479,9 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	f.GoAway = both(wire.HasGoAway)
 	f.Preamble = both(wire.HasPreamble)
 	f.Priority = both(wire.HasPriority)
-	f.LegacyFlows = p.LegacyFlows
-	f.DatagramFamily = both(wire.HasDatagramFamily) && !f.LegacyFlows
-	f.CarrierDatagrams = both(wire.HasCarrierDatagrams) && l.Has&wire.HasDatagram != 0 && !f.LegacyFlows
+	f.LegacyDatagrams = p.LegacyDatagrams
+	f.DatagramFamily = both(wire.HasDatagramFamily) && !f.LegacyDatagrams
+	f.CarrierDatagrams = both(wire.HasCarrierDatagrams) && l.Has&wire.HasDatagram != 0 && !f.LegacyDatagrams
 	f.CarrierDatagramPadding = f.CarrierDatagrams && both(wire.HasCarrierDatagramPadding)
 	if both(wire.HasMultipath) {
 		const sources = wire.SecretExporter | wire.SecretPSK
@@ -482,6 +500,9 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 		}
 	}
 	f.PipeAck = both(wire.HasPipeAck) && !f.Multipath
+	f.Hold = f.Multipath && both(wire.HasPipeHold)
+	f.AckTime = both(wire.HasAckTime) && f.Acked()
+	f.PeerQuality = both(wire.HasPeerQuality) && f.Acked()
 	f.Resume = f.Multipath && both(wire.HasResume) && (len(l.Locator) > 0 || len(p.Locator) > 0)
 	f.LanesOut = p.Has&wire.HasLanes != 0 && p.MaxLanes > 1 && f.Acked()
 	f.LanesIn = l.Has&wire.HasLanes != 0 && l.MaxLanes > 1 && f.Acked()
@@ -489,6 +510,8 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	s.gates.Priority = f.Priority
 	s.gates.Multipath = f.Multipath
 	s.gates.PipeAck = f.PipeAck
+	s.gates.PeerQuality = f.PeerQuality
+	s.gates.Hold = f.Hold
 	s.gates.Lanes = f.LanesIn
 	s.peerMaxRecord = p.MaxRecordSize
 	if p.Has&wire.HasDatagram != 0 {
@@ -630,6 +653,23 @@ func (s *Session) closeWith(e *SessionError, fr *closeFrame) {
 	s.wakeAllWriters()
 }
 
+// LimitLaneWait ends the wait for lanes before CONNECTION_CLOSE by at,
+// so that a caller bounding its close hands the frame over within its own
+// bound: a lane wait that outlasted it would leave the carriers aborted
+// with no CONNECTION_CLOSE, and the peer would take its end for a lost
+// pipe. At or after at the frame goes now.
+func (s *Session) LimitLaneWait(at Time) {
+	if !s.closeFr.waitLanes || at >= s.timers.laneWait {
+		return
+	}
+	if at <= s.now {
+		s.endLaneWait()
+		return
+	}
+	s.timers.laneWait = at
+	s.timers.linger = at.Add(CloseLimit)
+}
+
 // endLaneWait ends the wait for lanes before CONNECTION_CLOSE: the
 // hand-off has CloseLimit from now.
 func (s *Session) endLaneWait() {
@@ -651,10 +691,26 @@ func (s *Session) Close(code uint64, reason []byte) {
 		&closeFrame{app: true, code: code, reason: []byte(phrase)})
 }
 
+// CloseNoError closes the session with a transport CONNECTION_CLOSE of
+// NO_ERROR: an endpoint that ends a session the peer has its parameters
+// for, before it started.
+func (s *Session) CloseNoError() {
+	s.closeTransport(&SessionError{Kind: CloseTransport, Code: wire.NoError})
+}
+
 // FailInternal closes the session with a transport INTERNAL_ERROR carrying
 // reason: a local failure outside the protocol.
 func (s *Session) FailInternal(reason string) {
 	s.failLocal(&wire.Error{Code: wire.InternalError, Reason: reason})
+}
+
+// EndInternal ends a failed drive immediately. Cleanup releases owned state
+// without scheduling any more protocol writes.
+func (s *Session) EndInternal(reason string) {
+	if s.state < StateClosed {
+		s.err = &SessionError{Kind: CloseTransport, Code: wire.InternalError, Reason: wire.TruncateReason(reason)}
+		s.finishClose()
+	}
 }
 
 // failLocal closes with a locally detected transport error.
@@ -777,7 +833,12 @@ func (s *Session) hasLiveOutbound() bool {
 // streamChanged: both parts and the stream's datagram flow (the stream's
 // end, the session's end, GOAWAY). Each direction has its own slot, so a
 // change of one part never wakes the other part's waiter.
-func (s *Session) sendChanged(st *Stream) { s.wake(st.wsig) }
+func (s *Session) sendChanged(st *Stream) {
+	s.wake(st.wsig)
+	if st.pkt != nil {
+		s.packetDue(st.pkt)
+	}
+}
 
 func (s *Session) recvChanged(st *Stream) { s.wake(st.rsig) }
 
@@ -857,3 +918,6 @@ func (s *Session) wakeLaneWriter(p *Pipe, l *outLane) {
 
 // StreamByID returns a live stream by identifier.
 func (s *Session) StreamByID(id uint64) *Stream { return s.streams[id] }
+
+// syntax is the frame syntax the session negotiated.
+func (s *Session) syntax() wire.Syntax { return wire.Syntax{AckTime: s.feat.AckTime} }

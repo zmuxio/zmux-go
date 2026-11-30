@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -130,7 +131,7 @@ type recordEstablish struct {
 type endpoints struct{ exporter []byte }
 
 func (e endpoints) CarrierSecure() bool { return len(e.exporter) != 0 }
-func (e endpoints) ExportKeyingMaterial(string, []byte, int) ([]byte, error) {
+func (e endpoints) ExportKeyingMaterial(_ string, _ []byte, _ int) ([]byte, error) {
 	return e.exporter, nil
 }
 
@@ -468,5 +469,44 @@ func TestFirstMessageCommittedUpgrade(t *testing.T) {
 				t.Fatalf("upgrade result: %d, %x, %v", w.Code, carrier.out, err)
 			}
 		})
+	}
+}
+
+// A byte-identical replay of an admitted presentation and its message 1 is
+// treated as random bytes of the same length: the admission refuses it
+// (its claim is spent), no message 2 goes out, and it ends the same way.
+func TestFirstMessageReplayLooksRandom(t *testing.T) {
+	v := establishVectors(t)["profile1-sealed-empty"]
+	sc := v.server(t)
+	config := &zmux.ListenerConfig{WrapPipe: &sc, OnReject: func(zmux.RejectInfo) zmux.RejectAction { return zmux.RejectClose }}
+	first := &recordEstablish{}
+	input := slices.Concat(admitTestCarrier(t, config, first, false), v.hello(t, proto.Stream))
+	l, err := zmux.NewListener(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	type outcome struct {
+		err   bool
+		out   int
+		stats zmux.AdmissionStats
+	}
+	run := func(b []byte) outcome {
+		c := &recordEstablish{stream: bytes.NewReader(b)}
+		before := l.Stats().Admission
+		err := l.HandlePipe(t.Context(), c.Pipe(proto.Stream), zmux.PipeHint{})
+		after := l.Stats().Admission
+		return outcome{err: err != nil, out: len(c.out), stats: zmux.AdmissionStats{Accepted: after.Accepted - before.Accepted,
+			Fallback: after.Fallback - before.Fallback, Stalled: after.Stalled - before.Stalled, Closed: after.Closed - before.Closed}}
+	}
+	if o := run(input); o.out != 1 || o.stats.Accepted != 1 {
+		t.Fatalf("first presentation: %+v", o)
+	}
+	replay := run(input)
+	random := make([]byte, len(input))
+	_, _ = rand.Read(random)
+	noise := run(random)
+	if replay != noise || replay.out != 0 || replay.stats.Accepted != 0 {
+		t.Fatalf("replay %+v, random %+v", replay, noise)
 	}
 }

@@ -32,6 +32,9 @@ const (
 // parameters can leave. A listener and all of its sessions use the same
 // ledger. Standalone sessions have a private one.
 func (c *Config) ReserveReceive() error {
+	if c.receiveHold != 0 {
+		return nil // reserved once, when the session was prepared
+	}
 	c.InitBudget()
 	if c.Budget == nil {
 		return nil
@@ -50,6 +53,15 @@ func (c *Config) ReserveReceive() error {
 	return nil
 }
 
+// ReleaseReserved gives back what ReserveReceive took for a session that
+// was prepared but never created.
+func (c *Config) ReleaseReserved() {
+	if c.receiveHold != 0 && c.Budget != nil {
+		c.Budget.Release(c.receiveHold)
+	}
+	c.receiveHold, c.joinHold = 0, 0
+}
+
 func (c *Config) InitBudget() {
 	if c.Budget == nil && c.MemoryBudget != 0 {
 		c.Budget = NewBudget(c.MemoryBudget)
@@ -65,7 +77,29 @@ type Budget struct {
 	limit   atomic.Uint64 // 0: unlimited
 	used    atomic.Int64
 	over    atomic.Bool
-	ingress uint64 // space kept available for first-record classification
+	ingress uint64        // space kept available for first-record classification
+	freed   chan struct{} // closed by the next Release (mu)
+}
+
+// Released returns a channel closed by the next release of charged bytes:
+// work refused for a transient shortage waits on it.
+func (b *Budget) Released() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.freed == nil {
+		b.freed = make(chan struct{})
+	}
+	return b.freed
+}
+
+// room is what Reserve could still grant (unlimited: half the range).
+func (b *Budget) room() uint64 {
+	limit := b.Limit()
+	if limit == 0 {
+		return ^uint64(0) >> 1
+	}
+	limit -= min(b.ingress, limit)
+	return limit - min(b.Used(), limit)
 }
 
 // NewBudget returns a budget of limit bytes (0: unlimited).
@@ -117,6 +151,10 @@ func (b *Budget) Release(n uint64) bool {
 	}
 	b.used.Add(-int64(n))
 	b.updatePressure()
+	if b.freed != nil {
+		close(b.freed)
+		b.freed = nil
+	}
 	return true
 }
 
@@ -269,20 +307,31 @@ func (a *budgetAllowance) changeLoanFloor(change int64) bool {
 	return true
 }
 
-// grow grants as much of a window increase as the ledger can cover.
-func (a *budgetAllowance) grow(want uint64) uint64 {
+// grow grants as much of a window increase as the ledger can cover beyond
+// keep bytes, which growth leaves to required admissions.
+func (a *budgetAllowance) grow(want, keep uint64) uint64 {
 	n := a.lock()
 	defer func() { a.unlock(n) }()
 	covered := uint64(max(-n, 0))
 	wantBytes := want * receiveCreditCost
 	bytes := wantBytes
 	if wantBytes > covered {
-		paid, _ := a.b.Reserve(0, receiveCreditCost, 0, (wantBytes-covered)/receiveCreditCost)
+		paid, _ := a.b.reserve(0, receiveCreditCost, 0, (wantBytes-covered)/receiveCreditCost, a.b.ingress+keep)
 		bytes = covered + paid*receiveCreditCost
 	}
 	a.floor += int64(bytes)
 	n += int64(bytes)
 	return bytes / receiveCreditCost
+}
+
+// canFund reports whether adjust(n) would succeed now, without charging.
+func (a *budgetAllowance) canFund(n int64) bool {
+	if a == nil || n <= a.available.Load() {
+		return true
+	}
+	m := a.lock()
+	defer a.unlock(m)
+	return n <= m || uint64(n-max(m, 0)) <= a.b.room()
 }
 
 func (a *budgetAllowance) charged() uint64 {

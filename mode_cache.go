@@ -16,16 +16,12 @@ import (
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
-const carrierCacheVersion = 2
-
 const (
 	shortDropWindow = 10 * time.Minute
 	shortDropFloor  = 10 * time.Minute
 )
 
 var (
-	// ErrCarrierCacheVersion rejects unsupported snapshot versions.
-	ErrCarrierCacheVersion = errors.New("zmux: unsupported carrier cache version")
 	// ErrCarrierCacheFormat rejects malformed cache encodings.
 	ErrCarrierCacheFormat = errors.New("zmux: malformed carrier cache")
 	// ErrCarrierCacheValue rejects invalid cache fields or observations.
@@ -38,6 +34,18 @@ var (
 	ErrCarrierInFlight = errors.New("zmux: carrier candidate already in flight")
 	// ErrPeerRetry means an authenticated peer deadline blocks the candidate.
 	ErrPeerRetry = errors.New("zmux: peer_retry")
+	// ErrCarrierCacheLimit rejects an Import document exceeding a resource bound.
+	ErrCarrierCacheLimit = errors.New("zmux: carrier cache import exceeds limit")
+)
+
+// Carrier cache resource defaults.
+const (
+	// DefaultCarrierCacheEntries is the resident entry bound selected by a zero MaxEntries.
+	DefaultCarrierCacheEntries = 4096
+	// DefaultCarrierCacheImportBytes is the Import document size bound selected by a zero MaxImportBytes.
+	DefaultCarrierCacheImportBytes = 16 << 20
+	// DefaultCarrierCacheImportEntries is the Import row bound selected by a zero MaxImportEntries.
+	DefaultCarrierCacheImportEntries = 65536
 )
 
 // CarrierCacheOptions configures one cache. NewCarrierCache snapshots the
@@ -52,6 +60,22 @@ type CarrierCacheOptions struct {
 	Backoff                                              Backoff
 	CooldownProfile                                      CooldownProfile
 	HalfLife, DropWindow, PerformanceWindow, HealthReset time.Duration
+	// MaxEntries bounds resident entries. The least recently used entries
+	// without an in-flight attempt, recovery demand or healthy member are
+	// evicted. 0 selects DefaultCarrierCacheEntries; negative is unlimited.
+	MaxEntries int
+	// MaxImportBytes and MaxImportEntries bound Import documents. 0 selects
+	// the default (DefaultCarrierCacheImportBytes, DefaultCarrierCacheImportEntries);
+	// negative is unlimited.
+	MaxImportBytes, MaxImportEntries int
+	// MaxAge removes an entry whose newest evidence is at least this old
+	// when a report or Import applies retention. MinWeight removes an entry
+	// whose decayed outcome weight is below it and that holds no fresh
+	// performance evidence. Entries with an in-flight attempt, recovery
+	// demand, a healthy member, active cooling or a pending peer retry are
+	// always kept. 0 disables either rule; negative is invalid.
+	MaxAge    time.Duration
+	MinWeight float64
 }
 
 // CarrierCache owns scoring and cooling for each (key, kind, variant).
@@ -67,6 +91,28 @@ type CarrierCache struct {
 	waitSample          func(ResolvedBackoff, time.Duration) time.Duration
 	nextEpisode         uint64
 	cooldownSubscribers map[*CooldownSubscription]struct{}
+	// lruHead is the least recently used unpinned entry, lruTail the most
+	// recently used. Only unpinned entries are linked.
+	lruHead, lruTail           *cacheEntry
+	lruLen                     int
+	evictions, importTruncated uint64
+}
+
+// CarrierCacheStats is a snapshot of the cache's resident bound accounting.
+// Pinned entries cannot be evicted; Evictions counts entries removed by the
+// bound or by MaxAge and MinWeight, and ImportTruncated counts imported rows
+// skipped by the bound.
+type CarrierCacheStats struct {
+	Entries, Pinned            int
+	Evictions, ImportTruncated uint64
+}
+
+// Stats returns the current resident and eviction counts.
+func (cc *CarrierCache) Stats() CarrierCacheStats {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return CarrierCacheStats{Entries: len(cc.m), Pinned: len(cc.m) - cc.lruLen,
+		Evictions: cc.evictions, ImportTruncated: cc.importTruncated}
 }
 
 // NewCarrierCache validates and freezes the supplied configuration.
@@ -93,19 +139,25 @@ func candKey(key string, c Candidate) CarrierCacheKey {
 }
 
 type cacheEntry struct {
-	cooling   cacheCooling
-	episode   uint64
-	recovery  RecoveryCadence
-	demands   map[*Conn]bool
-	waiters   []*Conn
-	token     uint64
-	peerRetry time.Time
-	rtt, rate cachePerformance
-	history   cacheHistory
-	inFlight  bool
-	started   bool
-	counters  retryCounters
-	health    *cooldownHealth
+	key        CarrierCacheKey
+	prev, next *cacheEntry
+	cooling    cacheCooling
+	episode    uint64
+	recovery   RecoveryCadence
+	demands    map[*Conn]bool
+	waiters    []*Conn
+	token      uint64
+	peerRetry  time.Time
+	rtt, rate  cachePerformance
+	history    cacheHistory
+	counters   retryCounters
+	// faultRetry is the retry time of the most recent committed fault. A
+	// health reset keeps it; it is process-local and never exported.
+	faultRetry time.Time
+	health     *cooldownHealth
+	linked     bool
+	inFlight   bool
+	started    bool
 }
 
 // cachePoint keeps an original timestamp for merge ordering and the local
@@ -200,13 +252,15 @@ type cacheParams struct {
 	backoff                                              ResolvedBackoff
 	shortDropResilient                                   bool
 	kindPriors                                           [len(carrierKindNames)]float64
+	// maxEntries, maxImportBytes and maxImportEntries are 0 when unlimited.
+	maxEntries, maxImportBytes, maxImportEntries int
+	// maxAge and minWeight are 0 when the retention rule is disabled.
+	maxAge    time.Duration
+	minWeight float64
 }
 
 var defaultCacheParams = func() cacheParams {
-	params, err := (CarrierCacheOptions{}).compile()
-	if err != nil {
-		panic(err)
-	}
+	params, _ := (CarrierCacheOptions{}).compile()
 	return params
 }()
 
@@ -218,8 +272,11 @@ func (cc *CarrierCache) config() *cacheParams {
 }
 
 func (o CarrierCacheOptions) compile() (cacheParams, error) {
-	if o.HalfLife < 0 || o.DropWindow < 0 || o.PerformanceWindow < 0 || o.HealthReset < 0 {
+	if o.HalfLife < 0 || o.DropWindow < 0 || o.PerformanceWindow < 0 || o.HealthReset < 0 || o.MaxAge < 0 {
 		return cacheParams{}, fmt.Errorf("%w: negative carrier cache duration", ErrInvalidConfig)
+	}
+	if !(o.MinWeight >= 0) || math.IsInf(o.MinWeight, 0) {
+		return cacheParams{}, fmt.Errorf("%w: invalid carrier cache minimum weight", ErrInvalidConfig)
 	}
 	var priors [len(carrierKindNames)]float64
 	for kind, prior := range o.KindPriors {
@@ -253,7 +310,22 @@ func (o CarrierCacheOptions) compile() (cacheParams, error) {
 		halfLife: duration(o.HalfLife, 6*time.Hour), dropWindow: duration(o.DropWindow, time.Minute),
 		performanceWindow: duration(o.PerformanceWindow, time.Minute), healthReset: duration(o.HealthReset, 10*time.Minute),
 		backoff: bo, kindPriors: priors, shortDropResilient: o.CooldownProfile == CooldownShortDropResilient,
+		maxEntries: cacheBound(o.MaxEntries, DefaultCarrierCacheEntries), maxImportBytes: cacheBound(o.MaxImportBytes, DefaultCarrierCacheImportBytes),
+		maxImportEntries: cacheBound(o.MaxImportEntries, DefaultCarrierCacheImportEntries),
+		maxAge:           o.MaxAge, minWeight: o.MinWeight,
 	}, nil
+}
+
+// cacheBound maps a configured bound to its compiled form: 0 selects the
+// default, negative is unlimited (0).
+func cacheBound(v, fallback int) int {
+	switch {
+	case v == 0:
+		return fallback
+	case v < 0:
+		return 0
+	}
+	return v
 }
 
 // CacheOutcome classifies a single attempt or a later observation of its member.
@@ -415,8 +487,17 @@ func (cc *CarrierCache) Score(key string, kind CarrierKind, variant string) Carr
 	return cc.scoreLocked(CarrierCacheKey{Key: key, Kind: kind, Variant: variant}, p, now)
 }
 
+// scoreLocked is the single scoring entry. Scoring an existing entry is a
+// use; scoring never creates one.
 func (cc *CarrierCache) scoreLocked(key CarrierCacheKey, p *cacheParams, now time.Time) CarrierScore {
-	score := cacheScore(cc.m[key], p, now)
+	e := cc.m[key]
+	if e != nil {
+		cc.relinkLocked(e, true)
+		if !e.keep(p, now) {
+			e = nil
+		}
+	}
+	score := cacheScore(e, p, now)
 	if int(key.Kind) < len(p.kindPriors) {
 		if prior := p.kindPriors[key.Kind]; prior != 0 {
 			score.KindPrior = prior
@@ -424,6 +505,18 @@ func (cc *CarrierCache) scoreLocked(key CarrierCacheKey, p *cacheParams, now tim
 		}
 	}
 	return score
+}
+
+// faultRetryAt is the later of the key's most recent committed fault and
+// its ordinary retry time, kept across a health reset; zero when the process
+// has none. It does not create or touch an entry.
+func (cc *CarrierCache) faultRetryAt(key CarrierCacheKey) time.Time {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if e := cc.m[key]; e != nil {
+		return e.faultRetry
+	}
+	return time.Time{}
 }
 
 // keyReservation represents a grant through opener return and logical completion.
@@ -451,6 +544,7 @@ func (p keyReservation) start() error {
 		e.demands[p.session] = false
 	}
 	incrementRetryCount(&e.counters.starts)
+	p.cache.relinkLocked(e, true)
 	return nil
 }
 
@@ -458,7 +552,9 @@ func (p keyReservation) release() {
 	p.cache.mu.Lock()
 	defer p.cache.mu.Unlock()
 	if p.entry.inFlight && p.entry.token == p.token {
-		p.entry.inFlight, p.entry.started = false, false
+		p.cache.setInFlightLocked(p.entry, false)
+		p.cache.relinkLocked(p.entry, true)
+		p.cache.evictLocked(p.entry)
 		p.cache.signalLocked()
 	}
 }
@@ -572,7 +668,9 @@ func (cc *CarrierCache) updateWithWait(k CarrierCacheKey, o CacheOutcome, ob Car
 	if ob.At.IsZero() {
 		ob.At = now
 	}
+	cc.pruneLocked(p, now)
 	e := cc.entry(k)
+	defer cc.evictLocked(e)
 	if feedback.retry > 0 {
 		if deadline := ob.At.Add(feedback.retry); deadline.After(e.peerRetry) {
 			e.peerRetry = deadline
@@ -585,7 +683,7 @@ func (cc *CarrierCache) updateWithWait(k CarrierCacheKey, o CacheOutcome, ob Car
 	w := decayAge(now.Sub(ob.At), p.halfLife)
 	var undo *outageUndo
 	if j := feedback.journal; j != nil && o >= CacheFailed && o <= CacheLateDrop && o != CacheSurvived {
-		undo = j.undo(k)
+		undo = j.undo(k, e)
 		undo.addHistory(now, p.halfLife, o, w, !feedback.settledHandshake)
 	}
 	switch o {
@@ -668,6 +766,7 @@ func (cc *CarrierCache) coolLocked(key CarrierCacheKey, e *cacheEntry, p *cacheP
 	c.nominal, c.cachePoint = nominal, cachePoint{At: now}
 	sampled := wait(p.backoff, nominal)
 	c.until = now.Add(sampled)
+	e.faultRetry = c.until
 	incrementRetryCount(&e.counters.faults)
 	var reason CooldownReason
 	switch o {
@@ -690,7 +789,6 @@ func (cc *CarrierCache) coolLocked(key CarrierCacheKey, e *cacheEntry, p *cacheP
 }
 
 type cacheSnapshot struct {
-	Version    int                  `json:"version"`
 	ExportedAt time.Time            `json:"exported_at"`
 	Entries    []cacheSnapshotEntry `json:"entries"`
 }
@@ -703,17 +801,18 @@ type cacheSnapshotEntry struct {
 	Cooling cacheCoolingSnapshot `json:"cooling"`
 	RTT     cachePerformance     `json:"rtt_seconds"`
 	Rate    cachePerformance     `json:"rate_bytes_per_second"`
+	skip    bool
 }
 
-// Export encodes version 2 with stable key order and no process-local redirects.
+// Export encodes the snapshot with stable key order and no process-local redirects.
 func (cc *CarrierCache) Export() ([]byte, error) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	now := cc.nowLocked()
-	doc := cacheSnapshot{Version: carrierCacheVersion, ExportedAt: now.UTC(), Entries: []cacheSnapshotEntry{}}
+	doc := cacheSnapshot{ExportedAt: now.UTC(), Entries: []cacheSnapshotEntry{}}
 	for k, e := range cc.m {
 		h, rtt, rate := e.history, e.rtt, e.rate
-		if h.At.IsZero() && e.cooling.At.IsZero() && rtt.At.IsZero() && rate.At.IsZero() {
+		if h.At.IsZero() && e.cooling.At.IsZero() && rtt.At.IsZero() && rate.At.IsZero() || !e.keep(cc.config(), now) {
 			continue
 		}
 		h.cachePoint = h.withAge(now)
@@ -727,7 +826,7 @@ func (cc *CarrierCache) Export() ([]byte, error) {
 				c.Short[i] = mark.withAge(now)
 			}
 		}
-		doc.Entries = append(doc.Entries, cacheSnapshotEntry{k.Key, k.Kind.String(), k.Variant, h, c, rtt, rate})
+		doc.Entries = append(doc.Entries, cacheSnapshotEntry{k.Key, k.Kind.String(), k.Variant, h, c, rtt, rate, false})
 	}
 	slices.SortFunc(doc.Entries, func(a, b cacheSnapshotEntry) int {
 		return cmp.Or(strings.Compare(a.Key, b.Key), strings.Compare(a.Kind, b.Kind), strings.Compare(a.Variant, b.Variant))
@@ -737,17 +836,26 @@ func (cc *CarrierCache) Export() ([]byte, error) {
 
 // Import validates the complete snapshot before merging any entries. Equal
 // anchors preserve the local value so a replay cannot lengthen cooling.
+//
+// Rows for new keys enter as the least recently used entries, newest
+// evidence last; rows the resident bound would evict at once are skipped and
+// counted in Stats().ImportTruncated. Merged rows keep their entry's position.
+// A document over MaxImportBytes or MaxImportEntries returns
+// ErrCarrierCacheLimit without changes.
 func (cc *CarrierCache) Import(data []byte) error {
 	p := cc.config()
+	if p.maxImportBytes > 0 && len(data) > p.maxImportBytes {
+		return ErrCarrierCacheLimit
+	}
 	var doc cacheSnapshot
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return fmt.Errorf("%w: %w", ErrCarrierCacheFormat, err)
 	}
-	if doc.Version != carrierCacheVersion {
-		return ErrCarrierCacheVersion
+	if doc.ExportedAt.IsZero() || doc.Entries == nil {
+		return ErrCarrierCacheFormat
 	}
-	if doc.ExportedAt.IsZero() {
-		return ErrCarrierCacheValue
+	if p.maxImportEntries > 0 && len(doc.Entries) > p.maxImportEntries {
+		return ErrCarrierCacheLimit
 	}
 	keys := make(map[CarrierCacheKey]bool, len(doc.Entries))
 	for i := range doc.Entries {
@@ -765,13 +873,41 @@ func (cc *CarrierCache) Import(data []byte) error {
 	if cc.m == nil {
 		cc.m = make(map[CarrierCacheKey]*cacheEntry, len(doc.Entries))
 	}
-	for _, s := range doc.Entries {
-		k := CarrierCacheKey{Key: s.Key, Kind: CarrierKind(slices.Index(carrierKindNames[:], s.Kind)), Variant: s.Variant}
-		e := cc.m[k]
-		if e == nil {
-			e = &cacheEntry{}
-			cc.m[k] = e
+	// New keys enter at the cold end in ascending order of their newest
+	// evidence; those the bound would evict at once are skipped.
+	var fresh []int
+	for i, s := range doc.Entries {
+		if cc.m[s.cacheKey()] == nil {
+			fresh = append(fresh, i)
 		}
+	}
+	slices.SortStableFunc(fresh, func(a, b int) int {
+		x, y := &doc.Entries[a], &doc.Entries[b]
+		return cmp.Or(x.newestEvidence().Compare(y.newestEvidence()),
+			strings.Compare(x.Key, y.Key), strings.Compare(x.Kind, y.Kind), strings.Compare(x.Variant, y.Variant))
+	})
+	if p.maxEntries > 0 {
+		room := max(p.maxEntries-len(cc.m), 0)
+		if skip := len(fresh) - room; skip > 0 {
+			for _, i := range fresh[:skip] {
+				doc.Entries[i].skip = true
+			}
+			cc.importTruncated = saturatingAdd(cc.importTruncated, uint64(skip))
+			fresh = fresh[skip:]
+		}
+	}
+	for _, i := range slices.Backward(fresh) {
+		k := doc.Entries[i].cacheKey()
+		e := &cacheEntry{key: k}
+		cc.m[k] = e
+		cc.pushLRULocked(e)
+	}
+	for _, s := range doc.Entries {
+		if s.skip {
+			continue
+		}
+		k := s.cacheKey()
+		e := cc.m[k]
 		if s.History.At.After(e.history.At) {
 			e.history = s.History
 			e.history.cachePoint = e.history.reanchor(now, elapsed)
@@ -795,7 +931,30 @@ func (cc *CarrierCache) Import(data []byte) error {
 			e.rate.cachePoint = e.rate.reanchor(now, elapsed)
 		}
 	}
+	cc.pruneLocked(p, now)
 	return nil
+}
+
+func (s *cacheSnapshotEntry) cacheKey() CarrierCacheKey {
+	return CarrierCacheKey{Key: s.Key, Kind: CarrierKind(slices.Index(carrierKindNames[:], s.Kind)), Variant: s.Variant}
+}
+
+// newestEvidence is the latest original timestamp in the row.
+func (s *cacheSnapshotEntry) newestEvidence() time.Time {
+	t := s.History.At
+	for _, at := range []time.Time{s.Cooling.At, s.RTT.At, s.Rate.At} {
+		if at.After(t) {
+			t = at
+		}
+	}
+	return t
+}
+
+func saturatingAdd(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
 }
 
 func (s *cacheSnapshotEntry) valid(bo ResolvedBackoff) bool {
@@ -824,12 +983,13 @@ func (cc *CarrierCache) admitChecked(key CarrierCacheKey, intent AttemptCause, s
 	defer cc.mu.Unlock()
 	now := cc.nowLocked()
 	e := cc.entry(key)
+	defer cc.evictLocked(e)
 	cc.resetCooldownIfDueLocked(key, e, now)
 	wake, err := e.admission(now, intent, 0, cutoff)
 	if intent == AttemptRecovery && session != nil {
 		if e.inFlight || len(e.waiters) > 0 {
 			if !slices.Contains(e.waiters, session) {
-				e.waiters = append(e.waiters, session)
+				cc.addWaiterLocked(e, session)
 			}
 			if err == nil && e.waiters[0] != session {
 				err = ErrCarrierInFlight
@@ -846,10 +1006,10 @@ func (cc *CarrierCache) admitChecked(key CarrierCacheKey, intent AttemptCause, s
 		return keyReservation{}, wake, err
 	}
 	if session != nil && intent == AttemptRecovery {
-		e.removeWaiter(session)
+		cc.removeWaiterLocked(e, session)
 	}
 	e.token++
-	e.inFlight = true
+	cc.setInFlightLocked(e, true)
 	return keyReservation{cache: cc, session: session, entry: e, token: e.token, intent: intent, cutoff: cutoff}, time.Time{}, nil
 }
 
@@ -870,14 +1030,155 @@ func (e *cacheEntry) admission(now time.Time, intent AttemptCause, token uint64,
 	return time.Time{}, nil
 }
 
+// entry returns the key's entry, creating it, and records the operation as
+// a use. The caller runs evictLocked(e) when its operation ends.
 func (cc *CarrierCache) entry(key CarrierCacheKey) *cacheEntry {
 	e := cc.m[key]
 	if e == nil {
 		if cc.m == nil {
 			cc.m = make(map[CarrierCacheKey]*cacheEntry)
 		}
-		e = new(cacheEntry)
+		e = &cacheEntry{key: key}
 		cc.m[key] = e
 	}
+	cc.relinkLocked(e, true)
 	return e
+}
+
+// pinned reports whether e must not be evicted: it has an in-flight
+// attempt, recovery demand or waiters, or a healthy member.
+func (e *cacheEntry) pinned() bool {
+	return e.inFlight || len(e.demands) > 0 || len(e.waiters) > 0 || e.health != nil
+}
+
+// setInFlightLocked is the only writer of inFlight.
+func (cc *CarrierCache) setInFlightLocked(e *cacheEntry, v bool) {
+	e.inFlight = v
+	if !v {
+		e.started = false
+	}
+	cc.relinkLocked(e, false)
+}
+
+// relinkLocked is the only place that places an entry in the LRU order: a
+// pinned entry leaves it, an unpinned one joins at the most recently used
+// end, and a use moves a linked entry there.
+func (cc *CarrierCache) relinkLocked(e *cacheEntry, use bool) {
+	if cc.m[e.key] != e {
+		return
+	}
+	if e.pinned() {
+		cc.unlinkLocked(e)
+		return
+	}
+	if e.linked && (!use || cc.lruTail == e) {
+		return
+	}
+	cc.unlinkLocked(e)
+	e.prev, e.linked = cc.lruTail, true
+	if cc.lruTail != nil {
+		cc.lruTail.next = e
+	} else {
+		cc.lruHead = e
+	}
+	cc.lruTail = e
+	cc.lruLen++
+}
+
+// pushLRULocked links an unlinked entry at the least recently used end.
+func (cc *CarrierCache) pushLRULocked(e *cacheEntry) {
+	e.next, e.linked = cc.lruHead, true
+	if cc.lruHead != nil {
+		cc.lruHead.prev = e
+	} else {
+		cc.lruTail = e
+	}
+	cc.lruHead = e
+	cc.lruLen++
+}
+
+func (cc *CarrierCache) unlinkLocked(e *cacheEntry) {
+	if !e.linked {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		cc.lruHead = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		cc.lruTail = e.prev
+	}
+	e.prev, e.next, e.linked = nil, nil, false
+	cc.lruLen--
+}
+
+// keep reports whether the optional MaxAge and MinWeight retention rules
+// keep e. Pinned entries, active cooling and pending peer retry are kept.
+func (e *cacheEntry) keep(p *cacheParams, now time.Time) bool {
+	if e.pinned() || now.Before(e.cooling.until) || now.Before(e.peerRetry) {
+		return true
+	}
+	if p.maxAge > 0 {
+		young := false
+		for _, point := range []cachePoint{e.history.cachePoint, e.cooling.cachePoint, e.rtt.cachePoint, e.rate.cachePoint} {
+			if !point.At.IsZero() && now.Sub(point.measuredAt()) < p.maxAge {
+				young = true
+				break
+			}
+		}
+		if !young {
+			return false
+		}
+	}
+	h := e.history
+	weight := h.Success + h.Failure + h.Survived + h.ShortDrop + h.LateDrop
+	if !h.At.IsZero() {
+		weight *= decayAge(now.Sub(h.measuredAt()), p.halfLife)
+	}
+	return weight >= p.minWeight || e.rtt.fresh(now, p.performanceWindow) || e.rate.fresh(now, p.performanceWindow)
+}
+
+// pruneLocked removes entries the retention rules no longer keep through
+// the single removal path.
+func (cc *CarrierCache) pruneLocked(p *cacheParams, now time.Time) {
+	if p.maxAge == 0 && p.minWeight == 0 {
+		return
+	}
+	for _, e := range cc.m {
+		if !e.keep(p, now) {
+			cc.removeLocked(e)
+		}
+	}
+}
+
+// evictLocked removes least recently used unpinned entries until the
+// resident bound holds, never the entry named by the current operation.
+func (cc *CarrierCache) evictLocked(named *cacheEntry) {
+	limit := cc.config().maxEntries
+	if limit <= 0 {
+		return
+	}
+	for len(cc.m) > limit && cc.lruHead != nil && cc.lruHead != named {
+		cc.removeLocked(cc.lruHead)
+	}
+}
+
+// removeLocked is the single removal path. An entry that was cooling is
+// announced with CarrierEvicted.
+func (cc *CarrierCache) removeLocked(e *cacheEntry) {
+	cc.unlinkLocked(e)
+	delete(cc.m, e.key)
+	e.health.stop()
+	incrementRetryCount(&cc.evictions)
+	now := cc.nowLocked()
+	var retry time.Time
+	if now.Before(e.cooling.until) {
+		retry = e.cooling.until
+	}
+	if e.cooling.Level > 0 || !retry.IsZero() {
+		cc.publishCooldownLocked(CarrierEvicted{Key: e.key, EvictedAt: now, Level: e.cooling.Level, RetryAt: retry})
+	}
 }

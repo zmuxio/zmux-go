@@ -14,6 +14,7 @@ const (
 // MeasuredDelivery is an ACK interval, independent of any scheduler estimate.
 type MeasuredDelivery struct {
 	Start, End     Time
+	Bytes          uint64
 	BytesPerSecond float64
 	Load           LoadEvidence
 }
@@ -71,8 +72,15 @@ func (s *Session) deliveryShareAvailable(p *Pipe) bool {
 	return ok && s.classUsable(class, p)
 }
 
-func (s *Session) rememberBacklog(p *Pipe, q *pathQuality) {
-	w := backlogWitness{at: s.now, topology: s.mp.stateGen, connCredit: s.conn.sendMax}
+func (s *Session) deliveryTopology() uint64 {
+	if s.mp != nil {
+		return s.mp.stateGen
+	}
+	return 0
+}
+
+func (s *Session) rememberBacklog(p *Pipe) {
+	w := backlogWitness{at: s.now, topology: s.deliveryTopology(), connCredit: s.conn.sendMax}
 	if s.deliveryUnrestricted(p) && s.deliveryShareAvailable(p) && s.conn.sent < w.connCredit {
 		for it := s.sched.iter(); ; {
 			st := it.next()
@@ -86,16 +94,16 @@ func (s *Session) rememberBacklog(p *Pipe, q *pathQuality) {
 			}
 		}
 	}
-	q.witness = w
+	p.out.snd.witness = w
 }
 
 func (s *Session) invalidateDeliveryBinding(id uint64) {
-	if p := s.pipe(id); p != nil && p.pathQuality() != nil {
-		p.mp.quality.witness = backlogWitness{}
+	if p := s.pipe(id); p != nil && p.out != nil {
+		p.out.snd.witness = backlogWitness{}
 	}
 }
 
-func (s *Session) deliveryLoad(p *Pipe, q *pathQuality, start Time, bytes uint64, bubble bool) LoadEvidence {
+func (s *Session) deliveryLoad(p *Pipe, start Time, bytes uint64, bubble bool) LoadEvidence {
 	if s.conn.sent >= s.conn.sendMax && s.unsent != 0 {
 		return LoadCreditLimited
 	}
@@ -104,8 +112,8 @@ func (s *Session) deliveryLoad(p *Pipe, q *pathQuality, start Time, bytes uint64
 	}
 	ps := &p.out.snd
 	unrestricted := ps.delivered-min(ps.delivered, bytes) >= ps.deliveryRestrictedThrough
-	w := q.witness
-	if unrestricted && w.eligible && w.at <= start && w.topology == s.mp.stateGen && s.deliveryUnrestricted(p) && s.deliveryShareAvailable(p) && s.conn.sent < w.connCredit {
+	w := ps.witness
+	if unrestricted && w.eligible && w.at <= start && w.topology == s.deliveryTopology() && s.deliveryUnrestricted(p) && s.deliveryShareAvailable(p) && s.conn.sent < w.connCredit {
 		if st := s.streams[w.stream]; st != nil && !st.snd.reset && max(st.snd.sent, st.snd.q.base) < w.end && st.snd.sendEnd() >= w.end && s.unrestrictedDeliveryStream(p, st) {
 			return LoadBacklogged
 		}
@@ -136,6 +144,9 @@ const (
 	CurrentRTTEvidence
 	MinimumRTTEvidence
 	DeliveryEvidence
+	LoadEvidenceField
+	PhysicalLossEvidence
+	QueueDelayEvidence
 )
 
 // WithdrawMeasurement invalidates all outstanding observations of the field.
@@ -206,16 +217,21 @@ func (s *Session) RecordMinimumRTT(id uint64, rtt Duration, at, expires Time) {
 // supplies a rate estimate to the candidate cache.
 func (s *Session) RecordDelivery(id uint64, start, end Time, bytes uint64, expires Time, bubble bool) {
 	p := s.pipe(id)
-	if p == nil || p.out == nil || p.pathQuality() == nil {
-		return
-	}
-	q := p.mp.quality
-	if end <= start {
+	if p == nil || p.out == nil || end <= start {
 		return
 	}
 	rate := float64(bytes) * 1e9 / float64(end.Sub(start))
-	load := s.deliveryLoad(p, q, start, bytes, bubble)
-	q.measured.Delivery = MeasuredDelivery{Start: start, End: end, BytesPerSecond: rate, Load: load}
+	load := s.deliveryLoad(p, start, bytes, bubble)
+	observation := MeasuredDelivery{Start: start, End: end, Bytes: bytes, BytesPerSecond: rate, Load: load}
+	if s.feat.PeerQuality {
+		s.queueQuality(p, observation, s.qualityCounters(p, observation))
+	}
+	s.rememberBacklog(p)
+	q := p.pathQuality()
+	if q == nil {
+		return
+	}
+	q.measured.Delivery = observation
 	q.measured.DeliveryExpiry = expires
 	capacity := 0.0
 	if load == LoadBacklogged {
@@ -226,7 +242,6 @@ func (s *Session) RecordDelivery(id uint64, start, end Time, bytes uint64, expir
 		valid = expires.Sub(end)
 	}
 	s.observedQuality(p, end, 0, capacity, valid)
-	s.rememberBacklog(p, q)
 }
 
 func (s *Session) observedQuality(p *Pipe, at Time, rtt Duration, rate float64, valid Duration) {

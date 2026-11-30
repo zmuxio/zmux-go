@@ -6,7 +6,10 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/zmuxio/zmux-go/internal/core"
 )
 
 // TestListenerCloseEndsBacklog: a session waiting for Accept when the
@@ -14,33 +17,41 @@ import (
 // the close.
 // HS-35.
 func TestListenerCloseEndsBacklog(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	l := mustNewListener(&ListenerConfig{Config: atkConfig()})
-	addr := atkServe(t, func(c net.Conn) { _ = l.HandlePipe(ctx, NetPipe(c), PipeHint{}) })
-	nc, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = nc.Close() }()
-	c, err := Start(ctx, NetPipe(nc), RoleClient, atkConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close() }()
-	_ = l.Close()
-	select {
-	case <-c.Context().Done():
-	case <-ctx.Done():
-		t.Fatal("the session the listener never handed out still runs")
-	}
-	if _, err := l.Accept(ctx); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("Accept after Close: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		l := mustNewListener(&ListenerConfig{Config: atkConfig()})
+		defer func() { _ = l.Close() }()
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		queued := make(chan error, 1)
+		go func() { queued <- l.HandlePipe(ctx, NetPipe(server), PipeHint{}) }()
+		c, err := Start(ctx, NetPipe(client), RoleClient, atkConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Abort(0, "")
+		// Start can return after reading provisional parameters. A successful
+		// HandlePipe confirms that the server reached the accept backlog.
+		if err := <-queued; err != nil {
+			t.Fatal(err)
+		}
+		_ = l.Close()
+		select {
+		case <-c.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("the session the listener never handed out still runs")
+		}
+		if _, err := l.Accept(ctx); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Accept after Close: %v", err)
+		}
+	})
 }
 
-// closeOnWrite closes a listener at the first write of its carrier: the
-// server's flight, which lets the client count the session established.
+// closeOnWrite closes a listener at the session's first write on its
+// carrier, after the parameters the listener sent before classifying it
+// (SPEC.md Section 13.2 rule 7), which let the client count the session
+// established.
 // It offers CloseWrite as the TCP connection under it does: without it the
 // session can only close the socket, and a socket closed with the client's
 // data unread is reset (on Windows at once), which drops the
@@ -48,13 +59,26 @@ func TestListenerCloseEndsBacklog(t *testing.T) {
 type closeOnWrite struct {
 	net.Conn
 	l    *Listener
+	head []byte // under mu: the parameters record, until complete
 	once sync.Once
+	mu   sync.Mutex
+	past bool // under mu
 }
 
 func (w *closeOnWrite) CloseWrite() error { return w.Conn.(*net.TCPConn).CloseWrite() }
 
 func (w *closeOnWrite) Write(b []byte) (int, error) {
-	w.once.Do(func() { _ = w.l.Close() })
+	w.mu.Lock()
+	past := w.past
+	if !past {
+		w.head = append(w.head, b...)
+		cl, n := core.Classify(w.head, MaxRecordSize)
+		w.past = cl != core.ClassMore && (cl != core.ClassSession || n > 0)
+	}
+	w.mu.Unlock()
+	if past {
+		w.once.Do(func() { _ = w.l.Close() })
+	}
 	return w.Conn.Write(b)
 }
 

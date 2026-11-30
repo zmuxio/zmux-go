@@ -347,7 +347,7 @@ func TestPeekInterruptedByStop(t *testing.T) {
 type failHalf struct{ closed atomic.Int32 }
 
 func (h *failHalf) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
-func (h *failHalf) ReadMessage(int) (ReceivedMessage, error) {
+func (h *failHalf) ReadMessage(_ int) (ReceivedMessage, error) {
 	return ReceivedMessage{}, io.ErrUnexpectedEOF
 }
 func (h *failHalf) Close() error { h.closed.Add(1); return nil }

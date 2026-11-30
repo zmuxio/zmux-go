@@ -67,7 +67,9 @@ type Conn struct {
 	lctx               context.Context // the goroutine labels of the session (labels.go)
 	s                  *core.Session   // the sans-IO core (session lock)
 	cfg                *Config         // The listener's sessions may share this immutable configuration.
-	authorizeJoin      JoinAuthorizer  // callback for the core's authorization generation (session lock)
+	authorizeJoin      JoinAuthorizer  // authorizer for subsequent Joins (session lock)
+	joinRefs           atomic.Uint64   // the last JoinRef issued
+	bootHold           *bootActive     // a responder's bootstrap hold, set before the session is shared
 	bindingGeneration  uint64
 	nextCapacityBatch  uint64
 	control            *SessionControl
@@ -82,6 +84,9 @@ type Conn struct {
 	// verdictDone closes once the carrier's early-data verdict has been
 	// applied; nil without one (set before the session is shared).
 	verdictDone chan struct{}
+	// bootWait is closed by the next unlock: a listener waits on it for
+	// the bootstrap writer's progress before the carrier's class is known.
+	bootWait chan struct{}
 	// orphans are the handles collected unclosed (cleanupHandle); handles
 	// counts those not released, and while there are any the timer also
 	// fires at sweepAt to release orphans (session lock).
@@ -135,121 +140,130 @@ type Conn struct {
 	// its flush sends instead of its own (the first call decides).
 	closeCode ApplicationErrorCode
 	chInMax   int // capacity of the datagram receive queue
-	// doneOnce closes done: at the end the unlock publishes, or in a
-	// poisoned session's salvage.
+	// doneOnce publishes the session's end.
 	doneOnce   sync.Once
 	unregister sync.Once
-	sessMu     sync.Mutex  // the session lock (lock, peek): guards s and the fields marked so
-	inSusp     atomic.Bool // membership in the listener suspension list
-	dialed     Endpoint    // who dialed the bootstrap carrier; 0: unknown
-	carrier    CarrierKind // kind of the bootstrap carrier
+	sessMu     sync.Mutex // guards s and the fields marked so
+	// presented: a layer's handshake carried the session's parameters
+	// record (PipeHint.FirstBytes), so its first batch is not written.
+	presented bool
+	inSusp    atomic.Bool // membership in the listener suspension list
+	dialed    Endpoint    // who dialed the bootstrap carrier; 0: unknown
+	carrier   CarrierKind // kind of the bootstrap carrier
 	// The small flags sit together, so that they pack into one word.
 	closing          bool // CLOSED: no new goroutines
 	aborted          bool // Abort was called
 	listenerAccepted bool // guarded by the listener stop cutoff until its final snapshot
 	provisional      bool
-	poisonSt         poisonState
+	// earlyIn: the bootstrap carrier delivered early data, whose streams
+	// are replayable (set before the session is shared).
+	earlyIn bool
 	// A shaping deadline is met in place: the timer is armed lead before
 	// it, by the host timer's observed lateness, and the callback waits
 	// for the deadline itself.
 	timerPrecise bool
 }
 
-// poisonState is how far a panic under the lock got the session.
-type poisonState uint8
-
-const (
-	poisonNone   poisonState = iota
-	poisonFailed             // the core failed the session (FailInternal)
-	poisonTorn               // FailInternal panicked as well: the session ends without the core
-)
-
 var sigPool = sync.Pool{New: func() any { s := make([]*core.Signal, 0, 16); return &s }}
 var actPool = sync.Pool{New: func() any { s := make([]core.Action, 0, 4); return &s }}
 var pendPool = sync.Pool{New: func() any { s := make([]pendingAct, 0, 4); return &s }}
 
-// lock takes the session lock; the caller defers c.unlock().
-func (c *Conn) lock() { c.sessMu.Lock() }
-
-// peek runs f under the session lock without the epilogue of unlock, for
-// a section that leaves the core no work (no wake, carrier command or
-// timer change): it neither collects nor fires wakes, so a waiter whose
-// own slot an unlock would fire (closeSig) can poll with it. A panic in f
-// still ends the session as in any critical section. lock and peek are
-// the only ways to take the session lock (TestSessionLockEntries).
+// peek leaves pending protocol work for the next driving critical section.
 func (c *Conn) peek(f func()) {
-	c.sessMu.Lock()
-	defer c.unlockPeek()
-	f()
+	_ = c.drive(func() bool { f(); return false })
 }
 
-// unlockPeek ends peek's critical section: the bare unlock, or unlock's
-// epilogue after a panic.
-func (c *Conn) unlockPeek() {
-	r := recover() //nolint:revive // defer: unlockPeek is the deferred function itself
-	if r == nil {
-		c.sessMu.Unlock()
-		return
-	}
-	c.unlockWith(r)
-}
-
-// locked runs f in a critical section whose unlock is deferred, so a panic
-// in f poisons the session (unlock) instead of leaving the lock held.
 func (c *Conn) locked(f func()) {
-	c.lock()
-	defer c.unlock()
-	f()
+	_ = c.drive(func() bool { f(); return true })
 }
 
-// unlock is the epilogue of every critical section: it converts a panic of
-// the core into a closed session, collects the wake-ups, carrier commands
-// and timer change, releases the lock and only then signals.
-func (c *Conn) unlock() {
-	c.unlockWith(recover())
+func lockedValue[T any](c *Conn, f func() T) (v T) {
+	c.locked(func() { v = f() })
+	return v
 }
 
-// unlockWith is unlock after the panic r (nil: none).
-func (c *Conn) unlockWith(r any) {
-	released := false
-	if r != nil {
-		// The core's state may be torn: a second panic in the epilogue
-		// still releases the lock and ends the session.
-		defer c.salvage(&released)
-		c.poison(r)
-	} else {
-		if !c.closing {
-			c.releaseOrphans()
-		}
-		if c.s.SettlePending() {
-			c.settle()
-		}
-		// Logical close withdraws outstanding capacity changes. The
-		// protocol and the held opener can finish their I/O independently.
-		if len(c.changes) != 0 && c.s.State() >= core.StateClosing {
-			for len(c.changes) != 0 {
-				c.changes[0].cancelLocked()
+func lockedError(c *Conn, f func() error) (err error) {
+	if fault := c.drive(func() bool { err = f(); return true }); fault != nil {
+		err = fault
+	}
+	return err
+}
+
+func lockedResult[T any](c *Conn, f func() (T, error)) (v T, err error) {
+	if fault := c.drive(func() bool { v, err = f(); return true }); fault != nil {
+		var zero T
+		return zero, fault
+	}
+	return v, err
+}
+
+func lockedPair[T, U any](c *Conn, f func() (T, U)) (v T, w U) {
+	c.locked(func() { v, w = f() })
+	return v, w
+}
+
+func lockedTriple[T, U, V any](c *Conn, f func() (T, U, V)) (a T, b U, d V) {
+	c.locked(func() { a, b, d = f() })
+	return a, b, d
+}
+
+// drive owns the session lock and the delivery of the work a mutation
+// commits. It also covers observation-only sections and the driver's
+// timer and writer paths, which sometimes have no protocol work to run.
+func (c *Conn) drive(f func() bool) (fault error) {
+	c.sessMu.Lock()
+	held := true
+	defer func() {
+		if p := recover(); p != nil {
+			if !held {
+				c.sessMu.Lock()
 			}
+			fault = c.endDrive(p)
+		} else if held {
+			c.sessMu.Unlock()
+		}
+	}()
+	if f() {
+		c.finishDrive(&held)
+	}
+	return nil
+}
+
+func (c *Conn) finishDrive(held *bool) {
+	if !c.closing && c.orphans.head.Load() != nil {
+		c.releaseOrphansLocked()
+	}
+	c.s.DispatchCapsules()
+	c.bootDueLocked()
+	if c.s.SettlePending() {
+		c.s.Settle()
+	}
+	// Logical close withdraws outstanding capacity changes. The
+	// protocol and the held opener can finish their I/O independently.
+	if len(c.changes) != 0 && c.s.State() >= core.StateClosing {
+		for len(c.changes) != 0 {
+			c.changes[0].cancelLocked()
 		}
 	}
-	var deliveries []func()
-	if c.handlers != nil && r == nil && !c.closing {
-		deliveries = c.collectStreamsLocked()
-	}
-	ap := actPool.Get().(*[]core.Action)
 	wakeEvents := c.drainEventsLocked()
-	acts := c.s.TakeActions((*ap)[:0]) // confirmation expiry can enqueue carrier closes
 	if f := c.s.ShapeFaults(); f > c.shapeFaults {
 		c.shapeFaults = f
 		c.hk.warn("zmux: a Shaper, its factory or the HandshakeShaper panicked; the panic was contained (ShapingStats.Faults)")
 	}
-	// A torn session ends whether or not the core reached CLOSED: it runs
-	// on no further.
-	closed := (c.poisonSt == poisonTorn || c.s.State() == core.StateClosed) && !c.closing
-	var abort []*pipeDrv
-	if closed {
-		abort = c.recordEndLocked()
+	closed := c.s.State() == core.StateClosed && !c.closing
+	if c.s.State() != core.StateClosed {
+		c.rearmLocked(c.writerIdle.Next())
 	}
+	var timers [2]timeshim.Timer
+	if closed {
+		timers = c.recordEndLocked()
+	}
+	var deliveries []func()
+	if c.handlers != nil && !c.closing {
+		deliveries = c.collectStreamsLocked()
+	}
+	ap := actPool.Get().(*[]core.Action)
+	acts := c.s.TakeActions((*ap)[:0]) // confirmation expiry can enqueue carrier closes
 	pp := pendPool.Get().(*[]pendingAct)
 	pend := (*pp)[:0]
 	for _, a := range acts {
@@ -272,21 +286,10 @@ func (c *Conn) unlockWith(r any) {
 	startEvents := c.prepareEventsLocked()
 	hk := c.hk
 	hk.note(c.s.HasWindowProposal(), c.s.WantsPick())
-	if !c.closing {
-		c.rearmLocked(c.writerIdle.Next())
-	} else {
-		if c.timer != nil {
-			c.timer.Stop()
-		}
-		if c.firstTimer != nil {
-			// A held first flight ends with the session.
-			c.firstTimer.Stop()
-			c.firstTimer = nil
-		}
-	}
 	handoffs := c.s.TakeHandoffEvents()
+	c.releaseBootWaitLocked()
 	c.sessMu.Unlock()
-	released = true
+	*held = false
 	for _, start := range starts {
 		go start.run()
 	}
@@ -297,19 +300,10 @@ func (c *Conn) unlockWith(r any) {
 		go c.deliverEvents()
 	}
 	if closed {
-		// Deferred: a panic of host code below (a carrier) still
-		// publishes the end.
-		defer c.publishEnd(abort)
-		if c.lst != nil {
-			// Unregistered before any waiter learns of the end, so that a
-			// failed establishment returns with its registration gone.
-			c.lst.sessionClosed(c)
-		}
+		c.stopSessionTimers(timers)
+		c.unregisterSession()
 	}
-	core.FireAll(ws)
-	for _, handoff := range handoffs {
-		handoff.Deliver()
-	}
+	c.deliverSignals(ws, handoffs)
 	clear(ws)
 	*wp = ws[:0]
 	sigPool.Put(wp)
@@ -320,150 +314,138 @@ func (c *Conn) unlockWith(r any) {
 	*pp = pend[:0]
 	pendPool.Put(pp)
 	hk.start()
-	if r != nil {
-		// The session is closed; the panic is not propagated to the caller,
-		// which gets the session error.
-		_ = r
+	if closed {
+		c.publishEnd()
 	}
 }
 
-// recordEndLocked records the session's end under the lock (once: closing): its
-// error, the Closed trace, the pipe waiters. For a torn session it returns
-// every attachment to abort: its core queued no carrier command for them.
-func (c *Conn) recordEndLocked() []*pipeDrv {
-	c.closing = true
+// recordEndLocked records the terminal state and the outcome of pending
+// joins before the driver releases the lock.
+func (c *Conn) recordEndLocked() [2]timeshim.Timer {
+	c.err = sessionErr(c.s.Err())
 	c.s.NotifyCapacity()
 	if c.handlers != nil {
 		c.handlers.bidi.call = nil
 		c.handlers.uni.call = nil
 	}
-	c.events.freeze() // CLOSED: nothing more enters the queue or the tracer's view
-	c.err = sessionErr(c.s.Err())
-	if c.err == nil {
-		c.err = &TransportError{ErrorCode: TransportInternalError, ErrorMessage: "internal error"}
-	}
+	c.events.freeze()
 	c.hk.trace(traceItem{closed: true, err: c.err})
+	c.endFirstRTTLocked()
 	for _, pd := range c.pipes {
 		if o := pd.end.join; o != nil && !o.settled {
 			o.publishLocked(c.err)
 		}
-		pd.end.end() // Pipe.Done: the session ended
+		pd.end.end()
 	}
-	if c.poisonSt != poisonTorn {
-		return nil // the core's own commands end the pipes
-	}
-	abort := make([]*pipeDrv, 0, len(c.pipes))
-	for _, pd := range c.pipes {
-		abort = append(abort, pd)
-	}
-	return abort
+	c.closing = true
+	c.timerVersion.Add(1)
+	c.timerAt = core.Never
+	timers := [2]timeshim.Timer{c.timer, c.firstTimer}
+	c.timer, c.firstTimer = nil, nil
+	return timers
 }
 
-// publishEnd publishes the end recorded by recordEndLocked, outside the lock: the
-// listener forgets the session, the attachments in abort are aborted, done
-// is closed (sealing the side goroutines) and the session's process-wide
-// registrations are dropped. Every step is idempotent, and the
-// unlock that records the end and a salvage both run it.
-func (c *Conn) publishEnd(abort []*pipeDrv) {
+func (c *Conn) stopSessionTimers(timers [2]timeshim.Timer) {
+	for _, timer := range timers {
+		if timer != nil {
+			safeLog(c.cfg.Logger, "session timer stop", func() { timer.Stop() })
+		}
+	}
+}
+
+func (c *Conn) deliverSignals(wakes []*core.Signal, handoffs []core.HandoffEvent) {
+	for _, wake := range wakes {
+		wake.Fire()
+		if wake.Hook != nil {
+			safeLog(c.cfg.Logger, "session notification", wake.Hook)
+		}
+	}
+	for _, handoff := range handoffs {
+		safeLog(c.cfg.Logger, "session handoff", handoff.Deliver)
+	}
+}
+
+func (c *Conn) releaseBootWaitLocked() {
+	if c.bootWait != nil {
+		close(c.bootWait)
+		c.bootWait = nil
+	}
+}
+
+// unregisterSession removes listener membership before waking establishment
+// waiters, which may observe the end before Done.
+func (c *Conn) unregisterSession() {
 	if c.lst != nil {
 		c.lst.sessionClosed(c)
 	}
-	for _, pd := range abort {
-		safeLog(c.cfg.Logger, "carrier", pd.closeAll)
-	}
+}
+
+// publishEnd seals the workers and removes the session's registries.
+func (c *Conn) publishEnd() {
 	c.doneOnce.Do(func() {
+		unregisterLaneKey(c)
+		forgetNesting(c)
 		c.side.seal()
 		c.cancel(c.err)
 		close(c.done)
 		c.side.finish()
 	})
-	unregisterLaneKey(c)
-	forgetNesting(c)
+}
+
+// endDrive terminates a failed drive without resuming protocol work. It
+// owns the lock on entry and delivers shutdown work after releasing it.
+func (c *Conn) endDrive(p any) error {
+	reason := "internal error"
+	if message, ok := p.(string); ok {
+		reason += ": " + message
+	}
+	var abort []*pipeDrv
+	var wakes []*core.Signal
+	var handoffs []core.HandoffEvent
+	var timers [2]timeshim.Timer
+	var startEvents bool
+	err := func() error {
+		defer c.sessMu.Unlock()
+		c.s.EndInternal(reason)
+		err := sessionErr(c.s.Err())
+		for len(c.changes) != 0 {
+			c.changes[0].cancelWithCauseLocked(err)
+		}
+		if !c.closing {
+			timers = c.recordEndLocked()
+		}
+		c.releaseBootWaitLocked()
+		for _, pd := range c.pipes {
+			abort = append(abort, pd)
+		}
+		c.s.TakeActions(nil)
+		wakes = c.wakeEventWaitersLocked(c.s.TakeWakes(nil))
+		if c.closeSig != nil {
+			wakes = append(wakes, c.closeSig)
+		}
+		handoffs = c.s.TakeHandoffEvents()
+		startEvents = c.prepareEventsLocked()
+		return err
+	}()
+	defer c.publishEnd()
+	c.hk.warn("zmux: internal session panic")
+	c.stopSessionTimers(timers)
+	c.unregisterSession()
+	c.deliverSignals(wakes, handoffs)
+	if startEvents {
+		go c.deliverEvents()
+	}
+	for _, pd := range abort {
+		safeLog(c.cfg.Logger, "carrier", pd.closeAll)
+	}
+	c.hk.start()
+	return err
 }
 
 // doActionContained performs a carrier command; a panic of the carrier's
-// code is contained (logged), so that the epilogue still runs.
+// code is contained (logged), so that the drive can finish.
 func (c *Conn) doActionContained(pa pendingAct) {
 	safeLog(c.cfg.Logger, "carrier", func() { c.doAction(pa) })
-}
-
-// salvage ends a poisoned session whose unlock epilogue panicked again:
-// the lock is released (if still held) and the session's end published,
-// so that no goroutine waits on either.
-func (c *Conn) salvage(released *bool) {
-	if recover() == nil { //nolint:revive // defer: salvage is the deferred function itself
-		return
-	}
-	var abort []*pipeDrv
-	if !*released {
-		if !c.closing {
-			func() {
-				defer func() {
-					if recover() != nil && c.err == nil {
-						c.err = &TransportError{ErrorCode: TransportInternalError, ErrorMessage: "internal error"}
-					}
-				}()
-				_ = c.recordEndLocked()
-			}()
-			c.closing = true
-			c.events.freeze()
-		}
-		// Every attachment is aborted: the torn core's commands are lost.
-		abort = make([]*pipeDrv, 0, len(c.pipes))
-		for _, pd := range c.pipes {
-			abort = append(abort, pd)
-			pd.end.end() // Pipe.Done: the session ended
-		}
-		if c.timer != nil {
-			c.timer.Stop()
-		}
-		if c.firstTimer != nil {
-			c.firstTimer.Stop()
-			c.firstTimer = nil
-		}
-		c.sessMu.Unlock()
-	}
-	c.publishEnd(abort)
-}
-
-// settle runs the core's pending completion, converting a panic like the
-// other critical sections do.
-func (c *Conn) settle() {
-	defer func() {
-		if r := recover(); r != nil {
-			c.poison(r)
-		}
-	}()
-	c.s.Settle()
-}
-
-// poison closes the session after a panic under the lock without running
-// more core logic than the close itself.
-func (c *Conn) poison(r any) {
-	if c.poisonSt != poisonNone {
-		return
-	}
-	c.poisonSt = poisonFailed
-	defer func() {
-		if recover() != nil {
-			c.poisonSt = poisonTorn // the core could not even fail: the session ends here
-		}
-	}()
-	c.s.FailInternal(fmt.Sprint("internal error: ", r))
-}
-
-// releaseOrphans runs releaseOrphansLocked, converting a panic like the
-// other critical sections do.
-func (c *Conn) releaseOrphans() {
-	if c.orphans.head.Load() == nil {
-		return
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			c.poison(r)
-		}
-	}()
-	c.releaseOrphansLocked()
 }
 
 func (c *Conn) rearmLocked(idleAt core.Time) {
@@ -515,11 +497,10 @@ func (c *Conn) timerDeadline() core.Time {
 
 func (c *Conn) armTimer(arm core.Time) {
 	c.timerArm = arm
-	d := c.clk.until(arm)
 	if c.timer == nil {
-		c.timer = c.clk.afterFunc(d, c.onTimer)
+		c.timer = c.clk.afterFuncAt(arm, c.onTimer)
 	} else {
-		c.timer.Reset(d)
+		c.clk.resetAt(c.timer, arm)
 	}
 }
 
@@ -562,43 +543,34 @@ func (c *Conn) onTimer() {
 	if c.cfg.ShapingPreciseTimer && c.clk.ext == nil {
 		c.waitPreciseTimer()
 	}
-	c.lock()
-	if c.closing || c.timerAt == core.Never {
-		c.unlockPeek()
-		return
-	}
-	now := c.clk.now()
-	if now < c.timerAt {
-		// A stale callback has no protocol work or writer expiries due.
-		c.armTimer(c.timerDeadline())
-		c.unlockPeek()
-		return
-	}
-	driverOnly := false
-	defer func() {
-		if driverOnly {
-			c.unlockPeek()
-		} else {
-			c.unlockWith(recover())
+	_ = c.drive(func() bool {
+		if c.closing || c.timerAt == core.Never {
+			return false
 		}
-	}()
-	c.timerAt = -1
-	sweep := c.sweepAt != 0 && now >= c.sweepAt
-	if sweep {
-		c.sweepAt = 0 // the orphans are released in unlock; rearm moves it
-	}
-	c.expireWritersLocked(now)
-	if !sweep && now < c.coreTimerAt {
-		// Expiring a parked writer changes only driver state. Reuse the
-		// core deadline, which every session mutation republishes under
-		// this lock, and leave protocol timer work to that deadline.
-		c.rearmDriverLocked(c.writerIdle.Next())
-		driverOnly = true
-		return
-	}
-	if now >= c.coreTimerAt {
-		c.s.HandleTimeout(now)
-	}
+		now := c.clk.now()
+		if now < c.timerAt {
+			// A stale callback has no protocol work or writer expiries due.
+			c.armTimer(c.timerDeadline())
+			return false
+		}
+		c.timerAt = -1
+		sweep := c.sweepAt != 0 && now >= c.sweepAt
+		if sweep {
+			c.sweepAt = 0 // the orphans are released in unlock; rearm moves it
+		}
+		c.expireWritersLocked(now)
+		if !sweep && now < c.coreTimerAt {
+			// Expiring a parked writer changes only driver state. Reuse the
+			// core deadline, which every session mutation republishes under
+			// this lock, and leave protocol timer work to that deadline.
+			c.rearmDriverLocked(c.writerIdle.Next())
+			return false
+		}
+		if now >= c.coreTimerAt {
+			c.s.HandleTimeout(now)
+		}
+		return true
+	})
 }
 
 // Start establishes a session over any carrier with an explicit role. It
@@ -668,69 +640,94 @@ func startCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 	p = owned(p)
 	c, err := setupCore(ctx, p, cfg, cc, lst, admitted, entry, wait)
 	if err != nil {
+		if c == nil {
+			cc.ReleaseReserved() // a reservation the listener made when it prepared the session
+		}
 		p.own.CloseUnreleased()
 	}
 	return c, err
 }
 
-// setupCore is startCore without the close: a Conn returned with an error
-// owns the close of its carrier, which may still be in progress.
-func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *Listener, admitted, entry any, wait *attachment) (*Conn, error) {
-	if !p.HandshakeWrites.Fits(cc.ShapeBudget.Profile, cc.ShapeLimits.Profile) {
-		return nil, fmt.Errorf("%w: Establish exceeds shaping profile", ErrInvalidConfig)
-	}
-	boot := bootExporters(p, lst == nil && cc.TransportRole == core.RoleInitiator)
-	var exp *lateExporter
+// bootstrapAuth resolves the session secret source of a session on p
+// into cc: the exporters of p's carriers (boot) and the late exporter the
+// core reads (exp, nil without one).
+func bootstrapAuth(p PipeIO, cfg *Config, cc *core.Config, initiator bool) (exp, boot *lateExporter, err error) {
+	boot = bootExporters(p, initiator)
 	mode, secure := secureFirstMode(p)
 	a := &cfg.PipeAuth
 	if secure {
-		// The source comes from the Establish alone; EndToEnd is accepted
-		// and has no effect.
-		if a.Exporter || len(a.PSK) > 0 || a.DeferredPSK {
-			return nil, fmt.Errorf("%w: PipeAuth.PSK, DeferredPSK or Exporter on a secure first pipe, which is the secret source itself", ErrInvalidConfig)
-		}
 		if boot == nil {
-			return nil, fmt.Errorf("%w: a secure first pipe without an exporter", ErrInvalidConfig)
+			return nil, nil, fmt.Errorf("%w: a secure first pipe without an exporter", ErrInvalidConfig)
 		}
-		cc.SecureFirstPipe, cc.FirstPipeMode, cc.Declared = true, join.Mode(mode), true
-		if cc.Local.Has&wire.HasMultipath != 0 {
-			cc.Local.SecretFlags = wire.SecretExporter
-		}
+		secureFirstConfig(cc, mode)
 		exp = boot
 		cc.Exporter = exp.value
-	} else if cc.Local.Has&wire.HasMultipath != 0 && !a.Exporter && len(a.PSK) == 0 && !a.DeferredPSK {
+		return exp, boot, nil
+	}
+	if a.DeferredPSK && len(a.PSK) > 0 {
+		return nil, nil, fmt.Errorf("%w: DeferredPSK with a PSK", ErrInvalidConfig)
+	}
+	if len(a.PSK) > 0 && len(a.PSK) < 16 {
+		return nil, nil, fmt.Errorf("%w: PSK shorter than 16 bytes", ErrInvalidConfig)
+	}
+	if cc.Local.Has&wire.HasMultipath != 0 && !a.Exporter && len(a.PSK) == 0 && !a.DeferredPSK {
 		// EndToEnd is no source: it vouches for the exporter or a deferred
 		// PSK, it does not replace them.
-		return nil, fmt.Errorf("%w: multipath and resume need a secret source (PipeAuth.PSK, DeferredPSK or Exporter, or a secure first pipe)", ErrInvalidConfig)
+		return nil, nil, fmt.Errorf("%w: multipath and resume need a secret source (PipeAuth.PSK, DeferredPSK or Exporter, or a secure first pipe)", ErrInvalidConfig)
 	}
-	if !secure && a.Exporter {
+	if a.Exporter {
 		if boot == nil {
-			return nil, fmt.Errorf("%w: PipeAuth.Exporter on a carrier without an exporter", ErrInvalidConfig)
+			return nil, nil, fmt.Errorf("%w: PipeAuth.Exporter on a carrier without an exporter", ErrInvalidConfig)
 		}
 		exp = boot
 		cc.Exporter = exp.value
 	}
-	if exp != nil && len(exp.early) != 0 {
-		exp.setupEnded = make(chan struct{})
+	return exp, boot, nil
+}
+
+// secureFirstConfig resolves cc for a session over a secure first pipe of
+// mode. The completed Establish supplies the join secret.
+func secureFirstConfig(cc *core.Config, mode RecordMode) {
+	cc.SecureFirstPipe, cc.FirstPipeMode, cc.Declared = true, join.Mode(mode), true
+	cc.PSK, cc.DeferredPSK = nil, false
+	if cc.Local.Has&wire.HasMultipath != 0 {
+		cc.Local.SecretFlags = wire.SecretExporter
 	}
-	clk := newClock(cfg.ClockDomain)
-	cc.DatagramOptions = clk.datagramOptions(cfg.DatagramDefaults)
-	if _, err := cc.DatagramOptions.ResolveDeadline(clk.now()); err != nil {
-		return nil, apiErr(err)
+}
+
+// setupCore is startCore without the close: a Conn returned with an error
+// owns the close of its carrier, which may still be in progress. A
+// listener's carrier whose session was prepared before classification
+// (wait.boot) goes on with that session, whose bootstrap writer already
+// runs; p is then the carrier with its first record replayed.
+func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *Listener, admitted, entry any, wait *attachment) (*Conn, error) {
+	var c *Conn
+	var boot preparedPipe
+	// prep is wait when its carrier's session was prepared before
+	// classification: that session goes on.
+	var prep *attachment
+	if wait != nil {
+		if c, boot = wait.boot.takeStarted(); c != nil {
+			prep = wait
+			defer prep.boot.locatorDone() // registered, or never: a waiting join goes on
+		}
 	}
-	cc.InitBudget()
-	flight, err := reserveReceiveFlight(cc.Budget, p.R)
+	if prep == nil {
+		var err error
+		c, boot, err = prepareConn(p, cfg, cc, lst == nil && cc.TransportRole == core.RoleInitiator)
+		if err != nil {
+			return nil, err
+		}
+	}
+	flight, err := reserveReceiveFlight(c.s.Config().Budget, p.R)
 	if err != nil {
-		return nil, err
+		if prep != nil {
+			c.closeUnstarted(p, nil)
+		}
+		c.Abort(0, "")
+		return c, err
 	}
 	defer func() { flight.release() }()
-	if err := cc.ReserveReceive(); err != nil {
-		return nil, err
-	}
-	//goland:noinspection GoResourceLeak // every error path below aborts c or hands it back to the caller, which owns its close
-	c := newConn(cfg, cc, clk)
-	c.exp, c.boot = exp, boot
-	c.bootIO = PipeIO{R: p.R, W: p.W, Carrier: p.Carrier, Protocol: p.Protocol}
 	c.lst, c.provisional = lst, lst != nil
 	c.admitted, c.bootstrapAdmission = admitted, entry
 	switch {
@@ -739,20 +736,15 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 	case cc.TransportRole == core.RoleInitiator:
 		c.dialed = EndpointLocal
 	}
-	attachment, err := c.preparePipe(0, p, p, singleLowWater)
-	if err != nil {
-		c.Abort(0, "carrier properties")
-		return nil, err
-	}
-	if !c.s.CanAcquireCarriers(attachment.pd.physical) {
-		c.Abort(0, "carrier capacity")
-		return nil, ErrCarrierCapacity
-	}
 	var earlyServer, earlyClient bool
 	if !safeLog(cfg.Logger, "early carrier", func() {
 		_, earlyServer = earlyIn(p)
 		_, earlyClient = earlyCarrier(p, &c.cfg.EarlyData)
 	}) {
+		if prep != nil {
+			c.closeUnstarted(p, nil)
+			return c, errRejected
+		}
 		c.Abort(0, "early carrier")
 		return nil, errRejected
 	}
@@ -770,23 +762,41 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 		if setupErr != nil {
 			return
 		}
-		if lst != nil && !lst.register(c, cc.Local.Locator) {
+		if lst != nil && !lst.register(c, c.s.Config().Local.Locator) {
 			setupErr = net.ErrClosed
 			return
 		}
+		if prep != nil {
+			prep.boot.locatorDone() // a join that waited for it finds it now
+		}
 		if earlyServer {
 			c.s.CarrierEarlyIn()
+			c.earlyIn = true
 		}
 		if earlyClient {
 			c.verdictDone = make(chan struct{})
 		}
-		c.addBootstrap(attachment, wait, &flight)
+		if cc.TransportRole == core.RoleResponder && cfg.BeforeActive != nil {
+			c.holdBootstrapLocked(c.admitted)
+		}
+		if prep != nil {
+			c.bootIO.R = p.R
+			c.adoptBootLocked(boot.pd, p.R, prep, &flight)
+			if c.bootHold == nil {
+				c.s.ReleaseActive(0)
+			}
+		} else {
+			c.addBootstrap(boot, wait, &flight)
+		}
 		if cc.HoldFirstFlight {
 			c.firstTimer = c.clk.source().AfterFunc(cfg.handshakeTimeout(), func() { c.releaseFirst(true) })
 		}
 		early = cfg.ReturnBeforeEstablished || cc.HoldFirstFlight || cc.EarlyCarrier
 	})
 	if setupErr != nil {
+		if prep != nil {
+			c.closeUnstarted(p, nil)
+		}
 		closePipe(p)
 		c.Abort(0, "")
 		return c, setupErr
@@ -800,30 +810,94 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 		stop = wait.stopHandshake
 	}
 	if err := c.waitEstablished(ctx, stop); err != nil {
-		if exp != nil && exp.setupEnded != nil {
-			close(exp.setupEnded)
-		}
 		c.Abort(0, "")
 		return c, err
 	}
 	return c, nil
 }
 
+// prepareConn makes the session a carrier p starts, up to its first I/O:
+// its secret source, its reservations, its core and shaper, and the
+// properties of p. On an error nothing of it is left.
+func prepareConn(p PipeIO, cfg *Config, cc core.Config, initiator bool) (*Conn, preparedPipe, error) {
+	if !p.HandshakeWrites.Fits(cc.ShapeBudget.Profile, cc.ShapeLimits.Profile) {
+		return nil, preparedPipe{}, fmt.Errorf("%w: Establish exceeds shaping profile", ErrInvalidConfig)
+	}
+	exp, boot, err := bootstrapAuth(p, cfg, &cc, initiator)
+	if err != nil {
+		return nil, preparedPipe{}, err
+	}
+	c, err := newBootConn(cfg, cc)
+	if err != nil {
+		return nil, preparedPipe{}, err
+	}
+	// c is aborted on every path that does not hand it to the caller.
+	handed, reason := false, ""
+	defer func() {
+		if !handed {
+			c.Abort(0, reason)
+		}
+	}()
+	c.exp, c.boot = exp, boot
+	a, err := c.bindBoot(p)
+	if err != nil {
+		reason = bootAbortReason(err)
+		return nil, preparedPipe{}, err
+	}
+	handed = true
+	return c, a, nil
+}
+
+// newBootConn creates the session of cc, with its receive reservation.
+func newBootConn(cfg *Config, cc core.Config) (*Conn, error) {
+	clk := newClock(cfg.ClockDomain)
+	cc.DatagramOptions = clk.datagramOptions(cfg.DatagramDefaults)
+	if _, err := cc.DatagramOptions.ResolveDeadline(clk.now()); err != nil {
+		return nil, apiErr(err)
+	}
+	cc.InitBudget()
+	if err := cc.ReserveReceive(); err != nil {
+		return nil, err
+	}
+	return newConn(cfg, cc, clk), nil
+}
+
+// bindBoot samples the properties of the bootstrap carrier p. On an error
+// the caller, which owns c, aborts it (bootAbortReason).
+func (c *Conn) bindBoot(p PipeIO) (preparedPipe, error) {
+	c.bootIO = PipeIO{R: p.R, W: p.W, Carrier: p.Carrier, Protocol: p.Protocol}
+	a, err := c.preparePipe(0, p, p, singleLowWater)
+	if err != nil {
+		return a, err
+	}
+	if !c.s.CanAcquireCarriers(a.pd.physical) {
+		return a, ErrCarrierCapacity
+	}
+	return a, nil
+}
+
+// bootAbortReason is the abort reason of a bindBoot error.
+func bootAbortReason(err error) string {
+	if errors.Is(err, ErrCarrierCapacity) {
+		return "carrier capacity"
+	}
+	return "carrier properties"
+}
+
 // lateExporter is the exporter value of PipeAuth.Exporter,
 // read late: by the bootstrap pipe's reader, outside the session
 // lock, before it delivers the first bytes of the carrier, which carry the
-// peer's parameters, so that the carrier's own handshake has completed
-// (the core asks for the value while it processes them). For a split
+// peer's parameters (the core asks for the value while it processes them).
+// The reader reads nothing before the carrier's handshake is complete
+// (awaitCarrierHandshake), so the exporter answers by then. For a split
 // bootstrap whose halves are two connections the value is the uplink's
 // exporter followed by the downlink's.
 type lateExporter struct {
-	setupEnded chan struct{}          // interrupted provisional handshake, before session shutdown completes
-	up, down   KeyingMaterialExporter // either may be nil
-	err        error
-	early      []EarlyServerCarrier // the halves' carriers with early data
-	b          []byte
-	once       sync.Once
-	loaded     atomic.Bool
+	up, down KeyingMaterialExporter // either may be nil
+	err      error
+	b        []byte
+	once     sync.Once
+	loaded   atomic.Bool
 }
 
 // bootExporters finds the exporters of p's halves (Exporter's rule per
@@ -834,11 +908,6 @@ func bootExporters(p PipeIO, initiator bool) *lateExporter {
 		up, down = p.R, p.W
 	}
 	e := &lateExporter{}
-	for _, h := range []any{p.W, p.R} {
-		if es, ok := h.(EarlyServerCarrier); ok && (len(e.early) == 0 || !carrierio.SameHalf(h, e.early[0])) {
-			e.early = append(e.early, es)
-		}
-	}
 	e.up, _ = exporterOf(up)
 	if !carrierio.SameHalf(unprefixed(down), unprefixed(up)) { // the halves of one carrier: one exporter
 		e.down, _ = exporterOf(down)
@@ -878,50 +947,13 @@ func readExporter(x KeyingMaterialExporter, label string, ctxData []byte, length
 }
 
 // load reads the exporter once; it calls the carrier, so never under the
-// session lock. The first bytes of a carrier that accepted early data can
-// come before the handshake gives the exporter (the client's Finished): it
-// then waits for that handshake, which blocks only the caller, the
-// bootstrap reader, whose bytes wait with it. It returns a failure of that
-// handshake or the end of the session, which end the read; the wait is
-// bounded by the session's handshake timeout (the peer's parameters are not
-// in yet).
-func (e *lateExporter) load(done <-chan struct{}) (err error) {
+// session lock.
+func (e *lateExporter) load() {
 	e.once.Do(func() {
 		e.b, e.err = e.export(wire.ExporterSession, nil, 32)
-		if e.err != nil {
-			if err = e.awaitHandshakes(done); err == nil {
-				e.b, e.err = e.export(wire.ExporterSession, nil, 32)
-			}
-		}
 		e.loaded.Store(true)
 	})
-	return err
 }
-
-// awaitHandshakes waits for the handshakes still running under early data.
-func (e *lateExporter) awaitHandshakes(done <-chan struct{}) error {
-	for _, es := range e.early {
-		if !es.UsedEarlyData() {
-			continue
-		}
-		var failed <-chan struct{}
-		if f, ok := es.(interface{ HandshakeFailed() <-chan struct{} }); ok {
-			failed = f.HandshakeFailed()
-		}
-		select {
-		case <-es.HandshakeComplete():
-		case <-e.setupEnded:
-			return net.ErrClosed
-		case <-failed:
-			return errCarrierHandshakeFailed
-		case <-done:
-			return net.ErrClosed
-		}
-	}
-	return nil
-}
-
-var errCarrierHandshakeFailed = errors.New("zmux: carrier handshake failed")
 
 // value is the core's Exporter: the value load read.
 func (e *lateExporter) value() ([]byte, error) {
@@ -990,6 +1022,7 @@ func newConn(cfg *Config, cc core.Config, clk clock) *Conn {
 	c.receiveScheduler = cfg.ReceiveScheduler
 	c.id = nextSessionID()
 	c.lctx = sessionLabels(c.id, cc.TransportRole)
+	cc.ClockOrigin = c.clk.base
 	c.s = core.New(cc, c.clk.now())
 	if cfg.Shaping != nil {
 		c.handshakeShaper = cfg.Shaping.Handshake
@@ -1105,29 +1138,31 @@ func (c *Conn) Close() error {
 // reason. Either returns at once on an ended session. CloseWithError
 // always returns nil.
 func (c *Conn) CloseWithError(code ApplicationErrorCode, reason string) error {
-	c.lock()
-	// After an Abort, which returned at once, a Close returns at once too.
-	if c.ending != nil || c.closing || c.aborted {
-		ch := c.ending
-		c.unlock()
-		if ch != nil {
+	var ending <-chan struct{}
+	var sig *core.Signal
+	c.locked(func() {
+		// Once an ending is committed, later calls wait for that close.
+		if c.ending != nil || c.closing || c.aborted {
+			ending = c.ending
+			return
+		}
+		c.ending = make(chan struct{})
+		reason = wire.TruncateReason(reason)
+		c.closeCode, c.closeMsg = code, reason
+		sig = core.NewSignal()
+		c.closeSig = sig
+	})
+	if sig == nil {
+		if ending != nil {
 			select {
-			case <-ch:
+			case <-ending:
 			case <-c.done:
 			}
 		}
 		return nil
 	}
-	c.ending = make(chan struct{})
-	reason = wire.TruncateReason(reason)
-	c.closeCode, c.closeMsg = code, reason
-	sig := core.NewSignal()
-	c.closeSig = sig
-	c.unlock()
 	defer func() {
-		c.locked(func() {
-			c.closeSig = nil
-		})
+		c.locked(func() { c.closeSig = nil })
 		close(c.ending)
 	}()
 	c.closeFlush(sig, code, reason)
@@ -1158,8 +1193,12 @@ func (c *Conn) closeFlush(sig *core.Signal, code ApplicationErrorCode, msg strin
 		}
 	}
 	c.locked(func() {
-		c.s.SetNow(c.clk.now())
+		now := c.clk.now()
+		c.s.SetNow(now)
 		c.s.Close(uint64(code), []byte(msg)) // nothing when an Abort closed it first
+		// A wait for lanes ends while the hand-off still has its share
+		// of closeLimit.
+		c.s.LimitLaneWait(now.Add(core.Duration(max(0, closeFlushLimit-time.Since(start)))))
 	})
 	// The hand-off: until every carrier took CONNECTION_CLOSE, within what
 	// remains of closeLimit.
@@ -1184,12 +1223,12 @@ func (c *Conn) closeFlush(sig *core.Signal, code ApplicationErrorCode, msg strin
 			expired = true
 		}
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	if !c.handedOffLocked() {
-		c.s.EndClose()
-	}
+	c.locked(func() {
+		c.s.SetNow(c.clk.now())
+		if !c.handedOffLocked() {
+			c.s.EndClose()
+		}
+	})
 }
 
 // handedOffLocked reports whether CONNECTION_CLOSE has been handed to
@@ -1216,14 +1255,15 @@ func (c *Conn) handedOffLocked() bool {
 // Abort sends nothing more, except that one while CloseWithError is still
 // flushing ends the flush, sending the close's code and reason.
 func (c *Conn) Abort(code ApplicationErrorCode, reason string) {
-	c.lock()
-	defer c.unlock()
-	if c.ending != nil {
-		code, reason = c.closeCode, c.closeMsg // the first call decides
-	}
-	c.aborted = true
-	c.s.SetNow(c.clk.now())
-	c.s.Close(uint64(code), []byte(reason))
+	c.locked(func() {
+		if c.ending != nil {
+			code, reason = c.closeCode, c.closeMsg // the first call decides
+		}
+		c.aborted = true
+		c.s.SetNow(c.clk.now())
+		c.s.Close(uint64(code), []byte(reason))
+		c.endFirstRTTLocked()
+	})
 }
 
 // Shutdown closes gracefully: it sends GOAWAY when the session negotiated
@@ -1406,18 +1446,18 @@ func (c *Conn) SetJoinSecret(psk []byte) error {
 	if c == nil {
 		return net.ErrClosed
 	}
-	if !c.cfg.PipeAuth.DeferredPSK {
-		return fmt.Errorf("%w: SetJoinSecret without PipeAuth.DeferredPSK", ErrInvalidConfig)
-	}
 	if len(psk) < 16 {
 		return fmt.Errorf("%w: join secret shorter than 16 bytes", ErrInvalidConfig)
 	}
-	c.lock()
-	defer c.unlock()
-	if c.closing {
-		return c.errLocked()
-	}
-	return apiErr(c.s.SetJoinSecret(psk))
+	return lockedError(c, func() error {
+		if !c.s.Config().DeferredPSK {
+			return fmt.Errorf("%w: SetJoinSecret without PipeAuth.DeferredPSK", ErrInvalidConfig)
+		}
+		if c.closing {
+			return c.errLocked()
+		}
+		return apiErr(c.s.SetJoinSecret(psk))
+	})
 }
 
 // ExportKeyingMaterial exports keying material (RFC 5705, RFC 8446
@@ -1456,9 +1496,9 @@ func (c *Conn) ExportKeyingMaterial(label string, ctxData []byte, length int) ([
 // before establishment and when multipath is not in use, whose parameter
 // carries the nonces (ConnectionState().Multipath).
 func (c *Conn) SessionBinding() []byte {
-	c.lock()
-	defer c.unlock()
-	return c.s.SessionBinding()
+	return lockedValue(c, func() []byte {
+		return c.s.SessionBinding()
+	})
 }
 
 // ConnectionState returns the negotiation results.
@@ -1476,37 +1516,37 @@ func (c *Conn) ConnectionState() ConnectionState {
 	if c.bootIO.Protocol != "" {
 		st.ApplicationProtocol = c.bootIO.Protocol
 	}
-	c.lock()
-	defer c.unlock()
-	role, _ := c.s.Role()
-	st.Role = RoleClient
-	if role == core.RoleResponder {
-		st.Role = RoleServer
-	}
-	st.Established = c.s.Established()
-	st.Suspended = c.s.State() == core.StateSuspended
-	f := c.s.Features()
-	st.Multipath, st.PipeAck, st.Resume, st.JoinSecurityAbsent = f.Multipath, f.PipeAck, f.Resume, f.JoinSecurityUnavailable
-	st.JoinPending = c.s.JoinPendingNow()
-	if m, unmanaged := c.s.WeakestMode(); unmanaged {
-		st.WeakestRecordMode = RecordUnmanaged
-	} else {
-		st.WeakestRecordMode = RecordMode(m)
-	}
-	l := c.s.LocalParams()
-	st.SupportsDatagrams.Local = l.Has&wire.HasDatagram != 0
-	st.SupportsResetAt.Local = l.Has&wire.HasResetAt != 0
-	if p, ok := c.s.PeerParams(); ok {
-		st.SupportsDatagrams.Remote = p.Has&wire.HasDatagram != 0 && p.MaxDatagramFrameSize > 0
-		st.SupportsResetAt.Remote = p.Has&wire.HasResetAt != 0
-		st.PeerIsZmux = p.IsZmux()
-	}
-	st.MaxDatagramPayload = c.s.MaxDatagramPayload(1)
-	_, st.PathDatagramPayload, st.NativeDatagramPayload, st.NativeDatagramAvailable = c.s.DatagramPath(nil, 0)
-	if g, ok := c.s.PeerGoAway(); ok {
-		st.PeerGoAway = &GoAway{MaxBidi: g.MaxBidi, MaxUni: g.MaxUni, ErrorCode: ApplicationErrorCode(g.Code)}
-	}
-	return st
+	return lockedValue(c, func() ConnectionState {
+		role, _ := c.s.Role()
+		st.Role = RoleClient
+		if role == core.RoleResponder {
+			st.Role = RoleServer
+		}
+		st.Established = c.s.Established()
+		st.Suspended = c.s.State() == core.StateSuspended
+		f := c.s.Features()
+		st.Multipath, st.PipeAck, st.Resume, st.JoinSecurityAbsent = f.Multipath, f.PipeAck, f.Resume, f.JoinSecurityUnavailable
+		st.JoinPending = c.s.JoinPendingNow()
+		if m, unmanaged := c.s.WeakestMode(); unmanaged {
+			st.WeakestRecordMode = RecordUnmanaged
+		} else {
+			st.WeakestRecordMode = RecordMode(m)
+		}
+		l := c.s.LocalParams()
+		st.SupportsDatagrams.Local = l.Has&wire.HasDatagram != 0
+		st.SupportsResetAt.Local = l.Has&wire.HasResetAt != 0
+		if p, ok := c.s.PeerParams(); ok {
+			st.SupportsDatagrams.Remote = p.Has&wire.HasDatagram != 0 && p.MaxDatagramFrameSize > 0
+			st.SupportsResetAt.Remote = p.Has&wire.HasResetAt != 0
+			st.PeerIsZmux = p.IsZmux()
+		}
+		st.MaxDatagramPayload = c.s.MaxDatagramPayload(1)
+		_, st.PathDatagramPayload, st.NativeDatagramPayload, st.NativeDatagramAvailable = c.s.DatagramPath(nil, 0)
+		if g, ok := c.s.PeerGoAway(); ok {
+			st.PeerGoAway = &GoAway{MaxBidi: g.MaxBidi, MaxUni: g.MaxUni, ErrorCode: ApplicationErrorCode(g.Code)}
+		}
+		return st
+	})
 }
 
 // ConnectionStats is a snapshot of a session's statistics.
@@ -1557,6 +1597,12 @@ type ConnectionStats struct {
 	DatagramDeadlineDropped, DatagramNativeDropped                    uint64
 	DatagramCopiesSent, DatagramCopyBytes                             uint64
 	DatagramCopyBudgetDropped, DatagramCopyPathDropped                uint64
+	// CapsulesSent counts the PacketStream capsules committed to their
+	// streams, CapsuleBytesSent their payload bytes, CapsulesDroppedSend
+	// those dropped before, by reason. A capsule drop is never in
+	// DatagramsDroppedSend.
+	CapsulesSent, CapsuleBytesSent uint64
+	CapsulesDroppedSend            CapsuleDrops
 
 	// LogLinesDropped counts the warnings not delivered to Config.Logger
 	// because the session's queue of 256 lines was full (the Logger blocked
@@ -1591,6 +1637,14 @@ type ConnectionStats struct {
 	PipeFailures     uint64
 	JoinAuthFailures uint64 // Hellos that did not verify
 	JoinReplays      uint64 // joins closed as replays or too late
+	// HeldArrivals counts frames other than PIPE_PING, PIPE_ACK, PADDING,
+	// CONNECTION_CLOSE and the attachment's own PIPE_STATUS and
+	// PIPE_ABANDON that arrived on a held attachment (sent before the hold
+	// took effect at the peer): diagnostic only, they are processed.
+	HeldArrivals uint64
+	// QualityDeliveryDiscarded counts PIPE_QUALITY entries beyond the cumulative
+	// delivery bound and frames ignored for a forbidden position.
+	QualityDeliveryDiscarded uint64
 	// JoinPending counts peer joins held for the join keys (not join auth failures).
 	JoinPending uint64
 	// JoinFailures is a gauge of own consecutive failed joins, reset by a Proven join.
@@ -1610,36 +1664,38 @@ type ConnectionStats struct {
 
 // ConnectionStats returns a snapshot of the session's statistics.
 func (c *Conn) ConnectionStats() ConnectionStats {
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now()) // SuspendedTime is current
-	s, g := c.s.SessionStats(), c.s.Gauges()
-	return ConnectionStats{Carrier: c.carrier,
-		BytesSent: s.BytesSent, BytesReceived: s.BytesReceived, RecordsSent: s.RecordsSent,
-		RecordsReceived: s.RecordsReceived, BytesWritten: s.AppBytesWritten, BytesRead: s.AppBytesRead,
-		DatagramBytesSent: s.DatagramBytesSent, DatagramBytesReceived: s.DatagramBytesReceived,
-		StreamsOpenedLocal: s.StreamsOpenedLocal, StreamsOpenedRemote: s.StreamsOpenedRemote,
-		StreamsActive: g.StreamsActive, StreamCreditWaits: s.StreamCreditWaits,
-		DatagramsSent: s.DatagramsSent, DatagramsReceived: s.DatagramsReceived,
-		DatagramsSentChannel: s.DatagramsSentChannel, DatagramsReceivedChannel: s.DatagramsReceivedChannel,
-		DatagramsDroppedSend: s.DatagramsDroppedSend, DatagramsDroppedRecv: s.DatagramsDroppedRecv,
-		DatagramDuplicatesDropped: s.DatagramDuplicatesDropped, DatagramStaleDropped: s.DatagramStaleDropped,
-		DatagramDeadlineDropped: s.DatagramDeadlineDropped, DatagramNativeDropped: s.DatagramNativeDropped,
-		DatagramCopiesSent: s.DatagramCopiesSent, DatagramCopyBytes: s.DatagramCopyBytes,
-		DatagramCopyBudgetDropped: s.DatagramCopyBudgetDropped, DatagramCopyPathDropped: s.DatagramCopyPathDropped,
-		DatagramsDroppedLimit: s.DatagramsDroppedLimit, NoEffectBudget: c.s.BudgetTokens(),
-		SmoothedRTT: time.Duration(g.SmoothedRTT), MinRTT: time.Duration(g.MinRTT),
-		LatestRTT: time.Duration(g.LatestRTT), MeanDeviation: time.Duration(g.MeanDeviation),
-		BytesReinjected: s.BytesReinjected, BytesOpportunistic: s.BytesOpportunistic, Penalties: s.Penalties,
-		Reinjections: s.Reinjections, BytesRedundant: s.BytesRedundant, BytesDuplicateReceived: s.BytesDuplicateReceived,
-		StreamGapsStarted: s.StreamGapsStarted, StreamGapsFilled: s.StreamGapsFilled,
-		StreamGapWait: time.Duration(s.StreamGapWait),
-		SendBuffered:  g.SendBuffered, RecvBuffered: g.RecvBuffered, Retained: g.Retained,
-		PipesActive: g.PipesActive, PipesAdded: s.PipesAdded, PipeFailures: s.PipeFailures,
-		JoinAuthFailures: s.JoinAuthFailures, JoinReplays: s.JoinReplays, JoinPending: s.JoinPending, JoinFailures: c.s.JoinFailures(), JoinBatchDropped: s.JoinBatchDropped, JoinRefusals: s.JoinRefusals,
-		Suspensions: s.Suspensions, SuspendedTime: time.Duration(s.SuspendedTime),
-		SchedulerAnswers: s.SchedulerAnswers, SchedulerFallbacks: s.SchedulerFallbacks,
-		FirstFlightTimeouts: c.firstTimeouts, LogLinesDropped: c.hk.logLinesDropped()}
+	return lockedValue(c, func() ConnectionStats {
+		c.s.SetNow(c.clk.now()) // SuspendedTime is current
+		s, g := c.s.SessionStats(), c.s.Gauges()
+		return ConnectionStats{Carrier: c.carrier,
+			BytesSent: s.BytesSent, BytesReceived: s.BytesReceived, RecordsSent: s.RecordsSent,
+			QualityDeliveryDiscarded: s.QualityDeliveryDiscarded,
+			RecordsReceived:          s.RecordsReceived, BytesWritten: s.AppBytesWritten, BytesRead: s.AppBytesRead,
+			DatagramBytesSent: s.DatagramBytesSent, DatagramBytesReceived: s.DatagramBytesReceived,
+			StreamsOpenedLocal: s.StreamsOpenedLocal, StreamsOpenedRemote: s.StreamsOpenedRemote,
+			StreamsActive: g.StreamsActive, StreamCreditWaits: s.StreamCreditWaits,
+			DatagramsSent: s.DatagramsSent, DatagramsReceived: s.DatagramsReceived,
+			DatagramsSentChannel: s.DatagramsSentChannel, DatagramsReceivedChannel: s.DatagramsReceivedChannel,
+			DatagramsDroppedSend: s.DatagramsDroppedSend, DatagramsDroppedRecv: s.DatagramsDroppedRecv,
+			DatagramDuplicatesDropped: s.DatagramDuplicatesDropped, DatagramStaleDropped: s.DatagramStaleDropped,
+			DatagramDeadlineDropped: s.DatagramDeadlineDropped, DatagramNativeDropped: s.DatagramNativeDropped,
+			DatagramCopiesSent: s.DatagramCopiesSent, DatagramCopyBytes: s.DatagramCopyBytes,
+			DatagramCopyBudgetDropped: s.DatagramCopyBudgetDropped, DatagramCopyPathDropped: s.DatagramCopyPathDropped,
+			DatagramsDroppedLimit: s.DatagramsDroppedLimit, NoEffectBudget: c.s.BudgetTokens(),
+			CapsulesSent: s.CapsulesSent, CapsuleBytesSent: s.CapsuleBytesSent, CapsulesDroppedSend: s.CapsulesDroppedSend,
+			SmoothedRTT: time.Duration(g.SmoothedRTT), MinRTT: time.Duration(g.MinRTT),
+			LatestRTT: time.Duration(g.LatestRTT), MeanDeviation: time.Duration(g.MeanDeviation),
+			BytesReinjected: s.BytesReinjected, BytesOpportunistic: s.BytesOpportunistic, Penalties: s.Penalties,
+			Reinjections: s.Reinjections, BytesRedundant: s.BytesRedundant, BytesDuplicateReceived: s.BytesDuplicateReceived,
+			StreamGapsStarted: s.StreamGapsStarted, StreamGapsFilled: s.StreamGapsFilled,
+			StreamGapWait: time.Duration(s.StreamGapWait),
+			SendBuffered:  g.SendBuffered, RecvBuffered: g.RecvBuffered, Retained: g.Retained,
+			PipesActive: g.PipesActive, PipesAdded: s.PipesAdded, PipeFailures: s.PipeFailures,
+			JoinAuthFailures: s.JoinAuthFailures, JoinReplays: s.JoinReplays, HeldArrivals: s.HeldArrivals, JoinPending: s.JoinPending, JoinFailures: c.s.JoinFailures(), JoinBatchDropped: s.JoinBatchDropped, JoinRefusals: s.JoinRefusals,
+			Suspensions: s.Suspensions, SuspendedTime: time.Duration(s.SuspendedTime),
+			SchedulerAnswers: s.SchedulerAnswers, SchedulerFallbacks: s.SchedulerFallbacks,
+			FirstFlightTimeouts: c.firstTimeouts, LogLinesDropped: c.hk.logLinesDropped()}
+	})
 }
 
 // ReleaseFirstFlight ends EarlyData.HoldFirstFlight: everything queued so
@@ -1653,15 +1709,15 @@ func (c *Conn) ReleaseFirstFlight() { c.releaseFirst(false) }
 // releaseFirst releases the first flight; timeout: by the handshake
 // timeout.
 func (c *Conn) releaseFirst(timeout bool) {
-	c.lock()
-	defer c.unlock()
-	if c.firstTimer != nil {
-		c.firstTimer.Stop()
-		c.firstTimer = nil
-	}
-	if c.s.ReleaseFirstFlight(c.clk.now()) && timeout {
-		c.firstTimeouts++
-	}
+	c.locked(func() {
+		if c.firstTimer != nil {
+			c.firstTimer.Stop()
+			c.firstTimer = nil
+		}
+		if c.s.ReleaseFirstFlight(c.clk.now()) && timeout {
+			c.firstTimeouts++
+		}
+	})
 }
 
 // admittedValue is the Decision.Value of the admission that accepted the
@@ -1744,10 +1800,10 @@ func (c *Conn) DatagramPath() DatagramPath {
 	if c == nil {
 		return DatagramPath{}
 	}
-	c.lock()
-	defer c.unlock()
-	admission, path, native, available := c.s.DatagramPath(nil, 0)
-	return DatagramPath{MaxPayload: admission, PathPayload: path, NativePayload: native, Native: available}
+	return lockedValue(c, func() DatagramPath {
+		admission, path, native, available := c.s.DatagramPath(nil, 0)
+		return DatagramPath{MaxPayload: admission, PathPayload: path, NativePayload: native, Native: available}
+	})
 }
 
 func (c *Conn) sendDatagramWith(st *core.Stream, cx uint64, p []byte, opts DatagramSendOptions) error {
@@ -1812,6 +1868,35 @@ func (c *Conn) admitDatagramBatch(ctx context.Context, req core.DatagramRequest,
 	return result, apiErr(err)
 }
 
+// admitPacket sends a packet of a packet stream under the datagram send
+// limiter, as admitDatagram does for a datagram.
+func (c *Conn) admitPacket(ctx context.Context, req core.DatagramRequest, wait bool) (PacketForm, *core.CapsuleWait, error) {
+	lim := guardedLimiter{c.cfg.DatagramLimiter.Send}
+	var grant int64
+	if lim.l != nil && req.Representation != core.CapsuleOnly {
+		var ok bool
+		grant, ok = lim.police(len(req.Payload))
+		req.Limited = !ok
+	}
+	var form core.PacketForm
+	var w *core.CapsuleWait
+	var err error
+	c.locked(func() {
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		c.s.SetNow(c.clk.now())
+		form, w, err = c.s.WritePacket(req, wait)
+		if form == core.PacketDatagram {
+			grant = 0
+		}
+	})
+	if grant > 0 {
+		lim.Refund(grant)
+	}
+	return PacketForm(form), w, apiErr(err)
+}
+
 // SendDatagramWait queues a session datagram, waiting for room in the send
 // queue instead of dropping its oldest entry.
 func (c *Conn) SendDatagramWait(ctx context.Context, p []byte) error {
@@ -1848,7 +1933,7 @@ func (c *Conn) sendDatagramWait(ctx context.Context, st *core.Stream, cx uint64,
 		}
 		var timer timeshim.Timer
 		if deadline != core.Never {
-			timer = c.clk.afterFunc(c.clk.until(deadline), sig.Fire)
+			timer = c.clk.afterFuncAt(deadline, sig.Fire)
 		}
 		select {
 		case <-sig.C:
@@ -1943,8 +2028,13 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 // ---- streams ----
 
 // OpenStream opens a bidirectional stream without waiting; without stream
-// credit it returns StreamLimitReachedError. Nothing is sent before the
-// first write (or StreamID).
+// credit it returns StreamLimitReachedError, and when the memory budget
+// cannot fund the stream now, ErrMemoryBudget. Nothing is sent before the
+// first write.
+//
+// The peer can accept this stream only after its first frame is sent:
+// data, FIN, or an explicit flush (Stream.Flush; StreamID sends it too). A
+// stream that is opened but never written stays invisible to the peer.
 func (c *Conn) OpenStream() (*Stream, error) {
 	h, err := c.open(context.Background(), true, false)
 	if err != nil {
@@ -1954,7 +2044,12 @@ func (c *Conn) OpenStream() (*Stream, error) {
 }
 
 // OpenStreamSync opens a bidirectional stream, waiting for credit in FIFO
-// order.
+// order, and through a transient memory budget shortage until the next
+// release.
+//
+// The peer can accept this stream only after its first frame is sent:
+// data, FIN, or an explicit flush (Stream.Flush; StreamID sends it too). A
+// stream that is opened but never written stays invisible to the peer.
 func (c *Conn) OpenStreamSync(ctx context.Context) (*Stream, error) {
 	h, err := c.open(ctx, true, true)
 	if err != nil {
@@ -1995,6 +2090,7 @@ func (c *Conn) open(ctx context.Context, bidi, wait bool) (*handle, error) {
 		var st *core.Stream
 		var err error
 		var h *handle
+		var released <-chan struct{}
 		c.locked(func() {
 			c.s.SetNow(c.clk.now())
 			st, err = c.s.OpenStream(bidi)
@@ -2007,6 +2103,12 @@ func (c *Conn) open(ctx context.Context, bidi, wait bool) (*handle, error) {
 				c.s.WaitOpen(bidi, sig)
 				err = nil
 			}
+			if errors.Is(err, core.ErrMemoryBudget) && wait && ctx != nil {
+				// A transient shortage: wait for the next release.
+				if released = c.s.MemoryReleased(); released != nil {
+					err = nil
+				}
+			}
 			if st != nil {
 				h = c.newHandle(st)
 			}
@@ -2017,8 +2119,13 @@ func (c *Conn) open(ctx context.Context, bidi, wait bool) (*handle, error) {
 		if err != nil {
 			return nil, apiErr(err)
 		}
+		var credit <-chan struct{}
+		if sig != nil {
+			credit = sig.C
+		}
 		select {
-		case <-sig.C:
+		case <-credit:
+		case <-released:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-c.done:

@@ -3,6 +3,7 @@ package carrierstats
 import (
 	"encoding/binary"
 	"net"
+	"reflect"
 )
 
 // TCPConnOf finds the TCP socket under a carrier half: a TCP connection, or
@@ -10,16 +11,25 @@ import (
 // NetConn (TLS, a host's wrapper) or CarrierConn (a WebSocket carrier, a
 // secure carrier over one).
 func TCPConnOf(x any) *net.TCPConn {
-	// A bound stops a layer that names itself.
-	for range maxConnLayers {
+	var seen map[any]any
+	for x != nil {
 		if c, ok := x.(*net.TCPConn); ok {
 			return c
 		}
-		next := beneath(x)
-		if next == nil || next == x {
+		v := reflect.ValueOf(x)
+		if v.Kind() == reflect.Pointer && v.IsNil() {
 			return nil
 		}
-		x = next
+		if key := connectionIdentity(v); key != nil {
+			if _, repeated := seen[key]; repeated {
+				return nil
+			}
+			if seen == nil {
+				seen = make(map[any]any)
+			}
+			seen[key] = x
+		}
+		x = beneath(x)
 	}
 	return nil
 }
@@ -42,8 +52,25 @@ func beneath(x any) any {
 	return nil
 }
 
-// maxConnLayers bounds the NetConn layers TCPConnOf goes through.
-const maxConnLayers = 16
+// connectionIdentity also recognizes wrappers backed by a map or slice.
+func connectionIdentity(v reflect.Value) any {
+	if v.Comparable() && v.Equal(v) { //nolint:gocritic // check map-key reflexivity
+		return v.Interface()
+	}
+	type identity struct {
+		typ      reflect.Type
+		ptr      uintptr
+		len, cap int
+	}
+	switch v.Kind() {
+	case reflect.Map:
+		return identity{typ: v.Type(), ptr: v.Pointer()}
+	case reflect.Slice:
+		return identity{v.Type(), v.Pointer(), v.Len(), v.Cap()}
+	default:
+		return nil
+	}
+}
 
 // SocketSampler resolves the connection beneath a sending half.
 func SocketSampler(w any) *Sampler {

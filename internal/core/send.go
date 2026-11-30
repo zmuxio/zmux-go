@@ -533,6 +533,8 @@ func (s *Session) startReset(st *Stream, code uint64, stopReply bool) {
 		sp.resetAt, sp.resetRel = false, 0
 	}
 	sp.resetRel = min64(sp.resetRel, sp.q.end)
+	// Before our first frame, a reset ends the stream's first-frame intents.
+	s.endStreamCover(st.id)
 	if sp.resetRel == 0 {
 		sp.resetAt = false
 	}

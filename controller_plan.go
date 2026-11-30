@@ -20,6 +20,8 @@ type reconcilePlan struct {
 	group       *GroupTarget
 	quota       *MemberQuota
 	upgrade     CandidateID
+	affinity    *affinityChoice
+	anchors     map[CandidateID]bool
 	drain       []MemberID
 	preferences []matchedPreference
 	epoch       uint64
@@ -27,6 +29,19 @@ type reconcilePlan struct {
 	deficit     int
 	need        Directions
 	replacement bool
+	// avoid holds the candidates the replacement may not use, until when
+	// (zero: while the intent is pending).
+	avoid map[CandidateID]time.Time
+}
+
+// avoidedUntil reports whether the replacement may not use candidate id at
+// now, and until when (zero: no known end).
+func (p reconcilePlan) avoidedUntil(id CandidateID, now time.Time) (time.Time, bool) {
+	until, ok := p.avoid[id]
+	if !ok || !p.replacement || !until.IsZero() && !now.Before(until) {
+		return time.Time{}, false
+	}
+	return until, true
 }
 
 type matchedPreference struct {
@@ -83,7 +98,7 @@ func matchMembers(slots []targetSlot, members []MemberSnapshot, excluded map[Mem
 	return owner
 }
 
-func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot) reconcilePlan {
+func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views map[quotaKey]affinityView) reconcilePlan {
 	members := v.Members
 	slices.SortStableFunc(members, func(a, b MemberSnapshot) int {
 		return cmp.Or(cmp.Compare(sc.ctl.index[a.Candidate], sc.ctl.index[b.Candidate]), cmp.Compare(a.ID, b.ID))
@@ -91,11 +106,24 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot) reconci
 	p := reconcilePlan{need: v.Required &^ v.Covered, revision: target.Revision}
 	excluded := make(map[MemberID]bool)
 	for _, r := range target.Replace {
+		active := false
 		for _, id := range r.Members {
 			if slices.ContainsFunc(members, func(m MemberSnapshot) bool { return m.ID == id && !m.Draining }) && !excluded[id] {
 				excluded[id] = true
+				active = true
 				p.drain = append(p.drain, id)
 				p.epoch = max(p.epoch, r.MinEpoch)
+			}
+		}
+		for _, a := range r.Avoid {
+			if !active {
+				break
+			}
+			if p.avoid == nil {
+				p.avoid = make(map[CandidateID]time.Time)
+			}
+			if old, ok := p.avoid[a.Candidate]; !ok || !old.IsZero() && (a.Until.IsZero() || a.Until.After(old)) {
+				p.avoid[a.Candidate] = a.Until
 			}
 		}
 	}
@@ -121,6 +149,7 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot) reconci
 		// Recovery can use any registered member that supplies a missing
 		// direction. Quotas are considered again once coverage returns.
 		p.quota, p.group, p.drain, p.epoch = nil, nil, nil, 0
+		p.anchors = affinityAnchors(views)
 		return p
 	}
 	if len(p.drain) == 0 && len(target.Groups) != 0 {
@@ -133,7 +162,7 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot) reconci
 				continue
 			}
 			slot := slots[owners[i]]
-			if p.quota == nil && m.Stable == m.Expected {
+			if p.quota == nil && m.Stable == m.Expected && !slot.quota.Affinity.Enabled {
 				if candidate := sc.upgradeCandidate(m.Candidate, slot.quota); candidate != "" {
 					p.group, p.quota = slot.group, slot.quota
 					p.drain, p.upgrade = []MemberID{m.ID}, candidate
@@ -150,6 +179,15 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot) reconci
 				}
 				p.next = earliest(p.next, deadline)
 			}
+		}
+	}
+	if p.quota == nil && len(p.drain) == 0 && len(views) != 0 {
+		sc.planAffinity(&p, views, target)
+	}
+	if p.quota != nil && p.affinity == nil && p.upgrade == "" {
+		// Growth and rotation replacements start the quota's one choice.
+		if view, ok := views[quotaKey{p.group.ID, p.quota.ID}]; ok {
+			p.affinity = sc.ctl.growthChoice(quotaKey{p.group.ID, p.quota.ID}, view)
 		}
 	}
 	if len(p.drain) > 1 {
@@ -194,6 +232,9 @@ func (p reconcilePlan) layouts() []CandidateID {
 	if p.upgrade != "" {
 		return []CandidateID{p.upgrade}
 	}
+	if p.affinity != nil && p.affinity.candidate != "" {
+		return []CandidateID{p.affinity.candidate}
+	}
 	if p.quota == nil {
 		return nil
 	}
@@ -224,7 +265,7 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candida
 	intent := AttemptGrowth
 	if p.need != 0 {
 		intent = AttemptRecovery
-		candidates = sc.ctl.recoveryOrder(candidates)
+		candidates = sc.ctl.recoveryOrder(candidates, p.anchors)
 	}
 
 	for _, c := range candidates {
@@ -252,8 +293,12 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candida
 				}
 			case !sc.c.s.CandidateAllowed(string(c.ID), dirs):
 				err = ErrTopologyExcluded
+			case avoidedNow(&p, c.ID, sc.c.clk.source().Now(), &next):
+				err = ErrCandidateAvoided
 			case sc.c.clk.source().Now().Before(after):
 				err, next = ErrControllerDialAfter, after
+			case round == nil && len(p.drain) != 0 && sc.c.s.ReplacementJoinRoom() < len(c.Attachments):
+				err = ErrNoJoinCapacity
 			default:
 				var cutoff time.Time
 				if intent == AttemptRecovery {
@@ -280,10 +325,15 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candida
 			break
 		}
 	}
+	if p.affinity != nil && p.affinity.candidate == "" && !sharedControllerBlock(reason) && !errors.Is(reason, ErrControllerQueueFull) {
+		// No candidate of the affinity quota is available: wait for the earliest retry.
+		reason = ErrNoEligibleCandidate
+	}
 	return Candidate{}, nil, wake, reason
 }
 
-func (ctl *SessionController) recoveryOrder(order []Candidate) []Candidate {
+// Within one stage and tier an affinity anchor ranks before score.
+func (ctl *SessionController) recoveryOrder(order []Candidate, anchors map[CandidateID]bool) []Candidate {
 	scores := make(map[CandidateID]CarrierScore, len(order))
 	for _, c := range order {
 		scores[c.ID] = ctl.cache.Score(c.CacheKey, c.Kind, c.Variant)
@@ -306,6 +356,12 @@ func (ctl *SessionController) recoveryOrder(order []Candidate) []Candidate {
 			if n := sa.CoolingUntil.Compare(sb.CoolingUntil); n != 0 {
 				return n
 			}
+		}
+		if anchors[a.ID] != anchors[b.ID] {
+			if anchors[a.ID] {
+				return -1
+			}
+			return 1
 		}
 		return cmp.Or(
 			cmp.Compare(carrierScoreOrder(sb.Score), carrierScoreOrder(sa.Score)),
@@ -347,6 +403,9 @@ func applyPreference(c Candidate, q *MemberQuota) MemberSpec {
 
 func (sc *SessionControl) run() {
 	defer sc.finish()
+	// rotated is the group whose fired attempt failed in the previous pass,
+	// when that pass went straight on to the next group.
+	var rotated *GroupID
 	for sc.ctx.Err() == nil {
 		domain := sc.ctl.watch()
 		cache := sc.ctl.cache.watch()
@@ -358,7 +417,14 @@ func (sc *SessionControl) run() {
 				sc.updateRecoveryLocked()
 			}
 		})
-		plan := sc.plan(target, capacity)
+		var views map[quotaKey]affinityView
+		if targetHasAffinity(target) {
+			sc.c.locked(func() {
+				capacity, target = sc.c.capacityLocked(), sc.target
+				views = sc.syncAffinityLocked(target, capacity)
+			})
+		}
+		plan := sc.plan(target, capacity, views)
 		sc.applyPreferences(target.Revision, plan.preferences)
 		if plan.quota == nil && plan.need == 0 && len(plan.drain) == 0 {
 			sc.demand.starts.prepare(plan)
@@ -375,18 +441,29 @@ func (sc *SessionControl) run() {
 			next, err = sc.reconcile(target.Revision, capacity, plan)
 		}
 		if err != nil {
-			if p := plan.group; p != nil && p.ID == sc.lastGroup && firedAttempt(err) && len(target.Groups) > 1 {
+			// After a failed attempt the next group may try at once. When the
+			// plan comes back to the same group (no other one is short), the
+			// pass waits for the attempt's retry time like any other.
+			if p := plan.group; p != nil && p.ID == sc.lastGroup && firedAttempt(err) && len(target.Groups) > 1 &&
+				(rotated == nil || *rotated != p.ID) {
+				id := p.ID
+				rotated = &id
 				continue
 			}
+			rotated = nil
 			if !sharedControllerBlock(err) && !errors.Is(err, ErrControllerQueueFull) {
 				sc.dropDemand(target.Revision)
 				domain = sc.ctl.watch()
 			}
+			// The pass's own suppressions changed the cache: a wait on the
+			// pass's watch would end at once and repeat the pass.
+			cache = sc.ctl.cache.watch()
 			sc.setProgress(target.Revision, plan.deficit, next, err)
 			var after CapacitySnapshot
 			var current uint64
 			sc.c.peek(func() { after, current = sc.c.capacityLocked(), sc.target.Revision })
-			if current != target.Revision || after.PolicyRevision != capacity.PolicyRevision ||
+			if errors.Is(err, ErrUnknownMember) && after.Observed != capacity.Observed ||
+				current != target.Revision || after.PolicyRevision != capacity.PolicyRevision ||
 				after.Covered != capacity.Covered || after.Stable != capacity.Stable ||
 				after.OwnAttachments < capacity.OwnAttachments || after.LocalCarriers < capacity.LocalCarriers {
 				continue
@@ -474,36 +551,88 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		if err != nil {
 			return next, err
 		}
-		req.Add = []MemberSpec{applyPreference(candidate, p.quota)}
-		defer work.releaseKey()
+		size := 1
+		if cause == AttemptReplace {
+			var room int
+			sc.c.peek(func() { room = sc.c.s.ReplacementJoinRoom() })
+			if room < len(candidate.Attachments) {
+				work.releaseKey()
+				work.releaseWork()
+				work.releaseCleanup()
+				sc.suppressCurrentStart(revision, candidate, time.Time{}, ErrNoJoinCapacity)
+				return time.Time{}, ErrNoJoinCapacity
+			}
+			var count int
+			for _, quota := range p.group.Quotas {
+				count += quota.Count
+			}
+			missing := p.quota.Count
+			for _, match := range p.preferences {
+				if match.slot.quota == p.quota {
+					missing--
+				}
+			}
+			size = min(max(1, p.group.MaxReplaceBatch), max(1, count/2+count%2),
+				max(1, missing), len(req.Drain), room/len(candidate.Attachments))
+			req.Drain = req.Drain[:size]
+		}
+		for range size {
+			req.Add = append(req.Add, applyPreference(candidate, p.quota))
+		}
+		sc.notePending(revision, p.affinity, candidate.ID)
 		if p.group != nil {
 			sc.lastGroup = p.group.ID
 		}
 	}
 	tx, err := sc.c.beginChange(sc.ctx, req, cause, sc, revision)
 	if err != nil {
+		var next time.Time
+		if errors.Is(err, ErrCapacityBlocked) {
+			// A Join backoff ends by itself, with no capacity change.
+			sc.c.peek(func() {
+				now := sc.c.clk.now()
+				if d := sc.c.s.JoinBackoffLeft(now); d > 0 {
+					next = sc.c.clk.wall(now.Add(d))
+				}
+			})
+		}
 		if work != nil {
-			sc.suppressCurrentStart(revision, candidate, time.Time{}, err)
+			work.releaseKey()
+			sc.suppressCurrentStart(revision, candidate, next, err)
 			work.releaseWork()
 			work.releaseCleanup()
 		}
-		return time.Time{}, err
+		return next, err
 	}
 	defer func() { _ = tx.Cancel() }()
-	if work != nil {
-		a, err := tx.startMember(0, work.reservedAt, func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+	for i := range req.Add {
+		if i != 0 {
+			var next time.Time
+			var err error
+			followup := p
+			followup.upgrade = candidate.ID
+			followup.drain = nil // This member's Join capacity is already reserved.
+			_, work, next, err = sc.choose(followup, nil)
+			if err != nil {
+				return next, err
+			}
+		}
+		a, err := tx.startMember(i, work.reservedAt, func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 			defer work.releaseWork()
 			return openCandidate(ctx, req, candidate)
 		}, func() error { return sc.checkOpenerStart(revision, candidate, work) }, work)
 		if err != nil {
+			work.releaseKey()
 			sc.suppressCurrentStart(revision, candidate, time.Time{}, err)
 			sc.recordRefusal(revision, err)
 			work.releaseWork()
 			work.releaseCleanup()
 			return sc.ctl.cache.Score(candidate.CacheKey, candidate.Kind, candidate.Variant).retryAt(), err
 		}
+		held := sc.holdAffinityStarts(revision, p, candidate)
 		res, err := a.Wait(sc.ctx)
 		work.releaseKey()
+		sc.endAffinityHold(revision, p, candidate, held)
 		if err != nil {
 			return time.Time{}, err
 		}
@@ -582,6 +711,23 @@ func (sc *SessionControl) reserveRetirementLocked(ids []uint64) error {
 	}
 	return nil
 }
+
+// ErrCandidateAvoided means a ReplaceIntent keeps the replacement off the
+// candidate (ReplaceIntent.Avoid).
+var ErrCandidateAvoided = errors.New("candidate_avoided")
+
+// avoidedNow reports whether p's replacement avoids candidate id at now; the
+// end of the avoidance, when known, goes to next.
+func avoidedNow(p *reconcilePlan, id CandidateID, now time.Time, next *time.Time) bool {
+	until, ok := p.avoidedUntil(id, now)
+	if ok {
+		*next = until
+	}
+	return ok
+}
+
+// ErrNoJoinCapacity means no complete replacement fits in Join headroom.
+var ErrNoJoinCapacity = errors.New("no_join_capacity")
 
 var errControllerBatchLayout = errors.New("zmux: internal controller batch contains multiple logical member transactions")
 

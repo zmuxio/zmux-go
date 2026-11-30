@@ -47,5 +47,5 @@ func (s *recordedWTWriter) Close() error {
 	return nil
 }
 
-func (s *recordedWTWriter) CancelWrite(StreamErrorCode)      { s.closed++ }
-func (s *recordedWTWriter) SetWriteDeadline(time.Time) error { return nil }
+func (s *recordedWTWriter) CancelWrite(_ StreamErrorCode)      { s.closed++ }
+func (s *recordedWTWriter) SetWriteDeadline(_ time.Time) error { return nil }

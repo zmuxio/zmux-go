@@ -370,7 +370,7 @@ func TestExporterSplit(t *testing.T) {
 		if _, err := e.value(); err == nil {
 			t.Fatalf("%s: value before load", tc.name)
 		}
-		_ = e.load(nil)
+		e.load()
 		got, err := e.value()
 		if err != nil || !bytes.Equal(got, tc.want) {
 			t.Fatalf("%s: %x %v", tc.name, got, err)

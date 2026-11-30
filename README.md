@@ -143,8 +143,8 @@ Close every listener you made to stop its watcher.
 `zmux.Server` serves a single connection without multipath or resume, and
 rejects `SessionPolicy.Limits.SteadyAttachments` above 1 and `ResumeTimeout` with `ErrInvalidConfig`.
 
-`Config.JoinOutcome(conn, pipeID, err)` reports each authorized inbound
-join and each outbound join with a carrier. Nil means confirmed attachment.
+`Config.JoinReport(conn, report)` reports each authorized inbound
+join and each outbound join with a carrier. `report.Err == nil` means confirmed attachment.
 `ReturnOnReply` permits the
 outbound call to return before confirmation. The pipe retains its absolute
 confirmation deadline even without a hook. Expiry terminates a pending pipe.
@@ -152,7 +152,7 @@ A failed decision aborts the locally joined carrier. Later peer acknowledgements
 cannot change that result or set `PipeStats.PeerAttached`. A confirmation
 or failure is final for both the hook and `WaitAttached`.
 For a successful join, `NextEvent` and `HandleEvents` deliver that pipe's
-events after `JoinOutcome` returns. The tracer is an independent per-event
+events after `JoinReport` returns. The tracer is an independent per-event
 observation channel. It can drop events and deliver them before the hook
 returns. The hook can close and wait for its session. To drain the application
 event queue to completion, return from the hook first or let a separate
@@ -267,8 +267,8 @@ process terminates, its handshake done or still running), read when the
 peer's parameters arrive. Joins need the first pipe known to end at the
 peer: `PipeAuth.EndToEnd` declares it in advance (or `conn.DeclareEndToEnd`
 later); `EndToEnd` is no secret source of its own. On a secure first pipe
-(the `seal` module) the secure carrier is the source and `PipeAuth` sets
-none.
+(the `seal` module) the completed Establish supplies the source and overrides
+`PipeAuth`.
 `PipeAuth.DeferredPSK` sends the PSK flag but takes the key later, for
 example once the application authenticated the peer over the session:
 `conn.SetJoinSecret(psk)` (once, at least 16 bytes) derives the join keys.
@@ -282,9 +282,11 @@ and `DeferredPSK` otherwise.
 `Conn.Capacity` returns the committed coverage and limits, with a channel
 that closes on the next capacity change. Install a newer local policy with
 `Conn.SetSessionPolicy`. Its attachment limits fit within the initial
-protocol envelope. Increase `AuthGeneration` when changing
-`AuthorizeJoin`. The receiver checks the generation at Claim and again at
-confirmation, so an authorized carrier cannot attach using an older policy.
+protocol envelope. Set `RevokeJoinAuthorization` on the policy update to
+advance the current authorization generation and revoke previously authorized
+inbound members. Updating `AuthorizeJoin` applies the new callback to
+subsequent Joins. The receiver checks the generation at Claim and again at
+confirmation.
 
 ```go
 cfg := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{PSK: psk, EndToEnd: true}}
@@ -815,7 +817,7 @@ the first `Peek` bytes of the first WebTransport stream), within the same
 `PeekTimeout`; that decision may accept the carrier, hand it to
 `ListenerConfig.Fallback`, stall it or close it. `Decision.Variant` labels the carrier, counted per
 label in `Listener.VariantStats` (one of a few host constants, never derived
-from the peer's bytes; past `MaxAdmissionVariants` labels share one bucket). A source holds at most `MaxPendingPerSource - 1` stalled
+from the peer's bytes). A source holds at most `MaxPendingPerSource - 1` stalled
 carriers, and a stall lasts the same duration for every carrier from one
 source during the listener's lifetime (`Listener.Adapter().StallDuration`). A source
 is a client address aggregated to its prefix, `SourcePrefixV4` bits for IPv4
@@ -984,6 +986,12 @@ plain QMux resumption context.
 ```go
 conn, err := zmuxquic.Dial(ctx, "example.com:4433", tlsConf, nil, nil)
 ```
+
+Set TLS `NextProtos` with `zmux.NextProtos("")` on each side of a raw QUIC
+connection. It returns `qmux-02` followed by its draft-01 alias `qmux-01`.
+For an application-specific identifier, pass it to `NextProtos` and to
+the QUIC adapter when adopting the connection. Use `h3` for
+`zmuxh3` and WebTransport.
 
 On the server, `zmuxquic.Serve(ctx, l, ln)` hands the streams of a QUIC
 listener to a `zmux.Listener`. `zmuxquic.ServeConn(ctx, l, qc)` serves one

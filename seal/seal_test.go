@@ -80,10 +80,10 @@ func (c *secureConn) ExportKeyingMaterial(string, []byte, int) ([]byte, error) {
 // laneConn has the capabilities that Sealed must hide.
 type laneConn struct{ secureConn }
 
-func (*laneConn) OpenLane(context.Context) (io.WriteCloser, error) { return nil, errors.New("no") }
-func (*laneConn) ChannelStreamID() (uint64, bool)                  { return 0, false }
-func (*laneConn) ChannelDatagramCapacity() (limit, room int)       { return 0, 0 }
-func (*laneConn) SendChannelDatagram([]byte) error                 { return nil }
+func (*laneConn) OpenLane(_ context.Context) (io.WriteCloser, error) { return nil, errors.New("no") }
+func (*laneConn) ChannelStreamID() (uint64, bool)                    { return 0, false }
+func (*laneConn) ChannelDatagramCapacity() (limit, room int)         { return 0, 0 }
+func (*laneConn) SendChannelDatagram([]byte) error                   { return nil }
 func (*laneConn) ReceiveChannelDatagrams(func([]byte)) (stop func()) {
 	return func() {}
 }

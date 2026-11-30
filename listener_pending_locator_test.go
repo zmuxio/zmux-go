@@ -1,0 +1,160 @@
+package zmux
+
+import (
+	"context"
+	"errors"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/djylb/timeshim"
+)
+
+// heldRead holds a carrier's reads until release: the listener has sent
+// its parameters on it but has not read the first record. fail makes the
+// held read fail instead.
+type heldRead struct {
+	net.Conn
+	release chan struct{}
+	fail    bool
+}
+
+func (h *heldRead) Read(p []byte) (int, error) {
+	<-h.release
+	if h.fail {
+		return 0, errors.New("dropped")
+	}
+	return h.Conn.Read(p)
+}
+
+// pendingEnv starts a client session on a listener carrier whose first
+// record the listener has not read yet: the client established from the
+// listener's early parameters, which carry the Locator.
+func pendingEnv(t *testing.T, cfg *Config, fail bool) (*Listener, *heldRead, func() (*Pipe, error)) {
+	t.Helper()
+	l := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: time.Hour})
+	t.Cleanup(func() { _ = l.Close() })
+	ctx := t.Context()
+	a, b := tcpPair(t)
+	h := &heldRead{Conn: b, release: make(chan struct{}), fail: fail}
+	go func() { _ = l.HandlePipe(ctx, NetPipe(h), PipeHint{}) }()
+	ccfg := mpConfig() // the client's own clock and timeouts
+	ccfg.HandshakeTimeout = time.Minute
+	c, err := Client(ctx, a, ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	join := func() (*Pipe, error) {
+		x, y := tcpPair(t)
+		go func() { _ = l.HandlePipe(ctx, NetPipe(y), PipeHint{}) }()
+		return c.AddPipe(ctx, NetPipe(x), PipeOptions{})
+	}
+	return l, h, join
+}
+
+// A join naming a Locator the listener presented but has not registered
+// yet (its session's first record unread) waits for the registration and
+// then succeeds (SPEC.md Section 6.1, after rule 4).
+func TestJoinWaitsForPresentedLocator(t *testing.T) {
+	cfg := mpConfig()
+	cfg.HandshakeTimeout = time.Minute
+	l, h, join := pendingEnv(t, cfg, false)
+	res := make(chan error, 1)
+	go func() { _, err := join(); res <- err }()
+	waitPendingJoin(t, l)
+	close(h.release)
+	select {
+	case err := <-res:
+		if err != nil {
+			t.Fatalf("join: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("join did not complete")
+	}
+}
+
+// A presentation dropped (the first record never arrives) refuses the
+// joins that wait for it at once, not at their handshake timeout.
+func TestJoinRefusedWhenPresentationDropped(t *testing.T) {
+	cfg := mpConfig()
+	cfg.HandshakeTimeout = time.Minute
+	l, h, join := pendingEnv(t, cfg, true)
+	res := make(chan error, 1)
+	go func() { _, err := join(); res <- err }()
+	waitPendingJoin(t, l)
+	close(h.release)
+	select {
+	case err := <-res:
+		if err == nil {
+			t.Fatal("a join of a dropped presentation succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("join not refused promptly")
+	}
+}
+
+// A presentation never confirmed lets a waiting join fail at its handshake
+// timeout, on the listener's clock.
+func TestJoinPendingLocatorTimesOut(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(1, 0))
+	cfg := mpConfig()
+	cfg.ClockDomain = NewClockDomain(clk)
+	cfg.HandshakeTimeout = 30 * time.Second
+	l, h, join := pendingEnv(t, cfg, false)
+	defer close(h.release)
+	due := clk.Now().Add(30 * time.Second) // the waiting join's deadline
+	res := make(chan error, 1)
+	go func() { _, err := join(); res <- err }()
+	waitPendingJoin(t, l)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := clk.WaitDeadline(ctx, due); err != nil {
+		t.Fatalf("the join's timer is not armed: %v", err)
+	}
+	armed := atDeadline(clk, due)
+	clk.Advance(30*time.Second - time.Nanosecond)
+	// The tick is taken: the timers due by then ran within Advance (some
+	// re-arm to the same deadline), and the join's is still pending at its
+	// deadline, its wait not ended.
+	if n := atDeadline(clk, due); n < armed || l.st.pendingJoins.Load() != 1 {
+		t.Fatalf("after the tick: %d timers at the join's deadline (want at least %d), %d joins waiting", n, armed, l.st.pendingJoins.Load())
+	}
+	select {
+	case err := <-res:
+		t.Fatalf("join ended before its handshake timeout: %v", err)
+	default:
+	}
+	clk.Advance(time.Nanosecond)
+	select {
+	case err := <-res:
+		if err == nil {
+			t.Fatal("a join of an unconfirmed presentation succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("join did not fail at its handshake timeout")
+	}
+}
+
+// waitPendingJoin waits until a join waits for a presented Locator.
+func waitPendingJoin(t *testing.T, l *Listener) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for l.st.pendingJoins.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no join waits for the presented Locator")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// atDeadline counts clk's pending timers due at t.
+func atDeadline(clk *timeshim.Fake, t time.Time) int {
+	n := 0
+	for _, d := range clk.Deadlines() {
+		if d.Equal(t) {
+			n++
+		}
+	}
+	return n
+}

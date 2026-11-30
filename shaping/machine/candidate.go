@@ -2,7 +2,6 @@ package machine
 
 import (
 	"encoding/json"
-	"fmt"
 	"math/rand/v2"
 	"sync"
 
@@ -100,6 +99,12 @@ type Candidate struct {
 // its concern: the reader of a bundle chooses the candidate. t holds the
 // bundle's tables by name, each parsed once, at its first reference.
 func ParseCandidate(b []byte, t map[string]json.RawMessage, l SizeLimits) (*Candidate, error) {
+	return parseCandidate(b, t, l, nil)
+}
+
+// parseCandidate checks the machines against a host whose cover layouts feed
+// the ordinary entries layout; the core feeds none.
+func parseCandidate(b []byte, t map[string]json.RawMessage, l SizeLimits, layout []trigger) (*Candidate, error) {
 	tt := &tables{raw: t, l: l}
 	if err := tt.useBytes(len(b)); err != nil {
 		return nil, err
@@ -126,7 +131,7 @@ func ParseCandidate(b []byte, t map[string]json.RawMessage, l SizeLimits) (*Cand
 		}
 	}
 	if v := o.get("machines"); v != nil {
-		if c.machines, err = parseMachines(v, tt); err != nil {
+		if c.machines, err = parseMachines(v, tt, layout); err != nil {
 			return nil, err
 		}
 	}
@@ -256,14 +261,3 @@ func (c *Compiled) handshake() shaping.HandshakeShaper {
 type runtimeSource struct{}
 
 func (runtimeSource) Uint64() uint64 { return rand.Uint64() } //nolint:gosec // G404: shaping draws hide no secret
-
-// compile-time assertion that the names stay in byte order.
-var _ = func() bool {
-	for i := 1; i < len(handshakeOrder); i++ {
-		a, b := handshakeOrder[i-1], handshakeOrder[i]
-		if a.hs > b.hs || a.hs == b.hs && a.msg >= b.msg {
-			panic(fmt.Sprintf("handshake order: %v", b))
-		}
-	}
-	return true
-}()

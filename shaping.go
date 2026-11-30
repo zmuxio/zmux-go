@@ -55,6 +55,12 @@ type ShapingPolicy struct {
 	Factory   ShaperFactory
 	Handshake shaping.HandshakeShaper
 	Budget    func() shaping.Budget
+	// DirectionBudget, used when Budget is nil, gives the budget of the
+	// direction a session's role sends: up for a client, down for a server
+	// (a bundle's session_budget, bundle.Bundle.Policy). It is not asked
+	// for a session in the auto role, whose direction is not known yet;
+	// nil there, or from it, is no budget.
+	DirectionBudget func(Role) func() shaping.Budget
 }
 
 // SetShaper replaces the entire direction policy. Nil disables it.
@@ -62,7 +68,7 @@ func (c *Conn) SetShaper(policy *ShapingPolicy) error {
 	if c == nil {
 		return net.ErrClosed
 	}
-	b, err := policy.resolve(c.cfg.Logger)
+	b, err := policy.resolve(c.cfg.Logger, c.s.Config().TransportRole)
 	if err != nil {
 		return err
 	}
@@ -70,15 +76,15 @@ func (c *Conn) SetShaper(policy *ShapingPolicy) error {
 	if policy != nil {
 		next = *policy
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	if !c.s.ConfigureShaper(c.coreFactory(next.Factory), b) {
-		return fmt.Errorf("%w: invalid shaping policy", ErrInvalidConfig)
-	}
-	c.handshakeShaper = next.Handshake
-	c.invalidateHandshakePlans()
-	return nil
+	return lockedError(c, func() error {
+		c.s.SetNow(c.clk.now())
+		if !c.s.ConfigureShaper(c.coreFactory(next.Factory), b) {
+			return fmt.Errorf("%w: invalid shaping policy", ErrInvalidConfig)
+		}
+		c.handshakeShaper = next.Handshake
+		c.invalidateHandshakePlans()
+		return nil
+	})
 }
 
 func (c *Conn) invalidateHandshakePlans() {
@@ -98,14 +104,14 @@ func (c *Conn) SetShapingLimits(l shaping.Limits) error {
 	if err := checkLimits(&l); err != nil {
 		return err
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	if !c.s.SetShapeLimits(l) {
-		return fmt.Errorf("%w: invalid shaping limits", ErrInvalidConfig)
-	}
-	c.invalidateHandshakePlans()
-	return nil
+	return lockedError(c, func() error {
+		c.s.SetNow(c.clk.now())
+		if !c.s.SetShapeLimits(l) {
+			return fmt.Errorf("%w: invalid shaping limits", ErrInvalidConfig)
+		}
+		c.invalidateHandshakePlans()
+		return nil
+	})
 }
 
 // ShapingLimits returns the session's shaping limits.
@@ -113,9 +119,9 @@ func (c *Conn) ShapingLimits() shaping.Limits {
 	if c == nil {
 		return shaping.Limits{}
 	}
-	c.lock()
-	defer c.unlock()
-	return c.s.ShapeLimits()
+	return lockedValue(c, func() shaping.Limits {
+		return c.s.ShapeLimits()
+	})
 }
 
 // ShapingMeters returns the session's shaping readings.
@@ -123,10 +129,10 @@ func (c *Conn) ShapingMeters() shaping.Meters {
 	if c == nil {
 		return shaping.Meters{}
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	return c.s.ShapeMeters()
+	return lockedValue(c, func() shaping.Meters {
+		c.s.SetNow(c.clk.now())
+		return c.s.ShapeMeters()
+	})
 }
 
 // ShapingStats returns the shaping counters.
@@ -134,8 +140,8 @@ func (c *Conn) ShapingStats() shaping.Stats {
 	if c == nil {
 		return shaping.Stats{}
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	return c.s.ShapingStats()
+	return lockedValue(c, func() shaping.Stats {
+		c.s.SetNow(c.clk.now())
+		return c.s.ShapingStats()
+	})
 }

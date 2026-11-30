@@ -12,6 +12,7 @@ import (
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/join"
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // PipeOptions are the options of an attachment. The zero value is a
@@ -72,6 +73,11 @@ type PipeOptions struct {
 	// Direction from the local endpoint: DirectionBidirectional (the zero
 	// value), DirectionSendOnly (an uplink) or DirectionReceiveOnly (a downlink).
 	Direction Direction
+	// Hold joins the attachment held (MULTIPATH.md Section 9.1): it stays
+	// joined and probed but carries no traffic in either direction until
+	// PipeUpdate.Hold releases it. AddPipe fails with ErrNotNegotiated when
+	// the peer does not support holding.
+	Hold bool
 	// ReturnOnReply makes AddPipe return at the verified Reply instead of
 	// once the peer has attached the pipe. The caller then keeps the
 	// session's other pipes until Pipe.WaitAttached returns.
@@ -110,6 +116,7 @@ func (o *PipeOptions) join(dir Direction) (core.JoinOptions, error) {
 	}
 	j.RecvPriority, _ = o.ReceivePriority.get()
 	j.RecvStandby, _ = o.ReceiveStandby.get()
+	j.Hold = o.Hold
 	j.Weight = 1
 	if v, ok := o.Weight.get(); ok {
 		j.Weight, j.WeightSet = v, true
@@ -125,7 +132,7 @@ func (o *PipeOptions) join(dir Direction) (core.JoinOptions, error) {
 // is 0. It is an unsigned 62-bit value.
 type PipeID uint64
 
-// UnassignedPipeID identifies an outbound JoinOutcome whose setup failed
+// UnassignedPipeID identifies an outbound JoinReport whose setup failed
 // before the protocol allocated a pipe ID. It is outside the wire ID space.
 const UnassignedPipeID PipeID = 1 << 62
 
@@ -137,6 +144,21 @@ type Pipe struct {
 	id  uint64
 }
 
+// JoinRef returns the reference of the Join that attached the pipe, the
+// key of its JoinReport; zero for the bootstrap pipe.
+func (p *Pipe) JoinRef() JoinRef {
+	if p == nil || p.c == nil {
+		return 0
+	}
+	var ref JoinRef
+	p.c.locked(func() {
+		if o := p.end.join; o != nil {
+			ref = o.ref
+		}
+	})
+	return ref
+}
+
 // ID returns the pipe ID.
 func (p *Pipe) ID() PipeID { return PipeID(p.id) }
 
@@ -146,12 +168,12 @@ func (p *Pipe) admittedValue() any {
 	if p.id == 0 {
 		return p.c.admitted
 	}
-	p.c.lock()
-	defer p.c.unlock()
-	if pd := p.c.pipes[p.id]; pd != nil {
-		return pd.admitted
-	}
-	return nil
+	return lockedValue(p.c, func() any {
+		if pd := p.c.pipes[p.id]; pd != nil {
+			return pd.admitted
+		}
+		return nil
+	})
 }
 
 // AddPipe joins a new carrier to the session with the Join handshake and returns
@@ -174,7 +196,7 @@ func (c *Conn) AddPipe(ctx context.Context, p PipeIO, o PipeOptions) (*Pipe, err
 		return nil, net.ErrClosed
 	}
 	deadline := c.clk.now().Add(core.Duration(c.cfg.joinTimeout()))
-	out := c.newJoinOutcome(ctx, UnassignedPipeID, false, c.clk.wall(deadline))
+	out := c.newJoinOutcome(ctx, UnassignedPipeID, false, c.clk.wall(deadline), c.nextJoinRef())
 	jctx, cancel := timeshim.WithDeadline(ctx, c.clk.source(), out.deadlineAt())
 	defer cancel()
 	var pp *Pipe
@@ -320,56 +342,59 @@ func (c *Conn) addPipe(p PipeIO, o PipeOptions, j core.JoinOptions, out *joinOut
 		pd.opener, pd.ch = nil, nil
 	}
 	j.In, j.Out, j.OutSig, j.Kind = info, info, &pd.writer.poll, uint8(p.Carrier)
-	c.lock()
-	defer c.unlock()
-	if c.closing {
-		return nil, nil, c.errLocked()
-	}
-	aRun := out.attempt
-	c.s.SetNow(c.clk.now())
-	j.Deadline = core.Time(out.deadlineAt().Sub(c.clk.base))
-	if c.s.Now() >= j.Deadline {
-		return nil, nil, ErrJoinTimeout
-	}
-	if aRun != nil {
-		if aRun.done || aRun.tx.ctx.Err() != nil {
-			return nil, nil, context.Canceled
+	var driver *pipeDrv
+	pipe, err := lockedResult(c, func() (*Pipe, error) {
+		if c.closing {
+			return nil, c.errLocked()
 		}
-		if err := aRun.tx.batch.Valid(); err != nil {
-			return nil, nil, apiErr(err)
+		aRun := out.attempt
+		c.s.SetNow(c.clk.now())
+		j.Deadline = core.Time(out.deadlineAt().Sub(c.clk.base))
+		if c.s.Now() >= j.Deadline {
+			return nil, ErrJoinTimeout
 		}
-		if !aRun.stillNeededLocked() {
-			aRun.finishLocked(ReasonNoLongerNeeded, nil, 0)
-			return nil, nil, errRecoveryNoLongerNeeded
+		if aRun != nil {
+			if aRun.done || aRun.tx.ctx.Err() != nil {
+				return nil, context.Canceled
+			}
+			if err := aRun.tx.batch.Valid(); err != nil {
+				return nil, apiErr(err)
+			}
+			if !aRun.stillNeededLocked() {
+				aRun.finishLocked(ReasonNoLongerNeeded, nil, 0)
+				return nil, errRecoveryNoLongerNeeded
+			}
+		} else if !c.s.CanAcquireCarriers(pd.physical) {
+			return nil, ErrCarrierCapacity
 		}
-	} else if !c.s.CanAcquireCarriers(pd.physical) {
-		return nil, nil, ErrCarrierCapacity
-	}
-	edge, err := nestPipe(c, a.outer)
-	if err != nil {
-		return nil, nil, err
-	}
-	pd.nest = edge
-	id, _, err := c.s.AddPipe(j)
-	if err != nil {
-		pd.nest.drop()
-		return nil, nil, apiErr(err)
-	}
-	if aRun != nil {
-		pd.physical = aRun.physical[out.index]
-		aRun.physical[out.index] = core.CarrierKeys{}
-		pd.physicalReserved = true
-		aRun.live++
-		pd.gs.afterIO = func() { c.locked(aRun.releaseLifeLocked) }
-		aRun.view.Attachments[out.index].Pipe = PipeID(id)
-	}
-	c.bindCarrierLocked(pd)
-	out.holdLocked(id, pd.end)
-	pd.id = id
-	c.pipes[id] = pd
-	o.RecordMode = Set(RecordMode(j.Mode))
-	pd.end.opts = o
-	return &Pipe{c: c, id: id, end: pd.end}, pd, nil
+		edge, err := nestPipe(c, a.outer)
+		if err != nil {
+			return nil, err
+		}
+		pd.nest = edge
+		id, _, err := c.s.AddPipe(j)
+		if err != nil {
+			pd.nest.drop()
+			return nil, apiErr(err)
+		}
+		if aRun != nil {
+			pd.physical = aRun.physical[out.index]
+			aRun.physical[out.index] = core.CarrierKeys{}
+			pd.physicalReserved = true
+			aRun.live++
+			pd.gs.afterIO = func() { c.locked(aRun.releaseLifeLocked) }
+			aRun.view.Attachments[out.index].Pipe = PipeID(id)
+		}
+		c.bindCarrierLocked(pd)
+		out.holdLocked(id, pd.end)
+		pd.id = id
+		c.pipes[id] = pd
+		o.RecordMode = Set(RecordMode(j.Mode))
+		pd.end.opts = o
+		driver = pd
+		return &Pipe{c: c, id: id, end: pd.end}, nil
+	})
+	return pipe, driver, err
 }
 
 // JoinReady reports whether the maintenance target and join admission permit
@@ -381,9 +406,9 @@ func (c *Conn) joinReady() bool {
 	if c == nil {
 		return false
 	}
-	c.lock()
-	defer c.unlock()
-	return c.s.JoinReady()
+	return lockedValue(c, func() bool {
+		return c.s.JoinReady()
+	})
 }
 
 // ---- settings ----
@@ -433,12 +458,23 @@ func Clear[T any]() Change[T] { return Change[T]{state: 2} }
 type PipeUpdate struct {
 	SendPriority    Change[uint64]
 	ReceivePriority Change[uint64]
-	SendStandby     Change[bool]
-	ReceiveStandby  Change[bool]
 	Weight          Change[uint64]
 	Probation       Change[time.Duration]
 	Liveness        Change[PipeLiveness]
 	QualityBand     Change[QualityBand]
+	SendStandby     Change[bool]
+	ReceiveStandby  Change[bool]
+	// Hold sets (Set(true)) or releases (Set(false), Clear) this endpoint's
+	// hold of the attachment: a held attachment stays joined and probed
+	// with PIPE_PING but carries no stream data, datagrams or session
+	// control in either direction, whatever the priority and standby
+	// settings, and covers no direction. Only the holder releases its
+	// hold: a hold the peer placed (PipeStats.HeldBy) stays until the
+	// peer releases it, and a hold never ends by itself. Holding the last
+	// pipe that is not held suspends the session when it resumes, and
+	// otherwise closes it with NO_VIABLE_PATH. ErrNotNegotiated when the
+	// peer does not support holding; nothing changes then.
+	Hold Change[bool]
 }
 
 // Update applies u to the pipe, all its fields together, from the next
@@ -515,37 +551,42 @@ func (p *Pipe) Update(u PipeUpdate) error {
 		}
 		band = &cb
 	}
-	other := u.SendPriority.state|u.SendStandby.state|u.ReceivePriority.state|u.ReceiveStandby.state|
-		u.Weight.state|u.Probation.state|u.Liveness.state != 0
-	c := p.c
-	c.lock()
-	defer c.unlock()
-	if u.QualityBand.state != 0 {
-		// Checked before anything applies: a band needs an outbound direction.
-		hasOut, ok := c.s.PipeHasOut(p.id)
-		if !ok {
-			return ErrPipeGone
-		}
-		if !hasOut {
-			return fmt.Errorf("%w: QualityBand on a pipe without an outbound direction", ErrInvalidConfig)
-		}
+	var hold bool
+	if u.Hold.state != 0 {
+		hold = u.Hold.state == 1 && u.Hold.v
+		o.Hold = &hold
 	}
-	if other {
-		if err := c.s.SetPipe(p.id, o); err != nil {
-			if errors.Is(err, core.ErrInvalid) {
+	other := u.SendPriority.state|u.SendStandby.state|u.ReceivePriority.state|u.ReceiveStandby.state|
+		u.Weight.state|u.Probation.state|u.Liveness.state|u.Hold.state != 0
+	c := p.c
+	return lockedError(c, func() error {
+		if u.QualityBand.state != 0 {
+			// Checked before anything applies: a band needs an outbound direction.
+			hasOut, ok := c.s.PipeHasOut(p.id)
+			if !ok {
 				return ErrPipeGone
 			}
-			return apiErr(err)
+			if !hasOut {
+				return fmt.Errorf("%w: QualityBand on a pipe without an outbound direction", ErrInvalidConfig)
+			}
 		}
-		p.held().apply(u)
-	}
-	if u.QualityBand.state != 0 {
-		if err := pipeErr(c.s.SetQualityBand(int64(p.id), band)); err != nil {
-			return err
+		if other {
+			if err := c.s.SetPipe(p.id, o); err != nil {
+				if errors.Is(err, core.ErrInvalid) {
+					return ErrPipeGone
+				}
+				return apiErr(err)
+			}
+			p.held().apply(u)
 		}
-		change(&p.held().QualityBand, u.QualityBand)
-	}
-	return nil
+		if u.QualityBand.state != 0 {
+			if err := pipeErr(c.s.SetQualityBand(int64(p.id), band)); err != nil {
+				return err
+			}
+			change(&p.held().QualityBand, u.QualityBand)
+		}
+		return nil
+	})
 }
 
 // held is the record of the options the pipe holds, a scratch one for a
@@ -578,6 +619,9 @@ func (o *PipeOptions) apply(u PipeUpdate) {
 	change(&o.Weight, u.Weight)
 	change(&o.Probation, u.Probation)
 	change(&o.Liveness, u.Liveness)
+	if u.Hold.state != 0 {
+		o.Hold = u.Hold.state == 1 && u.Hold.v
+	}
 }
 
 // Options returns the pipe's options: those given at AddPipe with every
@@ -600,25 +644,25 @@ func (p *Pipe) Options() PipeOptions {
 		return PipeOptions{}
 	}
 	c := p.c
-	c.lock()
-	defer c.unlock()
-	o := p.end.opts
-	if pi, ok := c.s.PipeInfo(p.id); ok {
-		switch {
-		case pi.HasOut && !pi.HasIn:
-			o.Direction = DirectionSendOnly
-		case pi.HasIn && !pi.HasOut:
-			o.Direction = DirectionReceiveOnly
-		default:
-			o.Direction = DirectionBidirectional
+	return lockedValue(c, func() PipeOptions {
+		o := p.end.opts
+		if pi, ok := c.s.PipeInfo(p.id); ok {
+			switch {
+			case pi.HasOut && !pi.HasIn:
+				o.Direction = DirectionSendOnly
+			case pi.HasIn && !pi.HasOut:
+				o.Direction = DirectionReceiveOnly
+			default:
+				o.Direction = DirectionBidirectional
+			}
+			o.FateGroup = pi.FateGroup
+			if pi.KeyGroup != 0 {
+				o.KeyGroup = pi.KeyGroup
+			}
+			o.RecordMode = Set(c.pipeModeLocked(p.id))
 		}
-		o.FateGroup = pi.FateGroup
-		if pi.KeyGroup != 0 {
-			o.KeyGroup = pi.KeyGroup
-		}
-		o.RecordMode = Set(c.pipeModeLocked(p.id))
-	}
-	return o
+		return o
+	})
 }
 
 // Done returns a channel that is closed once the pipe has been removed and
@@ -646,9 +690,9 @@ func (p *Pipe) Wait() error {
 	default:
 		return c.closedErr()
 	}
-	c.lock()
-	defer c.unlock()
-	return e.err
+	return lockedError(c, func() error {
+		return e.err
+	})
 }
 
 // Revalidate probes an outbound pipe with PIPE_PING and holds back new stream
@@ -659,9 +703,9 @@ func (p *Pipe) Revalidate() error {
 		return net.ErrClosed
 	}
 	c := p.c
-	c.lock()
-	defer c.unlock()
-	return pipeErr(c.s.RevalidatePipes(p.id, false, c.clk.now()))
+	return lockedError(c, func() error {
+		return pipeErr(c.s.RevalidatePipes(p.id, false, c.clk.now()))
+	})
 }
 
 // RevalidatePipes revalidates every live outbound pipe (after a network
@@ -670,9 +714,9 @@ func (c *Conn) RevalidatePipes() error {
 	if c == nil {
 		return net.ErrClosed
 	}
-	c.lock()
-	defer c.unlock()
-	return apiErr(c.s.RevalidatePipes(0, true, c.clk.now()))
+	return lockedError(c, func() error {
+		return apiErr(c.s.RevalidatePipes(0, true, c.clk.now()))
+	})
 }
 
 // Close removes the pipe gracefully with PIPE_ABANDON(NO_ERROR) and drain.
@@ -684,10 +728,10 @@ func (p *Pipe) Close() error {
 		return net.ErrClosed
 	}
 	c := p.c
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	return pipeErr(c.s.RemovePipe(p.id, true))
+	return lockedError(c, func() error {
+		c.s.SetNow(c.clk.now())
+		return pipeErr(c.s.RemovePipe(p.id, true))
+	})
 }
 
 // warnLastPipeLocked logs a warning when the application removes pipe id,
@@ -719,10 +763,10 @@ func (p *Pipe) Abort() error {
 		return net.ErrClosed
 	}
 	c := p.c
-	c.lock()
-	defer c.unlock()
-	c.warnLastPipeLocked(p.id)
-	return pipeErr(c.s.RemovePipe(p.id, false))
+	return lockedError(c, func() error {
+		c.warnLastPipeLocked(p.id)
+		return pipeErr(c.s.RemovePipe(p.id, false))
+	})
 }
 
 func pipeErr(err error) error {
@@ -893,6 +937,15 @@ func (s InboundState) String() string {
 // of a direction the attachment does not have, whose state is then
 // OutboundNone or InboundNone.
 type PipeStats struct {
+	// Injections counts the outcomes of cover requests on the pipe, across
+	// its shaping instances; ShapingStats sums them over all pipes.
+	Injections shaping.InjectionStats
+	// RecordSplits counts the MaxLen/Flush record boundaries priced on the
+	// pipe under a budget profile.
+	RecordSplits shaping.RecordSplitStats
+	// Grants counts the overhead grants of the pipe's shaping instances and
+	// the ongoing shaping bytes of its output (shaping.Stats.Grants sums them).
+	Grants shaping.GrantStats
 	// ReplaceBy is the scheduled make-before-break replacement time.
 	// It is zero when no replacement time is scheduled.
 	ReplaceBy time.Time
@@ -994,11 +1047,15 @@ type PipeStats struct {
 	Inbound        InboundState
 	Standby        bool
 	ReceiveStandby bool
-	InProbation    bool
-	Revalidating   bool // awaiting revalidation
-	Eligible       bool // eligible under tier gating now
-	Writable       bool // the outbound carrier takes bytes now
-	Saturated      bool // the outbound pipe's tier is saturated
+	// Held reports a held attachment (PipeUpdate.Hold), HeldBy which ends
+	// hold it.
+	Held         bool
+	HeldBy       HoldSource
+	InProbation  bool
+	Revalidating bool // awaiting revalidation
+	Eligible     bool // eligible under tier gating now
+	Writable     bool // the outbound carrier takes bytes now
+	Saturated    bool // the outbound pipe's tier is saturated
 }
 
 // LaneStats are the positions of one lane. The Known flags distinguish
@@ -1030,18 +1087,21 @@ func (p *Pipe) stats(sample bool) (PipeStats, bool) {
 		return PipeStats{}, false
 	}
 	c := p.c
-	c.lock()
-	c.s.SetNow(c.clk.now()) // the durations since an event are current
-	pi, ok := c.s.PipeInfo(p.id)
-	if !ok {
-		c.unlock()
-		return PipeStats{}, false
+	var st PipeStats
+	var provider outboundSample
+	ok := lockedValue(c, func() bool {
+		c.s.SetNow(c.clk.now()) // the durations since an event are current
+		pi, ok := c.s.PipeInfo(p.id)
+		if ok {
+			st = c.pipeStats(pi)
+			provider = c.outboundSampleLocked(st)
+		}
+		return ok
+	})
+	if ok {
+		st.attachCarrierObservation(provider, sample)
 	}
-	st := c.pipeStats(pi)
-	provider := c.outboundSampleLocked(st)
-	c.unlock()
-	st.attachCarrierObservation(provider, sample)
-	return st, true
+	return st, ok
 }
 
 func (s OutboundState) carrierRefresh() bool {
@@ -1092,15 +1152,15 @@ func (c *Conn) endLocked(id uint64) *pipeEnd {
 // Pipes returns the handles of the session's current attachments. A
 // session without multipath has pipe 0.
 func (c *Conn) Pipes() []*Pipe {
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now()) // the durations since an event are current
-	ids := c.s.PipeIDs(nil)
-	out := make([]*Pipe, len(ids))
-	for i, id := range ids {
-		out[i] = &Pipe{c: c, id: id, end: c.endLocked(id)}
-	}
-	return out
+	return lockedValue(c, func() []*Pipe {
+		c.s.SetNow(c.clk.now()) // the durations since an event are current
+		ids := c.s.PipeIDs(nil)
+		out := make([]*Pipe, len(ids))
+		for i, id := range ids {
+			out[i] = &Pipe{c: c, id: id, end: c.endLocked(id)}
+		}
+		return out
+	})
 }
 
 // PipeStats returns a snapshot of every attachment. A session without
@@ -1113,19 +1173,20 @@ func (c *Conn) pipeStatsAll(sample bool) []PipeStats {
 	if c == nil {
 		return nil
 	}
-	c.lock()
-	c.s.SetNow(c.clk.now()) // the durations since an event are current
-	ids := c.s.PipeIDs(nil)
-	out := make([]PipeStats, 0, len(ids))
-	providers := make([]outboundSample, 0, len(ids))
-	for _, id := range ids {
-		if pi, ok := c.s.PipeInfo(id); ok {
-			st := c.pipeStats(pi)
-			out = append(out, st)
-			providers = append(providers, c.outboundSampleLocked(st))
+	out, providers := lockedPair(c, func() ([]PipeStats, []outboundSample) {
+		c.s.SetNow(c.clk.now()) // the durations since an event are current
+		ids := c.s.PipeIDs(nil)
+		out := make([]PipeStats, 0, len(ids))
+		providers := make([]outboundSample, 0, len(ids))
+		for _, id := range ids {
+			if pi, ok := c.s.PipeInfo(id); ok {
+				st := c.pipeStats(pi)
+				out = append(out, st)
+				providers = append(providers, c.outboundSampleLocked(st))
+			}
 		}
-	}
-	c.unlock()
+		return out, providers
+	})
 	for i, provider := range providers {
 		out[i].attachCarrierObservation(provider, sample)
 	}
@@ -1134,12 +1195,15 @@ func (c *Conn) pipeStatsAll(sample bool) []PipeStats {
 
 // Pipe returns the handle of attachment id while the session knows it.
 func (c *Conn) Pipe(id PipeID) (*Pipe, bool) {
-	c.lock()
-	defer c.unlock()
-	if _, ok := c.s.PipeInfo(uint64(id)); !ok {
+	if c == nil {
 		return nil, false
 	}
-	return &Pipe{c: c, id: uint64(id), end: c.endLocked(uint64(id))}, true
+	return lockedPair(c, func() (*Pipe, bool) {
+		if _, ok := c.s.PipeInfo(uint64(id)); !ok {
+			return nil, false
+		}
+		return &Pipe{c: c, id: uint64(id), end: c.endLocked(uint64(id))}, true
+	})
 }
 
 func (c *Conn) datagramQuality(q core.DatagramPathQuality) *DatagramPathQuality {
@@ -1156,7 +1220,7 @@ func (c *Conn) pipeStats(pi core.PipeInfo) PipeStats {
 		Carrier: CarrierKind(pi.Carrier), Variant: c.variantLocked(pi.ID), Outbound: OutboundState(pi.OutState), Inbound: InboundState(pi.InState),
 		AttachedFor: time.Duration(pi.AttachedFor), SuspectCount: pi.SuspectCount, FailureCount: pi.FailureCount,
 		Failure: pi.Failure, SendPriority: pi.SendPriority, SendPrioritySource: pi.PrioritySource,
-		Standby: pi.Standby, StandbySource: pi.StandbySource, ReceivePriority: pi.ReceivePriority,
+		Standby: pi.Standby, StandbySource: pi.StandbySource, Held: pi.Held, HeldBy: HoldSource(pi.HeldBy), ReceivePriority: pi.ReceivePriority,
 		ReceiveStandby: pi.ReceiveStandby, RequestSeq: pi.StatusSeq, Weight: pi.Weight,
 		InProbation: pi.InProbation, Revalidating: pi.Revalidating, Eligible: pi.Eligible,
 		Writable: pi.Writable, Saturated: pi.Saturated, RTTSource: pi.RTTSource,
@@ -1170,7 +1234,7 @@ func (c *Conn) pipeStats(pi core.PipeInfo) PipeStats {
 		BytesDuplicateReceived: pi.BytesDuplicateRecv, PingsSent: pi.PingsSent, PingsAnswered: pi.PingsAnswered,
 		SinceLastAck: time.Duration(pi.SinceLastAck), SinceLastReceive: time.Duration(pi.SinceLastReceive),
 		SinceLastTraffic: time.Duration(pi.SinceLastTraffic), LanesOut: pi.LanesOut, LanesIn: pi.LanesIn,
-		LanesRefused: pi.LanesRefused}
+		LanesRefused: pi.LanesRefused, Injections: pi.Injections, RecordSplits: pi.RecordSplits, Grants: pi.Grants}
 	if a := c.endLocked(pi.ID).accounting; a != nil {
 		acct := a.Snapshot()
 		st.Accounting = &acct
@@ -1248,13 +1312,13 @@ func (c *Conn) pipeModeLocked(id uint64) RecordMode {
 // WeakestRecordMode is the session's protection: that of its weakest pipe, Unmanaged
 // included. A host can authorize by it.
 func (c *Conn) WeakestRecordMode() RecordMode {
-	c.lock()
-	defer c.unlock()
-	m, unmanaged := c.s.WeakestMode()
-	if unmanaged {
-		return RecordUnmanaged
-	}
-	return RecordMode(m)
+	return lockedValue(c, func() RecordMode {
+		m, unmanaged := c.s.WeakestMode()
+		if unmanaged {
+			return RecordUnmanaged
+		}
+		return RecordMode(m)
+	})
 }
 
 // DeclareEndToEnd states that the host has proven pipe 0 end to end, for example with a
@@ -1267,7 +1331,17 @@ func (c *Conn) DeclareEndToEnd() {
 	if c == nil {
 		return
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.DeclareEndToEnd()
+	c.locked(func() {
+		c.s.DeclareEndToEnd()
+	})
 }
+
+// HoldSource is the set of ends holding an attachment.
+type HoldSource uint8
+
+const (
+	// HoldLocal means this endpoint holds the attachment (PipeUpdate.Hold).
+	HoldLocal = HoldSource(core.HoldLocal)
+	// HoldPeer means the peer holds it; only the peer can release that hold.
+	HoldPeer = HoldSource(core.HoldPeer)
+)

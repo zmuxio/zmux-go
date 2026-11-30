@@ -52,7 +52,7 @@ func (s *Session) TakePollRequests() []PollRequest {
 // so a signal sent before the waiter selects is never lost.
 type Signal struct {
 	C chan struct{}
-	// Hook, when set, is called by FireAll after the token, outside the
+	// Hook, when set, is called by the driver after the token, outside the
 	// session lock: a callback reader of the slot (a readiness
 	// notification) that selects on no channel. It is set before the slot
 	// is handed to the core and never changed. Like the token it needs the
@@ -117,7 +117,7 @@ func (s *Session) wake(sig *Signal) {
 }
 
 // TakeWakes returns the queued signals and clears their queued flags. The
-// caller fires them after unlocking with FireAll.
+// caller fires them, and calls their Hooks, after unlocking.
 func (s *Session) TakeWakes(dst []*Signal) []*Signal {
 	for _, w := range s.wakes {
 		w.queued = false
@@ -126,14 +126,4 @@ func (s *Session) TakeWakes(dst []*Signal) []*Signal {
 	clear(s.wakes)
 	s.wakes = s.wakes[:0]
 	return dst
-}
-
-// FireAll delivers signals; call without the session lock.
-func FireAll(sigs []*Signal) {
-	for _, s := range sigs {
-		s.fire()
-		if s.Hook != nil {
-			s.Hook()
-		}
-	}
 }

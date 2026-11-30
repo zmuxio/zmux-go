@@ -244,6 +244,7 @@ type attach struct {
 	out                     OutState
 	in                      InState
 	hs                      bool // the Join handshake is running: nothing but it on the carrier
+	activeHeld              bool // attached, waiting for the host's BeforeActive: no I/O on the carrier
 	mode                    join.Mode
 	proven                  bool // the Reply verified; JoinFinish is to come
 	early                   bool // JoinPrepare found no usable pipe
@@ -273,8 +274,16 @@ type attach struct {
 	needPing                bool // a PIPE_PING is owed on this pipe
 	penalized               bool // opportunistic penalization: no new data until penaltyEnd is acknowledged
 	held1                   bool
-	ownFail                 bool // the carrier reports its own failure (CarrierInfo.OwnFailure)
+	// The hold of the attachment (MULTIPATH.md Section 9.1): set by the
+	// local host, and by the peer's latest PIPE_STATUS or Hello Status.
+	keepaliveLocal bool
+	keepalivePeer  bool
+	ownFail        bool // the carrier reports its own failure (CarrierInfo.OwnFailure)
 }
+
+// keepaliveOnly reports a held attachment: held in both directions while
+// either end holds it.
+func (a *attach) keepaliveOnly() bool { return a.keepaliveLocal || a.keepalivePeer }
 
 // peerAttached reports whether the peer has attached the attachment
 // (the peer holds it as an attachment of its own): one the endpoint joined

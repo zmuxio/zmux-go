@@ -474,7 +474,7 @@ func TestReturnOnReplyPeerHasNoPipeYet(t *testing.T) {
 }
 
 // HS-20, HS-27.
-func TestJoinOutcomeEventDelivery(t *testing.T) {
+func TestJoinReportEventDelivery(t *testing.T) {
 	for _, handler := range []bool{false, true} {
 		cc, sc := mpConfig(), mpConfig()
 		type notice struct {
@@ -491,12 +491,13 @@ func TestJoinOutcomeEventDelivery(t *testing.T) {
 		}}
 		called := make(chan notice, 4)
 		release := make(chan struct{})
-		cb := func(c *Conn, id PipeID, err error) {
+		cb := func(c *Conn, report JoinReport) {
+			id, err := report.Pipe, report.Err
 			_ = c.ConnectionStats()
 			called <- notice{c: c, id: id, err: err}
 			<-release
 		}
-		cc.JoinOutcome, sc.JoinOutcome = cb, cb
+		cc.JoinReport, sc.JoinReport = cb, cb
 		e := newMPEnv(t, cc, sc)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		confirm := make(chan struct{})
@@ -593,7 +594,7 @@ func TestJoinOutcomeEventDelivery(t *testing.T) {
 }
 
 // HS-04, HS-20, HS-24.
-func TestInboundJoinOutcomeReasons(t *testing.T) {
+func TestInboundJoinReportReasons(t *testing.T) {
 	for _, why := range []string{"timeout", "evicted", "canceled", "deadline", "listener", "session"} {
 		t.Run(why, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -603,7 +604,7 @@ func TestInboundJoinOutcomeReasons(t *testing.T) {
 					cfg.JoinTimeout = time.Millisecond
 				}
 				outcomes := make(chan error, 8)
-				cfg.JoinOutcome = func(_ *Conn, _ PipeID, err error) { outcomes <- err }
+				cfg.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
 				e := newMemMPEnv(t, mpConfig(), cfg)
 				setup, stop := context.WithCancel(t.Context())
 				if why == "deadline" {
@@ -678,7 +679,7 @@ type handshakeGate struct {
 func (h *handshakeGate) HandshakeContext(ctx context.Context) error { return h.handshake(ctx) }
 
 // HS-24, HS-25.
-func TestOutboundJoinOutcomeBeforePipeID(t *testing.T) {
+func TestOutboundJoinReportBeforePipeID(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sentinel := errors.New("handshake failed")
 		type notice struct {
@@ -688,7 +689,11 @@ func TestOutboundJoinOutcomeBeforePipeID(t *testing.T) {
 		notes := make(chan notice, 1)
 		cfg := mpConfig()
 		cfg.JoinTimeout = time.Second
-		cfg.JoinOutcome = func(c *Conn, id PipeID, err error) { _ = c.ConnectionStats(); notes <- notice{id: id, err: err} }
+		cfg.JoinReport = func(c *Conn, report JoinReport) {
+			id, err := report.Pipe, report.Err
+			_ = c.ConnectionStats()
+			notes <- notice{id: id, err: err}
+		}
 		e := newMemMPEnv(t, cfg, mpConfig())
 		for _, want := range []error{sentinel, context.Canceled, ErrJoinTimeout} {
 			ctx, stop := context.WithCancel(t.Context())
@@ -733,7 +738,7 @@ func TestOutboundJoinOutcomeBeforePipeID(t *testing.T) {
 }
 
 // HS-24.
-func TestJoinOutcomeRefusal(t *testing.T) {
+func TestJoinReportRefusal(t *testing.T) {
 	for _, authorized := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			cc, sc := mpConfig(), mpConfig()
@@ -744,8 +749,8 @@ func TestJoinOutcomeRefusal(t *testing.T) {
 				}
 				return JoinDeny, nil
 			}
-			sc.JoinOutcome = func(_ *Conn, _ PipeID, err error) { in <- err }
-			cc.JoinOutcome = func(_ *Conn, _ PipeID, err error) { out <- err }
+			sc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; in <- err }
+			cc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; out <- err }
 			e := newMemMPEnv(t, cc, sc)
 			a, b := net.Pipe()
 			handled := make(chan error, 1)
@@ -773,13 +778,14 @@ func TestJoinOutcomeRefusal(t *testing.T) {
 	}
 }
 
-func TestJoinOutcomeHoldsRetirement(t *testing.T) {
+func TestJoinReportHoldsRetirement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cc := mpConfig()
 		started, gate := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(gate) })
 		defer release()
-		cc.JoinOutcome = func(_ *Conn, _ PipeID, err error) {
+		cc.JoinReport = func(_ *Conn, report JoinReport) {
+			err := report.Err
 			if err != nil {
 				t.Errorf("join outcome %v", err)
 			}
@@ -828,7 +834,7 @@ func TestPipeConfirmationCoreDeadline(t *testing.T) {
 				cc, sc := mpConfig(), mpConfig()
 				cc.JoinTimeout = 20 * time.Millisecond
 				notice := make(chan error, 1)
-				cc.JoinOutcome = func(_ *Conn, _ PipeID, err error) { notice <- err }
+				cc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; notice <- err }
 				e := newMemMPEnv(t, cc, sc)
 				release := make(chan struct{})
 				defer close(release)
@@ -896,7 +902,7 @@ func TestAddPipeConfirmationContext(t *testing.T) {
 				cc := mpConfig()
 				cc.JoinTimeout = time.Minute
 				notice := make(chan error, 2)
-				cc.JoinOutcome = func(_ *Conn, _ PipeID, err error) { notice <- err }
+				cc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; notice <- err }
 				e := newMemMPEnv(t, cc, mpConfig())
 				gate := make(chan struct{})
 				open := sync.OnceFunc(func() { close(gate) })
@@ -983,12 +989,12 @@ func TestJoinRefusalWhileReplyBlocked(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sc := mpConfig()
 		reported := make(chan error, 2)
-		sc.JoinOutcome = func(_ *Conn, _ PipeID, err error) { reported <- err }
+		sc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; reported <- err }
 		e := newMemMPEnv(t, mpConfig(), sc)
 		setup, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		a, b := net.Pipe()
-		w := &gatedWrite{Conn: b, nth: 1, gate: make(chan struct{}), blocked: make(chan struct{})}
+		w := &gatedWrite{Conn: b, nth: 1, server: true, gate: make(chan struct{}), blocked: make(chan struct{})}
 		release := sync.OnceFunc(func() { close(w.gate) })
 		defer release()
 		server, client := make(chan error, 1), make(chan error, 1)
@@ -996,8 +1002,14 @@ func TestJoinRefusalWhileReplyBlocked(t *testing.T) {
 		go func() { _, err := e.client.AddPipe(t.Context(), NetPipe(a), PipeOptions{}); client <- err }()
 		<-w.blocked
 		cancel()
-		if err := <-reported; !errors.Is(err, ErrJoinRefused) {
-			t.Fatalf("refusal changed while flushing: %v", err)
+		select { // bounded: a missing outcome fails the test, not the package
+		case err := <-reported:
+			if !errors.Is(err, ErrJoinRefused) {
+				t.Fatalf("refusal changed while flushing: %v", err)
+			}
+		case <-time.After(time.Minute):
+			release()
+			t.Fatal("no join outcome")
 		}
 		release()
 		if <-server == nil || <-client == nil {
@@ -1010,4 +1022,16 @@ func TestJoinRefusalWhileReplyBlocked(t *testing.T) {
 		default:
 		}
 	})
+}
+
+func TestOrdinaryBackoffJitterSamples(t *testing.T) {
+	const nominal = time.Second
+	base := Backoff{}.filled()
+	full := Backoff{Jitter: Set(1.0)}.filled()
+	if got := base.waitSample(nominal, 0); got != 800*time.Millisecond {
+		t.Fatalf("default lower bound = %v", got)
+	}
+	if got := full.waitSample(nominal, 0.25); got != 250*time.Millisecond {
+		t.Fatalf("full jitter sample = %v", got)
+	}
 }

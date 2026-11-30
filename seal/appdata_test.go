@@ -104,7 +104,7 @@ func TestAppDataVerdict(t *testing.T) {
 
 type verdictAnchor struct{ v seal.VerifyVerdict }
 
-func (a verdictAnchor) Verify(context.Context, seal.VerifyInput) (seal.VerifyVerdict, error) {
+func (a verdictAnchor) Verify(_ context.Context, _ seal.VerifyInput) (seal.VerifyVerdict, error) {
 	return a.v, nil
 }
 

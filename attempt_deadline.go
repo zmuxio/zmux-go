@@ -5,6 +5,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
@@ -82,19 +84,19 @@ func (a *Attempt) deadlineAt() time.Time {
 	return deadline
 }
 
-func (a *Attempt) armDeadlineLocked(now time.Time) {
+func (a *Attempt) armDeadlineLocked() {
 	c := a.tx.c
 	deadline := a.deadlineAt()
 	if a.deadlineTimer != nil {
 		a.deadlineTimer.Stop()
 	}
-	a.deadlineTimer = c.clk.afterFunc(deadline.Sub(now), func() {
+	a.deadlineTimer = timeshim.AfterFuncAt(c.clk.source(), deadline, func() {
 		c.locked(func() {
 			if a.done || !a.deadlineAt().Equal(deadline) {
 				return
 			}
-			if now := c.clk.source().Now(); now.Before(deadline) {
-				a.armDeadlineLocked(now)
+			if c.clk.source().Now().Before(deadline) {
+				a.armDeadlineLocked()
 				return
 			}
 			a.finishLocked(ReasonDeadline, context.DeadlineExceeded, 0)
@@ -125,7 +127,7 @@ func (c *Conn) tightenAttemptDeadlinesLocked(grace core.Time) {
 					c.s.TightenJoinDeadline(uint64(attachment.Pipe), end)
 				}
 			}
-			a.armDeadlineLocked(now)
+			a.armDeadlineLocked()
 		}
 	}
 }

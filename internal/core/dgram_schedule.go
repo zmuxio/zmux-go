@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"slices"
 
 	"github.com/zmuxio/zmux-go/internal/wire"
@@ -184,8 +185,8 @@ type datagramFlow struct {
 	route                    datagramPath
 	delay                    flowDelay
 	codel                    codel
-	bytes                    int
-	nativeCount, nativeBytes int
+	bytes                    int // queued payload bytes (DgramStreamSize)
+	nativeCount, nativeBytes int // native in-flight entries and payload
 }
 
 // A flow or replica path owns its queued datagrams and its earliest
@@ -205,10 +206,13 @@ func (f *datagramFlow) urgency(s *Session) uint8 {
 func (s *Session) enqueueDatagram(o outDgram) {
 	d := s.dgState()
 	f := d.appendDatagram(o)
-	if s.feat.DatagramFamily {
-		for len(f.queue)+f.nativeCount > s.cfg.DatagramFlowQ || f.bytes+f.nativeBytes > s.cfg.DatagramFlowBytes {
-			s.dropDatagram(f)
-		}
+	// A single datagram above the byte budget is kept alone.
+	for len(f.queue) != 0 && len(f.queue)+f.nativeCount > s.cfg.DatagramFlowQ {
+		s.dropDatagram(f)
+		s.countPacketOverflow(f.stream)
+	}
+	if f.stream != nil {
+		s.fitStreamBudget(f.stream, o.admission)
 	}
 	for s.datagramSendSlots() < 0 || s.datagramSendRoom() < 0 {
 		oldest := d.active[0]
@@ -218,6 +222,7 @@ func (s *Session) enqueueDatagram(o outDgram) {
 			}
 		}
 		s.dropDatagram(oldest)
+		s.countPacketOverflow(oldest.stream)
 	}
 	if len(f.queue) != 0 {
 		s.routeEnqueuedDatagrams(f, len(f.queue)-1)
@@ -239,7 +244,7 @@ func (d *dgramState) appendDatagram(o outDgram) *datagramFlow {
 		d.active = append(d.active, f)
 	}
 	f.queue = append(f.queue, o)
-	f.bytes += o.data.cost()
+	f.bytes += o.n
 	d.sendCount++
 	d.armDatagramExpiry(&f.expiry, datagramExpiry{flow: f}, o.deadline)
 	d.sendBytes += o.data.cost()
@@ -324,6 +329,33 @@ func (s *Session) routeDatagrams() {
 
 func (s *Session) recordDatagrams(p *Pipe) bool {
 	return p.datagramRecords != 0 || s.datagramCopyDue(p, false)
+}
+
+// streamSendRoom is the room left in st's per-stream send budget
+// (DgramStreamSize): negative when over, maxInt without a limit or for
+// session datagrams (st nil).
+func (s *Session) streamSendRoom(st *Stream) int {
+	limit := s.cfg.DgramStreamSize
+	if st == nil || limit == 0 {
+		return math.MaxInt
+	}
+	return int(min(limit, math.MaxInt>>1)) - s.streamSendCharge(st)
+}
+
+// streamSendCharge is the payload a stream holds on the send side: its
+// queued and native in-flight datagrams, and for a packet stream its
+// queued and committed unsent capsules.
+func (s *Session) streamSendCharge(st *Stream) int {
+	n := 0
+	if pq := st.pkt; pq != nil {
+		n += pq.queued + pq.committedUnsent()
+	}
+	if s.dg != nil {
+		if f := s.dg.flows[st]; f != nil {
+			n += f.bytes + f.nativeBytes
+		}
+	}
+	return n
 }
 
 func (s *Session) dropDatagram(f *datagramFlow) {
@@ -428,7 +460,7 @@ func (s *Session) removeDatagramAt(f *datagramFlow, index int) {
 	size, deadline := old.data.cost(), old.deadline
 	old.data.unref()
 	old.handoff.datagramDone(false)
-	f.bytes -= size
+	f.bytes -= old.n
 	d.sendBytes -= size
 	d.sendCount--
 	if index == 0 {

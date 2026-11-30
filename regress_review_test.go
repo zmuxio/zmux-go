@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -40,12 +41,32 @@ type gatedWrite struct {
 	gate    chan struct{}
 	blocked chan struct{}
 	once    sync.Once
+	head    []byte
+	mu      sync.Mutex
 	nth     int32
 	writes  atomic.Int32
 	closed  atomic.Bool
+	// server: the carrier is a listener's, whose parameters record leads
+	// it (SPEC.md Section 13.2 rule 7); its writes are not counted.
+	server bool
+	past   bool
 }
 
 func (g *gatedWrite) Write(b []byte) (int, error) {
+	if g.server {
+		g.mu.Lock()
+		past := g.past
+		if !past {
+			g.head = append(g.head, b...)
+			cl, n := core.Classify(g.head, MaxRecordSize)
+			g.past = cl != core.ClassMore && (cl != core.ClassSession || n > 0)
+			past = cl != core.ClassSession && cl != core.ClassMore || n > 0 && len(g.head) > n
+		}
+		g.mu.Unlock()
+		if !past {
+			return g.Conn.Write(b)
+		}
+	}
 	if g.writes.Add(1) == g.nth {
 		g.once.Do(func() { close(g.blocked) })
 		<-g.gate
@@ -240,6 +261,9 @@ func TestJoinPlanCancelIsNoReject(t *testing.T) {
 		if _, err := nc.Write(h); err != nil {
 			t.Fatal(err)
 		}
+		// The shaped listener's parameters lead the carrier, before the
+		// Reply; a joiner reads them past.
+		readParamsRecord(t, nc)
 		<-gate
 		synctest.Wait()
 		_ = env.server.Close()

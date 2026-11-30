@@ -23,7 +23,7 @@ func TestConnWireAccountContinuity(t *testing.T) {
 					if p.PipeID == 0 && e.Kind == shaping.EventOutbound && e.Data && !requested {
 						requested = true
 						r.Set = shaping.EffectInject
-						r.Injection = shaping.Injection{ID: 1, PadBytes: 19, At: e.Now}
+						r.Injection = shaping.Injection{ID: 1, PadBytes: 19, NotBefore: e.Now}
 					}
 				}}
 			},

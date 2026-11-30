@@ -200,7 +200,7 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 		var timer *timeshim.ChanTimer
 		var tick <-chan time.Time
 		if !next.IsZero() {
-			timer = timeshim.NewTimer(clk, max(next.Sub(now), 0))
+			timer = timeshim.NewTimerAt(clk, next)
 			tick = timer.C
 		}
 		select {

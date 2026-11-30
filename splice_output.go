@@ -13,6 +13,7 @@ type spliceWriter struct {
 	sample  *spliceSample
 	member  int
 	grant   int64
+	off     int // bytes of the member written
 	started bool
 }
 
@@ -140,9 +141,14 @@ func (d *spliceRelay) writeGroup(ctx context.Context) bool {
 		w.grant -= min(w.grant, int64(took))
 		d.output += uint64(took)
 		g.disposition.Bytes += uint64(took)
-		if !g.downgraded {
-			d.result.Bytes += uint64(took)
+		switch {
+		case !capsule:
+			d.progress.addBytes(uint64(took))
+		case !g.downgraded && g.meta.Type != capsuleDatagram:
+			// Only an opaque capsule's Value is reliable payload.
+			d.progress.addBytes(capsuleValueBytes(w.off, took, spliceCapsuleHeaderLen(g, member.n)))
 		}
+		w.off += took
 		if !capsule {
 			d.complete = d.output
 		}
@@ -183,7 +189,7 @@ func (d *spliceRelay) finishMember(g *spliceGroup, m *spliceMember) {
 		w.sample = nil
 	}
 	w.member++
-	w.started = false
+	w.started, w.off = false, 0
 	d.acknowledgePause()
 	if g.reliableCapsule() || m.n != 0 {
 		d.result.OutputUnits++
@@ -191,7 +197,9 @@ func (d *spliceRelay) finishMember(g *spliceGroup, m *spliceMember) {
 	}
 	if g.downgraded {
 		d.result.DatagramsAsCapsules++
-		d.result.DatagramBytes += uint64(m.n)
+	}
+	if g.downgraded || g.meta.Kind == SpliceCapsule && g.meta.Type == capsuleDatagram {
+		d.progress.addDatagram(uint64(m.n))
 	}
 	if w.member == len(g.parts) {
 		d.completeGroup(g)
@@ -288,6 +296,10 @@ func (d *spliceRelay) readDatagram(ctx context.Context) bool {
 	g.parts = []spliceMember{{parts: []spliceChunk{ch}, n: len(p)}}
 	if !d.decide(ctx, g) {
 		d.discard(g, nil)
+		return true
+	}
+	if len(g.parts) > d.limits.QueueItems-d.queuedItems {
+		d.dropGroup(g, SpliceDropQueueFull)
 		return true
 	}
 	// An immediately-ready unit does not consume the reordering queue.
@@ -419,7 +431,7 @@ func (d *spliceRelay) sendDatagramGroup(ctx context.Context, g *spliceGroup) {
 	}
 	for i, m := range g.parts {
 		d.result.OutputUnits++
-		d.result.DatagramBytes += uint64(m.n)
+		d.progress.addDatagram(uint64(m.n))
 		g.disposition.Bytes += uint64(m.n)
 		g.disposition.Outputs++
 		d.publish(g.meta, SpliceMirrorOutput, i, m)

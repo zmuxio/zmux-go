@@ -338,17 +338,20 @@ func TestChannelHandOff(t *testing.T) {
 		case <-time.After(time.Minute):
 			t.Fatal("nothing sent on the channel")
 		}
-		s.lock()
 		done := make(chan struct{})
-		go func() { b.demux.Deliver(raw); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(time.Minute):
-			s.unlock()
+		var delivered bool
+		s.peek(func() {
+			go func() { b.demux.Deliver(raw); close(done) }()
+			select {
+			case <-done:
+				delivered = true
+			case <-time.After(time.Minute):
+			}
+		})
+		if !delivered {
 			<-done
 			t.Fatal("delivery waited for the session's lock")
 		}
-		s.unlock()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		p, err := s.ReceiveDatagram(ctx)
@@ -360,14 +363,14 @@ func TestChannelHandOff(t *testing.T) {
 		// before it blocks on the lock, so of 3 x chInMax datagrams at least
 		// chInMax are dropped; the count reaches the session's statistics
 		// once the drainer gets the lock.
-		s.lock()
-		for range 3 * s.chInMax {
-			b.demux.Deliver(bytes.Clone(raw))
-		}
-		s.chIn.mu.Lock()
-		n := len(s.chIn.q)
-		s.chIn.mu.Unlock()
-		s.unlock()
+		n := lockedValue(s, func() int {
+			for range 3 * s.chInMax {
+				b.demux.Deliver(bytes.Clone(raw))
+			}
+			s.chIn.mu.Lock()
+			defer s.chIn.mu.Unlock()
+			return len(s.chIn.q)
+		})
 		if n > s.chInMax {
 			t.Fatalf("%d queued, over %d", n, s.chInMax)
 		}

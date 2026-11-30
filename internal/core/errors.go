@@ -18,6 +18,7 @@ const (
 	CloseEarlyRejected
 	CloseResumeTimeout
 	ClosePipesLost
+	CloseHandshakeFailed
 )
 
 // SessionError is the terminal error of a session.
@@ -49,6 +50,8 @@ func (e *SessionError) Error() string {
 		return "zmux: idle timeout (" + from + ")"
 	case CloseHandshakeTimeout:
 		return "zmux: handshake timeout"
+	case CloseHandshakeFailed:
+		return "zmux: carrier handshake failed"
 	case CloseEarlyRejected:
 		return "zmux: early data rejected"
 	case CloseResumeTimeout:

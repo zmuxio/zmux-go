@@ -78,6 +78,21 @@ type CooldownRetracted struct {
 func (e CooldownRetracted) CandidateKey() CarrierCacheKey { return e.Key }
 func (CooldownRetracted) cooldownEvent()                  {}
 
+// CarrierEvicted reports that the resident bound removed an entry that was
+// cooling. Level and RetryAt describe its cooling before eviction; RetryAt is
+// zero when no wait remained. Entries that were not cooling are evicted
+// silently and counted in CarrierCache.Stats.
+type CarrierEvicted struct {
+	Key       CarrierCacheKey
+	EvictedAt time.Time
+	Level     int64
+	RetryAt   time.Time
+}
+
+// CandidateKey returns the key whose retry state changed.
+func (e CarrierEvicted) CandidateKey() CarrierCacheKey { return e.Key }
+func (CarrierEvicted) cooldownEvent()                  {}
+
 // CooldownSubscription observes future local cooldown commits in commit order.
 type CooldownSubscription struct {
 	cache   *CarrierCache
@@ -202,7 +217,9 @@ func (cc *CarrierCache) suppress(key CarrierCacheKey, reason RetrySuppression) {
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.entry(key).counters.suppress(reason)
+	e := cc.entry(key)
+	e.counters.suppress(reason)
+	cc.evictLocked(e)
 }
 
 func retrySuppression(err error) RetrySuppression {
@@ -247,12 +264,18 @@ func (cc *CarrierCache) observeHealthyMember(member *memberFeedback, at time.Tim
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	now := cc.nowLocked()
-	e := cc.entry(member.key)
-	if !healthy && e.health == nil {
-		return
+	var e *cacheEntry
+	if healthy {
+		e = cc.entry(member.key)
+	} else {
+		if e = cc.m[member.key]; e == nil || e.health == nil {
+			return
+		}
+		cc.relinkLocked(e, true)
 	}
+	defer cc.evictLocked(e)
 	if e.health == nil {
-		e.health = &cooldownHealth{members: make(map[*memberFeedback]time.Time)}
+		cc.setHealthLocked(e, &cooldownHealth{members: make(map[*memberFeedback]time.Time)})
 	}
 	h := e.health
 	if healthy {
@@ -267,8 +290,14 @@ func (cc *CarrierCache) observeHealthyMember(member *memberFeedback, at time.Tim
 	}
 	cc.armCooldownResetLocked(member.key, e, now)
 	if len(h.members) == 0 {
-		e.health = nil
+		cc.setHealthLocked(e, nil)
 	}
+}
+
+// setHealthLocked is the only writer of an entry's health tracker.
+func (cc *CarrierCache) setHealthLocked(e *cacheEntry, h *cooldownHealth) {
+	e.health = h
+	cc.relinkLocked(e, false)
 }
 
 func (cc *CarrierCache) armCooldownResetLocked(key CarrierCacheKey, e *cacheEntry, now time.Time) {
@@ -298,7 +327,7 @@ func (cc *CarrierCache) armCooldownResetLocked(key CarrierCacheKey, e *cacheEntr
 	}
 	arm := &cooldownResetTimer{due: due}
 	h.timer = arm
-	arm.timer = cc.clockDomain.clockSource().AfterFunc(due.Sub(now), func() {
+	arm.timer = timeshim.AfterFuncAt(cc.clockDomain.clockSource(), due, func() {
 		cc.mu.Lock()
 		defer cc.mu.Unlock()
 		if h.timer != arm {

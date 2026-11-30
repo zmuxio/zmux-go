@@ -214,3 +214,67 @@ func TestAttemptDeadlineClampsToLastCoreTick(t *testing.T) {
 		t.Fatalf("deadline already at last tick = %v", err)
 	}
 }
+
+// TestRecoveryAttemptDeadlineIsMinOfThree: the opener's deadline is the
+// earliest of the caller's deadline, the attempt timeout, and the strict
+// recovery grace fence one clock tick before it closes (audit item 2).
+func TestRecoveryAttemptDeadlineIsMinOfThree(t *testing.T) {
+	const grace = 3 * time.Second
+	for _, tc := range []struct {
+		name            string
+		caller, timeout time.Duration
+		want            time.Duration
+		graceBound      bool
+	}{
+		{name: "caller", caller: time.Second, timeout: 5 * time.Second, want: time.Second},
+		{name: "attempt-timeout", caller: 10 * time.Second, timeout: 2 * time.Second, want: 2 * time.Second},
+		{name: "grace", caller: 10 * time.Second, timeout: 5 * time.Second, want: grace, graceBound: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk, client, server := fakeConfigs(func(c *Config) {
+					c.MaxIdleTimeout = -1
+					c.ResumeTimeout = grace
+				})
+				env := newMemMPEnv(t, client, server)
+				cleanupFakeMPEnv(t, env, clk)
+				boot, _ := env.client.Pipe(0)
+				if err := boot.Abort(); err != nil {
+					t.Fatal(err)
+				}
+				if !env.client.ConnectionState().Suspended {
+					t.Fatal("bootstrap failure did not suspend")
+				}
+				now := clk.Now()
+				ctx, cancel := context.WithDeadline(t.Context(), now.Add(tc.caller))
+				defer cancel()
+				v, err := env.client.Capacity()
+				if err != nil {
+					t.Fatal(err)
+				}
+				tx, err := env.client.BeginChange(ctx, ChangeRequest{PolicyRevision: v.PolicyRevision, Observed: v.Observed,
+					Add: []MemberSpec{testMemberSpec("", Both)}, Timeout: tc.timeout})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Cancel() }()
+				seen := make(chan time.Time, 1)
+				probe := func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+					d, _ := ctx.Deadline()
+					seen <- d
+					return nil, errors.New("deadline probe")
+				}
+				if _, err := tx.StartMember(0, probe); err != nil {
+					t.Fatal(err)
+				}
+				want := now.Add(tc.want)
+				if tc.graceBound {
+					want = want.Add(-client.ClockDomain.resolution())
+				}
+				if got := <-seen; !got.Equal(want) {
+					t.Fatalf("opener deadline %v, want %v", got.Sub(now), want.Sub(now))
+				}
+			})
+		})
+	}
+}

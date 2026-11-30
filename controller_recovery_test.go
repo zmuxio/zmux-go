@@ -135,7 +135,7 @@ func TestFeedbackTransferSplitsRiskAtKeyChange(t *testing.T) {
 
 func TestRecoveryOrderScoresAndRegistrationTies(t *testing.T) {
 	for _, choice := range []ChoicePolicy{ChoiceStatic, ChoiceD160} {
-		t.Run(fmt.Sprint(choice), func(t *testing.T) {
+		t.Run(choice.String(), func(t *testing.T) {
 			domain := NewClockDomain(timeshim.NewFake(time.Unix(0, 0)))
 			cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: domain})
 			a, b, c := recoveryTestCandidate("a", "a", Both), recoveryTestCandidate("b", "b", Both), recoveryTestCandidate("c", "c", Both)
@@ -143,7 +143,7 @@ func TestRecoveryOrderScoresAndRegistrationTies(t *testing.T) {
 			if err := cache.update(candKey("c", c), CacheUsable, CarrierObservation{}); err != nil {
 				t.Fatal(err)
 			}
-			got := ctl.recoveryOrder([]Candidate{b, c, a})
+			got := ctl.recoveryOrder([]Candidate{b, c, a}, nil)
 			if got[0].ID != "c" || got[1].ID != "a" || got[2].ID != "b" {
 				t.Fatalf("recovery order: %v %v %v", got[0].ID, got[1].ID, got[2].ID)
 			}

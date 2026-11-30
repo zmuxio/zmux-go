@@ -33,7 +33,7 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const hold = 5 * time.Second
 		clk, cc, sc := fakeConfigs(func(c *Config) {
-			c.StabilityPolicy.HoldFor = Set(hold)
+			c.SessionPolicy.StabilityPolicy.HoldFor = Set(hold)
 			c.JoinTimeout = time.Minute
 			c.SessionPolicy.Limits.SteadyAttachments = 6
 			c.Liveness.ProbeInterval = -1

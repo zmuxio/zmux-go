@@ -73,10 +73,11 @@ func TestProbePerPipeInterval(t *testing.T) {
 		}
 		// Pipe 0 keeps the session's 15 s (its PIPE_PING frames in this busy
 		// session also come from answers and return-pipe liveness).
-		e.client.lock()
-		pi, _ := e.client.s.PipeInfo(0)
-		e.client.unlock()
-		if k := time.Duration(pi.ProbeInterval); k != 15*time.Second {
+		interval := lockedValue(e.client, func() time.Duration {
+			pi, _ := e.client.s.PipeInfo(0)
+			return time.Duration(pi.ProbeInterval)
+		})
+		if k := interval; k != 15*time.Second {
 			t.Fatalf("pipe 0 probe interval %v, want the 15 s default", k)
 		}
 	})
@@ -197,7 +198,7 @@ func (d delayCounter) Plan(_ *shaping.RecordView, p *shaping.RecordPlan) {
 	d.plans.Add(1)
 	p.Delay = d.delay
 }
-func (d delayCounter) OnEvent(*shaping.Event, *shaping.Effects) {}
+func (d delayCounter) OnEvent(_ *shaping.Event, _ *shaping.Effects) {}
 
 // Probe records go through the shaper; a shaping delay well above
 // T_suspect counts from the record's hand-over to the carrier, so it never

@@ -86,7 +86,11 @@ func (s *Session) heldBytes(p *Pipe) uint64 {
 func (s *Session) limiterOf(p *Pipe) *limiter {
 	if !s.paced(p) {
 		p.out.snd.lim = nil
-		s.paceTimers.Cancel(&p.out.snd.pace)
+		if !p.out.snd.gated {
+			// A gated backlog-bound carrier's re-check uses the same
+			// deadline (gateRoom): cancelling it would leave the gate shut.
+			s.paceTimers.Cancel(&p.out.snd.pace)
+		}
 		return nil
 	}
 	ps := &p.out.snd

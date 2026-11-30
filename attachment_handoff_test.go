@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -244,17 +245,21 @@ func TestSplitSessionConfigCancellation(t *testing.T) {
 				a, b := net.Pipe()
 				c, d := net.Pipe()
 				const token = "AAAAAAAAAAAAAAAAAAAAAA"
-				result := make(chan error, 2)
-				go func() { result <- l.HandlePipe(first, PipeIO{R: b}, PipeHint{Pair: token, Uplink: true}) }()
-				go func() { result <- l.HandlePipe(second, PipeIO{W: c}, PipeHint{Pair: token}) }()
+				type res struct {
+					err   error
+					first bool
+				}
+				result := make(chan res, 2)
+				go func() { result <- res{l.HandlePipe(first, PipeIO{R: b}, PipeHint{Pair: token, Uplink: true}), true} }()
+				go func() { result <- res{l.HandlePipe(second, PipeIO{W: c}, PipeHint{Pair: token}), false} }()
 				client := make(chan error, 1)
 				go func() { _, err := Start(t.Context(), PipeIO{R: d, W: a}, RoleClient, cfg); client <- err }()
 				<-entered
 				stopFirst()
 				synctest.Wait()
 				select {
-				case err := <-result:
-					t.Logf("setup result: %v", err)
+				case r := <-result:
+					t.Logf("setup result: %v", r.err)
 					t.Fatal("one request cancelled combined setup")
 				default:
 				}
@@ -263,9 +268,18 @@ func TestSplitSessionConfigCancellation(t *testing.T) {
 				} else {
 					_ = l.Close()
 				}
+				// The halves share one outcome, the combined setup's end: the
+				// second request's cancellation ends it with
+				// context.Canceled, the listener's Close with net.ErrClosed,
+				// whichever step saw it first.
 				for range 2 {
-					if err := <-result; !errors.Is(err, context.Canceled) {
-						t.Fatalf("setup: %v", err)
+					r := <-result
+					want := context.Canceled
+					if reason == "listener" {
+						want = net.ErrClosed
+					}
+					if !errors.Is(r.err, want) {
+						t.Fatalf("setup (first half %v): %v, want %v", r.first, r.err, want)
 					}
 				}
 				if err := <-client; err == nil {
@@ -505,27 +519,41 @@ type gatedIdentity struct {
 	net.Conn
 	entered, gate chan struct{}
 	key           any
+	pass          int // calls answered before the gated one
 }
 
-func (r *gatedIdentity) CarrierConn() any { close(r.entered); <-r.gate; return r.key }
+func (r *gatedIdentity) CarrierConn() any {
+	if r.pass > 0 {
+		r.pass--
+		return r.key
+	}
+	close(r.entered)
+	<-r.gate
+	return r.key
+}
 
 // HS-04.
 func TestListenerLaneCancellationBeforeCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newMemMPEnv(t, mpConfig(), mpConfig())
+		checkPendingEmpty(t, e.lst)
 		key := new(int)
 		var laneKey [16]byte
 		e.server.locked(func() { e.server.s.SetCarrierConn(0, key); laneKey, _ = e.server.s.LaneKey() })
 		a, b := net.Pipe()
 		defer func() { _ = a.Close() }()
-		r := &gatedIdentity{b, make(chan struct{}), make(chan struct{}), key}
+		r := &gatedIdentity{b, make(chan struct{}), make(chan struct{}), key, 0}
 		result := make(chan error, 1)
 		go func() { result <- e.lst.HandlePipe(t.Context(), PipeIO{R: r}, PipeHint{}) }()
 		body := wire.AppendPipeLane(nil, laneKey[:], 0, 1)
 		if _, err := a.Write(append(varint.AppendVarint(nil, uint64(len(body))), body...)); err != nil {
 			t.Fatal(err)
 		}
-		<-r.entered
+		select {
+		case <-r.entered:
+		case err := <-result:
+			t.Fatalf("lane ended before the listener cutoff: %v", err)
+		}
 		_ = e.lst.Close()
 		close(r.gate)
 		if err := <-result; err == nil {
@@ -1087,7 +1115,7 @@ func TestBootstrapPublicationOrdersJoinAndLane(t *testing.T) {
 					cc, sc := mpConfig(), mpConfig()
 					cc.MaxLanes, sc.MaxLanes = 4, 4
 					outcomes := make(chan error, 2)
-					sc.JoinOutcome = func(_ *Conn, _ PipeID, err error) { outcomes <- err }
+					sc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
 					env := newMemMPEnv(t, cc, sc)
 					l := env.lst
 					if policy == "drain" {
@@ -1214,8 +1242,41 @@ func TestTakeoverStatsWriteOnlyWithoutTarget(t *testing.T) {
 	}
 }
 
+// awaitPublishersBlockedOnSlots waits until n bootstraps are published and
+// reserved in the Accept queue, each blocked giving back its slots, and
+// checks that the blocked publishers hold neither the listener lock nor
+// their session lock. A mutex wait is not durable under synctest, so it
+// polls; a publisher still holding a lock fails after the bound.
+func awaitPublishersBlockedOnSlots(t *testing.T, l *Listener, n int) {
+	t.Helper()
+	for range 1_000_000 {
+		if l.mu.TryLock() {
+			ready := l.queueHeld == n
+			l.mu.Unlock()
+			if ready {
+				conns := l.registry.snapshot(true)
+				free := len(conns) == n
+				for _, c := range conns {
+					if c.sessMu.TryLock() {
+						c.sessMu.Unlock()
+					} else {
+						free = false
+					}
+				}
+				if free {
+					return
+				}
+			}
+		}
+		runtime.Gosched()
+	}
+	t.Fatalf("publishers did not reach the slot release without locks (want %d)", n)
+}
+
 // HS-02a. Hold the pending-slot lock after reserving an arrival. Publication
-// can run, but HandlePipe cannot return the slot and deliver its result.
+// returns the slot before queueing the session for Accept, so neither Accept
+// nor HandlePipe completes while the lock is held. Cancelling then cannot
+// withdraw the published session: it is accepted and HandlePipe succeeds.
 func TestBootstrapCancellationAfterPublication(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
@@ -1238,18 +1299,28 @@ func TestBootstrapCancellationAfterPublication(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer client.Abort(0, "")
-		server, err := l.Accept(t.Context())
-		if err != nil {
-			t.Fatal(err)
+		type accepted struct {
+			c   *Conn
+			err error
 		}
-		defer server.Abort(0, "")
+		got := make(chan accepted, 1)
+		go func() { c, err := l.Accept(t.Context()); got <- accepted{c, err} }()
+		awaitPublishersBlockedOnSlots(t, l, 1)
 		cancel()
 		select {
+		case r := <-got:
+			t.Fatalf("Accept returned before the slot release: %v", r.err)
 		case err := <-done:
 			t.Fatalf("setup returned before slot release: %v", err)
 		default:
 		}
 		release()
+		r := <-got
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		server := r.c
+		defer server.Abort(0, "")
 		if err := <-done; err != nil {
 			t.Fatalf("published bootstrap returned %v", err)
 		}
@@ -1336,3 +1407,368 @@ func TestFallbackCancellationBeforeCommit(t *testing.T) {
 	c.checkOnce(t)
 	checkPendingEmpty(t, l)
 }
+
+func TestAcceptReleasesBootstrapSlotBeforeLaneAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cc, sc := mpConfig(), mpConfig()
+		cc.ClockDomain = NewClockDomain(timeshim.Real)
+		sc.ClockDomain = cc.ClockDomain
+		l := mustNewListener(&ListenerConfig{Config: sc, MaxPending: 1})
+		defer func() { _ = l.Close() }()
+		a, b := net.Pipe()
+		bootstrap := &requestHalf{Conn: b}
+		// The adapter retains its request reference even after HandlePipe
+		// returns. Slot release must occur while this reference is live.
+		defer bootstrap.tail.Finish()
+		source := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), 1)
+		hint := PipeHint{Source: source}
+		setup := make(chan error, 1)
+		go func() { setup <- l.HandlePipe(t.Context(), NetPipe(bootstrap), hint) }()
+		client, err := Client(t.Context(), a, cc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			client.Abort(0, "")
+			_ = a.Close()
+			<-client.Done()
+		}()
+		server, err := l.Accept(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			server.Abort(0, "")
+			_ = b.Close()
+			<-server.Done()
+		}()
+
+		l.pmu.Lock()
+		total, perSource := l.pending.Total(), l.pending.Held(l.sourceKey(source))
+		l.pmu.Unlock()
+		if total != 0 || perSource != 0 {
+			t.Fatalf("Accept left %d global and %d source pending slots", total, perSource)
+		}
+		key := new(int)
+		var laneKey [16]byte
+		server.locked(func() { server.s.SetCarrierConn(0, key); laneKey, _ = server.s.LaneKey() })
+		u, v := net.Pipe()
+		defer func() { _ = u.Close() }()
+		r := &notifiedLane{Conn: v, session: server, key: key, taken: make(chan struct{})}
+		result := make(chan error, 1)
+		go func() { result <- l.HandlePipe(t.Context(), PipeIO{R: r}, hint) }()
+		body := wire.AppendPipeLane(nil, laneKey[:], 0, 1)
+		if _, err := u.Write(append(varint.AppendVarint(nil, uint64(len(body))), body...)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; err != nil {
+			t.Fatalf("lane immediately after Accept: %v", err)
+		}
+		<-r.taken
+		if err := <-setup; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestListenerDefaultAcceptBacklog(t *testing.T) {
+	l := mustNewListener(nil)
+	defer func() { _ = l.Close() }()
+	if got := cap(l.accept); got != 1024 {
+		t.Fatalf("default Accept backlog = %d, want 1024", got)
+	}
+}
+
+// Publishers blocked on the pending-slot lock hold no listener or session
+// lock, so another bootstrap and the session's reader and writer proceed. A
+// Close in that gap returns the reserved queue place and aborts the session
+// that no one can accept.
+func TestBootstrapPublicationCloseReturnsReservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		l := mustNewListener(&ListenerConfig{Config: cfg, Backlog: 2})
+		defer func() { _ = l.Close() }()
+		var done [2]chan error
+		var arrivals [2]*Arrival
+		var clients []*Conn
+		for i := range arrivals {
+			a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			arrivals[i], done[i] = a, make(chan error, 1)
+		}
+		l.pmu.Lock()
+		release := sync.OnceFunc(l.pmu.Unlock)
+		defer release()
+		for i := range arrivals {
+			x, y := net.Pipe()
+			go func() { done[i] <- arrivals[i].HandlePipe(t.Context(), NetPipe(y), PipeHint{}) }()
+			c, err := Client(t.Context(), x, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clients = append(clients, c)
+		}
+		defer func() {
+			for _, c := range clients {
+				c.Abort(0, "")
+			}
+		}()
+		// Both publications reserved a place while the slot lock is held.
+		awaitPublishersBlockedOnSlots(t, l, 2)
+		sessions := l.registry.snapshot(true)
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		for i := range done {
+			if err := <-done[i]; err != nil {
+				t.Fatalf("published bootstrap %d returned %v", i, err)
+			}
+		}
+		for _, c := range sessions {
+			<-c.Done()
+		}
+		l.mu.Lock()
+		held, queued := l.queueHeld, len(l.accept)
+		l.mu.Unlock()
+		if held != 0 || queued != 0 {
+			t.Fatalf("reserved %d places and queued %d sessions after Close", held, queued)
+		}
+		synctest.Wait()
+		checkPendingEmpty(t, l)
+		if _, err := l.Accept(t.Context()); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Accept after Close = %v", err)
+		}
+	})
+}
+
+// A reserved place counts against the backlog: with the slots still held,
+// the next bootstrap is refused after its parameters, without waiting for
+// the slot lock, and the reserved session is accepted once they are free.
+func TestBootstrapReservationCountsAgainstBacklog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		l := mustNewListener(&ListenerConfig{Config: cfg, Backlog: 1})
+		defer func() { _ = l.Close() }()
+		var arrivals [2]*Arrival
+		for i := range arrivals {
+			a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			arrivals[i] = a
+		}
+		l.pmu.Lock()
+		release := sync.OnceFunc(l.pmu.Unlock)
+		defer release()
+		first := make(chan error, 1)
+		x, y := net.Pipe()
+		go func() { first <- arrivals[0].HandlePipe(t.Context(), NetPipe(y), PipeHint{}) }()
+		kept, err := Client(t.Context(), x, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer kept.Abort(0, "")
+		awaitPublishersBlockedOnSlots(t, l, 1)
+
+		second := make(chan error, 1)
+		x2, y2 := net.Pipe()
+		go func() { second <- arrivals[1].HandlePipe(t.Context(), NetPipe(y2), PipeHint{}) }()
+		gate := newRefusalGate(x2)
+		refused, err := Client(t.Context(), gate, cfg)
+		if err != nil {
+			t.Fatal(err) // the parameters come first
+		}
+		gate.release()
+		if e := <-second; !errors.Is(e, errRefused) {
+			t.Fatalf("second bootstrap returned %v, want a refusal", e)
+		}
+		<-refused.Done()
+		_ = x2.Close()
+		if err := refused.Wait(); err == nil {
+			t.Fatal("a bootstrap beyond the reserved queue ended without a refusal")
+		}
+		release()
+		if err := <-first; err != nil {
+			t.Fatalf("reserved bootstrap returned %v", err)
+		}
+		server, err := l.Accept(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Abort(0, "")
+		// The refused carrier's slot is also free once its refusal is
+		// flushed (see TestRefusedBootstrapReleasesSlotInBoundedTime).
+		time.Sleep(refusalSlotBound)
+		synctest.Wait()
+		checkPendingEmpty(t, l)
+	})
+}
+
+// refusalSlotBound bounds how long a refused bootstrap keeps its pending slot
+// on the controlled clock: CONNECTION_CLOSE gets core.CloseLimit to be
+// written, then the carrier lingers up to carrierio.MaxLinger before it is
+// closed, whatever the peer does.
+const refusalSlotBound = time.Second + 2*time.Second + time.Second // CloseLimit, MaxLinger, margin
+
+// refusalGate is the client end of a bootstrap the listener refuses after
+// its parameters. The product does not order Client's return against the
+// refusal: the listener decides it once the client's parameters arrive, and
+// its writer may still be holding its own parameters then, so both can go
+// out in one record, which the client processes at once, and Client returns
+// the refusal; otherwise Client returns the session, which then ends with
+// it. The gate fixes the second order: the client's first write waits until
+// the listener's first record has been read, so that record is out before
+// the listener can decide, and every later read waits for release (or
+// Close), so Client resumes before the refusal is processed.
+type refusalGate struct {
+	net.Conn
+	seen    chan struct{} // the listener's first record was read
+	held    chan struct{}
+	closed  chan struct{}
+	in      []byte // read from the carrier, not yet handed out
+	out     []byte // the listener's first record, handed out first
+	opened  bool
+	once    sync.Once
+	relOnce sync.Once
+}
+
+func newRefusalGate(c net.Conn) *refusalGate {
+	return &refusalGate{Conn: c, seen: make(chan struct{}), held: make(chan struct{}), closed: make(chan struct{})}
+}
+
+func (g *refusalGate) release() { g.relOnce.Do(func() { close(g.held) }) }
+
+// record reads the first varint-length-prefixed record of the carrier.
+func (g *refusalGate) record() error {
+	for {
+		if v, n := varint.ConsumeVarint(g.in); n > 0 && len(g.in) >= n+int(v) {
+			g.out, g.in = g.in[:n+int(v)], g.in[n+int(v):]
+			return nil
+		}
+		var b [512]byte
+		n, err := g.Conn.Read(b[:])
+		g.in = append(g.in, b[:n]...)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (g *refusalGate) Read(b []byte) (int, error) {
+	if !g.opened {
+		g.opened = true
+		err := g.record()
+		close(g.seen)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if len(g.out) == 0 {
+		select {
+		case <-g.held:
+		case <-g.closed:
+			return 0, net.ErrClosed
+		}
+		if len(g.in) > 0 {
+			n := copy(b, g.in)
+			g.in = g.in[n:]
+			return n, nil
+		}
+		return g.Conn.Read(b)
+	}
+	n := copy(b, g.out)
+	g.out = g.out[n:]
+	return n, nil
+}
+
+func (g *refusalGate) Write(b []byte) (int, error) {
+	select {
+	case <-g.seen:
+	case <-g.closed:
+		return 0, net.ErrClosed
+	}
+	return g.Conn.Write(b)
+}
+
+func (g *refusalGate) Close() error {
+	g.once.Do(func() { close(g.closed) })
+	return g.Conn.Close()
+}
+
+// A bootstrap refused at the backlog keeps its pending slot only while its
+// refusal is flushed. The listener then closes the carrier itself within a
+// bound, so a peer that never closes, or never reads, cannot hold slots
+// against MaxPending or MaxPendingPerSource.
+func TestRefusedBootstrapReleasesSlotInBoundedTime(t *testing.T) {
+	for _, mode := range []string{"peer never closes", "peer never reads"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+				l := mustNewListener(&ListenerConfig{Config: cfg, Backlog: 1})
+				defer func() { _ = l.Close() }()
+				var clients []*Conn
+				var gate *refusalGate
+				defer func() {
+					gate.release() // the carrier's close reaches the peer
+					for _, c := range clients {
+						c.Abort(0, "")
+					}
+				}()
+				for i := range 2 {
+					a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					x, y := net.Pipe()
+					var peer net.Conn
+					switch {
+					case i == 0:
+						peer = x
+					case mode == "peer never closes": // the refused one reads the parameters only
+						gate = newRefusalGate(x)
+						peer = noCloseConn{gate}
+					default:
+						gate = newRefusalGate(x)
+						peer = gate
+					}
+					done := make(chan error, 1)
+					go func() { done <- a.HandlePipe(t.Context(), NetPipe(y), PipeHint{}) }()
+					c, err := Client(t.Context(), peer, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if i == 1 && mode == "peer never closes" {
+						gate.release() // it reads the refusal, and never closes
+					}
+					clients = append(clients, c)
+					if e := <-done; (i == 1) != errors.Is(e, errRefused) {
+						t.Fatalf("bootstrap %d returned %v", i, e)
+					}
+				}
+				server, err := l.Accept(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer server.Abort(0, "")
+				l.pmu.Lock()
+				held := l.pending.Total()
+				l.pmu.Unlock()
+				if held != 1 {
+					t.Fatalf("pending while the refusal is flushed: %d, want the refused carrier's", held)
+				}
+				time.Sleep(refusalSlotBound)
+				synctest.Wait()
+				checkPendingEmpty(t, l)
+			})
+		})
+	}
+}
+
+// noCloseConn is a peer that never closes its end.
+type noCloseConn struct{ net.Conn }
+
+func (noCloseConn) Close() error      { return nil }
+func (noCloseConn) CloseWrite() error { return nil }

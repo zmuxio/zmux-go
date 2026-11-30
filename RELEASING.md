@@ -6,12 +6,13 @@ This repository holds five released Go modules. Tag the root module as
 ## Local development
 
 Create a local workspace from the repository root to build all modules
-against the checkout.
+against the checkout and let GoLand index references across modules.
 
 ```bash
-go work init . ./zmuxquic ./zmuxh3 ./zmuxws ./seal ./examples/xorpipe ./interop/webpeer
+go work init . ./zmuxquic ./zmuxh3 ./zmuxws ./seal ./examples/xorpipe ./interop/webpeer ./interop/dgpeer
 ```
 
+If `go.work` already exists, use `go work use` with the same directories.
 CI creates its workspace in a temporary directory. The examples and
 interop peers have their own modules for development and receive no tags.
 

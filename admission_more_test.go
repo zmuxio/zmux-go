@@ -133,7 +133,7 @@ func admitOnce(t *testing.T, adm *Admission, p func() (PipeIO, func()), seen *[]
 // variantNamed is the per-variant count of name (zero if none).
 func variantNamed(vs []VariantStat, name string) VariantStat {
 	for _, v := range vs {
-		if !v.Overflow && v.Name == name {
+		if v.Name == name {
 			return v
 		}
 	}
@@ -244,7 +244,7 @@ func newFirstMsgCarrier(msgs ...[]byte) *firstMsgCarrier {
 	return m
 }
 
-func (m *firstMsgCarrier) ReadMessage(int) (ReceivedMessage, error) {
+func (m *firstMsgCarrier) ReadMessage(_ int) (ReceivedMessage, error) {
 	select {
 	case b := <-m.msgs:
 		return OwnMessage(b), nil
@@ -319,11 +319,9 @@ func TestAdmissionMaxPeekConfig(t *testing.T) {
 	}
 }
 
-// Past MaxAdmissionVariants distinct variants, the outcomes of further
-// ones share the Overflow bucket, listed last; the names come sorted.
-func TestAdmissionVariantBound(t *testing.T) {
+func TestAdmissionVariantsRemainDistinct(t *testing.T) {
 	var c admissionCounters
-	for i := MaxAdmissionVariants + 2; i > 0; i-- {
+	for i := 66; i > 0; i-- {
 		c.count(Decision{Variant: fmt.Sprintf("v%03d", i), Verdict: VerdictAccept})
 	}
 	c.count(Decision{Variant: "v001", Verdict: VerdictClose})
@@ -333,20 +331,18 @@ func TestAdmissionVariantBound(t *testing.T) {
 	c.stallOverflow.Add(1)
 	c.variant("v999", VerdictStall)
 	vs := c.variantStats()
-	if len(vs) != MaxAdmissionVariants+1 {
+	if len(vs) != 67 {
 		t.Fatalf("%d variants", len(vs))
 	}
-	for i := 1; i < MaxAdmissionVariants; i++ {
-		if vs[i-1].Name >= vs[i].Name || vs[i].Overflow {
+	for i := 1; i < len(vs); i++ {
+		if vs[i-1].Name >= vs[i].Name {
 			t.Fatalf("variants %+v not sorted", vs)
 		}
 	}
-	// The first MaxAdmissionVariants seen were v066 down to v003.
-	if vs[0] != (VariantStat{Name: "v003", Accepted: 1, Takeover: 1}) {
-		t.Fatalf("first %+v", vs[0])
-	}
-	if o := vs[MaxAdmissionVariants]; o != (VariantStat{Overflow: true, Accepted: 2, Fallback: 1, Stalled: 1, Closed: 1}) {
-		t.Fatalf("overflow %+v", o)
+	if vs[0] != (VariantStat{Name: "v001", Accepted: 1, Fallback: 1, Closed: 1}) ||
+		vs[2] != (VariantStat{Name: "v003", Accepted: 1, Takeover: 1}) ||
+		vs[66] != (VariantStat{Name: "v999", Stalled: 1}) {
+		t.Fatalf("variants %+v", vs)
 	}
 	var sum VariantStat
 	for _, b := range vs {

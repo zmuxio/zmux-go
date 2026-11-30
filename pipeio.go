@@ -254,9 +254,9 @@ type Aborter interface{ Abort(cause error) }
 // false when it cannot tell. The driver queries it outside the session
 // lock before each write, so a count is at most one write opportunity old
 // (PipeStats.QueuedBytes, the scheduler's Q_p, the limiter's base RTT).
-// A backlog alone does not bound the carrier: such a pipe stays paced;
-// only a low-water mark lets the carrier bound
-// itself.
+// A carrier with a backlog count and no low-water mark is not paced by the
+// limiter: the core bounds it at the low-water mark, handing it at most the
+// mark less its count and the write in progress.
 type UnsentReporter interface{ Unsent() (n uint64, ok bool) }
 
 // FailureReporter is a half whose carrier reports its own failure:

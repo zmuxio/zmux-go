@@ -3,6 +3,8 @@ package zmux
 import (
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
@@ -50,6 +52,7 @@ func (sc *SessionControl) observeAttemptLocked(a AttemptSnapshot, peerRetry time
 				break
 			}
 		}
+		sc.commitAffinityLocked()
 	}
 }
 
@@ -141,6 +144,7 @@ func (sc *SessionControl) observeMembersLocked(edges []core.MemberHealthChange) 
 	}
 	if len(edges) != 0 {
 		sc.armFeedbackLocked()
+		sc.commitAffinityLocked()
 	}
 }
 
@@ -172,9 +176,8 @@ func (sc *SessionControl) armFeedbackLocked() {
 		}
 		return
 	}
-	delay := max(next.Sub(sc.c.clk.source().Now()), 0)
 	if sc.feedbackTimer == nil {
-		sc.feedbackTimer = sc.c.clk.afterFunc(delay, func() {
+		sc.feedbackTimer = timeshim.AfterFuncAt(sc.c.clk.source(), next, func() {
 			sc.c.locked(func() {
 				if sc.c.control != sc || sc.ctx.Err() != nil {
 					return
@@ -188,7 +191,7 @@ func (sc *SessionControl) armFeedbackLocked() {
 			})
 		})
 	} else {
-		sc.feedbackTimer.Reset(delay)
+		timeshim.ResetAt(sc.c.clk.source(), sc.feedbackTimer, next)
 	}
 }
 

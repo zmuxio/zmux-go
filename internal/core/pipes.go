@@ -3,6 +3,7 @@ package core
 import (
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/wire"
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // PhysicalFault identifies a connection-wide event observed by an adapter.
@@ -21,6 +22,8 @@ const (
 
 // CarrierInfo describes a carrier half to the core.
 type CarrierInfo struct {
+	ReceiveCarrier  carrierstats.CarrierID
+	CounterSampler  *carrierstats.Sampler
 	CarrierIdentity any    // comparable actual outbound connection identity
 	FateDomain      string // host-attested independent outbound domain
 	Liveness        PipeLiveness
@@ -74,6 +77,10 @@ type ChannelUse struct {
 
 // Pipe is one attachment.
 type Pipe struct {
+	injections         shaping.InjectionStats // outcomes of cover requests on the pipe
+	recordSplits       shaping.RecordSplitStats
+	grants             shaping.GrantStats
+	handshakeOut       uint64 // proved handshake bytes before the first shaping instance
 	member             *Member
 	datagramFeedback   *datagramFeedback
 	datagramCopies     []datagramCopy
@@ -145,6 +152,7 @@ type inDir struct {
 	// The last PIPE_ACK sent (acked: one was), for the
 	// immediate acknowledgement of an ack-eliciting record after
 	// zmux_max_ack_delay without one.
+	quality *peerQualityReceive
 	elicit  uint64 // ack-eliciting record bytes since the last snapshot
 	ackedAt Time
 	acked   bool
@@ -162,6 +170,7 @@ type inLane struct {
 	pos  uint64
 	recs uint64
 	// Acknowledgement generation.
+	timing     *ackTiming
 	reported   uint64 // position last reported
 	posAt      Time   // when pos last advanced
 	expectLane bool   // the first record must start with PIPE_LANE
@@ -171,6 +180,7 @@ type inLane struct {
 }
 
 type outDir struct {
+	wireOut     uint64 // proved outbound wire bytes of the attachment (shaping observation)
 	sig         *WriteSignal
 	lo          laneOut
 	lanes       []*outLane
@@ -228,13 +238,34 @@ func (s *Session) AttachBootstrap(in, out CarrierInfo, writer *WriteSignal) *Pip
 	s.pipes = append(s.pipes, p)
 	s.addMemberPipe(nil, p, DirectionBoth)
 	s.updateDatagramReportLimit()
-	if l := &s.cfg.Local; l.Has&wire.HasDatagram != 0 && (out.Channel || l.Has&wire.HasMultipath != 0) {
-		// A pipe carrier can have a datagram channel: the bootstrap's, or
-		// one a multipath session joins.
-		l.Has |= wire.HasCarrierDatagrams | wire.HasCarrierDatagramPadding
+	if !s.paramsPresented {
+		s.addCarrierDatagramParams(out.Channel)
 	}
 	s.requestPoll(p.id, 0, writer)
 	return p
+}
+
+// addCarrierDatagramParams offers carrier datagrams when a pipe carrier can
+// have a datagram channel: the bootstrap's (channel), or one a multipath
+// session joins.
+func (s *Session) addCarrierDatagramParams(channel bool) {
+	if l := &s.cfg.Local; l.Has&wire.HasDatagram != 0 && (channel || l.Has&wire.HasMultipath != 0) {
+		l.Has |= wire.HasCarrierDatagrams | wire.HasCarrierDatagramPadding
+	}
+}
+
+// PresentParams fixes the transport parameters before the bootstrap pipe
+// is attached, for a layer that carries the first record ahead of it
+// (PipeHint.FirstBytes), and returns them: the record the layer carries is
+// then the one the session takes as written. The bootstrap carrier's own
+// channel is not known yet, so only a multipath session offers carrier
+// datagrams; AttachBootstrap changes nothing after it.
+func (s *Session) PresentParams() *wire.Params {
+	if !s.paramsPresented {
+		s.addCarrierDatagramParams(false)
+		s.paramsPresented = true
+	}
+	return &s.cfg.Local
 }
 
 // pipe returns the attachment with id.

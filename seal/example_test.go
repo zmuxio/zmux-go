@@ -14,15 +14,15 @@ import (
 
 type oneToken struct{ handle, psk []byte }
 
-func (g oneToken) Resolve(context.Context, []byte, netip.AddrPort) ([]byte, error) {
+func (g oneToken) Resolve(_ context.Context, _ []byte, _ netip.AddrPort) ([]byte, error) {
 	return g.psk, nil
 }
 
-func (g oneToken) Credential(context.Context, seal.CredentialRequest) (*seal.Credential, error) {
+func (g oneToken) Credential(_ context.Context, _ seal.CredentialRequest) (*seal.Credential, error) {
 	return nil, nil //nolint:nilnil // a nil Credential means none, per Gate
 }
 
-func (g oneToken) Commit(context.Context, seal.CommitRequest) (any, error) {
+func (g oneToken) Commit(_ context.Context, _ seal.CommitRequest) (any, error) {
 	return "client 1", nil
 }
 

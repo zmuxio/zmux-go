@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -530,7 +531,7 @@ func TestSpliceControlReliableResetUsesOutputOffset(t *testing.T) {
 		cs, ss, c := controlledRelay(t, nil, opts, true)
 		r := injectSpliceTest(t, c.AtoB, SpliceInjection{Kind: SpliceCapsule, Type: 41, Data: []byte("injection")})
 		<-r.Done
-		raw := appendCapsuleHeader(nil, 17, 1)
+		raw := wire.AppendCapsuleHeader(nil, capsuleDatagram, 17, 1)
 		if _, err := cs.Write(append(raw, 'a')); err != nil {
 			t.Fatal(err)
 		}
@@ -541,14 +542,15 @@ func TestSpliceControlReliableResetUsesOutputOffset(t *testing.T) {
 		close(resume)
 		got, err := io.ReadAll(ss)
 		expected := append(varint.AppendVarint(varint.AppendVarint(nil, 41), 9), []byte("injection")...)
-		expected = append(expected, appendCapsuleHeader(nil, 17, len(output))...)
+		expected = append(expected, wire.AppendCapsuleHeader(nil, capsuleDatagram, 17, len(output))...)
 		expected = append(expected, output...)
 		var se *StreamError
 		if !bytes.Equal(got, expected) || !errors.As(err, &se) || se.ErrorCode != 92 {
 			t.Fatalf("output was %x want %x: %v", got, expected, err)
 		}
 		_ = ss.Close()
-		if result, err := c.Wait(t.Context()); err != nil || result.AtoB.Bytes != uint64(len(expected)) {
+		if result, err := c.Wait(t.Context()); err != nil || result.AtoB.Bytes != 9 || result.AtoB.DatagramBytes != uint64(len(output)) ||
+			result.AtoB.CompleteOutputBytes != uint64(len(expected)) {
 			t.Fatalf("result %+v: %v", result, err)
 		}
 	})
@@ -722,6 +724,9 @@ func TestSpliceCapsuleHeaderCopyMeters(t *testing.T) {
 	})
 }
 
+// visitSpliceFrames decodes the records a session wrote; the sessions of
+// these tests run the default configuration on both ends, so their PIPE_ACK
+// carries ACK Time (zmux_ack_time in use).
 func visitSpliceFrames(b []byte, visit func(*wire.Frame)) {
 	for len(b) != 0 {
 		size, n := varint.ConsumeVarint(b)
@@ -732,12 +737,68 @@ func visitSpliceFrames(b []byte, visit func(*wire.Frame)) {
 		b = b[n+int(size):]
 		for len(record) != 0 {
 			var f wire.Frame
-			n, err := wire.DecodeFrame(record, &f)
+			n, err := wire.DecodeFrameWith(wire.Parts{Head: record}, &f, wire.Syntax{AckTime: true})
 			if err != nil {
 				panic(err)
 			}
 			visit(&f)
 			record = record[n:]
 		}
+	}
+}
+
+func TestSpliceHookChainAndOutputsExceedSixteen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const count = 24
+		hooks := make([]SpliceHook, count)
+		hooks[0] = func(_ context.Context, u SpliceUnit) (SpliceDecision, error) {
+			outputs := make([]SplicePayload, 0, count)
+			for i := range count {
+				p, err := u.Payload(0).Slice(i, i+1)
+				if err != nil {
+					return SpliceDecision{}, err
+				}
+				outputs = append(outputs, p)
+			}
+			return SpliceDecision{Replacement: outputs}, nil
+		}
+		for i := 1; i < len(hooks); i++ {
+			hooks[i] = func(_ context.Context, u SpliceUnit) (SpliceDecision, error) {
+				if u.Len() != count {
+					return SpliceDecision{}, fmt.Errorf("got %d members, want %d", u.Len(), count)
+				}
+				return SpliceDecision{}, nil
+			}
+		}
+		opts := &SpliceOptions{HooksAtoB: SpliceHooks{Stream: hooks}}
+		client, server, relay := controlledRelay(t, nil, opts, false)
+		input := bytes.Repeat([]byte("x"), count)
+		receipt := injectSpliceTest(t, relay.AtoB, SpliceInjection{Kind: SpliceStream, Data: input})
+		got := make([]byte, count)
+		if _, err := io.ReadFull(server, got); err != nil || !bytes.Equal(got, input) {
+			t.Fatalf("read %q, %v", got, err)
+		}
+		if result := <-receipt.Done; result.Bytes != count || result.Outputs != count {
+			t.Fatalf("receipt: %+v", result)
+		}
+		if stats := finishSpliceTest(t, client, server, relay); stats.AtoB.HookCalls != count {
+			t.Fatalf("hook calls: %v", stats.AtoB.HookCalls)
+		}
+	})
+}
+
+func TestSpliceSelectWakesBeyondReflectLimit(t *testing.T) {
+	pending, ready := make(chan struct{}), make(chan struct{})
+	close(ready)
+	cases := make([]reflect.SelectCase, 65537)
+	for i := range cases {
+		cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(pending)}
+	}
+	cases[len(cases)-1].Chan = reflect.ValueOf(ready)
+	wait, stop := spliceSelectCases(cases)
+	defer stop()
+	i, _, _ := reflect.Select(wait)
+	if i != len(wait)-1 {
+		t.Fatalf("select returned case %d of %d", i, len(wait))
 	}
 }

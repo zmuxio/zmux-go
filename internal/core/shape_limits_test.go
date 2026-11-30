@@ -22,15 +22,15 @@ type injectShaper struct {
 	n        int
 }
 
-func (x *injectShaper) Capabilities() shaping.Caps                    { return 0 }
-func (x *injectShaper) Plan(*shaping.RecordView, *shaping.RecordPlan) {}
+func (x *injectShaper) Capabilities() shaping.Caps                        { return 0 }
+func (x *injectShaper) Plan(_ *shaping.RecordView, _ *shaping.RecordPlan) {}
 func (x *injectShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	switch e.Kind {
 	case shaping.EventStart:
 		r.Set, r.HasWake, r.Wake = shaping.EffectWake, true, e.Now+1
 	case shaping.EventTimer:
 		r.Set = shaping.EffectInject
-		r.Injection = shaping.Injection{ID: 1, At: e.Now, PadBytes: x.n}
+		r.Injection = shaping.Injection{ID: 1, NotBefore: e.Now, PadBytes: x.n}
 	case shaping.EventInjectionAccepted:
 		x.injected = append(x.injected, e.Len)
 		r.Set = shaping.EffectInject
@@ -70,12 +70,22 @@ func poll(t *testing.T, s *Session, p *Pipe, limit int, now Time) []int {
 	t.Helper()
 	b := GetBatch()
 	defer PutBatch(b)
+	defer feedbackTurn(s)
 	if !s.PollTransmit(p.id, 0, b, limit, now) {
 		return nil
 	}
 	sizes := recordSizes(b)
 	s.WriteDone(b, b.Len(), nil, now)
 	return sizes
+}
+
+// feedbackTurn dispatches the queued cover feedback, as the owner's next turn
+// does.
+func feedbackTurn(s *Session) {
+	if s.shp == nil {
+		return
+	}
+	s.dispatchFeedback()
 }
 
 // NoInjection and NoPadding allow no injection at all.

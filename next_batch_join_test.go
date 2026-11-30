@@ -34,7 +34,6 @@ func testJoinAuthorizationGeneration(t *testing.T, stage string) {
 		}
 	}
 	scfg.SessionPolicy.Revision = 1
-	scfg.SessionPolicy.AuthGeneration = 1
 	scfg.SessionPolicy.AuthorizeJoin = authorize
 	e := newMemMPEnv(t, ccfg, scfg)
 	a, b := net.Pipe()
@@ -47,7 +46,7 @@ func testJoinAuthorizationGeneration(t *testing.T, stage string) {
 		clientResult <- err
 	}()
 	first := <-entered
-	if first.AuthGeneration != 1 || first.Session != e.server.id ||
+	if first.AuthGeneration != 0 || first.Session != e.server.id ||
 		first.Direction != DirectionReceiveOnly || first.RecordMode != RecordSealed {
 		t.Fatalf("authorization input = %+v", first)
 	}
@@ -62,7 +61,7 @@ func testJoinAuthorizationGeneration(t *testing.T, stage string) {
 	}
 	policy := scfg.SessionPolicy
 	policy.Revision++
-	policy.AuthGeneration++
+	policy.RevokeJoinAuthorization = true
 	if err := e.server.SetSessionPolicy(policy); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +96,58 @@ func testJoinAuthorizationGeneration(t *testing.T, stage string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second := <-entered; second.AuthGeneration != 2 || second.PipeID != joined.ID() {
+	if second := <-entered; second.AuthGeneration != 1 || second.PipeID != joined.ID() {
 		t.Fatalf("new Join authorized with %+v", second)
 	}
+}
+
+func TestReplacingJoinAuthorizerKeepsPendingAuthorization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scfg := mpConfig()
+		entered, release := make(chan JoinAuthorization, 1), make(chan struct{})
+		scfg.SessionPolicy.AuthorizeJoin = func(ctx context.Context, req JoinAuthorization) (JoinVerdict, error) {
+			entered <- req
+			select {
+			case <-release:
+				return JoinPermit, nil
+			case <-ctx.Done():
+				return JoinDeny, ctx.Err()
+			}
+		}
+		e := newMemMPEnv(t, mpConfig(), scfg)
+		firstCarrier, err := e.pipeDialer()(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() {
+			_, err := e.client.AddPipe(t.Context(), firstCarrier, PipeOptions{})
+			result <- err
+		}()
+		first := <-entered
+		policy := scfg.SessionPolicy
+		policy.Revision++
+		newAuthorizer := make(chan JoinAuthorization, 1)
+		policy.AuthorizeJoin = func(_ context.Context, req JoinAuthorization) (JoinVerdict, error) {
+			newAuthorizer <- req
+			return JoinPermit, nil
+		}
+		if err := e.server.SetSessionPolicy(policy); err != nil {
+			t.Fatal(err)
+		}
+		policy.RevokeJoinAuthorization = true
+		if err := e.server.SetSessionPolicy(policy); !errors.Is(err, ErrSessionPolicyConflict) {
+			t.Fatalf("same-revision revocation: %v", err)
+		}
+		close(release)
+		if err := <-result; err != nil {
+			t.Fatalf("pending join under original authorizer: %v", err)
+		}
+		e.addPipe(t, PipeOptions{})
+		second := <-newAuthorizer
+		view, err := e.server.Capacity()
+		if err != nil || view.AuthGeneration != first.AuthGeneration || second.AuthGeneration != first.AuthGeneration {
+			t.Fatalf("authorization generation changed: %d, %d, %+v, %v", first.AuthGeneration, second.AuthGeneration, view, err)
+		}
+	})
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
+	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
 type capsuleCase struct {
@@ -112,7 +113,7 @@ func TestCapsuleVectors(t *testing.T) {
 			var enc []byte
 			for _, p := range c.Packets {
 				pl, _ := hex.DecodeString(p.Payload)
-				enc = append(appendCapsuleHeader(enc, p.Context, len(pl)), pl...)
+				enc = append(wire.AppendCapsuleHeader(enc, capsuleDatagram, p.Context, len(pl)), pl...)
 			}
 			if !bytes.Equal(enc, c.bytes(t)) {
 				t.Errorf("%s: encodes to %x", c.ID, enc)
@@ -284,10 +285,8 @@ func testPacketStreamPolicies(t *testing.T) {
 	}
 	read(small, 3, true)
 	synctest.Wait() // Complete the sender's I/O callback before reading its stats.
-	if st := do.Stats(); st.DroppedTooLarge != 1 || st.SentDatagrams != 1 {
-		t.Fatalf("DatagramOnly stats %+v", st)
-	}
-	if st := w.Stats(); st.SentDatagrams != 3 || st.SentCapsules != 1 {
+	// The send counts belong to the stream, shared by its three wrappers.
+	if st := do.Stats(); st.DroppedTooLarge != 1 || st.SentDatagrams != 4 || st.SentCapsules != 2 || w.Stats() != st {
 		t.Fatalf("writer stats %+v", st)
 	}
 	if st := r.Stats(); st.ReceivedDatagrams != 4 || st.ReceivedCapsules != 2 {
@@ -345,7 +344,7 @@ func TestPacketStreamResumesInterruptedRead(t *testing.T) {
 		cs, ss := openPackets(t, ctx, client, server)
 		r := mustPackets(t, ss, nil)
 		payload := []byte("0123456789")
-		full := append(appendCapsuleHeader(nil, 9, len(payload)), payload...)
+		full := append(wire.AppendCapsuleHeader(nil, capsuleDatagram, 9, len(payload)), payload...)
 		if _, err := cs.Write(full[:6]); err != nil {
 			t.Fatal(err)
 		}

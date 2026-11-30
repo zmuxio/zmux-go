@@ -260,8 +260,12 @@ func (s *Session) lanesAcked(p *Pipe, ol *outLane) {
 // on every lane of every pipe that has not failed, and what a failed or
 // suspect pipe's loss queued to go again (it is covered once a live pipe's
 // PIPE_ACK covers its new copy). Without a live outbound pipe nothing more
-// can be covered.
+// can be covered, nor once every inbound lane has ended: a PIPE_ACK could
+// only arrive on one.
 func (s *Session) lanesCovered() bool {
+	if s.inboundEnded() {
+		return true
+	}
 	live := false
 	for _, p := range s.pipes {
 		if p.out == nil || p.out.failed {
@@ -279,6 +283,17 @@ func (s *Session) lanesCovered() bool {
 		}
 	}
 	return !live || !s.feat.Multipath || !s.resendPending()
+}
+
+// inboundEnded reports whether every inbound pipe has ended (also when
+// there is none).
+func (s *Session) inboundEnded() bool {
+	for _, p := range s.pipes {
+		if p.in != nil && !p.in.ended {
+			return false
+		}
+	}
+	return true
 }
 
 // resendPending reports information a pipe's loss queued to go again and

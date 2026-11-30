@@ -62,30 +62,28 @@ type ClientConn struct {
 	dialing bool
 }
 
-// NewClientConn starts HTTP/3 on an established connection. The connection
-// must have negotiated ALPN h3 and enabled QUIC datagrams. The caller uses
+// NewClientConn starts HTTP/3 after the QUIC handshake completes. The host
+// configures HTTP/3 ALPN and QUIC datagrams before dialing. The caller uses
 // one binding for the lifetime of the connection and closes it when done.
-func (t *Transport) NewClientConn(qc *quic.Conn) (*ClientConn, error) {
+func (t *Transport) NewClientConn(ctx context.Context, qc *quic.Conn) (*ClientConn, error) {
 	if t == nil {
 		return nil, net.ErrClosed
 	}
 	if err := wtConnError(qc); err != nil {
 		return nil, err
 	}
-	select {
-	case <-qc.HandshakeComplete():
-	default:
-		return nil, errors.New("zmuxh3: QUIC handshake is incomplete")
+	if err := waitQUICHandshake(ctx, qc.Context(), qc.HandshakeComplete()); err != nil {
+		return nil, err
 	}
-	state := qc.ConnectionState()
-	if state.TLS.NegotiatedProtocol != http3.NextProtoH3 || !state.SupportsDatagrams.Local {
-		return nil, errors.New("zmuxh3: WebTransport needs HTTP/3 and QUIC datagrams")
-	}
+	return newWTClient(qc), nil
+}
+
+func newWTClient(qc *quic.Conn) *ClientConn {
 	tr := &http3.Transport{EnableDatagrams: true, AdditionalSettings: wtAdvertisedSettings(nil)}
 	raw := tr.NewRawClientConn(qc)
 	c := newWTConn(qc, false, 0, 0)
 	c.runClient(raw)
-	return &ClientConn{conn: c, h3: raw}, nil
+	return &ClientConn{conn: c, h3: raw}
 }
 
 // ConnectError reports the final HTTP status of a refused CONNECT.
@@ -243,13 +241,9 @@ func DialSession(ctx context.Context, t *Transport, rawURL string, h http.Header
 		delete(t.conns, qc)
 		t.mu.Unlock()
 	})
-	select {
-	case <-qc.HandshakeComplete():
-	case <-qc.Context().Done():
-		return nil, context.Cause(qc.Context())
-	case <-setup.Done():
+	if err := waitQUICHandshake(setup, qc.Context(), qc.HandshakeComplete()); err != nil {
 		closeConn(quic.ApplicationErrorCode(http3.ErrCodeNoError))
-		return nil, context.Cause(setup)
+		return nil, err
 	}
 	if cred != nil {
 		cs := qc.ConnectionState().TLS
@@ -263,11 +257,7 @@ func DialSession(ctx context.Context, t *Transport, rawURL string, h http.Header
 		}
 		req.Header.Add(name, value)
 	}
-	client, err := t.NewClientConn(qc)
-	if err != nil {
-		closeConn(quic.ApplicationErrorCode(http3.ErrCodeNoError))
-		return nil, err
-	}
+	client := newWTClient(qc)
 	resp, sess, err := client.dial(req.WithContext(setup))
 	if resp != nil {
 		_ = resp.Body.Close()

@@ -7,14 +7,6 @@ import (
 	"github.com/zmuxio/zmux-go/varint"
 )
 
-type coverResult struct {
-	shape      *pipeShape
-	id         uint64
-	n, cost    int
-	reason     shaping.RuntimeReason
-	standalone bool
-}
-
 // NeedsProgress tells the driver to preserve message-prefix progress when shaping,
 // member rotation or a splice uses the completed prefix.
 func (b *Batch) NeedsProgress() bool {
@@ -23,34 +15,16 @@ func (b *Batch) NeedsProgress() bool {
 
 // commitShape publishes the outcome once the batch can no longer be rolled back.
 func (s *Session) commitShape(w *recWriter) {
-	w.b.dispatch = s.reserveShape(w.added)
+	w.b.dispatch = s.reserveShape(s.pipe(w.b.Pipe), w.added)
 	if s.shp == nil {
 		return
 	}
+	if p := s.pipe(w.b.Pipe); p != nil && p.sh != nil && p.sh.sh != nil && w.b.owner != nil && w.b.EncodedLen() > 0 {
+		w.b.obs = p.sh.obs.dispatch(w.b.EncodedLen())
+	}
 	sh := s.shp
 	w.b.shapeProgress = sh.eff.Profile != nil || w.b.shape != nil || w.b.dispatch.extra != 0
-	c := w.b.cover
-	if c.shape != nil {
-		e := shaping.Event{Pipe: c.shape.p.id, Now: time.Duration(s.now), RequestID: c.id}
-		if c.reason == 0 {
-			sh.acct.charge(usOf(s.now), uint64(c.cost))
-			if c.standalone {
-				s.recordNoEffect()
-			}
-			sh.stats.InjectionAccepted = satAdd(sh.stats.InjectionAccepted, 1)
-			sh.stats.InjectionAcceptedBytes = satAdd(sh.stats.InjectionAcceptedBytes, uint64(c.n))
-			e.Kind, e.Len, e.WireCost = shaping.EventInjectionAccepted, c.n, c.cost
-		} else {
-			sh.stats.InjectionRejected = satAdd(sh.stats.InjectionRejected, 1)
-			sh.stats.InjectionRejections[c.reason] = satAdd(sh.stats.InjectionRejections[c.reason], 1)
-			sh.reason(c.reason)
-			e.Kind, e.Reason = shaping.EventInjectionRejected, c.reason
-		}
-		s.emitShaping(e)
-		if c.shape.sh != nil {
-			c.shape.eventOn(e)
-		}
-	}
+	s.reportCover(w.b.cover)
 	if w.stopShape != nil {
 		w.stopShape.stop(true)
 	}
@@ -82,6 +56,7 @@ func (s *Session) completeShape(b *Batch, n int, current *outLane) {
 		s.shapeReason(reason)
 	}
 	s.shapeProgress(b, n, current, reason)
+	b.obs.progress(b.shapePrefix, true)
 	s.settleShape(b.dispatch, 0, 0)
 }
 
@@ -160,10 +135,12 @@ func (w *recWriter) markShapeSpans() {
 		head := varint.SizeVarint(uint64(w.recBytes))
 		ordinary := 0
 		if !standalone {
-			ordinary = varint.SizeVarint(uint64(w.baseFrames))
+			ordinary = varint.SizeVarint(uint64(w.baseFrames - w.qualityLen - w.qualityLengthLen))
 		}
 		add(start-head+ordinary, head-ordinary)
 	}
+	add(start+w.qualityStart, w.qualityLen)
+	add(start+w.qualityLengthStart, w.qualityLengthLen)
 	add(start+w.lengthStart, w.lengthLen)
 	add(start+w.padStart, w.padLen)
 	if w.coverLen != 0 {
@@ -171,6 +148,7 @@ func (w *recWriter) markShapeSpans() {
 	}
 	add(start+w.coverStart, w.coverLen)
 	w.baseFrames, w.padLen, w.lengthLen = 0, 0, 0
+	w.qualityLen, w.qualityLengthLen = 0, 0
 }
 
 func (b *Batch) acceptedExtra(n int) uint64 {
@@ -213,16 +191,16 @@ func (s *Session) shapeProgress(b *Batch, n int, current *outLane, reason shapin
 		}
 		baseline = 0
 	}
-	s.settleShape(shapeDispatch{second: b.dispatch.second, extra: extra}, baseline, extra)
-	b.dispatch.extra -= extra
+	s.proveShape(&b.dispatch, baseline, extra)
 	sent := min(n, b.coverOffset+b.cover.n) - max(b.shapePrefix, b.coverOffset)
 	b.shapePrefix = n
+	b.obs.progress(n, false)
 	if sent > 0 || reason != shaping.ReasonNone {
 		sent = max(sent, 0)
 		sh := s.shp
 		sh.stats.InjectionSentBytes = satAdd(sh.stats.InjectionSentBytes, uint64(sent))
 		s.emitShaping(shaping.Event{Kind: shaping.EventInjectionCarrierCompleted, Pipe: b.Pipe, Lane: b.Lane,
-			Now: time.Duration(s.now), RequestID: b.cover.id, Len: sent, Reason: reason})
+			Now: time.Duration(s.now), RequestID: b.cover.req.ID, RequestOwner: b.cover.req.Owner, Len: sent, Reason: reason})
 	}
 	s.completedRecords(b, n, current)
 }
@@ -238,7 +216,8 @@ func (s *Session) ShapeWriteUnknown(b *Batch, attemptedEnd int) {
 	if end == b.EncodedLen() {
 		unresolved = b.dispatch.extra
 	}
-	s.retainUnknown(b.dispatch.second, unresolved)
+	s.unknownShape(&b.dispatch, unresolved)
 	s.settleShape(b.dispatch, 0, 0)
 	b.dispatch.extra = 0
+	b.obs.progress(b.shapePrefix, true) // only the proved prefix counts
 }

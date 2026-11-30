@@ -38,7 +38,7 @@ func (g *gateAtShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
 		}
 	}
 }
-func (g *gateAtShaper) OnEvent(*shaping.Event, *shaping.Effects) {}
+func (g *gateAtShaper) OnEvent(_ *shaping.Event, _ *shaping.Effects) {}
 
 // recordData returns the STREAM data bytes of each record of a byte-stream
 // batch.
@@ -56,7 +56,7 @@ func recordData(t *testing.T, b *Batch) []int {
 		d := 0
 		for len(rec) > 0 {
 			var f wire.Frame
-			l, err := wire.DecodeFrame(rec, &f)
+			l, err := decodeTestFrame(rec, &f)
 			if err != nil {
 				t.Fatal(err)
 			}

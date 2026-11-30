@@ -122,7 +122,7 @@ func (s *Session) nativePadding(ps *pipeShape, ch ChannelUse, n int, f *datagram
 		delay := s.shapePause(min(Duration(unit.Delay), expiry.Sub(s.now)), prior)
 		if delay > 0 {
 			pad, _ := s.nativePlanRoom(base, room, &unit)
-			ps.native = nativePlan{flow: f, unit: unit, reservation: s.reserveShape(uint64(pad)),
+			ps.native = nativePlan{flow: f, unit: unit, reservation: s.reserveShape(ps.p, uint64(pad)),
 				ready: s.now.Add(delay), replica: c != nil}
 			ps.armDeadline(shapeNativeAt, ps.native.ready)
 			if f != nil {

@@ -108,7 +108,7 @@ func streamFrames(t *testing.T, b *Batch) []wire.Frame {
 		all = all[n+int(size):]
 		for len(rec) > 0 {
 			var f wire.Frame
-			l, err := wire.DecodeFrame(rec, &f)
+			l, err := decodeTestFrame(rec, &f)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -174,7 +174,7 @@ func TestFlushFrames(t *testing.T) {
 		size, n := varint.ConsumeVarint(all)
 		rec := all[n : n+int(size)]
 		var f wire.Frame
-		if _, err := wire.DecodeFrame(rec, &f); err != nil || f.Kind != wire.KindStopSending || f.StreamID != st.id {
+		if _, err := decodeTestFrame(rec, &f); err != nil || f.Kind != wire.KindStopSending || f.StreamID != st.id {
 			t.Fatalf("frame %+v, stream %d, %v", f, st.id, err)
 		}
 		s.WriteDone(b, b.Len(), nil, Time(Second))

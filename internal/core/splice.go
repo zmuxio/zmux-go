@@ -128,14 +128,11 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	s.pruneDatagramHeads()
 	d := s.dgState()
 	slots, room := s.datagramSendSlots(), s.datagramSendRoom()
-	if s.feat.DatagramFamily {
-		flowSlots, flowBytes := s.cfg.DatagramFlowQ, s.cfg.DatagramFlowBytes
-		if f := d.flows[r.Stream]; f != nil {
-			flowSlots -= len(f.queue) + f.nativeCount
-			flowBytes -= f.bytes + f.nativeBytes
-		}
-		slots, room = min(slots, flowSlots), min(room, flowBytes)
+	flowSlots := s.cfg.DatagramFlowQ
+	if f := d.flows[r.Stream]; f != nil {
+		flowSlots -= len(f.queue) + f.nativeCount
 	}
+	slots, room = min(slots, flowSlots), min(room, s.streamSendRoom(r.Stream))
 	if len(members) > slots {
 		return DatagramRefused, s.rejectDatagram(DatagramDropQueueOverflow)
 	}
@@ -148,7 +145,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	}()
 	for _, member := range members {
 		r.Payload, r.Backing = member.Payload, member.Backing
-		view, n, err := s.allocateDatagram(r, plan.prefix[:plan.prefixLen], d)
+		view, n, err := s.allocateDatagram(r, plan.prefix[:plan.prefixLen])
 		if err != nil {
 			return DatagramRefused, err
 		}

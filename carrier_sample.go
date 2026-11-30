@@ -51,10 +51,19 @@ type CarrierLoss struct {
 	version               uint64
 	SampledAt, ValidUntil time.Time
 	Source                CarrierSource
+	EvidenceSource        QualitySource
 	CarrierID             CarrierID
 	Generation            uint64
 	Interval              time.Duration
 	Sent, Lost            uint64
+}
+
+// Rate returns the fraction lost when the counter pair includes sent units.
+func (l *CarrierLoss) Rate() (float64, bool) {
+	if l == nil || l.Sent == 0 {
+		return 0, false
+	}
+	return float64(l.Lost) / float64(l.Sent), true
 }
 
 const carrierLossValidFor = 60 * time.Second

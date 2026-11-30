@@ -10,8 +10,8 @@ import (
 
 type testHeaderCredential struct{}
 
-func (testHeaderCredential) Prefix(*zmux.CarrierInfo) ([]byte, error) { return nil, nil }
-func (testHeaderCredential) Header(*zmux.CarrierInfo) (string, string, error) {
+func (testHeaderCredential) Prefix(_ *zmux.CarrierInfo) ([]byte, error) { return nil, nil }
+func (testHeaderCredential) Header(_ *zmux.CarrierInfo) (string, string, error) {
 	return "x-carrier-test", "value", nil
 }
 

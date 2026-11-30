@@ -261,7 +261,7 @@ func (c joinCase) accept(b []byte, f Framing) (*join.Acceptor, join.HelloPayload
 	if err != nil {
 		return nil, join.HelloPayload{}, err
 	}
-	return join.Accept(h, f, c.acceptorPSK(h.Phase), c.Binding, c.usable)
+	return join.Accept(h, f, c.acceptorPSK(h.Phase), c.Binding, c.usable, false)
 }
 
 // run does one honest exchange and returns the wires and both schedules.
@@ -331,7 +331,7 @@ func (c joinCase) vector(t testing.TB, name string) joinVector {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v.Pipe = pipeView{ID: p.Pipe.ID, Direction: p.Pipe.Direction, FateGroup: p.Pipe.FateGroup, Priority: p.Pipe.Priority, Standby: p.Pipe.Standby}
+	v.Pipe = pipeView{ID: p.Pipe.ID, Direction: p.Pipe.Direction, FateGroup: p.Pipe.FateGroup, Priority: p.Pipe.Priority, Standby: p.Pipe.Status == join.StatusStandby}
 	v.FirstBatch = p.FirstBatch
 	if rp, err := join.ParseReplyPayload(c.ReplyPayload, c.Group); err == nil {
 		v.ReturnBatch = rp.Frames
@@ -476,16 +476,19 @@ func runJoinNegative(t testing.TB, v joinNegative) (string, int) {
 		case "write_hello":
 			if j == nil {
 				t.Fatalf("%s: step %d: no joiner", v.Name, i)
+				return "", i
 			}
 			_, err = j.WriteHelloRaw(nil, padded(s.Padding, v.HelloPayload))
 		case "reply":
 			if j == nil {
 				t.Fatalf("%s: step %d: no joiner", v.Name, i)
+				return "", i
 			}
 			_, _, err = j.ReadReply(s.Wire)
 		case "write_reply":
 			if a == nil {
 				t.Fatalf("%s: step %d: no acceptor", v.Name, i)
+				return "", i
 			}
 			if err = a.Exchange(v.randR()); err == nil {
 				_, err = a.WriteReplyRaw(nil, padded(s.Padding, v.ReplyPayload), v.entropyR())
@@ -493,6 +496,7 @@ func runJoinNegative(t testing.TB, v joinNegative) (string, int) {
 		case "confirm":
 			if a == nil {
 				t.Fatalf("%s: step %d: no acceptor", v.Name, i)
+				return "", i
 			}
 			_, err = a.ReadConfirm(s.Wire)
 		default:

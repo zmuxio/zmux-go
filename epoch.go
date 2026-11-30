@@ -11,10 +11,10 @@ func (c *Conn) AdvanceEpoch() error {
 	if c == nil {
 		return net.ErrClosed
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	return apiErr(c.s.AdvanceEpoch())
+	return lockedError(c, func() error {
+		c.s.SetNow(c.clk.now())
+		return apiErr(c.s.AdvanceEpoch())
+	})
 }
 
 // Epoch is the epoch new local joins use.
@@ -22,7 +22,7 @@ func (c *Conn) Epoch() uint64 {
 	if c == nil {
 		return 0
 	}
-	c.lock()
-	defer c.unlock()
-	return c.s.Epoch()
+	return lockedValue(c, func() uint64 {
+		return c.s.Epoch()
+	})
 }

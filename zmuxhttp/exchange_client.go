@@ -195,6 +195,7 @@ type exUp struct {
 	data []byte
 	seq  uint64
 	fin  bool
+	sent bool // handed to the transport at least once
 }
 
 // exPiece is a received downlink piece.
@@ -312,6 +313,7 @@ func (c *exClient) stepLocked(now time.Time, launch *[]*exAttempt) (next time.Ti
 			continue
 		}
 		u.inflight = true
+		u.sent = true
 		c.upFlight++
 		if u.buf != nil {
 			u.buf.ref() // the attempt's reference, dropped when its body is closed
@@ -853,6 +855,27 @@ func (w *exClientWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return total, nil
+}
+
+// Unsent is the bytes Write took that no request carried yet: the open
+// piece and the sealed pieces not yet handed to the transport (UnsentReporter).
+// A piece retried after a failure was handed over once and is not counted
+// again.
+func (w *exClientWriter) Unsent() (uint64, bool) {
+	c := w.c
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.unsentLocked(), true
+}
+
+func (c *exClient) unsentLocked() uint64 {
+	n := uint64(c.openLen)
+	for _, u := range c.ups {
+		if !u.sent {
+			n += uint64(len(u.data))
+		}
+	}
+	return n
 }
 
 // Close ends the uplink gracefully: the pieces written are sent, the last

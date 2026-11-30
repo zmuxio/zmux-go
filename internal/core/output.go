@@ -32,11 +32,11 @@ func (s *Session) recMax(ol *outLane) int {
 // a shaping gate closed. Drivers schedule polls from lane wake requests.
 func (s *Session) WantsWrite(pipe, lane uint64) bool {
 	p := s.pipe(pipe)
-	if p == nil || p.out == nil || p.out.failed || p.mp != nil && (p.mp.hs || p.mp.topologyOut) {
+	if p == nil || p.out == nil || p.out.failed || p.mp != nil && (p.mp.gated() || p.mp.topologyOut) {
 		return false
 	}
 	ol := p.out.lane(lane)
-	if ol == nil || ol.shut || ol.notWritable || ol.closeSent || s.state == StateClosed || s.holdsFirst(pipe) {
+	if ol == nil || ol.shut || ol.notWritable || ol.closeSent || s.state == StateClosed || s.holdsFirst(pipe) || s.holdsActive(p) {
 		return false
 	}
 	if pipe == 0 && lane == 0 && !ol.tpSent {
@@ -285,7 +285,7 @@ func (s *Session) ClaimWrite(pipe, lane uint64, signal *WriteSignal) bool {
 // scheduler would choose or constructing a routing decision.
 func (s *Session) writeWorkOn(p *Pipe, ol *outLane) bool {
 	if s.state == StateClosed || p.out.failed || ol.shut || ol.closeSent ||
-		s.holdsFirst(p.id) || p.mp != nil && p.mp.hs {
+		s.holdsFirst(p.id) || s.holdsActive(p) || p.mp != nil && p.mp.hs {
 		return false
 	}
 	if s.closeFr.pending && !s.closeFr.waitLanes {
@@ -306,7 +306,9 @@ func (s *Session) writeWorkOn(p *Pipe, ol *outLane) bool {
 	if !s.peerSeen {
 		return s.ping.wants() || s.earlyActive() && s.earlyWants()
 	}
-	if s.streamWorkOn(p, ol) {
+	// Stream data and copies give the writer no turn while the limiter
+	// holds the pipe (as WantsWrite): such a turn ends empty.
+	if !s.limHeld(p) && s.streamWorkOn(p, ol) {
 		return true
 	}
 	return ol.lane == 0 && (s.sessionControlOn(p) || s.shapeWants(p, 0) ||
@@ -322,7 +324,24 @@ func (s *Session) sessionControlOn(p *Pipe) bool {
 		return true
 	}
 	primary, _ := s.primary()
-	return primary == nil || primary == p
+	return s.carriesPrimary(p, primary)
+}
+
+// rateMoment records what a write opportunity of p says to its rate
+// estimate (the delivery-rate window): one that ends while data waits for
+// p (its budget spent, the write call's bound reached, a capped frame, the
+// limiter holding the pipe) makes p the bottleneck; one that ends with
+// nothing more for p, empty or not, is an application-limited moment.
+// Taking a waiting end for one marks every byte in flight
+// application-limited: a pipe whose writer is woken while held (arriving
+// data wakes it on a pipe loaded in both directions), or whose write calls
+// are bounded (multipath), then never takes a bottleneck sample.
+func (s *Session) rateMoment(p *Pipe, ol *outLane) {
+	if s.dataPendingOn(p, ol) {
+		p.out.snd.re.blocked()
+	} else {
+		p.out.snd.re.appLimited(p.out.snd.so)
+	}
 }
 
 func (s *Session) streamWorkOn(p *Pipe, ol *outLane) bool {
@@ -335,15 +354,16 @@ func (s *Session) streamWorkOn(p *Pipe, ol *outLane) bool {
 
 func (s *Session) pathControlOn(p *Pipe) bool {
 	a, m := p.mp, s.mp
-	if a.firstRecord || m.pairAcks.contains(p) || a.needPing && m.pingAllowed(s.now) ||
-		m.ep.frame != nil && !a.epochSent && a.out == OutActive && epochPipe(p) {
+	ctl := holdAdmits(a, sendControl)
+	if a.firstRecord && ctl || m.pairAcks.contains(p) || a.needPing && m.pingAllowed(s.now) ||
+		ctl && m.ep.frame != nil && !a.epochSent && a.out == OutActive && epochPipe(p) {
 		return true
 	}
 	primaryAck := s.ack != nil && s.ackOwed() && !s.ackPairOnly()
 	backupAck := m.ackChanged && s.now >= m.redundantAt
 	if primaryAck || backupAck || len(m.abandonQ) != 0 || len(m.owedAbandons()) != 0 {
 		primary, backup := s.primary()
-		if (primary == p || primary == nil) && (primaryAck || len(m.owedAbandons()) != 0) || backup == p && backupAck {
+		if s.carriesPrimary(p, primary) && (primaryAck || len(m.owedAbandons()) != 0) || backup == p && backupAck {
 			return true
 		}
 		for _, q := range m.abandonQ {
@@ -378,11 +398,12 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		return false
 	}
 	ol := p.out.lane(lane)
-	if ol == nil || ol.shut || ol.notWritable || s.holdsFirst(pipe) || p.mp != nil && p.mp.hs {
+	if ol == nil || ol.shut || ol.notWritable || s.holdsFirst(pipe) || s.holdsActive(p) || p.mp != nil && p.mp.hs {
 		return false
 	}
 	var w recWriter
 	w.init(b, ol.info.Framing, s.recMax(ol), limit)
+	w.quality, w.qualityOn = s.ack, p
 	b.owner, b.provisional = ol, s.holdSends() && !s.earlyAccepted
 	b.trackProgress = p.member != nil && p.member.rotation != nil
 	if s.ack != nil && s.peerSeen {
@@ -398,6 +419,12 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	if s.shp != nil {
 		b.trackProgress = b.trackProgress || s.shp.eff.Wire != nil || s.shp.eff.Profile != nil
 		if ps = s.shapeOf(p); ps != nil {
+			s.dispatchFeedback() // due work before new selections
+			if ps.sh == nil {
+				ps = nil
+			}
+		}
+		if ps != nil {
 			ps.shapeEventsDue(s.now)
 			ps.resumeRecordWait(ol)
 			w.sh, w.gate = ps, ps
@@ -415,6 +442,8 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		s.writeParams(&w, ol)
 	}
 	switch {
+	case pipe == 0 && s.bootHeld:
+		// Only the parameters before BeforeActive releases the pipe.
 	case ol.laneFirst:
 		if s.state < StateClosing {
 			s.writeLaneFirst(&w, p, ol)
@@ -429,21 +458,21 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 			s.writeEarly(&w)
 		}
 	case s.mp != nil:
-		if ps != nil && ps.injFirst && !s.controlPending() && (s.ack == nil || s.ack.deadline() > s.now) {
+		if ps != nil && ps.reqLead && !s.controlPending() && (s.ack == nil || s.ack.deadline() > s.now) {
 			s.shapeInject(&w)
 		}
 		s.mpWrite(&w, p, ol)
 		s.shapeInject(&w)
 	default:
-		if ps != nil && ps.injFirst && !s.controlPending() && (s.ack == nil || s.ack.deadline() > s.now) {
+		if ps != nil && ps.reqLead && !s.controlPending() && (s.ack == nil || s.ack.deadline() > s.now) {
 			s.shapeInject(&w)
 		}
 		if lane == 0 {
-			s.writeControl(&w, p)
+			s.writeControl(&w)
 		}
 		s.writeData(&w, p, ol)
 		if lane == 0 && (s.blockedDue() || s.ctlHead != nil) {
-			s.writeControl(&w, p)
+			s.writeControl(&w)
 		}
 		s.shapeInject(&w)
 	}
@@ -462,9 +491,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	s.commitShape(&w)
 	if b.n == 0 {
 		if s.ack != nil && !ol.notWritable {
-			// A write opportunity that ends with nothing to send: an
-			// application-limited moment.
-			p.out.snd.re.appLimited(p.out.snd.so)
+			s.rateMoment(p, ol)
 		}
 		return false
 	}
@@ -473,11 +500,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		s.wakeLaneWriter(p, ol)
 	}
 	if s.ack != nil {
-		if (w.budget < 1024 || w.capped || w.dataHeld()) && s.dataPendingOn(p, ol) {
-			p.out.snd.re.blocked() // the write runs, or the limiter holds, while more data waits
-		} else {
-			p.out.snd.re.appLimited(p.out.snd.so)
-		}
+		s.rateMoment(p, ol)
 	}
 	ol.writing = true
 	if ps != nil {
@@ -664,6 +687,9 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 		}
 		ol.handed -= min64(ol.handed, b.pos)
 		ol.closeDone = ol.closeSent && err == nil
+		if err == nil && b.Pipe == 0 && b.Lane == 0 && ol.tpSent && s.bootHeld {
+			s.bootSetup = true
+		}
 		if ol.notWritable {
 			ol.stallAt = s.now
 		}
@@ -904,10 +930,8 @@ func (s *Session) checkLingerDone() {
 		}
 		return
 	}
-	for _, p := range s.pipes {
-		if p.in != nil && !p.in.ended {
-			return
-		}
+	if !s.inboundEnded() {
+		return
 	}
 	if s.drain.on && s.drain.left > 0 {
 		return // the reads or the linger timeout end the wait
@@ -960,9 +984,9 @@ func (s *Session) discardAcceptQueues() {
 
 // writeControl writes the coalesced control state ahead of
 // data.
-func (s *Session) writeControl(w *recWriter, p *Pipe) {
+func (s *Session) writeControl(w *recWriter) {
 	if s.ack != nil && s.mp == nil {
-		s.ack.write(w, p, s.now)
+		s.ack.write(w, s.now)
 	}
 	s.writePingResponse(w)
 	s.writeDatagramReports(w)
@@ -1388,6 +1412,9 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	if !w.stream(st.id, off, data, blk, fin, own(off, n)) {
 		return chunkFull
 	}
+	if off == 0 && !p.resend && s.shp != nil {
+		s.firstFrameOut(st.id, s.pipe(w.b.Pipe))
+	}
 	if w.pipe != nil {
 		defer func() {
 			w.deliveryRestricted = w.deliveryRestricted || !s.unrestrictedDeliveryStream(w.pipe, st)
@@ -1535,5 +1562,5 @@ func (s *Session) canCarryClose(p *Pipe) bool {
 	if l := p.out.lane(0); l == nil || l.shut {
 		return false
 	}
-	return p.liveOut() && !p.retired() && (p.mp == nil || !p.mp.hs)
+	return p.liveOut() && !p.retired() && (p.mp == nil || !p.mp.gated()) && (p.id != 0 || !s.bootHeld)
 }

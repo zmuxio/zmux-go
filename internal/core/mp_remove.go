@@ -393,16 +393,35 @@ func (s *Session) liveCounts() (out, in int) {
 	return out, in
 }
 
-// checkLastPipe handles the loss of the last live pipe of a direction:
-// suspend with resume, else close.
+// servingCounts returns the number of serving outbound and inbound
+// pipes: live and not held (MULTIPATH.md Section 8.5).
+func (s *Session) servingCounts() (out, in int) {
+	for _, p := range s.pipes {
+		a := p.mp
+		if a == nil || a.retired || a.keepaliveOnly() {
+			continue
+		}
+		if p.out != nil && a.liveOut() {
+			out++
+		}
+		if p.in != nil && (a.in == InJoining || a.in == InOpen) {
+			in++
+		}
+	}
+	return out, in
+}
+
+// checkLastPipe handles the loss of the last serving pipe of a direction,
+// by removal or by a hold: suspend with resume, else close, with
+// CONNECTION_CLOSE on the live outbound pipes, held ones included.
 func (s *Session) checkLastPipe(cause error) {
 	if s.state >= StateClosing || s.state == StateSuspended {
 		return
 	}
-	out, in := s.liveCounts()
-	if out > 0 && in > 0 {
+	if out, in := s.servingCounts(); out > 0 && in > 0 {
 		return
 	}
+	out, _ := s.liveCounts()
 	if s.feat.Resume {
 		s.suspend(cause)
 		return

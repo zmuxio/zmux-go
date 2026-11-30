@@ -24,14 +24,14 @@ var paramIDs = map[string]uint64{
 	"zmux_preamble": wire.ParamPreamble, "zmux_priority": wire.ParamPriority,
 	"zmux_datagram_family": wire.ParamDatagramFamily, "zmux_datagram_flows": wire.ParamRetiredDatagramFlows, "zmux_multipath": wire.ParamMultipath,
 	"zmux_ack_threshold": wire.ParamAckThreshold, "zmux_pipe_ack": wire.ParamPipeAck, "zmux_carrier_datagrams": wire.ParamCarrierDatagrams,
-	"zmux_carrier_datagram_padding": wire.ParamCarrierDatagramPadding,
-	"zmux_max_ack_delay":            wire.ParamMaxAckDelay, "zmux_max_lanes": wire.ParamMaxLanes,
-	"zmux_resume": wire.ParamResume, "zmux_session_crypto": wire.ParamSessionCrypto,
+	"zmux_carrier_datagram_padding": wire.ParamCarrierDatagramPadding, "zmux_ack_time": wire.ParamAckTime, "zmux_peer_quality": wire.ParamPeerQuality,
+	"zmux_max_ack_delay": wire.ParamMaxAckDelay, "zmux_max_lanes": wire.ParamMaxLanes,
+	"zmux_resume": wire.ParamResume, "zmux_pipe_hold": wire.ParamPipeHold, "zmux_session_crypto": wire.ParamSessionCrypto,
 }
 
 var emptyParams = map[string]bool{"reset_stream_at": true, "zmux_goaway": true, "zmux_priority": true,
-	"zmux_datagram_flows": true, "zmux_datagram_family": true, "zmux_pipe_ack": true, "zmux_carrier_datagrams": true,
-	"zmux_carrier_datagram_padding": true}
+	"zmux_datagram_flows": true, "zmux_datagram_family": true, "zmux_pipe_ack": true, "zmux_ack_time": true, "zmux_peer_quality": true, "zmux_carrier_datagrams": true,
+	"zmux_carrier_datagram_padding": true, "zmux_pipe_hold": true}
 
 func hexb(v any) []byte {
 	s, _ := v.(string)
@@ -184,6 +184,12 @@ func paramsFromMap(tp map[string]any) wire.Params {
 			p.AckThreshold = num(v)
 		case "zmux_pipe_ack":
 			p.Has |= wire.HasPipeAck
+		case "zmux_pipe_hold":
+			p.Has |= wire.HasPipeHold
+		case "zmux_peer_quality":
+			p.Has |= wire.HasPeerQuality
+		case "zmux_ack_time":
+			p.Has |= wire.HasAckTime
 		case "zmux_max_ack_delay":
 			p.Has |= wire.HasAckDelay
 			p.MaxAckDelay = num(v)
@@ -363,7 +369,8 @@ func (c *encodeCtx) encodeFrame(b []byte, f map[string]any) []byte {
 		return wire.AppendPriorityUpdate(b, getU(f, "id"), getU(f, "seq"), uint8(getU(f, "urgency")), getB(f, "incremental"))
 	case "PIPE_ACK":
 		ents := f["entries"].([]any)
-		b = wire.AppendPipeAckHeader(b, len(ents))
+		_, timed := f["ack_time"]
+		b = wire.AppendPipeAckHeader(b, timed, getU(f, "ack_time"), len(ents))
 		for _, ev := range ents {
 			e := ev.(map[string]any)
 			pos, ph := c.intField(e["position"])
@@ -375,6 +382,16 @@ func (c *encodeCtx) encodeFrame(b []byte, f map[string]any) []byte {
 				b = varint.AppendVarint(b, pos)
 			}
 			b = varint.AppendVarint(b, getU(e, "delay"))
+		}
+		return b
+	case "PIPE_QUALITY":
+		entries := f["entries"].([]any)
+		b = wire.AppendPipeQualityHeader(b, getU(f, "batch_sequence"), len(entries))
+		for _, v := range entries {
+			e := v.(map[string]any)
+			b = wire.AppendQualityEntry(b, wire.QualityEntry{PipeID: getU(e, "pipe"),
+				Interval: getU(e, "interval_us"), Delay: getU(e, "report_delay_us"), Delivered: getU(e, "delivered"),
+				Load: getU(e, "load"), HasLoss: getU(e, "flags")&1 != 0, Sent: getU(e, "sent"), Lost: getU(e, "lost")})
 		}
 		return b
 	case "PIPE_LANE":
@@ -472,6 +489,21 @@ func frameObj(f *wire.Frame) map[string]any {
 			ents = append(ents, map[string]any{"pipe": e.PipeID, "lane": e.Lane, "position": e.Position, "delay": e.Delay})
 		}
 		o["entries"] = ents
+		if f.HasAckTime {
+			o["ack_time"] = f.AckTime
+		}
+	case wire.KindPipeQuality:
+		var entries []any
+		it := f.QualityEntries()
+		for e, ok := it.Next(); ok; e, ok = it.Next() {
+			m := map[string]any{"pipe": e.PipeID, "interval_us": e.Interval, "report_delay_us": e.Delay,
+				"delivered": e.Delivered, "load": e.Load, "flags": uint64(0)}
+			if e.HasLoss {
+				m["flags"], m["sent"], m["lost"] = uint64(1), e.Sent, e.Lost
+			}
+			entries = append(entries, m)
+		}
+		o["batch_sequence"], o["entries"] = f.Seq, entries
 	case wire.KindPipeLane:
 		o["lane_key"], o["pipe"], o["lane"] = hex.EncodeToString(f.LaneKey), f.PipeID, f.Lane
 	case wire.KindPipeAbandon:

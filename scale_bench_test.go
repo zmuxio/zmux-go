@@ -68,10 +68,10 @@ func BenchmarkLifecycle100k(b *testing.B) {
 			parallel(func(i int) {
 				c := &cs[i]
 				for range 8 {
-					c.lock()
-					c.sweepAt = c.sweepAt.Add(core.Second)
-					c.rearmLocked(core.Never)
-					c.unlockPeek()
+					c.peek(func() {
+						c.sweepAt = c.sweepAt.Add(core.Second)
+						c.rearmLocked(core.Never)
+					})
 				}
 			})
 		}

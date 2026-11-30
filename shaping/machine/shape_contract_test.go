@@ -29,18 +29,23 @@ func TestOutboundMachineContract(t *testing.T) {
 	sh.OnEvent(&shaping.Event{Kind: shaping.EventStart}, &r)
 	var plan shaping.DatagramPlan
 	sh.(shaping.DatagramPlanner).PlanDatagram(&shaping.DatagramView{}, &plan)
-	if plan.PadTo != 17 || plan.Effects.Injection.ID != 0 {
+	// A datagram plan is an entry: its intent uses reliable placement.
+	if plan.PadTo != 17 || plan.Effects.Injection.ID != 1 || plan.Effects.Injection.PadBytes != 9 {
 		t.Fatalf("plan %+v", plan)
 	}
 	sh.OnEvent(&shaping.Event{Kind: shaping.EventOutbound, Data: true}, &r)
-	if r.Injection.ID == 0 || r.Injection.PadBytes != 5 {
+	if r.Injection.ID != 2 || r.Injection.PadBytes != 5 {
 		t.Fatalf("outbound effects %+v", r)
 	}
-	id := r.Injection.ID
 	r = shaping.Effects{}
-	sh.OnEvent(&shaping.Event{Kind: shaping.EventInjectionRejected, RequestID: id}, &r)
-	if r.Injection.ID != 0 {
-		t.Fatalf("rejection retried immediately: %+v", r)
+	// Feedback without an adjudicated request does nothing.
+	sh.OnEvent(&shaping.Event{Kind: shaping.EventInjectionRejected}, &r)
+	if r.Set != 0 {
+		t.Fatalf("unmatched feedback %+v", r)
+	}
+	sh.OnEvent(&shaping.Event{Kind: shaping.EventInjectionRejected, RequestID: 2}, &r)
+	if r.Injection.ID != 3 || r.Injection.PadBytes != 9 {
+		t.Fatalf("rejection effects %+v", r)
 	}
 }
 

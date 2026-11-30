@@ -17,7 +17,7 @@ func TestInboundJoinWithdrawalBeforeClaim(t *testing.T) {
 				entered, gate := make(chan struct{}), make(chan struct{})
 				outcomes := make(chan error, 2)
 				cfg := mpConfig()
-				cfg.JoinOutcome = func(_ *Conn, _ PipeID, err error) { outcomes <- err }
+				cfg.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
 				cfg.AllowRecordMode = func(RecordPolicyInput, RecordMode, any) bool {
 					close(entered)
 					<-gate
@@ -63,14 +63,14 @@ func TestInboundJoinWithdrawalBeforeClaim(t *testing.T) {
 				select {
 				case err := <-outcomes:
 					if !errors.Is(err, context.Canceled) || errors.Is(err, ErrJoinRefused) {
-						t.Errorf("JoinOutcome = %v", err)
+						t.Errorf("JoinReport = %v", err)
 					}
 				default:
-					t.Fatal("missing JoinOutcome")
+					t.Fatal("missing JoinReport")
 				}
 				select {
 				case err := <-outcomes:
-					t.Fatalf("duplicate JoinOutcome = %v", err)
+					t.Fatalf("duplicate JoinReport = %v", err)
 				default:
 				}
 			})
@@ -88,7 +88,7 @@ func TestUnconfirmedPipeCloseAndTornSession(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := mpConfig()
 				outcomes := make(chan error, 2)
-				cfg.JoinOutcome = func(_ *Conn, _ PipeID, err error) { outcomes <- err }
+				cfg.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
 				e := newMemMPEnv(t, cfg, mpConfig())
 				gate := make(chan struct{})
 				defer close(gate)
@@ -110,26 +110,7 @@ func TestUnconfirmedPipeCloseAndTornSession(t *testing.T) {
 
 				if torn {
 					synctest.Wait()
-					func() {
-						c.lock()
-						var abort []*pipeDrv
-						defer func() { c.publishEnd(abort) }()
-						defer c.unlock()
-						defer func() {
-							if recover() == nil {
-								t.Error("missing injected panic")
-							}
-							// Model the epilogue when the core could not
-							// complete its own error shutdown.
-							c.poisonSt = poisonTorn
-							_ = c.s.TakeActions(nil)
-							abort = c.recordEndLocked()
-							if actions := c.s.TakeActions(nil); len(actions) != 0 {
-								t.Errorf("actions left after session end: %v", actions)
-							}
-						}()
-						panic("torn core")
-					}()
+					c.locked(func() { panic("session mutation") })
 					<-c.Done()
 				} else if err := p.Close(); err != nil {
 					t.Fatal(err)
@@ -139,10 +120,10 @@ func TestUnconfirmedPipeCloseAndTornSession(t *testing.T) {
 				if torn {
 					var te *TransportError
 					if !errors.As(err, &te) || te.ErrorCode != TransportInternalError {
-						t.Errorf("JoinOutcome = %v, want internal transport error", err)
+						t.Errorf("JoinReport = %v, want internal transport error", err)
 					}
 				} else if !errors.Is(err, ErrPipeGone) {
-					t.Errorf("JoinOutcome = %v, want %v", err, ErrPipeGone)
+					t.Errorf("JoinReport = %v, want %v", err, ErrPipeGone)
 				}
 				if !torn {
 					c.peek(func() {
@@ -157,7 +138,7 @@ func TestUnconfirmedPipeCloseAndTornSession(t *testing.T) {
 				synctest.Wait()
 				select {
 				case err := <-outcomes:
-					t.Fatalf("duplicate JoinOutcome = %v", err)
+					t.Fatalf("duplicate JoinReport = %v", err)
 				default:
 				}
 			})

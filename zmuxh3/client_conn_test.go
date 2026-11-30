@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -57,15 +58,15 @@ func TestClientConnTransportSamples(t *testing.T) {
 	clientExporters := make(map[*quic.Conn][]byte)
 	newClient := func(qc *quic.Conn, datagrams bool) *http.Client {
 		tr := &http3.Transport{EnableDatagrams: datagrams}
-		rt, err := ClientConnTransport(tr, qc, authority)
+		rt, err := ClientConnTransport(ctx, tr, qc, authority)
 		if err != nil {
 			t.Fatal(err)
 		}
-		again, err := ClientConnTransport(tr, qc, authority)
+		again, err := ClientConnTransport(ctx, tr, qc, authority)
 		if err != nil || again != rt {
 			t.Fatalf("repeated binding changed transport: %v", err)
 		}
-		if _, err := ClientConnTransport(&http3.Transport{EnableDatagrams: datagrams}, qc, authority); err == nil {
+		if _, err := ClientConnTransport(ctx, &http3.Transport{EnableDatagrams: datagrams}, qc, authority); err == nil {
 			t.Fatal("second HTTP/3 client accepted on the same QUIC connection")
 		}
 		if rt.(*clientConnTransport).state.tls == nil {
@@ -73,9 +74,6 @@ func TestClientConnTransportSamples(t *testing.T) {
 		}
 		clientExporters[qc] = boundClientExporter(t, qc)
 		return &http.Client{Transport: rt}
-	}
-	if _, err := ClientConnTransport(&http3.Transport{EnableDatagrams: true}, second, authority); err == nil {
-		t.Fatal("HTTP/3 datagrams accepted with local QUIC datagrams disabled")
 	}
 	client1, client2 := newClient(first, true), newClient(second, false)
 	open := func(client *http.Client, qc *quic.Conn, datagrams bool) zmux.CarrierID {
@@ -178,12 +176,12 @@ func TestClientConnTransportRequestScope(t *testing.T) {
 	}))
 	qc := dial(ctx, false)
 	tr := &http3.Transport{}
-	rt, err := ClientConnTransport(tr, qc, authority)
+	rt, err := ClientConnTransport(ctx, tr, qc, authority)
 	if err != nil {
 		t.Fatal(err)
 	}
 	other := otherHTTPSAuthority(authority)
-	if _, err := ClientConnTransport(tr, qc, other); err == nil {
+	if _, err := ClientConnTransport(ctx, tr, qc, other); err == nil {
 		t.Fatal("connection rebound to another authority")
 	}
 
@@ -373,4 +371,77 @@ func boundClientServer(t *testing.T, handler http.Handler) (func(context.Context
 		return qc
 	}
 	return dial, addr.String()
+}
+
+func TestWaitQUICHandshake(t *testing.T) {
+	for _, action := range []string{"complete", "cancel", "close"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				conn, end := context.WithCancelCause(t.Context())
+				defer end(nil)
+				complete := make(chan struct{})
+				result := make(chan error, 1)
+				go func() { result <- waitQUICHandshake(ctx, conn, complete) }()
+				synctest.Wait()
+				select {
+				case err := <-result:
+					t.Fatalf("wait returned before handshake completed: %v", err)
+				default:
+				}
+				var want error
+				switch action {
+				case "complete":
+					close(complete)
+				case "cancel":
+					want = errors.New("setup canceled")
+					cancel(want)
+				case "close":
+					want = errors.New("QUIC connection closed")
+					end(want)
+				}
+				if got := <-result; !errors.Is(got, want) {
+					t.Fatalf("handshake: got %v, want %v", got, want)
+				}
+			})
+		})
+	}
+}
+
+func TestBorrowedQUICBindingUsesHostSettings(t *testing.T) {
+	for _, bind := range []struct {
+		name string
+		open func(context.Context, *quic.Conn, string) error
+	}{
+		{"HTTP3", func(ctx context.Context, qc *quic.Conn, authority string) error {
+			_, err := ClientConnTransport(ctx, &http3.Transport{EnableDatagrams: true}, qc, authority)
+			return err
+		}},
+		{"WebTransport", func(ctx context.Context, qc *quic.Conn, _ string) error {
+			_, err := (&Transport{}).NewClientConn(ctx, qc)
+			return err
+		}},
+	} {
+		t.Run(bind.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			srvTLS, cliTLS := tlsConfigs(t)
+			srvTLS.NextProtos = []string{"host-http3"}
+			cliTLS.NextProtos = srvTLS.NextProtos
+			ln, err := quic.ListenAddr("127.0.0.1:0", srvTLS, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+			qc, err := quic.DialAddr(ctx, ln.Addr().String(), cliTLS, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = qc.CloseWithError(0, "") }()
+			if err := bind.open(ctx, qc, ln.Addr().String()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }

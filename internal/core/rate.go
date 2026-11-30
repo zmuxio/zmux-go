@@ -5,10 +5,9 @@ package core
 // application-limited rules (the bottleneck observation and the bubble).
 
 const (
-	rateRounds   = 10
-	rateWindow   = 10 * Second
-	initialRate  = 1e6 // bytes/s before the first sample
-	rateKeepMany = 64  // samples kept at most (the window is a maximum)
+	rateRounds  = 10
+	rateWindow  = 10 * Second
+	initialRate = 1e6 // bytes/s before the first sample
 )
 
 // rateEst is R_p of one outbound pipe.
@@ -111,7 +110,16 @@ func (e *rateEst) sample(r float64, bubble, proven bool, epoch uint64, now Time,
 	if bottleneck {
 		e.measured = true
 	}
-	e.samples = append(e.samples, rateSmp{r: r, round: e.round, at: now})
+	// One entry per round trip, its largest sample: R_p is a maximum, so
+	// the smaller samples of a round never matter, and the window holds at
+	// most rateRounds+1 entries without any cap that could shorten it.
+	if n := len(e.samples); n > 0 && e.samples[n-1].round == e.round && now.Sub(e.samples[n-1].at) <= rateWindow {
+		if r > e.samples[n-1].r {
+			e.samples[n-1].r, e.samples[n-1].at = r, now
+		}
+	} else {
+		e.samples = append(e.samples, rateSmp{r: r, round: e.round, at: now})
+	}
 	cut := 0
 	for cut < len(e.samples) {
 		x := e.samples[cut]
@@ -119,9 +127,6 @@ func (e *rateEst) sample(r float64, bubble, proven bool, epoch uint64, now Time,
 			break
 		}
 		cut++
-	}
-	if len(e.samples)-cut > rateKeepMany {
-		cut = len(e.samples) - rateKeepMany
 	}
 	if cut > 0 {
 		n := copy(e.samples, e.samples[cut:])

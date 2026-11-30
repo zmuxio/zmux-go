@@ -581,7 +581,7 @@ func TestWebTransportUpgradeStopScope(t *testing.T) {
 						<-dialed
 					}
 				}()
-				cc, err := tr.NewClientConn(qc)
+				cc, err := tr.NewClientConn(ctx, qc)
 				if err != nil {
 					t.Fatal(err)
 				}

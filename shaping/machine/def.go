@@ -2,6 +2,8 @@
 // state machines, and a pool policy, all on one integer value form.
 package machine
 
+import "github.com/zmuxio/zmux-go/shaping"
+
 type trigger uint8
 
 const (
@@ -36,13 +38,22 @@ const (
 	opWeight
 	opStop
 	opRestart
+	opReset
+	opGrant
 )
 
 type action struct {
-	a, b   value // inject after,len; pause after; rate rate,burst; timer after; counter value; weight value
+	a, b   value // inject after,len|to; pause after; rate rate,burst; timer after; counter value; weight value
 	slot   int32 // into the machine's counters or timers
 	op     opcode
 	cancel bool
+	to     bool              // inject: b is the target volume, not PADDING bytes
+	place  shaping.Placement // inject
+}
+
+var placements = map[string]shaping.Placement{
+	"merge_opportunistic": shaping.PlaceMergeOpportunistic, "standalone": shaping.PlaceStandalone,
+	"merge_next": shaping.PlaceMergeNext, "merge_stream_first_frame": shaping.PlaceMergeStreamFirstFrame,
 }
 
 type quantity uint8
@@ -56,6 +67,8 @@ const (
 	whatWireSpent
 	whatEarnedBytes
 	whatWirePPM
+	whatWireOut
+	whatWindowOut
 )
 
 type comparison uint8
@@ -99,7 +112,7 @@ type machineDef struct {
 	start, counters, timers int
 }
 
-func parseMachines(x any, t *tables) ([]machineDef, error) {
+func parseMachines(x any, t *tables, layout []trigger) ([]machineDef, error) {
 	a, ok := x.([]any)
 	if !ok || len(a) == 0 {
 		return nil, fail("type", "machines")
@@ -112,6 +125,9 @@ func parseMachines(x any, t *tables) ([]machineDef, error) {
 		if err := parseMachine(&out[i], a[i], t); err != nil {
 			return nil, err
 		}
+	}
+	if err := checkFeedback(out, layout); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -174,7 +190,7 @@ func parseMachine(m *machineDef, x any, t *tables) error {
 			return err
 		}
 	}
-	return m.structure()
+	return m.reachability()
 }
 
 func (m *machineDef) parseState(st *stateDef, x any, t *tables, n int) error {
@@ -307,22 +323,44 @@ func (m *machineDef) parseAction(a *action, x any, t *tables) error {
 	switch name {
 	case "inject":
 		a.op = opInject
-		if o, err = members(x, name, "op", "cancel", "after", "len"); err != nil {
+		if o, err = members(x, name, "op", "cancel", "after", "len", "to", "place"); err != nil {
 			return err
 		}
 		if a.cancel, err = cancelOf(o); err != nil {
 			return err
 		}
 		if a.cancel {
-			if o.get("after") != nil || o.get("len") != nil {
+			if o.get("after") != nil || o.get("len") != nil || o.get("to") != nil || o.get("place") != nil {
 				return fail("unknown_member", "inject cancel")
 			}
 			return nil
 		}
-		if a.a, err = req("after", famTime); err != nil {
-			return err
+		a.to = o.get("to") != nil
+		if a.to == (o.get("len") != nil) {
+			return fail("conflict", "inject needs exactly one of len and to")
 		}
-		a.b, err = req("len", famLength)
+		if v := o.get("place"); v != nil {
+			name, _ := v.(string)
+			var known bool
+			if a.place, known = placements[name]; !known {
+				return fail("type", "inject.place")
+			}
+		}
+		a.a = value{set: true} // after defaults to 0
+		if o.get("after") != nil {
+			if a.a, err = req("after", famTime); err != nil {
+				return err
+			}
+		}
+		if a.to {
+			a.b, err = req("to", famCounter)
+		} else {
+			a.b, err = req("len", famLength)
+		}
+		return err
+	case "reset":
+		a.op = opReset
+		_, err = members(x, name, "op")
 		return err
 	case "pause":
 		a.op = opPause
@@ -378,6 +416,13 @@ func (m *machineDef) parseAction(a *action, x any, t *tables) error {
 			return err
 		}
 		a.a, err = req("value", famWeight)
+		return err
+	case "grant":
+		a.op = opGrant
+		if o, err = members(x, name, "op", "len"); err != nil {
+			return err
+		}
+		a.a, err = req("len", famLength)
 		return err
 	case "stop", "restart":
 		a.op = opStop
@@ -450,9 +495,10 @@ func (m *machineDef) parseTransition(tr *transition, x any, t *tables, n int) er
 			if tr.cslot, err = slotOf(c, m.counters, "if"); err != nil {
 				return err
 			}
-		case "len", "seq", "wire_left", "stall_left", "wire_spent", "earned_bytes", "wire_ppm":
+		case "len", "seq", "wire_left", "stall_left", "wire_spent", "earned_bytes", "wire_ppm", "wire_out", "window_out":
 			tr.what = map[any]quantity{"len": whatLen, "seq": whatSeq, "wire_left": whatWireLeft, "stall_left": whatStallLeft,
-				"wire_spent": whatWireSpent, "earned_bytes": whatEarnedBytes, "wire_ppm": whatWirePPM}[w]
+				"wire_spent": whatWireSpent, "earned_bytes": whatEarnedBytes, "wire_ppm": whatWirePPM,
+				"wire_out": whatWireOut, "window_out": whatWindowOut}[w]
 			if c.get("slot") != nil {
 				return fail("unknown_member", "if.slot")
 			}
@@ -484,10 +530,10 @@ func (m *machineDef) parseTransition(tr *transition, x any, t *tables, n int) er
 	return nil
 }
 
-// structure checks reachability, that enter, zero and restart edges have no
-// cycle, and that no state on a cycle that also takes injected and timer edges
-// arms an injection or timer that can be due at once.
-func (m *machineDef) structure() error {
+// reachability checks that every state is reachable and that enter, zero and
+// restart edges have no cycle. The zero-delay feedback rule needs every
+// machine and is checked by checkFeedback.
+func (m *machineDef) reachability() error {
 	n := len(m.states)
 	graph := func(on func(trigger) bool) [][]int32 {
 		adj := make([][]int32, n)
@@ -526,20 +572,6 @@ func (m *machineDef) structure() error {
 	for i, c := range onCycle(graph(func(t trigger) bool { return t == onEnter || t == onZero })) {
 		if c {
 			return fail("cycle", "state %d", i)
-		}
-	}
-	wide := graph(func(t trigger) bool {
-		return t == onEnter || t == onZero || t == onInjectionAccepted || t == onInjectionRejected || t == onTimer
-	})
-	for i, c := range onCycle(wide) {
-		if !c {
-			continue
-		}
-		for j := range m.states[i].enter {
-			a := &m.states[i].enter[j]
-			if (a.op == opInject || a.op == opTimer) && !a.cancel && a.a.lower() == 0 {
-				return fail("zero_delay_cycle", "state %d", i)
-			}
 		}
 	}
 	return nil

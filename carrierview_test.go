@@ -134,13 +134,13 @@ func (c *capHalf) rec(s string) { c.calls = append(c.calls, s) }
 func (c *capHalf) ConnectionState() tls.ConnectionState {
 	return tls.ConnectionState{HandshakeComplete: true, ServerName: "cap"}
 }
-func (c *capHalf) HandshakeContext(context.Context) error                   { c.rec("hs"); return nil }
+func (c *capHalf) HandshakeContext(_ context.Context) error                 { c.rec("hs"); return nil }
 func (c *capHalf) ExportKeyingMaterial(string, []byte, int) ([]byte, error) { return []byte("km"), nil }
 func (c *capHalf) CarrierSecure() bool                                      { return true }
 func (c *capHalf) ReportsFailure() bool                                     { return true }
 func (c *capHalf) CarrierConn() any                                         { return "cc" }
 func (c *capHalf) PhysicalCarrier() any                                     { return "pc" }
-func (c *capHalf) RecordCloseCode(ApplicationErrorCode, string)             { c.rec("code") }
+func (c *capHalf) RecordCloseCode(_ ApplicationErrorCode, _ string)         { c.rec("code") }
 func (c *capHalf) MaxRecord() int                                           { return 4096 }
 func (c *capHalf) CarrierPeer() any                                         { return "peer" }
 func (c *capHalf) CarrierTaken()                                            { c.rec("taken") }

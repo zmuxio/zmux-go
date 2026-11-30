@@ -23,7 +23,50 @@ type liveShard struct {
 
 type locatorShard struct {
 	sessions map[string]*Conn // under mu
-	mu       sync.RWMutex
+	// pending: the Locators of sessions whose parameters went out before
+	// they were registered (Listener.present); closed once registered or
+	// dropped (under mu).
+	pending map[string]chan struct{}
+	mu      sync.RWMutex
+}
+
+// presented records k as the Locator of a session whose parameters go out
+// before it is registered: a peer that read them may join before the
+// session is registered, and its join waits (awaitPresented). The
+// returned end, called once the session is registered or dropped, ends
+// the wait; it is idempotent.
+func (r *sessionRegistry) presented(k string) func() {
+	if k == "" {
+		return func() {}
+	}
+	sh := r.index(k)
+	done := make(chan struct{})
+	sh.mu.Lock()
+	if sh.pending == nil {
+		sh.pending = make(map[string]chan struct{})
+	}
+	sh.pending[k] = done
+	sh.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			sh.mu.Lock()
+			if sh.pending[k] == done {
+				delete(sh.pending, k)
+			}
+			sh.mu.Unlock()
+			close(done)
+		})
+	}
+}
+
+// pendingLocator is the wait of a Locator presented but not registered
+// yet; nil when there is none.
+func (r *sessionRegistry) pendingLocator(k string) <-chan struct{} {
+	sh := r.index(k)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	return sh.pending[k]
 }
 
 func (r *sessionRegistry) owner(c *Conn) *liveShard {
@@ -109,7 +152,7 @@ func (r *sessionRegistry) snapshot(publishedOnly bool) (cs []*Conn) {
 }
 
 // sessionClosed detaches the membership under its shard, then drops epoch
-// locators independently. Both normal close and panic salvage may call it.
+// locators independently.
 func (l *Listener) sessionClosed(c *Conn) {
 	c.unregister.Do(func() {
 		r := &l.registry

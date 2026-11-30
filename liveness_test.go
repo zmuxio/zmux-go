@@ -250,10 +250,10 @@ func TestMaxStreamCredit(t *testing.T) {
 	}
 	a, b := tcpPair(t)
 	c, _ := pair(t, a, b, nil, &Config{MaxIncomingStreams: MaxStreamCredit, MaxIncomingUniStreams: MaxStreamCredit})
-	c.lock()
-	p, ok := c.s.PeerParams()
-	bidi, uni := p.MaxStreamsBidi, p.MaxStreamsUni
-	c.unlock()
+	bidi, uni, ok := lockedTriple(c, func() (uint64, uint64, bool) {
+		p, ok := c.s.PeerParams()
+		return p.MaxStreamsBidi, p.MaxStreamsUni, ok
+	})
 	if !ok || bidi != 1<<60 || uni != 1<<60 {
 		t.Fatalf("advertised %d, %d (%v)", bidi, uni, ok)
 	}

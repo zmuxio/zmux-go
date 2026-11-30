@@ -6,7 +6,6 @@ import "math"
 type prefixScheduler struct {
 	prefixStreams                     []*Stream
 	prefixGate                        gate
-	prefixBucket                      tokenBucket
 	prefixAt                          Time
 	prefixBytes, prefixPending        uint64
 	prefixWaiting, prefixStateWaiting bool
@@ -198,9 +197,6 @@ func (s *Session) releasePrefixCopy(m *mpSend, lo, hi uint64) {
 func (s *Session) commitPrefixRepair(m *mpSend, off, n uint64) {
 	r := &m.repair
 	end := off + n
-	b := &s.mp.prefixBucket
-	b.fill(usOf(s.now))
-	b.tokens -= int64(n)
 	s.mp.prefixPending -= n
 	r.sent = end
 	m.prefixCopies.add(off, end)
@@ -208,30 +204,17 @@ func (s *Session) commitPrefixRepair(m *mpSend, off, n uint64) {
 	s.wakePrefix()
 }
 
-// reservePrefixCredit reserves against one chunk of burst and one chunk per
-// second. Queued reservations hold credit until commit or cancellation.
+// reservePrefixCredit admits an opportunistic copy of n bytes against the
+// one copy budget of the session: the copies still owed and unacknowledged,
+// proactive and opportunistic, stay within copyBound (max(spread_chunk,
+// retransmit budget / 64)). A copy that does not fit waits for the next
+// event that can change it (an acknowledgement, a pipe state, credit).
 func (s *Session) reservePrefixCredit(n uint64) bool {
-	m := s.mp
-	b := &m.prefixBucket
-	now := usOf(s.now)
-	if b.rate == 0 {
-		b.burst = int64(s.cfg.SpreadChunk)
-		b.rate = uint64(b.burst)
-		b.reset(now)
+	if s.copiesOutstanding()+n > s.copyBound() {
+		return false
 	}
-	level := m.prefixPending + n
-	if level > uint64(b.burst) {
-		return false // a pending reservation must first commit or cancel
-	}
-	b.fill(now)
-	if level <= uint64(b.tokens) {
-		m.prefixPending = level
-		return true
-	}
-	if us, ok := b.readyAt(int64(level)); ok && us <= usOf(Never) {
-		s.checkPrefixAt(Time(us * uint64(Microsecond)))
-	}
-	return false
+	s.mp.prefixPending += n
+	return true
 }
 
 func (s *Session) wakePrefix() {

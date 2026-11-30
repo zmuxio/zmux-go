@@ -59,10 +59,10 @@ func (c *Chunk) take() *core.Buf {
 
 func (h *handle) do(f func(s *core.Session) error) error {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	return apiErr(f(c.s))
+	return lockedError(c, func() error {
+		c.s.SetNow(c.clk.now())
+		return apiErr(f(c.s))
+	})
 }
 
 func (h *handle) setPriority(u Urgency, inc bool) {
@@ -72,53 +72,53 @@ func (h *handle) setPriority(u Urgency, inc bool) {
 // held reads from the core under the session's lock, without the clock.
 func (h *handle) priority() (Urgency, bool) {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	u, inc := c.s.Priority(h.st)
-	return Urgency(u), inc
+	return lockedPair(c, func() (Urgency, bool) {
+		u, inc := c.s.Priority(h.st)
+		return Urgency(u), inc
+	})
 }
 
 func (h *handle) redundant() (on, set bool) {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	if p := c.s.Redundant(h.st); p != nil {
-		return *p, true
-	}
-	return false, false
+	return lockedPair(c, func() (on, set bool) {
+		if p := c.s.Redundant(h.st); p != nil {
+			return *p, true
+		}
+		return false, false
+	})
 }
 
 func (h *handle) peerPriority() (Urgency, bool, bool) {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	u, inc, ok := c.s.PeerPriority(h.st)
-	return Urgency(u), inc, ok
+	return lockedTriple(c, func() (Urgency, bool, bool) {
+		u, inc, ok := c.s.PeerPriority(h.st)
+		return Urgency(u), inc, ok
+	})
 }
 
 func (h *handle) scheduler() Scheduler {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	p, own := c.s.StreamPolicy(h.st)
-	if !own {
-		return nil
-	}
-	return c.schedulerLocked(p)
+	return lockedValue(c, func() Scheduler {
+		p, own := c.s.StreamPolicy(h.st)
+		if !own {
+			return nil
+		}
+		return c.schedulerLocked(p)
+	})
 }
 
 func (h *handle) sendBuffer() int {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	return int(min(c.s.SendBuffer(h.st), math.MaxInt))
+	return lockedValue(c, func() int {
+		return int(min(c.s.SendBuffer(h.st), math.MaxInt))
+	})
 }
 
 func (h *handle) receiveWindow() (initial, limit uint64) {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	return c.s.ReceiveWindow(h.st)
+	return lockedPair(c, func() (initial, limit uint64) {
+		return c.s.ReceiveWindow(h.st)
+	})
 }
 
 func (h *handle) setScheduler(p Scheduler) {
@@ -141,36 +141,36 @@ func (h *handle) setPeerPriority(u Urgency, inc bool) error {
 
 func (h *handle) preamble() ([]byte, []TLV, bool) {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	p, ok := h.st.PeerPreamble()
-	if !ok {
-		return nil, nil, false
-	}
-	tl := make([]TLV, len(p.App))
-	for i, t := range p.App {
-		tl[i] = TLV{Type: t.Type, Value: t.Value}
-	}
-	return p.OpenInfo, tl, p.PipeCarrier
+	return lockedTriple(c, func() ([]byte, []TLV, bool) {
+		p, ok := h.st.PeerPreamble()
+		if !ok {
+			return nil, nil, false
+		}
+		tl := make([]TLV, len(p.App))
+		for i, t := range p.App {
+			tl[i] = TLV{Type: t.Type, Value: t.Value}
+		}
+		return p.OpenInfo, tl, p.PipeCarrier
+	})
 }
 
 // preamblePriority returns the PRIORITY TLV of the opening preamble.
 func (h *handle) preamblePriority() (Urgency, bool, bool) {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	p, ok := h.st.PeerPreamble()
-	if !ok || !p.HasPriority {
-		return 0, false, false
-	}
-	return Urgency(p.Urgency), p.Incremental, true
+	return lockedTriple(c, func() (Urgency, bool, bool) {
+		p, ok := h.st.PeerPreamble()
+		if !ok || !p.HasPriority {
+			return 0, false, false
+		}
+		return Urgency(p.Urgency), p.Incremental, true
+	})
 }
 
 func (h *handle) sendCapacity() uint64 {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	return c.s.SendCapacity(h.st)
+	return lockedValue(c, func() uint64 {
+		return c.s.SendCapacity(h.st)
+	})
 }
 
 // waitSendCapacity waits for capacity as a write waits for room: it holds
@@ -272,11 +272,11 @@ func (h *handle) tryWriteAll(p []byte) (bool, error) {
 	}
 	defer h.wmu.Unlock()
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	ok, err := c.s.TryWriteAll(h.st, p)
-	return ok, apiErr(err)
+	return lockedResult(c, func() (bool, error) {
+		c.s.SetNow(c.clk.now())
+		ok, err := c.s.TryWriteAll(h.st, p)
+		return ok, apiErr(err)
+	})
 }
 
 // waitWritable waits until a write takes bytes now and returns how many:
@@ -307,18 +307,18 @@ func (h *handle) tryWrite(p []byte) (int, error) {
 	}
 	defer h.wmu.Unlock()
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	n, err := c.s.Write(h.st, p, false)
-	return n, apiErr(err)
+	return lockedResult(c, func() (int, error) {
+		c.s.SetNow(c.clk.now())
+		n, err := c.s.Write(h.st, p, false)
+		return n, apiErr(err)
+	})
 }
 
 func (h *handle) reject() {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	h.released(c.s.Reject(h.st))
+	c.locked(func() {
+		h.released(c.s.Reject(h.st))
+	})
 }
 
 func (h *handle) receiveDatagram(ctx context.Context) (uint64, []byte, error) {
@@ -534,9 +534,9 @@ func (s *Stream) WaitSendCapacity(ctx context.Context, n uint64) (uint64, error)
 func (s *Stream) Replayable() bool {
 	defer runtime.KeepAlive(s)
 	c := s.h.c
-	c.lock()
-	defer c.unlock()
-	return s.h.st.Replayable()
+	return lockedValue(c, func() bool {
+		return s.h.st.Replayable()
+	})
 }
 
 // SetReceiveWindow sets the stream's initial and maximum receive window.
@@ -722,10 +722,10 @@ func (s *Stream) DatagramPath(contextID uint64) DatagramPath {
 	}
 	defer runtime.KeepAlive(s)
 	c := s.h.c
-	c.lock()
-	defer c.unlock()
-	admission, path, native, available := c.s.DatagramPath(s.h.st, contextID)
-	return DatagramPath{MaxPayload: admission, PathPayload: path, NativePayload: native, Native: available}
+	return lockedValue(c, func() DatagramPath {
+		admission, path, native, available := c.s.DatagramPath(s.h.st, contextID)
+		return DatagramPath{MaxPayload: admission, PathPayload: path, NativePayload: native, Native: available}
+	})
 }
 
 // MaxDatagramPayload returns the largest stream datagram payload, with
@@ -736,9 +736,9 @@ func (s *Stream) DatagramPath(contextID uint64) DatagramPath {
 func (s *Stream) MaxDatagramPayload(contextID uint64) int {
 	defer runtime.KeepAlive(s)
 	c := s.h.c
-	c.lock()
-	defer c.unlock()
-	return c.s.StreamMaxDatagramPayload(s.h.st, contextID)
+	return lockedValue(c, func() int {
+		return c.s.StreamMaxDatagramPayload(s.h.st, contextID)
+	})
 }
 
 // PathDatagramPayload returns the largest stream datagram payload fitting
@@ -749,9 +749,9 @@ func (s *Stream) PathDatagramPayload(contextID uint64) int {
 	}
 	defer runtime.KeepAlive(s)
 	c := s.h.c
-	c.lock()
-	defer c.unlock()
-	return c.s.StreamPathDatagramPayload(s.h.st, contextID)
+	return lockedValue(c, func() int {
+		return c.s.StreamPathDatagramPayload(s.h.st, contextID)
+	})
 }
 
 // SendDatagramWait sends a stream datagram like SendDatagram, waiting for
@@ -964,9 +964,9 @@ func (s *ReceiveStream) Reject() { defer runtime.KeepAlive(s); s.h.reject() }
 func (s *ReceiveStream) Replayable() bool {
 	defer runtime.KeepAlive(s)
 	c := s.h.c
-	c.lock()
-	defer c.unlock()
-	return s.h.st.Replayable()
+	return lockedValue(c, func() bool {
+		return s.h.st.Replayable()
+	})
 }
 
 // ReadChunk returns up to n bytes without copying.

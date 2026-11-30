@@ -3,6 +3,10 @@ package zmux
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -14,25 +18,79 @@ import (
 // must give it up and redial for recovery at once, not wait for the batch
 // deadline.
 func TestOutageEndsAPendingBatchWhoseMemberDropped(t *testing.T) {
+	confirmedBatchOutage(t, false)
+}
+
+// A growth commits at its confirmation. Dropping its member with every other
+// carrier leaves nothing to roll back: recovery redials at once and the
+// growth's quota is refilled afterwards.
+func TestOutageEndsAConfirmedGrowthWhoseMemberDropped(t *testing.T) {
+	confirmedBatchOutage(t, true)
+}
+
+// confirmedBatchOutage runs the cross-language lock 5 scenario: the bootstrap
+// member "base" and a confirmed Join of "c" (a growth with a split layout, or
+// a replacement of base waiting for Settle) drop together. The same
+// observables are asserted in zmux-rs tests/pending_outage.rs and zmux-java
+// LocksAuditTest.
+func confirmedBatchOutage(t *testing.T, growth bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) {
 			cfg.MaxIdleTimeout = -1
 			cfg.ResumeTimeout = time.Hour
 			cfg.JoinTimeout = time.Minute
-			cfg.StabilityPolicy.HoldFor = Set(time.Minute)
+			cfg.SessionPolicy.StabilityPolicy.HoldFor = Set(time.Hour)
 			cfg.Liveness.ProbeInterval = -1
 			cfg.Liveness.KeepAlivePeriod = -1
 		})
+		var mu sync.Mutex
+		causes := map[AttemptID]AttemptCause{}
+		type seen struct {
+			text    string
+			attempt AttemptID
+		}
+		var events []seen
+		batches := map[uint64]int{}
+		client.Tracer = &Tracer{Event: func(_ SessionID, ev Event) {
+			mu.Lock()
+			defer mu.Unlock()
+			if ev.Kind < EventTargetChanged || ev.Kind > EventRedialFinished {
+				return
+			}
+			if _, ok := batches[ev.Batch]; !ok && ev.Batch != 0 {
+				batches[ev.Batch] = len(batches) + 1
+			}
+			e := ev.Kind.String()
+			if ev.Batch != 0 {
+				e += fmt.Sprintf(" #%d", batches[ev.Batch])
+			}
+			var attempt AttemptID
+			if ev.Kind == EventRedialCalled {
+				attempt = ev.Attempt // its cause is resolved once the opener recorded it
+			}
+			if ev.Kind == EventRedialFinished {
+				e += " " + string(ev.Outcome)
+			}
+			events = append(events, seen{e, attempt})
+		}}
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
-		var dials atomic.Int32
 		open := testMemberOpener(env)
+		record := func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+			mu.Lock()
+			causes[req.Attempt] = req.Cause
+			mu.Unlock()
+			return open(ctx, req)
+		}
+		layout := testMemberSpec("", Both).Attachments
+		if growth {
+			layout = testMemberSpec("", Send, Receive).Attachments
+		}
 		ctl, err := NewSessionController(ControllerOptions{Domain: "pending-outage", ClockDomain: env.client.clk.domain, Candidates: []Candidate{
-			{ID: "repair", CacheKey: "repair", Attachments: testMemberSpec("", Both).Attachments, Kind: CarrierRaw,
-				Open: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
-					dials.Add(1)
-					return open(ctx, req)
-				}},
+			// base ranks behind c, so recovery redials c whatever evidence scores them.
+			{ID: "base", CacheKey: "base", Attachments: testMemberSpec("", Both).Attachments, Kind: CarrierRaw, Tier: 1, Open: record},
+			{ID: "c", CacheKey: "c", Attachments: layout, Kind: CarrierRaw, Open: record},
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -43,25 +101,78 @@ func TestOutageEndsAPendingBatchWhoseMemberDropped(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sc, err := ctl.Manage(env.client, SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "main",
-			Quotas: []MemberQuota{{ID: "member", Count: 1, Directions: Both, Candidates: []TargetCandidate{{ID: "repair"}}}},
-		}}, Replace: []ReplaceIntent{{ID: "replace", Members: []MemberID{base}}}}, ManageOptions{BootstrapCandidate: "repair"})
+		quota := func(id QuotaID, candidate CandidateID) MemberQuota {
+			return MemberQuota{ID: id, Count: 1, Directions: Both, Candidates: []TargetCandidate{{ID: candidate}}}
+		}
+		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "main", Quotas: []MemberQuota{quota("member", "c")}}}}
+		if growth {
+			target.Groups[0].Quotas = []MemberQuota{quota("base", "base"), quota("member", "c")}
+		} else {
+			target.Replace = []ReplaceIntent{{ID: "replace", Members: []MemberID{base}}}
+		}
+		sc, err := ctl.Manage(env.client, target, ManageOptions{BootstrapCandidate: "base"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		v, err := sc.Snapshot()
-		if err != nil {
-			t.Fatal(err)
+		check := func(stage string, block error, members, own int, want []string) {
+			t.Helper()
+			v, err := sc.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := v.Capacity
+			blocked := v.Block == nil
+			if block != nil {
+				blocked = errors.Is(v.Block, block)
+			}
+			if !blocked || len(v.Attempts) != 0 || len(c.Members) != members || c.OwnAttachments != own || c.Reserved != 0 || c.PendingPeerJoins != 0 || c.Covered != Both {
+				t.Fatalf("%s: block %v, attempts %v, unfilled %d, %d members, %d own, %d reserved, %d pending peer joins, covered %v",
+					stage, v.Block, v.Attempts, v.Unfilled, len(c.Members), c.OwnAttachments, c.Reserved, c.PendingPeerJoins, c.Covered)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			var got []string
+			for _, e := range events {
+				if e.attempt != 0 {
+					e.text += " " + string(causes[e.attempt])
+				}
+				got = append(got, e.text)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s: events %q, want %q", stage, got, want)
+			}
+			events = nil
 		}
-		if dials.Load() != 1 || !errors.Is(v.Block, ErrChangePending) {
-			t.Fatalf("replacement: %d dials, block %v", dials.Load(), v.Block)
+		if growth {
+			check("confirmed", nil, 2, 3, []string{"TargetChanged", "BatchReserved #1", "RedialCalled #1 growth", "RedialFinished #1 confirmed"})
+		} else {
+			check("confirmed", ErrChangePending, 2, 2, []string{"TargetChanged", "BatchReserved #1", "RedialCalled #1 replace", "RedialFinished #1 confirmed"})
 		}
+		outage := clk.Now()
 		abortAllPipes(env)
 		// No clock advance: the recovery dial follows the outage directly.
-		if dials.Load() != 2 {
-			v, _ := sc.Snapshot()
-			t.Fatalf("%d dials after the outage, block %v", dials.Load(), v.Block)
+		if !clk.Now().Equal(outage) {
+			t.Fatalf("the clock moved by %v", clk.Now().Sub(outage))
+		}
+		if growth {
+			check("recovered", nil, 2, 3, []string{"BatchReserved #2", "RedialCalled #2 recovery", "RedialFinished #2 confirmed",
+				"BatchReserved #3", "RedialCalled #3 growth", "RedialFinished #3 confirmed"})
+		} else {
+			check("recovered", nil, 1, 1, []string{"BatchRolledBack #1", "BatchReserved #2", "RedialCalled #2 recovery", "RedialFinished #2 confirmed"})
+		}
+		// Recovery came from c, a growth refill from base.
+		want := []CandidateID{"c"}
+		if growth {
+			want = append(want, "base")
+		}
+		var got []CandidateID
+		v, _ := sc.Snapshot()
+		for _, m := range v.Capacity.Members {
+			got = append(got, m.Candidate)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("members %v, want %v", got, want)
 		}
 	})
 }
@@ -117,18 +228,14 @@ func TestOutageEndsAPendingGrowthWhoseMemberDropped(t *testing.T) {
 	})
 }
 
-// abortAllPipes aborts every client pipe and lets the session settle.
+// abortAllPipes aborts every client pipe in one session commit, so the
+// controller observes the whole outage at once and never an intermediate
+// state, and lets the session settle.
 func abortAllPipes(env *mpEnv) {
-	var ids []PipeID
-	env.client.peek(func() {
-		for id := range env.client.pipes {
-			ids = append(ids, PipeID(id))
+	env.client.locked(func() {
+		for _, id := range slices.Collect(maps.Keys(env.client.pipes)) {
+			_ = env.client.s.RemovePipe(id, false)
 		}
 	})
-	for _, id := range ids {
-		if p, ok := env.client.Pipe(id); ok {
-			_ = p.Abort()
-		}
-	}
 	synctest.Wait()
 }

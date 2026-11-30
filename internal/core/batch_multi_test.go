@@ -25,7 +25,7 @@ func (l *lenShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
 		p.Delay = l.delay
 	}
 }
-func (l *lenShaper) OnEvent(*shaping.Event, *shaping.Effects) {}
+func (l *lenShaper) OnEvent(_ *shaping.Event, _ *shaping.Effects) {}
 
 func multiSession(t *testing.T, recMax uint64, data int) (*Session, *Pipe) {
 	t.Helper()

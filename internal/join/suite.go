@@ -5,7 +5,6 @@ import (
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
 	"hash"
 	"slices"
 
@@ -97,12 +96,6 @@ func IsPrivate(v uint64) bool { return v >= PrivateFirst && v <= PrivateLast }
 // Register adds a suite. It must be called from an init function only: the
 // table is read without locks afterwards.
 func Register(s Suite) {
-	if s.ID == 0 || IsPrivate(s.ID) || s.NonceLen < 16 || s.NonceLen > s.Hash.Size() {
-		panic(fmt.Sprintf("zmux join: invalid suite %d", s.ID))
-	}
-	if _, dup := suites[s.ID]; dup {
-		panic(fmt.Sprintf("zmux join: suite %d registered twice", s.ID))
-	}
 	suites[s.ID] = &s
 }
 

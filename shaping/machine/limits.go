@@ -13,9 +13,11 @@ import (
 
 // SessionBudget holds a direction's validated settings and gate certificate.
 type SessionBudget struct {
-	base    shaping.Budget
-	wire    [4]value
-	hasWire bool
+	base     shaping.Budget
+	wire     [4]value
+	grant    [4]value
+	hasWire  bool
+	hasGrant bool
 }
 
 var budgetFields = [4]struct {
@@ -157,13 +159,19 @@ func CompileSessionBudgets(raw json.RawMessage, refs map[string]json.RawMessage,
 }
 
 func (b *SessionBudget) parse(x any, t *tables) error {
-	o, err := members(x, "budget", "wire", "profile", "no_injection")
+	o, err := members(x, "budget", "wire", "grant", "profile", "no_injection")
 	if err != nil {
 		return err
 	}
 	if v := o.get("wire"); v != nil {
 		b.hasWire = true
 		if b.wire, err = parseAccount(v, t); err != nil {
+			return err
+		}
+	}
+	if v := o.get("grant"); v != nil {
+		b.hasGrant = true
+		if b.grant, err = parseAccount(v, t); err != nil {
 			return err
 		}
 	}
@@ -186,7 +194,7 @@ func (b *SessionBudget) Compile(o Options) func() shaping.Budget {
 	if b == nil {
 		return nil
 	}
-	if !b.hasWire {
+	if !b.hasWire && !b.hasGrant {
 		return b.base.Clone
 	}
 	var mu sync.Mutex
@@ -195,7 +203,12 @@ func (b *SessionBudget) Compile(o Options) func() shaping.Budget {
 		out := b.base.Clone()
 		mu.Lock()
 		defer mu.Unlock()
-		out.Wire = drawAccount(&b.wire, src)
+		if b.hasWire {
+			out.Wire = drawAccount(&b.wire, src)
+		}
+		if b.hasGrant {
+			out.Grant = drawAccount(&b.grant, src)
+		}
 		return out
 	}
 }

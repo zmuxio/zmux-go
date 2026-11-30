@@ -120,8 +120,8 @@ func TestExporterWaitsForEarlyHandshake(t *testing.T) {
 	})
 }
 
-// A failed handshake is a carrier failure, not an internal error of the
-// exporter.
+// A failed handshake ends the session as a handshake failure, not as an
+// internal error of the exporter.
 func TestExporterEarlyHandshakeFails(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -133,7 +133,7 @@ func TestExporterEarlyHandshakeFails(t *testing.T) {
 		if s := <-ch; s != nil {
 			t.Fatal("established on a failed handshake")
 		}
-		if !sc.startErrIs(errCarrierHandshakeFailed) {
+		if !sc.startErrIs(ErrHandshakeFailed) {
 			t.Fatalf("start: %v", sc.startErr)
 		}
 		_ = c.Close()

@@ -30,14 +30,17 @@ type Member struct {
 }
 
 type MemberSnapshot struct {
-	Candidate          string
-	Pipes              []uint64
-	ID                 MemberID
-	Attachments        int
-	JoinedAt           Time
-	Rotate             bool
+	Candidate   string
+	Pipes       []uint64
+	ID          MemberID
+	Attachments int
+	JoinedAt    Time
+	// Held counts the member's held attachments (warm members): they cover
+	// nothing but keep their slot; Complete looks through the hold.
+	Held               int
 	Expected, Covered  Directions
 	Stable             Directions
+	Rotate             bool
 	Complete, Draining bool
 }
 
@@ -140,6 +143,10 @@ func (s *Session) Members(dst []MemberSnapshot) []MemberSnapshot {
 			v.Covered |= covered
 			v.Stable |= stable
 			v.Draining = v.Draining || p.mp != nil && p.mp.draining
+			if p.mp != nil && p.mp.keepaliveOnly() {
+				v.Held++
+				covered, _ = s.healthCoverage(p)
+			}
 			v.Complete = v.Complete && covered == directionsOf(p.in != nil, p.out != nil)
 		}
 		dst = append(dst, v)

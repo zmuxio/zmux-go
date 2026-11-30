@@ -3,6 +3,7 @@ package zmux
 import (
 	"testing"
 
+	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
 )
 
@@ -16,7 +17,7 @@ func FuzzParseCapsuleHeader(f *testing.F) {
 		n     int
 		limit uint16
 	}{{0, 0, 16}, {5, 100, 1500}, {1 << 20, 1500, 1500}, {varint.MaxVarint, 7, 8}} {
-		f.Add(appendCapsuleHeader(nil, c.cx, c.n), c.limit)
+		f.Add(wire.AppendCapsuleHeader(nil, capsuleDatagram, c.cx, c.n), c.limit)
 	}
 	f.Add([]byte{}, uint16(100))
 	f.Add([]byte{0x00}, uint16(100))
@@ -41,7 +42,7 @@ func FuzzParseCapsuleHeader(f *testing.F) {
 		if h.typ != capsuleDatagram {
 			return
 		}
-		again, need, err := parseCapsuleHeader(appendCapsuleHeader(nil, h.cx, int(h.payload)), limit, packetUnknownLimit(limit))
+		again, need, err := parseCapsuleHeader(wire.AppendCapsuleHeader(nil, capsuleDatagram, h.cx, int(h.payload)), limit, packetUnknownLimit(limit))
 		if err != nil || need != 0 || again.cx != h.cx || again.payload != h.payload {
 			t.Fatalf("header %+v re-encodes to %+v (need %d, %v)", h, again, need, err)
 		}

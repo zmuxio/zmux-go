@@ -51,21 +51,51 @@ func (cc *CarrierCache) setRecoveryDemand(c *Conn, key CarrierCacheKey, live boo
 	defer cc.mu.Unlock()
 	if live {
 		e := cc.entry(key)
-		if e.demands == nil {
-			e.demands = make(map[*Conn]bool)
-		}
-		if _, ok := e.demands[c]; !ok {
-			e.demands[c] = false
-		}
+		cc.addDemandLocked(e, c)
+		cc.evictLocked(e)
 	} else if e := cc.m[key]; e != nil {
-		delete(e.demands, c)
-		if e.removeWaiter(c) {
+		if cc.removeWaiterLocked(e, c) {
 			cc.signalLocked()
 		}
+		cc.dropDemandLocked(e, c)
 		if len(e.demands) == 0 {
 			e.recovery = RecoveryCadence{}
 		}
+		cc.relinkLocked(e, true)
+		cc.evictLocked(e)
 	}
+}
+
+// addDemandLocked, dropDemandLocked, addWaiterLocked and removeWaiterLocked
+// are the only writers of an entry's demands and waiters.
+func (cc *CarrierCache) addDemandLocked(e *cacheEntry, c *Conn) {
+	if e.demands == nil {
+		e.demands = make(map[*Conn]bool)
+	}
+	if _, ok := e.demands[c]; !ok {
+		e.demands[c] = false
+	}
+	cc.relinkLocked(e, false)
+}
+
+func (cc *CarrierCache) dropDemandLocked(e *cacheEntry, c *Conn) {
+	delete(e.demands, c)
+	cc.relinkLocked(e, false)
+}
+
+func (cc *CarrierCache) addWaiterLocked(e *cacheEntry, c *Conn) {
+	e.waiters = append(e.waiters, c)
+	cc.relinkLocked(e, false)
+}
+
+func (cc *CarrierCache) removeWaiterLocked(e *cacheEntry, c *Conn) bool {
+	i := slices.Index(e.waiters, c)
+	if i < 0 {
+		return false
+	}
+	e.waiters = slices.Delete(e.waiters, i, i+1)
+	cc.relinkLocked(e, false)
+	return true
 }
 
 func (cc *CarrierCache) advanceRecovery(key CarrierCacheKey, journal *outageJournal) {
@@ -75,9 +105,10 @@ func (cc *CarrierCache) advanceRecovery(key CarrierCacheKey, journal *outageJour
 	if e == nil || len(e.demands) == 0 {
 		return
 	}
+	cc.relinkLocked(e, true)
 	var undo *outageUndo
 	if journal != nil {
-		undo = journal.undo(key)
+		undo = journal.undo(key, e)
 		if !undo.recovered {
 			undo.recovered, undo.priorRecovery = true, e.recovery
 		}
@@ -96,7 +127,12 @@ func (cc *CarrierCache) advanceRecovery(key CarrierCacheKey, journal *outageJour
 func (cc *CarrierCache) confirmRecovery(key CarrierCacheKey) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	if e := cc.m[key]; e != nil && !e.recovery.RetryAt.IsZero() {
+	e := cc.m[key]
+	if e == nil {
+		return
+	}
+	cc.relinkLocked(e, true)
+	if !e.recovery.RetryAt.IsZero() {
 		e.recovery = RecoveryCadence{}
 		cc.signalLocked()
 	}
@@ -141,21 +177,18 @@ func sampleWait(source <-chan float64, b ResolvedBackoff, nominal time.Duration)
 	return b.Wait(nominal)
 }
 
-func (e *cacheEntry) removeWaiter(c *Conn) bool {
-	i := slices.Index(e.waiters, c)
-	if i < 0 {
-		return false
-	}
-	e.waiters = slices.Delete(e.waiters, i, i+1)
-	return true
-}
-
 func (cc *CarrierCache) withdrawWaiter(key CarrierCacheKey, c *Conn) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	if e := cc.m[key]; e != nil && e.removeWaiter(c) {
+	e := cc.m[key]
+	if e == nil {
+		return
+	}
+	if cc.removeWaiterLocked(e, c) {
 		cc.signalLocked()
 	}
+	cc.relinkLocked(e, true)
+	cc.evictLocked(e)
 }
 
 func (cc *CarrierCache) suppressRecovery(key CarrierCacheKey, c *Conn, reason RetrySuppression) {
@@ -165,6 +198,7 @@ func (cc *CarrierCache) suppressRecovery(key CarrierCacheKey, c *Conn, reason Re
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	e := cc.entry(key)
+	defer cc.evictLocked(e)
 	counted, live := e.demands[c]
 	if live && !counted && !cc.nowLocked().Before(e.recovery.RetryAt) {
 		e.demands[c] = true

@@ -37,11 +37,16 @@ type TargetCandidate struct {
 }
 
 // MemberQuota describes interchangeable slots for complete members.
+// Affinity optionally keeps the quota on one candidate at a time. While its
+// attempt is open, each further unfilled slot counts one in-flight
+// suppression; a Count raised while an attempt is open is counted from the
+// next attempt.
 type MemberQuota struct {
 	ID         QuotaID
 	Candidates []TargetCandidate
 	Count      int
 	Directions Directions
+	Affinity   QuotaAffinity
 }
 
 // RotationPolicy bounds a member's service age or first carrier handoff bytes.
@@ -52,17 +57,31 @@ type RotationPolicy struct {
 
 // GroupTarget describes one ordered set of quotas and its rotation policy.
 type GroupTarget struct {
-	ID       GroupID
-	Quotas   []MemberQuota
-	Rotation RotationPolicy
+	// MaxReplaceBatch bounds concurrent logical replacements. Zero selects one.
+	MaxReplaceBatch int
+	ID              GroupID
+	Quotas          []MemberQuota
+	Rotation        RotationPolicy
 }
 
 // ReplaceIntent names members that must retire after replacements settle.
+// Avoid lists candidates the replacement must not use: for example the
+// carrier the replaced member ran on, while the host suspects it.
 type ReplaceIntent struct {
 	Observations []QualityReference
+	Avoid        []CandidateAvoidance
 	ID           string
 	Members      []MemberID
 	MinEpoch     uint64
+}
+
+// CandidateAvoidance keeps a ReplaceIntent's replacement off a candidate
+// until Until, on the controller's clock (Config.ClockDomain); a zero
+// Until avoids it while the intent is pending. An expired entry has no
+// effect: the host need not remove it.
+type CandidateAvoidance struct {
+	Until     time.Time
+	Candidate CandidateID
 }
 
 // SessionTarget is a versioned desired set of members.
@@ -520,7 +539,7 @@ func (ctl *SessionController) validateTarget(t SessionTarget) (SessionTarget, er
 	t.Groups = slices.Clone(t.Groups)
 	t.Replace = slices.Clone(t.Replace)
 	for i, g := range t.Groups {
-		if g.ID == "" || g.Rotation.MaxAge < 0 {
+		if g.ID == "" || g.Rotation.MaxAge < 0 || g.MaxReplaceBatch < 0 {
 			return t, ErrInvalidConfig
 		}
 		g.Quotas = slices.Clone(g.Quotas)
@@ -563,6 +582,12 @@ func (ctl *SessionController) validateTarget(t SessionTarget) (SessionTarget, er
 		}
 		r.Observations = slices.Clone(r.Observations)
 		r.Members = slices.Clone(r.Members)
+		r.Avoid = slices.Clone(r.Avoid)
+		for _, a := range r.Avoid {
+			if _, ok := ctl.index[a.Candidate]; !ok {
+				return t, ErrNoEligibleCandidate
+			}
+		}
 		t.Replace[i] = r
 	}
 	return t, nil
@@ -587,18 +612,23 @@ type SessionControl struct {
 	done          chan struct{}
 	preferences   map[MemberID]installedPreference
 	feedback      map[MemberID]*memberFeedback
+	anchors       map[quotaKey]*quotaAnchor // affinity state, guarded by the connection owner
+	rederivations uint64                    // anchors derived again after a ReplaceIntent
+	// replaced holds the members of the target's ReplaceIntents whose drain
+	// this binding committed (under the session lock).
+	replaced map[MemberID]bool
 	// onset journals drops since the last pipe gain and, while inOutage,
 	// every failure committed with no usable pipe.
-	onset    *outageJournal
-	inOutage bool
-	batch    *CapacityChange
+	onset *outageJournal
+	batch *CapacityChange
 	// The connection owner guards the target and current batch.
 	target       SessionTarget
 	view         ControllerSnapshot
 	dialAfter    map[CandidateID]time.Time
 	demand       controllerDemand
-	recoveryNeed Directions
 	lastGroup    GroupID // written by run after a grant
+	inOutage     bool
+	recoveryNeed Directions
 }
 
 // BindingCause identifies the commit which installed the target.
@@ -620,9 +650,17 @@ type ControllerSnapshot struct {
 	LastRefusal                           error // latest refusal at the opener fence
 	Attempts                              []AttemptID
 	Capacity                              CapacitySnapshot
-	TargetRevision                        uint64
-	Unfilled                              int
-	ExecutingOpeners, CleanupAttachments  int
+	// Quotas reports each affinity quota; AffinitySwitches counts the
+	// binding's anchor changes by cause.
+	Quotas           []QuotaAffinityView
+	AffinitySwitches AffinitySwitches
+	// Replacements reports each member of the target's ReplaceIntents: a
+	// satisfied intent (none of its members pending) no longer constrains
+	// the binding, and the target need not be submitted again to clear it.
+	Replacements                         []ReplacementState
+	TargetRevision                       uint64
+	Unfilled                             int
+	ExecutingOpeners, CleanupAttachments int
 }
 
 // ControllerDomainSnapshot observes shared limits and pending host work.
@@ -717,97 +755,97 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 			}
 		}()
 	}
-	c.lock()
-	defer c.unlock()
-	switch {
-	case c.closing || c.s.State() >= core.StateClosing:
-		return nil, c.errLocked()
-	case !c.s.Features().Multipath:
-		return nil, ErrNotNegotiated
-	case previous == nil && c.control != nil:
-		return nil, ErrControllerBound
-	case c.control != previous:
-		return nil, ErrStaleBinding
-	case previous != nil && previous.ctl == ctl:
-		return nil, ErrInvalidConfig
-	case c.bindingGeneration == math.MaxUint64:
-		return nil, ErrInvalidConfig
-	}
-	if slices.ContainsFunc(target.Replace, func(r ReplaceIntent) bool { return len(r.Observations) > 0 }) {
-		return nil, ErrStaleDecision
-	}
-	if err := ctl.validateBindingLocked(c, target); err != nil {
-		return nil, err
-	}
-	ctl.mu.Lock()
-	if ctl.closed {
-		ctl.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	if provisional {
-		ctl.preparing--
-		provisional = false
-		ctl.signalLocked()
-	}
-	sc := &SessionControl{identity: new(byte), ctl: ctl, c: c, done: make(chan struct{}), target: target, dialAfter: maps.Clone(ctl.opts.DialAfter)}
-	if hasSessionTarget(target) {
-		if err := ctl.queueLocked(&sc.demand); err != nil {
-			ctl.mu.Unlock()
+	return lockedResult(c, func() (*SessionControl, error) {
+		switch {
+		case c.closing || c.s.State() >= core.StateClosing:
+			return nil, c.errLocked()
+		case !c.s.Features().Multipath:
+			return nil, ErrNotNegotiated
+		case previous == nil && c.control != nil:
+			return nil, ErrControllerBound
+		case c.control != previous:
+			return nil, ErrStaleBinding
+		case previous != nil && previous.ctl == ctl:
+			return nil, ErrInvalidConfig
+		case c.bindingGeneration == math.MaxUint64:
+			return nil, ErrInvalidConfig
+		}
+		if slices.ContainsFunc(target.Replace, func(r ReplaceIntent) bool { return len(r.Observations) > 0 }) {
+			return nil, ErrStaleDecision
+		}
+		if err := ctl.validateBindingLocked(c, target); err != nil {
 			return nil, err
 		}
-	}
-	if boot != "" {
-		if err := ctl.bindBootstrapLocked(c, boot); err != nil {
-			ctl.dropDemandLocked(&sc.demand)
+		ctl.mu.Lock()
+		if ctl.closed {
 			ctl.mu.Unlock()
-			return nil, err
+			return nil, net.ErrClosed
 		}
-	}
-	ctx, cancel := context.WithCancel(ctl.ctx)
-	sc.ctx, sc.cancel = ctx, cancel
-	sc.demand.session = c
-	sc.stopEnd = context.AfterFunc(c.ctx, cancel)
-	ctl.controls++
-	c.control = sc
-	ctl.mu.Unlock()
-	c.bindingGeneration++
-	sc.view.BindingGeneration = c.bindingGeneration
-	sc.view.BindingCause = BindingManage
-	if previous != nil {
-		sc.view.PreviousGeneration = previous.view.BindingGeneration
-		sc.view.BindingCause = BindingTakeOver
-		if previous.ctl.cache == ctl.cache &&
-			reflect.DeepEqual(previous.target.Groups, target.Groups) &&
-			reflect.DeepEqual(previous.target.Replace, target.Replace) {
-			previous.demand.starts.transfer(&sc.demand.starts, target.Revision)
+		if provisional {
+			ctl.preparing--
+			provisional = false
+			ctl.signalLocked()
 		}
-		previous.observeQualityLocked()
-		previous.cancel()
-		previous.cancelBatchesLocked(nil)
-		previous.observeMembersLocked(c.s.TakeMemberChanges())
-		previous.ctl.dropDemand(&previous.demand)
-		previous.transferFeedbackLocked(sc)
-		close(previous.done)
-	}
-	sc.updateRecoveryLocked()
-	if previous != nil {
-		previous.withdrawRecoveryLocked(sc)
-	}
-	c.s.EnableMemberFeedback()
-	for _, m := range c.s.Members(nil) {
-		if candidate := ctl.candidate(CandidateID(m.Candidate)); candidate.ID != "" {
-			if member := c.s.CandidateIdentity(m.ID); member != nil {
-				candidate.recordAttribution(member)
+		sc := &SessionControl{identity: new(byte), ctl: ctl, c: c, done: make(chan struct{}), target: target, dialAfter: maps.Clone(ctl.opts.DialAfter)}
+		if hasSessionTarget(target) {
+			if err := ctl.queueLocked(&sc.demand); err != nil {
+				ctl.mu.Unlock()
+				return nil, err
 			}
 		}
-		if m.Complete && sc.feedback[m.ID] == nil {
-			sc.trackMemberLocked(m.ID, CandidateID(m.Candidate), m.Expected, m.Covered, m.Stable)
+		if boot != "" {
+			if err := ctl.bindBootstrapLocked(c, boot); err != nil {
+				ctl.dropDemandLocked(&sc.demand)
+				ctl.mu.Unlock()
+				return nil, err
+			}
 		}
-	}
-	sc.publishTargetLocked()
-	c.s.NotifyCapacity()
-	go sc.run()
-	return sc, nil
+		ctx, cancel := context.WithCancel(ctl.ctx)
+		sc.ctx, sc.cancel = ctx, cancel
+		sc.demand.session = c
+		sc.stopEnd = context.AfterFunc(c.ctx, cancel)
+		ctl.controls++
+		c.control = sc
+		ctl.mu.Unlock()
+		c.bindingGeneration++
+		sc.view.BindingGeneration = c.bindingGeneration
+		sc.view.BindingCause = BindingManage
+		if previous != nil {
+			sc.view.PreviousGeneration = previous.view.BindingGeneration
+			sc.view.BindingCause = BindingTakeOver
+			if previous.ctl.cache == ctl.cache &&
+				reflect.DeepEqual(previous.target.Groups, target.Groups) &&
+				reflect.DeepEqual(previous.target.Replace, target.Replace) {
+				previous.demand.starts.transfer(&sc.demand.starts, target.Revision)
+			}
+			previous.observeQualityLocked()
+			previous.cancel()
+			previous.cancelBatchesLocked(nil)
+			previous.observeMembersLocked(c.s.TakeMemberChanges())
+			previous.ctl.dropDemand(&previous.demand)
+			previous.transferFeedbackLocked(sc)
+			close(previous.done)
+		}
+		sc.updateRecoveryLocked()
+		if previous != nil {
+			previous.withdrawRecoveryLocked(sc)
+		}
+		c.s.EnableMemberFeedback()
+		for _, m := range c.s.Members(nil) {
+			if candidate := ctl.candidate(CandidateID(m.Candidate)); candidate.ID != "" {
+				if member := c.s.CandidateIdentity(m.ID); member != nil {
+					candidate.recordAttribution(member)
+				}
+			}
+			if m.Complete && sc.feedback[m.ID] == nil {
+				sc.trackMemberLocked(m.ID, CandidateID(m.Candidate), m.Expected, m.Covered, m.Stable)
+			}
+		}
+		sc.publishTargetLocked()
+		c.s.NotifyCapacity()
+		go sc.run()
+		return sc, nil
+	})
 }
 
 // bindBootstrapLocked validates the host's attribution before using the same
@@ -859,56 +897,65 @@ func (sc *SessionControl) SetTarget(target SessionTarget) error {
 	if sc == nil {
 		return net.ErrClosed
 	}
-	sc.c.lock()
-	defer sc.c.unlock()
-	if sc.c.control != sc {
-		return ErrStaleBinding
-	}
-	if sc.ctx.Err() != nil {
-		return net.ErrClosed
-	}
-	target, err := sc.ctl.validateTarget(target)
-	if err != nil {
-		return err
-	}
-	switch {
-	case target.Revision < sc.target.Revision:
-		return fmt.Errorf("%w: current revision is %d", ErrTargetConflict, sc.target.Revision)
-	case target.Revision == sc.target.Revision:
-		if reflect.DeepEqual(target, sc.target) {
-			return nil
+	return lockedError(sc.c, func() error {
+		if sc.c.control != sc {
+			return ErrStaleBinding
 		}
-		return fmt.Errorf("%w: current revision is %d", ErrTargetConflict, sc.target.Revision)
-	}
-	if err := sc.checkQualityLocked(target, true); err != nil {
-		return err
-	}
-	if err := sc.ctl.validateBindingLocked(sc.c, target); err != nil {
-		return err
-	}
-	sc.ctl.mu.Lock()
-	if hasSessionTarget(target) {
-		if err := sc.ctl.queueLocked(&sc.demand); err != nil {
-			sc.ctl.mu.Unlock()
+		if sc.ctx.Err() != nil {
+			return net.ErrClosed
+		}
+		target, err := sc.ctl.validateTarget(target)
+		if err != nil {
 			return err
 		}
-		sc.ctl.setDemandPermitsLocked(&sc.demand, controllerPermits{})
-	} else {
-		sc.ctl.dropDemandLocked(&sc.demand)
-	}
-	sc.ctl.mu.Unlock()
-	var keepBatch *CapacityChange
-	if sc.renewsReplacementLocked(target) {
-		keepBatch = sc.batch
-		keepBatch.targetRevision = target.Revision
-	}
-	sc.target = target
-	sc.view.BindingCause = BindingSetTarget
-	sc.view.PreviousGeneration = 0
-	sc.publishTargetLocked()
-	sc.cancelBatchesLocked(keepBatch)
-	sc.c.s.NotifyCapacity()
-	return nil
+		switch {
+		case target.Revision < sc.target.Revision:
+			return fmt.Errorf("%w: current revision is %d", ErrTargetConflict, sc.target.Revision)
+		case target.Revision == sc.target.Revision:
+			if reflect.DeepEqual(target, sc.target) {
+				return nil
+			}
+			return fmt.Errorf("%w: current revision is %d", ErrTargetConflict, sc.target.Revision)
+		}
+		if err := sc.checkQualityLocked(target, true); err != nil {
+			return err
+		}
+		if err := sc.ctl.validateBindingLocked(sc.c, target); err != nil {
+			return err
+		}
+		sc.ctl.mu.Lock()
+		if hasSessionTarget(target) {
+			if err := sc.ctl.queueLocked(&sc.demand); err != nil {
+				sc.ctl.mu.Unlock()
+				return err
+			}
+			sc.ctl.setDemandPermitsLocked(&sc.demand, controllerPermits{})
+		} else {
+			sc.ctl.dropDemandLocked(&sc.demand)
+		}
+		sc.ctl.mu.Unlock()
+		var keepBatch *CapacityChange
+		if sc.renewsReplacementLocked(target) {
+			keepBatch = sc.batch
+			keepBatch.targetRevision = target.Revision
+		}
+		sc.target = target
+		for id := range sc.replaced {
+			if !intentsName(target.Replace, id) {
+				delete(sc.replaced, id)
+			}
+		}
+		if !targetHasAffinity(target) {
+			sc.anchors, sc.view.Quotas = nil, nil
+		}
+		sc.view.BindingCause = BindingSetTarget
+		sc.view.PreviousGeneration = 0
+		sc.publishTargetLocked()
+		sc.commitAffinityLocked()
+		sc.cancelBatchesLocked(keepBatch)
+		sc.c.s.NotifyCapacity()
+		return nil
+	})
 }
 
 // Refreshing only the evidence for the same retirement preserves a confirmed
@@ -941,24 +988,24 @@ func (sc *SessionControl) SetDialAfter(candidate CandidateID, after time.Time) e
 	if _, ok := sc.ctl.index[candidate]; !ok {
 		return ErrNoEligibleCandidate
 	}
-	sc.c.lock()
-	defer sc.c.unlock()
-	if sc.c.control != sc {
-		return ErrStaleBinding
-	}
-	if sc.ctx.Err() != nil {
-		return net.ErrClosed
-	}
-	if after.IsZero() {
-		delete(sc.dialAfter, candidate)
-	} else {
-		if sc.dialAfter == nil {
-			sc.dialAfter = make(map[CandidateID]time.Time)
+	return lockedError(sc.c, func() error {
+		if sc.c.control != sc {
+			return ErrStaleBinding
 		}
-		sc.dialAfter[candidate] = after
-	}
-	sc.c.s.NotifyCapacity()
-	return nil
+		if sc.ctx.Err() != nil {
+			return net.ErrClosed
+		}
+		if after.IsZero() {
+			delete(sc.dialAfter, candidate)
+		} else {
+			if sc.dialAfter == nil {
+				sc.dialAfter = make(map[CandidateID]time.Time)
+			}
+			sc.dialAfter[candidate] = after
+		}
+		sc.c.s.NotifyCapacity()
+		return nil
+	})
 }
 
 // Snapshot captures target progress and subscribes to its next commit.
@@ -974,6 +1021,7 @@ func (sc *SessionControl) Snapshot() (ControllerSnapshot, error) {
 		sc.ctl.mu.Unlock()
 		v.TargetRevision = sc.target.Revision
 		v.Capacity = sc.c.capacityLocked()
+		v.Replacements = sc.replacementsLocked(v.Capacity)
 		if tx := sc.batch; tx != nil {
 			for _, a := range tx.attempts {
 				if a != nil && a.view.ID != 0 && !a.done {
@@ -990,13 +1038,13 @@ func (sc *SessionControl) Release() error {
 	if sc == nil {
 		return net.ErrClosed
 	}
-	sc.c.lock()
-	defer sc.c.unlock()
-	if sc.c.control != sc {
-		return ErrStaleBinding
-	}
-	sc.detachLocked()
-	return nil
+	return lockedError(sc.c, func() error {
+		if sc.c.control != sc {
+			return ErrStaleBinding
+		}
+		sc.detachLocked()
+		return nil
+	})
 }
 
 func (sc *SessionControl) detachLocked() {
@@ -1031,7 +1079,7 @@ func (sc *SessionControl) wait(ch, domain, cache <-chan struct{}, until time.Tim
 	var tick <-chan time.Time
 	if !until.IsZero() {
 		clk := sc.c.clk.source()
-		timer = timeshim.NewTimer(clk, max(until.Sub(clk.Now()), 0))
+		timer = timeshim.NewTimerAt(clk, until)
 		defer timer.Stop()
 		tick = timer.C
 	}

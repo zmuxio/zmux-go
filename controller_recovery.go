@@ -232,7 +232,7 @@ func (sc *SessionControl) parkRecoveryRound(tx *CapacityChange, p reconcilePlan,
 	var tick <-chan time.Time
 	if capacity != nil && !next.IsZero() {
 		clk := sc.c.clk.source()
-		timer := timeshim.NewTimer(clk, max(next.Sub(clk.Now()), 0))
+		timer := timeshim.NewTimerAt(clk, next)
 		defer timer.Stop()
 		tick = timer.C
 	}

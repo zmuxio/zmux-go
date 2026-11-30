@@ -80,10 +80,24 @@ func (c clock) wall(t core.Time) time.Time { return c.base.Add(time.Duration(t))
 // source is the clock as a timeshim.Clock, for wall-clock timers.
 func (c clock) source() timeshim.Clock { return timeshim.Or(c.ext) }
 
-// afterFunc runs f after d on this clock.
-func (c clock) afterFunc(d time.Duration, f func()) timeshim.Timer {
+// afterFuncAt runs f once this clock reaches the core time t. An external
+// clock is armed for t's wall time itself, so a clock advance between the
+// caller's reading of the time and this call cannot delay f.
+func (c clock) afterFuncAt(t core.Time, f func()) timeshim.Timer {
 	if c.ext == nil {
-		return time.AfterFunc(d, f)
+		return time.AfterFunc(c.until(t), f)
 	}
-	return c.ext.AfterFunc(d, f)
+	if t == core.Never {
+		return c.ext.AfterFunc(c.until(t), f)
+	}
+	return timeshim.AfterFuncAt(c.ext, c.wall(t), f)
+}
+
+// resetAt re-arms a timer from afterFuncAt for the core time t.
+func (c clock) resetAt(timer timeshim.Timer, t core.Time) {
+	if c.ext == nil || t == core.Never {
+		timer.Reset(c.until(t))
+		return
+	}
+	timeshim.ResetAt(c.ext, timer, c.wall(t))
 }

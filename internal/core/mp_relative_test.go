@@ -79,7 +79,7 @@ func newRelativeReplay(t *testing.T, c relativeFixture) *relativeReplay {
 	s.feat.Resume = c.Setup.Resume == nil || *c.Setup.Resume
 	s.cfg.Test.Seed = 13
 	s.cfg.ProbeInterval, s.cfg.StandbyProbe, s.cfg.KeepAlive = 0, 0, 0
-	s.cfg.Probation, s.cfg.StabilityHold = 5*Second, 5*Second
+	s.cfg.Probation, s.policy.StabilityHold = 5*Second, 5*Second
 	s.cfg.SuspectFloor = 250 * Millisecond
 	s.cfg.IdleTimeout = c.Setup.Idle * Microsecond
 	s.ack.peerDelay = c.Setup.PeerDelay * Microsecond

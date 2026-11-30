@@ -60,7 +60,7 @@ func run(args []string, out io.Writer) error {
 		if err != nil || n < 0 {
 			return fmt.Errorf("bad datagram count %q", args[2])
 		}
-		return dial(ctx, args[1], n, out)
+		return dial(ctx, args[1], n, out, nil)
 	}
 	usage := "usage: dgpeer server CERT KEY | dgpeer client ADDR N"
 	if runMatrix != nil {
@@ -134,7 +134,7 @@ func stamp(i int) []byte {
 	return d
 }
 
-func dial(ctx context.Context, addr string, n int, out io.Writer) error {
+func dial(ctx context.Context, addr string, n int, out io.Writer, ready func(*zmux.Conn) error) error {
 	tc := &tls.Config{
 		InsecureSkipVerify: true, ServerName: "localhost", NextProtos: []string{alpn}, MinVersion: tls.VersionTLS13,
 	}
@@ -143,6 +143,11 @@ func dial(ctx context.Context, addr string, n int, out io.Writer) error {
 		return err
 	}
 	defer func() { _ = c.Close() }()
+	if ready != nil {
+		if err := ready(c); err != nil {
+			return err
+		}
+	}
 	for i := range n {
 		d := stamp(i)
 		if err := c.SendDatagram(d); err != nil {

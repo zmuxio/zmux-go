@@ -27,3 +27,16 @@ func ALPNAlias(id string) (string, bool) {
 	}
 	return "", false
 }
+
+// NextProtos returns the TLS ALPN list for a raw QUIC client or server.
+// An empty id uses DefaultALPN. The configured identifier comes first,
+// followed by its draft-01 alias when one exists.
+func NextProtos(id string) []string {
+	if id == "" {
+		id = DefaultALPN
+	}
+	if alias, ok := ALPNAlias(id); ok {
+		return []string{id, alias}
+	}
+	return []string{id}
+}

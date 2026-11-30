@@ -43,7 +43,7 @@ func (w *setupResponseGate) FlushError() error {
 	}
 	return w.err
 }
-func (w *setupResponseGate) SetWriteDeadline(time.Time) error {
+func (w *setupResponseGate) SetWriteDeadline(_ time.Time) error {
 	w.stop.Do(func() {
 		if w.onInterrupt != nil {
 			w.onInterrupt()

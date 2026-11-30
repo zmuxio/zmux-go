@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/core"
@@ -16,6 +17,7 @@ import (
 )
 
 type spliceRelay struct {
+	progress                          spliceProgress // the one source of result.Bytes and DatagramBytes
 	queuedRoots                       map[*core.Buf]int
 	onEvent                           func(SpliceEvent)
 	batch                             splicePolicy
@@ -133,6 +135,7 @@ func (d *spliceRelay) run(ctx context.Context) SpliceDirection {
 		d.discard(g, &d.result.End)
 	}
 	d.pendingDG = nil
+	d.progress.finish()
 	return d.snapshot()
 }
 
@@ -175,6 +178,7 @@ func (d *spliceRelay) snapshot() SpliceDirection {
 	}
 	r.QueuedBytes, r.DelayedDatagrams = d.queuedBytes, len(d.pendingDG)
 	r.CompleteOutputBytes = d.complete - d.initialOutput
+	r.Bytes, r.DatagramBytes = d.progress.load()
 	return r
 }
 
@@ -371,7 +375,8 @@ func (d *spliceRelay) inject(ctx context.Context, cmd *spliceCommand) {
 }
 
 func (d *spliceRelay) enqueue(g *spliceGroup) bool {
-	if d.queuedItems == d.limits.QueueItems {
+	items := max(1, len(g.parts))
+	if items > d.limits.QueueItems-d.queuedItems {
 		return false
 	}
 	// Retain only after every distinct new root fits. All queued payloads
@@ -405,7 +410,7 @@ func (d *spliceRelay) enqueue(g *spliceGroup) bool {
 		g.expiry = min(g.expiry, d.limits.deadline(g.accepted))
 	}
 	g.queued = true
-	d.queuedItems++
+	d.queuedItems += items
 	if g.meta.Kind == SpliceDatagram && !g.downgraded {
 		d.pendingDG = append(d.pendingDG, g)
 	} else {
@@ -500,7 +505,7 @@ func (d *spliceRelay) decide(ctx context.Context, g *spliceGroup) bool {
 			return false
 		}
 		sc := &spliceScope{open: true, maxItem: d.sizes.limit(g.meta.Kind, g.meta.Type),
-			left: l.BackingBytes - backing, handles: l.OutputItems, segments: l.Segments - segments}
+			left: l.BackingBytes - backing, segments: l.Segments - segments}
 		for _, m := range g.parts {
 			sc.views = append(sc.views, splicePayloadView{parts: m.parts, n: m.n})
 		}
@@ -670,17 +675,48 @@ func (d *spliceRelay) wait(ctx context.Context) {
 	if next != core.Never {
 		ch := make(chan struct{})
 		d.result.WaitTimers++
-		timer := d.clock.afterFunc(d.clock.until(next), func() { close(ch) })
+		timer := d.clock.afterFuncAt(next, func() { close(ch) })
 		defer timer.Stop()
-		// A clock advance can reach next before the relative timer is armed.
+		// A clock advance can reach next before the timer is armed; the timer
+		// is then due but fires only on the next advance.
 		if d.clock.now() >= next {
 			return
 		}
 		add(ch)
 	}
+	cases, stop := spliceSelectCases(cases)
+	defer stop()
 	_, val, _ := reflect.Select(cases)
 	if val.IsValid() && val.Type() == reflect.TypeFor[*spliceCommand]() {
 		d.handleCommand(ctx, val.Interface().(*spliceCommand))
+	}
+}
+
+// spliceSelectCases fan in overflow notifications to fit reflect.Select's
+// channel limit. Only the main select receives commands. All cases in the
+// overflow are close-only notifications.
+func spliceSelectCases(cases []reflect.SelectCase) ([]reflect.SelectCase, func()) {
+	const maxCases = 65536
+	if len(cases) <= maxCases {
+		return cases, func() {}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopCase := reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}
+	var workers sync.WaitGroup
+	for rest := cases[maxCases-1:]; len(rest) > 0; {
+		n := min(len(rest), maxCases-1)
+		shard := make([]reflect.SelectCase, 1, n+1)
+		shard[0] = stopCase
+		shard = append(shard, rest[:n]...)
+		rest = rest[n:]
+		workers.Go(func() {
+			reflect.Select(shard)
+			cancel()
+		})
+	}
+	return append(cases[:maxCases-1], stopCase), func() {
+		cancel()
+		workers.Wait()
 	}
 }
 
@@ -700,7 +736,7 @@ func (d *spliceRelay) release(g *spliceGroup, end *SpliceEnd) {
 		g.reserved = 0
 	}
 	if g.queued {
-		d.queuedItems--
+		d.queuedItems -= max(1, len(g.parts))
 		for _, m := range g.parts {
 			for _, ch := range m.parts {
 				d.unchargeRoot(ch.buf)
@@ -803,6 +839,12 @@ func (d *spliceRelay) end(ctx context.Context, e SpliceEnd) {
 		d.target.c.s.CancelCapacityWait(d.target.st)
 		d.target.c.s.EndWaitWrite(d.target.st)
 	})
+	if d.stopped {
+		// Nothing of this direction can complete any more: the final
+		// progress goes before DirectionFinished. After a FIN, datagrams
+		// still complete until the splice ends (run).
+		d.progress.finish()
+	}
 	d.event(SpliceEvent{Name: SpliceDirectionFinished, End: e})
 	d.closeCommands()
 	d.reliableDone()

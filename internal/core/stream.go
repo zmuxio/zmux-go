@@ -35,6 +35,7 @@ const (
 // session lock; handles in the public package wrap it.
 type Stream struct {
 	dgOptions *DatagramOptions
+	pkt       *packetQueue // packet stream capsule queue (EnablePacketStream)
 	sess      *Session
 	// Local preamble settings (before the first frame; nil: empty).
 	pre *wire.PreambleSpec
@@ -291,6 +292,11 @@ func (s *Session) OpenStream(bidi bool) (*Stream, error) {
 			return nil, ErrStreamLimit
 		}
 	}
+	if !s.sendMemory.canFund(int64(s.openFunding())) {
+		// A transient shortage: a waiting opener retries after the next
+		// release (Budget.Released).
+		return nil, ErrMemoryBudget
+	}
 	s.loc[t].reserved++
 	st := s.newStream(bidi, true)
 	st.urgency, st.incr = 3, true
@@ -450,6 +456,19 @@ const floorPreamble = 1024
 // margin for the first STREAM frame's header (EXTENSIONS.md Section 4.1).
 // Every pipe's records are at least the floor, so a preamble within this
 // bound fits any pipe, attached now or later, and never stalls.
+// openFunding is the memory a local open needs before its first frame: its
+// preamble backing.
+func (s *Session) openFunding() uint64 { return s.preambleMax() }
+
+// MemoryReleased returns a channel closed by the next release of the
+// session's memory budget, or nil without a budget.
+func (s *Session) MemoryReleased() <-chan struct{} {
+	if s.cfg.Budget == nil {
+		return nil
+	}
+	return s.cfg.Budget.Released()
+}
+
 func (s *Session) preambleMax() uint64 {
 	lim := uint64(floorPreamble)
 	if (s.peerSeen || s.earlyActive()) && s.peer.Has&wire.HasPreamble != 0 {

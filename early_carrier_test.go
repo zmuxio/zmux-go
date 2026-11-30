@@ -79,7 +79,7 @@ func (l *earlyLayer) EarlyAccepted(ctx context.Context) (bool, error) {
 
 // RestartEarly returns the same carrier past its handshake: writes now go
 // through.
-func (l *earlyLayer) RestartEarly(context.Context) (PipeIO, error) {
+func (l *earlyLayer) RestartEarly(_ context.Context) (PipeIO, error) {
 	l.restarts.Add(1)
 	l.mu.Lock()
 	l.state = 1
@@ -183,7 +183,7 @@ func TestEarlyCarrierRejectedStop(t *testing.T) {
 // itself staying writable.
 type failingRestart struct{ *earlyLayer }
 
-func (l failingRestart) RestartEarly(context.Context) (PipeIO, error) {
+func (l failingRestart) RestartEarly(_ context.Context) (PipeIO, error) {
 	l.restarts.Add(1)
 	l.mu.Lock()
 	l.state = 1 //nolint:revive // state lives behind the embedded pointer

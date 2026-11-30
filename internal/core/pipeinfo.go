@@ -5,12 +5,17 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // PipeInfo is the snapshot of one attachment that PipeStats and Stats
 // report: exact counts and settings, and the sender's RTT, one-way delay
 // and delivery-rate estimates.
 type PipeInfo struct {
+	Injections     shaping.InjectionStats
+	RecordSplits   shaping.RecordSplitStats
+	Grants         shaping.GrantStats
 	Failure        error  // why the attachment failed, once it did
 	PrioritySource string // local, peer, default
 	StandbySource  string // local, peer, default
@@ -65,6 +70,8 @@ type PipeInfo struct {
 	LanesRefused     uint64
 	FateGroup        uint64
 	KeyGroup         uint64 // the key exchange group of the pipe's Join; 0 for the bootstrap pipe
+	HeldBy           HoldSource
+	Held             bool
 	EpochKnown       bool
 	Carrier          uint8 // SetPipeKind
 	OutState         OutState
@@ -112,6 +119,7 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 	}
 	var pi PipeInfo
 	pi.ID = id
+	pi.Injections, pi.RecordSplits, pi.Grants = p.injections, p.recordSplits, p.grants
 	pi.ReplaceBy = Never
 	pi.Carrier = p.carrier
 	pi.HasOut, pi.HasIn = p.out != nil, p.in != nil
@@ -177,6 +185,7 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 	pi.SendPriority, pi.Standby = a.effPrio()
 	pi.PrioritySource = a.prioSource()
 	pi.StandbySource = a.standbySource()
+	pi.Held, pi.HeldBy = a.keepaliveOnly(), a.heldBy()
 	pi.ReceivePriority, pi.ReceiveStandby, pi.StatusSeq = a.recvPrio, a.recvStandby, a.statusSeq
 	pi.PeerRequest, pi.PeerStandby, pi.PeerPriority = a.peerSeq > 0, a.peerStandby, a.peerPrio
 	pi.Weight = a.weight
@@ -293,6 +302,9 @@ func (s *Session) syncUnsent(st *Stream) {
 	sp := &st.snd
 	s.unsent = s.unsent - sp.unsentC + v
 	sp.unsentC = v
+	if st.pkt != nil {
+		s.packetDue(st.pkt)
+	}
 }
 
 // SendBufferedSum recomputes SessionGauges.SendBuffered from every stream,

@@ -13,8 +13,8 @@ type scheduledShaper struct {
 	fired   int
 }
 
-func (*scheduledShaper) Capabilities() shaping.Caps                    { return 0 }
-func (*scheduledShaper) Plan(*shaping.RecordView, *shaping.RecordPlan) {}
+func (*scheduledShaper) Capabilities() shaping.Caps                        { return 0 }
+func (*scheduledShaper) Plan(_ *shaping.RecordView, _ *shaping.RecordPlan) {}
 
 func (s *scheduledShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	if e.Kind == shaping.EventStart {
@@ -26,7 +26,7 @@ func (s *scheduledShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	}
 	s.fired++
 	r.Set = shaping.EffectWake | shaping.EffectInject
-	r.Injection = shaping.Injection{ID: 1, At: e.Now, PadBytes: 5}
+	r.Injection = shaping.Injection{ID: 1, NotBefore: e.Now, PadBytes: 5}
 }
 
 func TestShaperDeadlineReplacementAndSameInstantInjection(t *testing.T) {
@@ -49,8 +49,8 @@ func TestShaperDeadlineReplacementAndSameInstantInjection(t *testing.T) {
 		t.Fatal("a replaced or future deadline fired")
 	}
 	s.HandleTimeout(due)
-	if old.fired != 0 || kept.fired != 1 || late.fired != 0 || !second.sh.injDue {
-		t.Fatalf("wake counts %d/%d/%d, injection due = %t", old.fired, kept.fired, late.fired, second.sh.injDue)
+	if old.fired != 0 || kept.fired != 1 || late.fired != 0 || !second.sh.reqDue {
+		t.Fatalf("wake counts %d/%d/%d, injection due = %t", old.fired, kept.fired, late.fired, second.sh.reqDue)
 	}
 	frames := drainRequested(t, s, second)
 	if len(frames) == 0 || frames[0] != wire.KindPadding {
@@ -67,7 +67,7 @@ func TestShaperPreservesHardAckDeadlineAfterPromptWake(t *testing.T) {
 	s, p := channelSession(t, nil, false)
 	const start = Time(Second)
 	s.SetNow(start)
-	s.ack = newAckState(s)
+	s.ack, s.feat.AckTime = newAckState(s), true // as two default endpoints negotiate
 	p.out.sig = &WriteSignal{}
 	p.in.lanes[0].pos = 1
 	s.SetPipeShaper(p.id, &delayShaper{delay: time.Second})

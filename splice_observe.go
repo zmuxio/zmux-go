@@ -35,6 +35,8 @@ func spliceDropFor(err error) SpliceDropReason {
 			return SpliceDropQueueFull
 		case DatagramDropSequenceExhausted:
 			return SpliceDropSequenceExhausted
+		case DatagramDropFlowClosed:
+			return SpliceDropFlowClosed
 		}
 	}
 	if _, ok := errors.AsType[*DatagramTooLargeError](err); ok {

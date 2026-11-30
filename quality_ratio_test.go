@@ -47,9 +47,7 @@ func TestQualityDefaults(t *testing.T) {
 	if err := c.SetQualityBand(QualityBand{RTT: time.Millisecond}); err != nil {
 		t.Fatal(err)
 	}
-	c.lock()
-	set := c.s.DefaultQualityBand()
-	c.unlock()
+	set := lockedValue(c, c.s.DefaultQualityBand)
 	if set == nil || set.MinInterval != 0 {
 		t.Fatalf("band %+v", set) // kept as set; the core applies the default where it reads it
 	}
@@ -65,9 +63,7 @@ func TestQualityDefaults(t *testing.T) {
 	if err := c.SetQualityBand(QualityBand{}); err != nil {
 		t.Fatal(err)
 	}
-	c.lock()
-	set = c.s.DefaultQualityBand()
-	c.unlock()
+	set = lockedValue(c, c.s.DefaultQualityBand)
 	if set != nil {
 		t.Fatalf("zero band kept %+v", set)
 	}

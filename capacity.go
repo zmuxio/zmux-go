@@ -37,9 +37,12 @@ type CapacitySnapshot struct {
 	LocalCarriers                     int
 	PendingPeerJoins                  int
 	AuthorizingPeerJoins              int
-	Required                          Directions
-	Covered                           Directions
-	Stable                            Directions
+	// Held counts the held attachments (PipeUpdate.Hold), which cover no
+	// direction.
+	Held     int
+	Required Directions
+	Covered  Directions
+	Stable   Directions
 }
 
 // Capacity atomically observes capacity and subscribes to changes future
@@ -49,12 +52,19 @@ func (c *Conn) Capacity() (CapacitySnapshot, error) {
 	if c == nil {
 		return v, net.ErrClosed
 	}
-	c.lock()
-	defer c.unlockPeek()
-	if c.closing {
-		return v, c.errLocked()
+	var err error
+	fault := c.drive(func() bool {
+		if c.closing {
+			err = c.errLocked()
+		} else {
+			v = c.capacityLocked()
+		}
+		return false
+	})
+	if fault != nil {
+		return CapacitySnapshot{}, fault
 	}
-	return c.capacityLocked(), nil
+	return v, err
 }
 
 // MemberSnapshot projects the core membership and directional evidence.
@@ -65,6 +75,7 @@ type MemberSnapshot struct {
 	Pipes                     []PipeID
 	ID                        MemberID
 	Attachments               int
+	Held                      int // held attachments: they keep their slot and cover nothing
 	Rotate                    bool
 	Expected, Covered, Stable Directions
 	Complete, Draining        bool
@@ -84,15 +95,20 @@ func (c *Conn) MemberOf(pipe PipeID) (MemberID, error) {
 }
 
 func (c *Conn) capacityLocked() CapacitySnapshot {
+	// Required: quality expiry is judged against the session clock, which
+	// otherwise advances only on events. SetNow is monotonic and moves it
+	// only to the present.
+	c.s.SetNow(c.clk.now())
 	var v CapacitySnapshot
 	if c.control != nil {
 		v.BindingGeneration, v.TargetRevision = c.control.view.BindingGeneration, c.control.target.Revision
 	}
 	p := c.s.SessionPolicy()
 	v.Observed, v.Changed = c.s.WatchCapacity()
-	v.PolicyRevision, v.AuthGeneration = p.Revision, p.AuthGeneration
+	v.PolicyRevision, v.AuthGeneration = p.Revision, c.s.AuthGeneration()
 	v.Required = c.s.RequiredDirections()
 	v.Covered, v.Stable = c.s.Coverage(nil)
+	v.Held = c.s.HeldAttachments()
 	v.OwnAttachments, v.PeerAttachments, v.Reserved, v.Envelope = c.s.ProtocolCapacity()
 	v.LocalCarriers = c.s.CarrierCount()
 	v.Openers = c.s.Openers()
@@ -104,15 +120,15 @@ func (c *Conn) capacityLocked() CapacitySnapshot {
 		LocalCarriers:     p.Limits.LocalCarriers,
 		PendingPeerJoins:  p.Limits.PendingPeerJoins,
 	}
-	physical := make(map[CarrierID]*CarrierLoss)
+	physical := directionLossView{local: make(map[CarrierID]*CarrierLoss), peer: c.s.ReceiveCarrierLosses()}
 	for _, member := range c.s.Members(nil) {
 		m := MemberSnapshot{Rotate: member.Rotate, ID: member.ID, Candidate: CandidateID(member.Candidate),
 			Expected: member.Expected, Covered: member.Covered, Stable: member.Stable,
-			Complete: member.Complete, Draining: member.Draining, Attachments: member.Attachments,
+			Complete: member.Complete, Draining: member.Draining, Attachments: member.Attachments, Held: member.Held,
 			JoinedAt: c.clk.wall(member.JoinedAt), Pipes: make([]PipeID, len(member.Pipes))}
 		for i, id := range member.Pipes {
 			m.Pipes[i] = PipeID(id)
-			m.Paths = append(m.Paths, c.attachmentQualityLocked(m.ID, PipeID(id), physical))
+			m.Paths = append(m.Paths, c.attachmentQualityLocked(m.ID, PipeID(id), &physical))
 		}
 		v.Members = append(v.Members, m)
 	}

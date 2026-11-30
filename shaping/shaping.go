@@ -172,19 +172,39 @@ const (
 	EventInjectionCarrierCompleted                      // carrier progress on committed cover
 )
 
+// ReadOnly reports whether k is an exit notification or an observation:
+// Replaced, Stopped, PipeFailed and InjectionCarrierCompleted. Effects of an
+// answer to it are not installed. Every other entry may create, replace or
+// cancel the pending cover intent.
+func (k EventKind) ReadOnly() bool {
+	switch k {
+	case EventReplaced, EventStopped, EventPipeFailed, EventInjectionCarrierCompleted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Event is a notification.
 type Event struct {
-	Meters        Meters // CapBudget
-	RequestID     uint64
-	WireCost      int
-	Pipe, Lane    uint64
-	Now           time.Duration // session clock
-	Len           int           // frames length, bytes (Outbound, InjectionAccepted)
-	Stream        uint64        // EventStreamOpen, EventStreamEnd: stream ID
-	Kind          EventKind
-	Unit          UnitKind
-	Data, Control bool
-	Reason        RuntimeReason
+	Meters    Meters // CapBudget
+	RequestID uint64 // InjectionAccepted, InjectionRejected: the adjudicated request; 0: none
+	// RequestOwner is the Injection.Owner of the adjudicated request.
+	RequestOwner uint32
+	WireCost     int
+	Pipe, Lane   uint64
+	Now          time.Duration // session clock: the entry's event time
+	Len          int           // frames length, bytes (Outbound, InjectionAccepted)
+	Stream       uint64        // HasStream: the stream of EventStreamOpen or EventStreamEnd
+	Kind         EventKind
+	Unit         UnitKind
+	Data         bool
+	Control      bool
+	HasStream    bool // Stream is set; a stream ID can be zero
+	// PeerUni: the StreamOpen stream is a peer-initiated unidirectional
+	// stream, which carries no local first frame.
+	PeerUni bool
+	Reason  RuntimeReason
 }
 
 // EffectSet says which items of Effects change.
@@ -197,6 +217,8 @@ const (
 	EffectGate
 	EffectWeight
 	EffectStop
+	EffectReset
+	EffectGrant
 )
 
 // Effects is the answer to an event. The session holds one of each item per
@@ -208,16 +230,68 @@ type Effects struct {
 	PauseUntil time.Duration // EffectGate: stream data waits until then
 	Rate       uint64        // bytes per second; 0: no limit
 	Burst      uint64        // bytes; 0: the record limit
-	Weight     uint32        // EffectWeight: PickPipe.ShapingWeight; 0 is ignored
-	Set        EffectSet
-	HasWake    bool // EffectWake: a wake time is set; false clears it
+	// EffectReset: the observation windows this entry moved, in owner
+	// order, each with its new window. The slice is valid until the next
+	// call of the instance; it is installed together with Injection.
+	Resets []WindowReset
+	// EffectGrant: the overhead each grant action of this entry asked for,
+	// in execution order; the core takes each from the direction's grant
+	// account (Budget.Grant). Valid until the next call of the instance.
+	Grants  []uint64
+	Weight  uint32 // EffectWeight: PickPipe.ShapingWeight; 0 is ignored
+	Set     EffectSet
+	HasWake bool // EffectWake: a wake time is set; false clears it
 }
 
-// Injection requests padding on the pipe's reliable lane 0.
+// WindowReset moves one owner's observation window: bytes dispatched from
+// then on count in Window, earlier ones only in the pipe's wire_out.
+type WindowReset struct {
+	Owner  uint32
+	Window uint64
+}
+
+// Placement says where a cover intent is laid out.
+type Placement uint8
+
+// Placements of a cover intent.
+const (
+	// PlaceMergeOpportunistic merges the cover into a suitable open record,
+	// or submits a standalone PADDING record when none is open.
+	PlaceMergeOpportunistic Placement = iota
+	// PlaceStandalone submits one PADDING-only record.
+	PlaceStandalone
+	// PlaceMergeNext attempts once on the first eligible unsealed ordinary
+	// record at or after NotBefore.
+	PlaceMergeNext
+	// PlaceMergeStreamFirstFrame binds to our first original STREAM frame
+	// on Stream.
+	PlaceMergeStreamFirstFrame
+)
+
+var placementNames = [...]string{"merge_opportunistic", "standalone", "merge_next", "merge_stream_first_frame"}
+
+// String returns the placement's name in the shaping configuration.
+func (p Placement) String() string {
+	if int(p) < len(placementNames) {
+		return placementNames[p]
+	}
+	return "unknown"
+}
+
+// Injection requests active cover on the pipe's reliable lane 0, not before
+// NotBefore. It asks for PadBytes of PADDING, or, with Target, for the
+// owner's observation window Window to reach To wire bytes.
 type Injection struct {
-	ID       uint64
-	At       time.Duration
-	PadBytes int
+	ID        uint64
+	NotBefore time.Duration
+	PadBytes  int    // !Target: PADDING bytes
+	To        uint64 // Target: wire bytes of the window
+	Window    uint64 // Target: the owner's window the target is bound to
+	Stream    uint64 // HasStream: the stream of PlaceMergeStreamFirstFrame
+	Owner     uint32 // the strategy of the instance that owns the request; returned in Event.RequestOwner
+	Place     Placement
+	Target    bool
+	HasStream bool
 }
 
 // RuntimeReason identifies a shaping outcome or clamp.
@@ -238,13 +312,16 @@ const (
 	ReasonCancelled
 	ReasonDisabled
 	ReasonRateLimit
+	// ReasonTargetMet is a measured window that already reached the target; the
+	// request is consumed without a write and counted apart from refusals.
+	ReasonTargetMet
 	runtimeReasons
 )
 
 var runtimeReasonNames = [...]string{
 	"", "unsupported_capability", "clipped_room", "policy_deadline", "application_expired",
 	"insufficient_cover_credit", "overhead_limit", "stale_generation", "carrier_rejected",
-	"partial_progress", "cancelled", "disabled", "rate_limit",
+	"partial_progress", "cancelled", "disabled", "rate_limit", "target_met",
 }
 
 // String returns the reason's name in the shaping contract.
@@ -364,9 +441,13 @@ type Budget struct {
 	RequiredGateWait time.Duration
 	MinGateRate      uint64
 	Wire             *Account
-	Profile          *ProfileLimits
-	NoInjection      bool
-	Boundary         Boundary
+	// Grant is the overhead grant account the machine action grant draws
+	// on: each grant adds what it takes to the direction's overhead
+	// allowance until the profile window has passed (nil: no grants).
+	Grant       *Account
+	Profile     *ProfileLimits
+	NoInjection bool
+	Boundary    Boundary
 }
 
 // Fits checks the rate certificate against both applicable delay bounds.
@@ -418,6 +499,10 @@ func (l Limits) Clone() Limits {
 func (b Budget) Clone() Budget {
 	l := (Limits{Wire: b.Wire, Profile: b.Profile}).Clone()
 	b.Wire, b.Profile = l.Wire, l.Profile
+	if b.Grant != nil {
+		g := *b.Grant
+		b.Grant = &g
+	}
 	return b
 }
 
@@ -477,10 +562,17 @@ type Meters struct {
 	Boundary                                                Boundary
 	Bounded                                                 bool // a profile enforces both limits at this boundary
 	WireLeft, StallLeft, WireSpent, StallSpent, EarnedBytes uint64
-	Profile, Local                                          WindowMeters
-	ConsumedBytes                                           uint64 // lifetime measured ongoing overhead
-	Precision                                               Precision
-	MaxAddedDelay                                           time.Duration
+	// WireOut is the pipe's proved outbound wire bytes in its observation
+	// lifetime; WindowOut, by owner, those dispatched in the owner's current
+	// observation window. An owner past the end of WindowOut has not moved
+	// its window, which is then WireOut. Both are per pipe, the rest per send
+	// direction.
+	WireOut        uint64
+	WindowOut      []uint64
+	Profile, Local WindowMeters
+	ConsumedBytes  uint64 // lifetime measured ongoing overhead
+	Precision      Precision
+	MaxAddedDelay  time.Duration
 }
 
 // WirePPM is s bytes in parts per million of e, rounded down.
@@ -496,6 +588,64 @@ func WirePPM(s, e uint64) uint64 {
 	return q
 }
 
+// InjectionStats counts the outcomes of cover requests. Rejected is the sum
+// of the five refusal counts; a met target and a request withdrawn by a
+// window reset are not refusals.
+type InjectionStats struct {
+	Accepted, Rejected, TargetMet                                            uint64
+	Disabled, RateLimit, ClippedRoom, InsufficientCoverCredit, OverheadLimit uint64
+}
+
+// With returns s counting one more outcome: ReasonNone is an acceptance. It
+// reports false, with s unchanged, for a reason that is not counted.
+func (s InjectionStats) With(r RuntimeReason) (InjectionStats, bool) {
+	inc := func(n *uint64) {
+		if *n < math.MaxUint64 {
+			*n++
+		}
+	}
+	switch r {
+	case ReasonNone:
+		inc(&s.Accepted)
+		return s, true
+	case ReasonTargetMet:
+		inc(&s.TargetMet)
+		return s, true
+	case ReasonDisabled:
+		inc(&s.Disabled)
+	case ReasonRateLimit:
+		inc(&s.RateLimit)
+	case ReasonClippedRoom:
+		inc(&s.ClippedRoom)
+	case ReasonInsufficientCoverCredit:
+		inc(&s.InsufficientCoverCredit)
+	case ReasonOverheadLimit:
+		inc(&s.OverheadLimit)
+	default:
+		return s, false
+	}
+	inc(&s.Rejected)
+	return s, true
+}
+
+// ByReason returns the count of refusal reason r; 0 for a reason not counted.
+func (s InjectionStats) ByReason(r RuntimeReason) uint64 {
+	switch r {
+	case ReasonDisabled:
+		return s.Disabled
+	case ReasonRateLimit:
+		return s.RateLimit
+	case ReasonClippedRoom:
+		return s.ClippedRoom
+	case ReasonInsufficientCoverCredit:
+		return s.InsufficientCoverCredit
+	case ReasonOverheadLimit:
+		return s.OverheadLimit
+	default:
+		return 0
+	}
+}
+
 // Stats are counters over a session.
 type Stats struct {
 	MaxAddedDelay          time.Duration
@@ -504,10 +654,28 @@ type Stats struct {
 	Clamped                uint64        // decisions reduced by a structural limit, MaxAddedDelay or a No switch
 	InjectionAcceptedBytes uint64
 	InjectionSentBytes     uint64
-	InjectionAccepted      uint64
-	InjectionRejected      uint64
-	InjectionRejections    [runtimeReasons]uint64
+	Injections             InjectionStats // outcomes of cover requests, over all pipes
 	RuntimeReasons         [runtimeReasons]uint64
-	Faults                 uint64 // calls that panicked
-	HandshakeUnplanned     uint64 // Join messages without a plan under a HandshakeShaper
+	Faults                 uint64     // calls that panicked
+	HandshakeUnplanned     uint64     // Join messages without a plan under a HandshakeShaper
+	RecordSplits           uint64     // MaxLen/Flush record boundaries admitted under a budget profile
+	Grants                 GrantStats // overhead grants (action grant, Budget.Grant), over all pipes
+	// RecordSplitsRejected counts MaxLen/Flush record boundaries the overhead
+	// allowance could not admit (record_split_rejected_overhead_limit): the
+	// record kept its unsplit layout.
+	RecordSplitsRejected uint64
+}
+
+// GrantStats count overhead grant bytes: taken from the grant account
+// (Granted), proved under grants (Used), expired unused (Expired), and the
+// ongoing shaping bytes proved under the window allowance (OngoingUsed).
+type GrantStats struct {
+	Granted, Used, Expired, OngoingUsed uint64
+}
+
+// RecordSplitStats are the outcomes of priced MaxLen/Flush record boundaries
+// on one pipe; Stats sums them over a session.
+type RecordSplitStats struct {
+	Splits   uint64 // admitted
+	Rejected uint64 // refused by the overhead allowance; the record stayed unsplit
 }

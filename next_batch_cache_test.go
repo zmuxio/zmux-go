@@ -86,7 +86,7 @@ func TestNextBatchHCarrierCache(t *testing.T) {
 	for _, entry := range []struct {
 		want  error
 		input string
-	}{{input: `{"version":1}`, want: ErrCarrierCacheVersion}, {input: `{"version":2`, want: ErrCarrierCacheFormat}, {input: `{"version":2}`, want: ErrCarrierCacheValue}} {
+	}{{input: `{"entries":[]}`, want: ErrCarrierCacheFormat}, {input: `{"version":2`, want: ErrCarrierCacheFormat}, {input: `{"version":2}`, want: ErrCarrierCacheFormat}} {
 		if err := restarted.Import([]byte(entry.input)); !errors.Is(err, entry.want) {
 			t.Fatalf("Import(%q) = %v, want %v", entry.input, err, entry.want)
 		}
@@ -198,5 +198,33 @@ func TestCarrierCacheOptionsAreValidatedAndFrozen(t *testing.T) {
 	var defaults CarrierCache
 	if got := defaults.Score("route", CarrierQUIC, "").Score; got != 0.125 {
 		t.Fatalf("zero cache score = %g, want .125", got)
+	}
+}
+
+func TestCarrierCacheIgnoresSnapshotVersion(t *testing.T) {
+	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(timeshim.NewFake(evictionStart))})
+	row := snapshotRow("key", evictionStart)
+	valid := snapshotDoc(t, row)
+	old := append([]byte(`{"version":2,`), valid[1:]...)
+	if err := cache.Import(old); err != nil {
+		t.Fatal(err)
+	}
+	export, err := cache.Export()
+	if err != nil || bytes.Contains(export, []byte(`"version"`)) || !bytes.Contains(export, []byte(`"key":"key"`)) {
+		t.Fatalf("export after import: %s, %v", export, err)
+	}
+}
+
+func TestCarrierCacheDefaultParams(t *testing.T) {
+	got, err := (CarrierCacheOptions{}).compile()
+	if err != nil || got != defaultCacheParams {
+		t.Fatalf("compile default options: %+v, %v", got, err)
+	}
+	if got.halfLife != 6*time.Hour || got.dropWindow != time.Minute ||
+		got.performanceWindow != time.Minute || got.healthReset != 10*time.Minute ||
+		got.backoff != (ResolvedBackoff{Min: time.Minute, Max: 6 * time.Hour, Jitter: DefaultBackoffJitter}) ||
+		got.maxEntries != DefaultCarrierCacheEntries || got.maxImportBytes != DefaultCarrierCacheImportBytes ||
+		got.maxImportEntries != DefaultCarrierCacheImportEntries {
+		t.Fatalf("unexpected default parameters: %+v", got)
 	}
 }

@@ -132,7 +132,7 @@ func TestNextBatchTransportHTTP3PostUsesRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	tr, err := ClientConnTransport(&http3.Transport{EnableDatagrams: true}, qc, address)
+	tr, err := ClientConnTransport(ctx, &http3.Transport{EnableDatagrams: true}, qc, address)
 	if err != nil {
 		t.Fatal(err)
 	}

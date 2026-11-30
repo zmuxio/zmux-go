@@ -7,6 +7,7 @@ import "sort"
 // All mutations happen under the owning session lock.
 type Handoff struct {
 	datagram    func(native bool)
+	pkt         *packetQueue // counts SentDatagrams at the first handoff
 	session     *Session
 	report      func(sent, unsent int)
 	covered     rangeSet
@@ -69,6 +70,10 @@ func (e HandoffEvent) Deliver() {
 }
 
 func (h *Handoff) datagramAccepted(native bool) {
+	if h.pkt != nil {
+		h.pkt.stats.SentDatagrams++
+		h.pkt = nil
+	}
 	if h.datagram != nil {
 		h.session.handoffEvents = append(h.session.handoffEvents, HandoffEvent{datagram: h.datagram, native: native})
 		h.datagram = nil
@@ -89,7 +94,7 @@ type batchHandoff struct {
 }
 
 func (b *Batch) addHandoff(h *Handoff, lo, hi uint64) {
-	if h.report != nil || h.datagram != nil {
+	if h.report != nil || h.datagram != nil || h.pkt != nil {
 		h.hold()
 		b.handoffs = append(b.handoffs, batchHandoff{ref: h, lo: lo, hi: hi, record: len(b.recs)})
 	}

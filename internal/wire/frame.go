@@ -32,6 +32,7 @@ const (
 	TypeGoAway            uint64 = 0x1911f43e
 	TypePriorityUpdate    uint64 = 0x073d08cf
 	TypePipeAck           uint64 = 0x0b2b3eeb
+	TypePipeQuality       uint64 = 0x0d869ed8
 	TypePipeLane          uint64 = 0x3a05a1c9
 	TypePipePing          uint64 = 0x269b43e6
 	TypePipeAbandon       uint64 = 0x23b35b74
@@ -85,19 +86,20 @@ const (
 	KindPipeStatus
 	KindSessionEpoch
 	KindDatagramAck
+	KindPipeQuality
 )
 
 var kindNames = [...]string{"PADDING", "STREAM", "RESET_STREAM", "RESET_STREAM_AT", "STOP_SENDING",
 	"MAX_DATA", "MAX_STREAM_DATA", "MAX_STREAMS", "DATA_BLOCKED", "STREAM_DATA_BLOCKED",
 	"STREAMS_BLOCKED", "CONNECTION_CLOSE", "DATAGRAM", "QX_TRANSPORT_PARAMETERS", "QX_PING",
 	"GOAWAY", "PRIORITY_UPDATE", "PIPE_ACK", "PIPE_LANE", "PIPE_PING",
-	"PIPE_ABANDON", "PIPE_STATUS", "SESSION_EPOCH", "DATAGRAM_ACK"}
+	"PIPE_ABANDON", "PIPE_STATUS", "SESSION_EPOCH", "DATAGRAM_ACK", "PIPE_QUALITY"}
 
 func (k Kind) String() string { return kindNames[k] }
 
 // AckEliciting reports whether a frame of this kind elicits a PIPE_ACK.
 func (k Kind) AckEliciting() bool {
-	return k != KindPadding && k != KindPipeAck && k != KindDatagramAck && k != KindClose
+	return k != KindPadding && k != KindPipeAck && k != KindPipeQuality && k != KindDatagramAck && k != KindClose
 }
 
 // Frame is one decoded frame. Byte fields borrow contiguous input when available.
@@ -107,7 +109,7 @@ type Frame struct {
 	Share       []byte // SESSION_EPOCH offer or answer; Status is the phase, Seq the epoch
 	Locator     []byte // SESSION_EPOCH offer or answer, empty to keep the sender's
 	Body        []byte // SESSION_EPOCH: the bytes from Phase through Locator
-	Entries     []byte // PIPE_ACK entries, validated
+	Entries     []byte // PIPE_ACK or PIPE_QUALITY entries, validated
 	dataParts   Parts  // split STREAM payload
 	DatagramAck DatagramAck
 	Type        uint64 // wire frame type
@@ -126,7 +128,8 @@ type Frame struct {
 	Seq         uint64
 	Status      uint64
 	Priority    uint64
-	Count       int // PADDING run length, PIPE_ACK entry count
+	AckTime     uint64 // PIPE_ACK: the sender's clock when written, in microseconds (HasAckTime)
+	Count       int    // PADDING run length, PIPE_ACK entry count
 	Kind        Kind
 	Fin         bool
 	HasOff      bool
@@ -136,6 +139,7 @@ type Frame struct {
 	Response    bool
 	Urgency     uint8
 	Incr        bool
+	HasAckTime  bool // PIPE_ACK: AckTime was on the wire
 }
 
 // DataLen returns the payload length across both STREAM ranges.
@@ -242,6 +246,18 @@ func DecodeFrame(b []byte, f *Frame) (int, *Error) {
 // DecodeFrameParts uses the same syntax with a bounded two-block view.
 // A split STREAM keeps both parts; other byte fields remain contiguous.
 func DecodeFrameParts(p Parts, f *Frame) (int, *Error) {
+	return DecodeFrameWith(p, f, Syntax{})
+}
+
+// Syntax is the part of the frame syntax a session negotiates.
+type Syntax struct {
+	// AckTime: PIPE_ACK carries ACK Time (zmux_ack_time in use,
+	// MULTIPATH.md Section 6.2).
+	AckTime bool
+}
+
+// DecodeFrameWith decodes one frame in the syntax s.
+func DecodeFrameWith(p Parts, f *Frame, s Syntax) (int, *Error) {
 	*f = Frame{}
 	t, tn := p.Varint()
 	if tn == 0 {
@@ -373,6 +389,9 @@ func DecodeFrameParts(p Parts, f *Frame) (int, *Error) {
 		}
 	case t == TypePipeAck:
 		f.Kind = KindPipeAck
+		if s.AckTime {
+			f.AckTime, f.HasAckTime = r.varint(), true
+		}
 		cnt := r.varint()
 		if !r.bad && cnt == 0 {
 			return 0, ErrFrame("PIPE_ACK without entries")
@@ -392,6 +411,11 @@ func DecodeFrameParts(p Parts, f *Frame) (int, *Error) {
 			f.Count = int(cnt)
 			f.Entries = r.rangeOf(start, r.i).Contiguous()
 		}
+	case t == TypePipeQuality:
+		f.Kind = KindPipeQuality
+		if err := decodePipeQuality(&r, f); err != nil {
+			return 0, err
+		}
 	case t == TypePipeLane:
 		f.Kind = KindPipeLane
 		f.LaneKey = r.bytes(16)
@@ -404,7 +428,7 @@ func DecodeFrameParts(p Parts, f *Frame) (int, *Error) {
 	case t == TypePipeStatus:
 		f.Kind = KindPipeStatus
 		f.PipeID, f.Seq, f.Status, f.Priority = r.varint(), r.varint(), r.varint(), r.varint()
-		if !r.bad && f.Status > 1 {
+		if !r.bad && f.Status > PipeStatusHeld {
 			return 0, ErrFrame("PIPE_STATUS status")
 		}
 	case t == TypeSessionEpoch:
@@ -431,3 +455,10 @@ func DecodeFrameParts(p Parts, f *Frame) (int, *Error) {
 	}
 	return r.i, nil
 }
+
+// PIPE_STATUS Status values (MULTIPATH.md Section 9).
+const (
+	PipeStatusAvailable uint64 = 0
+	PipeStatusStandby   uint64 = 1
+	PipeStatusHeld      uint64 = 2 // only once zmux_pipe_hold is negotiated
+)

@@ -26,8 +26,12 @@ type outageJournal struct {
 // while the key still holds the state this journal produced, so a later fault
 // observed by another session remains in force.
 type outageUndo struct {
+	// entry is the cache entry the contributions apply to; settlement skips
+	// a key whose entry was evicted and re-created.
+	entry                 *cacheEntry
 	anchor                time.Time
 	priorCooling          cacheCooling
+	priorFaultRetry       time.Time
 	priorRecovery         RecoveryCadence
 	recovery              RecoveryCadence
 	failure, short, late  float64
@@ -52,12 +56,14 @@ func newOutageJournal(cc *CarrierCache) *outageJournal {
 	return &outageJournal{cache: cc, keys: make(map[CarrierCacheKey]*outageUndo)}
 }
 
-func (j *outageJournal) undo(key CarrierCacheKey) *outageUndo {
+func (j *outageJournal) undo(key CarrierCacheKey, e *cacheEntry) *outageUndo {
 	u := j.keys[key]
 	if u == nil {
-		u = new(outageUndo)
-		j.keys[key] = u
 		j.order = append(j.order, key)
+	}
+	if u == nil || u.entry != e {
+		u = &outageUndo{entry: e}
+		j.keys[key] = u
 	}
 	return u
 }
@@ -91,6 +97,7 @@ func (u *outageUndo) captureCooling(e *cacheEntry) {
 		u.priorCooling = e.cooling
 		u.priorCooling.Short = slices.Clone(e.cooling.Short)
 		u.priorEpisode = e.episode
+		u.priorFaultRetry = e.faultRetry
 	}
 }
 
@@ -107,7 +114,7 @@ func (j *outageJournal) suspend() {
 	now := cc.nowLocked()
 	for _, key := range j.order {
 		u, e := j.keys[key], cc.m[key]
-		if e == nil || !u.cooled {
+		if e == nil || e != u.entry || !u.cooled {
 			continue
 		}
 		if u.episode != 0 && e.episode == u.episode {
@@ -122,7 +129,7 @@ func (j *outageJournal) suspend() {
 }
 
 func (cc *CarrierCache) restoreCoolingLocked(key CarrierCacheKey, e *cacheEntry, u *outageUndo, now time.Time) {
-	e.cooling, e.episode = u.priorCooling, u.priorEpisode
+	e.cooling, e.episode, e.faultRetry = u.priorCooling, u.priorEpisode, u.priorFaultRetry
 	if !e.cooling.committed() {
 		e.health.stop()
 	}
@@ -151,8 +158,8 @@ func (j *outageJournal) commit() {
 	defer cc.mu.Unlock()
 	now := cc.nowLocked()
 	for _, key := range j.order {
-		if e := cc.m[key]; e != nil {
-			for _, o := range j.keys[key].deferred {
+		if u, e := j.keys[key], cc.m[key]; e != nil && e == u.entry {
+			for _, o := range u.deferred {
 				cc.coolLocked(key, e, p, now, o, wait, nil)
 			}
 		}
@@ -174,7 +181,7 @@ func (j *outageJournal) retract() {
 	now := cc.nowLocked()
 	for _, key := range j.order {
 		u, e := j.keys[key], cc.m[key]
-		if e == nil {
+		if e == nil || e != u.entry {
 			continue
 		}
 		if !u.anchor.IsZero() {

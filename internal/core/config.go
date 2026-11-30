@@ -1,6 +1,8 @@
 package core
 
 import (
+	"time"
+
 	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
@@ -31,6 +33,8 @@ const (
 // fills it from zmux.Config; the trace runner from a profile. Durations
 // are nanoseconds; Never-like values are math.MaxInt64.
 type Config struct {
+	RTTEvidenceValidity, MinRTTEvidenceValidity Duration
+
 	Budget *Budget // shared listener budget; replaces MemoryBudget
 	// Exporter reads the exporter of pipe 0's innermost end-to-end
 	// handshake (E flag); called once, while the peer's parameters are
@@ -51,7 +55,6 @@ type Config struct {
 	// Local is exactly what the endpoint sends (GREASE included).
 	Local             wire.Params
 	DatagramOptions   DatagramOptions
-	StabilityHold     Duration
 	ReplicaPercent    int
 	DatagramFrameCap  uint64 // configured frame cap, also used by stream-only replica accounting
 	DatagramCopyLimit int
@@ -59,24 +62,27 @@ type Config struct {
 	JoinTimeout       Duration // the deadline of joins and lane confirmations
 	KeepAlive         Duration // 0 = off; capped at half the effective idle timeout
 	// UniTarget: see StagedUni.
-	UniTarget                                           uint64
-	StreamWindowCap                                     uint64   // 0 = auto (64 MiB floor + budget)
-	ConnWindowCap                                       uint64   // 0 = auto (96 MiB floor + budget)
-	LatencyBudget                                       Duration // B of auto-tuning
-	MemoryBudget                                        uint64   // 0 = unlimited
-	joinHold                                            uint64
-	receiveHold                                         uint64 // physical commitment taken before publishing Local.InitialMaxData
-	ReceiveLoanBudget                                   int64  // zero: defaultLoanCap
-	SendBuffer                                          uint64
-	SendBufferMax                                       uint64 // 0 = auto
-	DgramWindow                                         int
-	DatagramFlowQ, DatagramFlowBytes, DatagramSendBytes int
-	DgramSendQ                                          int
-	DgramRecvQ                                          int
-	DgramStreamQ                                        int
-	DgramRecvSize                                       uint64
-	// DgramStreamSize bounds the payload bytes of a stream's datagram
-	// queue; 0 = unlimited.
+	UniTarget         uint64
+	StreamWindowCap   uint64   // 0 = auto (64 MiB floor + budget)
+	ConnWindowCap     uint64   // 0 = auto (96 MiB floor + budget)
+	LatencyBudget     Duration // B of auto-tuning
+	MemoryBudget      uint64   // 0 = unlimited
+	joinHold          uint64
+	receiveHold       uint64 // physical commitment taken before publishing Local.InitialMaxData
+	ReceiveLoanBudget int64  // zero: defaultLoanCap
+	SendBuffer        uint64
+	SendBufferMax     uint64 // 0 = auto
+	DgramWindow       int
+	// DatagramFlowQ bounds the queued and native in-flight entries of one
+	// send flow (64). Per-stream send bytes are bounded by DgramStreamSize.
+	DatagramFlowQ, DatagramSendBytes int
+	DgramSendQ                       int
+	DgramRecvQ                       int
+	DgramStreamQ                     int
+	DgramRecvSize                    uint64
+	// DgramStreamSize bounds the payload bytes a stream holds per
+	// direction: its received datagram queue, and its send charge
+	// (streamSendCharge); 0 = unlimited.
 	DgramStreamSize uint64
 	// DgramTarget is the CoDel target of every datagram queue: a datagram
 	// whose queue has held datagrams longer than it for an interval is
@@ -133,8 +139,10 @@ type Config struct {
 	DgramRecvLimited bool
 	Policy           Policy
 	Redundancy       bool
-	PathAdvice       bool // a host consumes sustained path quality events
-	TraceStreams     bool // opt-in stream placement and receive-gap tracing
+	ClockOrigin      time.Time // host monotonic origin for carrier counter times
+	QueueDelayWindow Duration  // zero uses measurementWindow
+	PathAdvice       bool      // a host consumes sustained path quality events
+	TraceStreams     bool      // opt-in stream placement and receive-gap tracing
 	EarlyPlainQMux   bool
 	// EarlyCarrier: the bootstrap carrier reports a verdict on its early
 	// data (the zmux floor's early sends then wait for it, as remembered
@@ -166,10 +174,16 @@ type TestHooks struct {
 
 const defaultDatagramCopyLimit = 2
 
+// DefaultDatagramStreamBytes is the default DgramStreamSize.
+const DefaultDatagramStreamBytes = 512 << 10
+
 // DefaultConfig returns the default configuration with the local
 // parameters a zmux endpoint sends.
 func DefaultConfig() Config {
 	c := Config{
+		RTTEvidenceValidity:    measurementWindow,
+		MinRTTEvidenceValidity: 300 * Second,
+
 		ReplicaPercent:    20,
 		DatagramCopyLimit: defaultDatagramCopyLimit,
 		DatagramFrameCap:  wire.MaxRecordSize,
@@ -186,13 +200,12 @@ func DefaultConfig() Config {
 		DgramWindow:       1024,
 		DatagramUrgency:   3,
 		DatagramFlowQ:     64,
-		DatagramFlowBytes: 256 << 10,
 		DatagramSendBytes: 1 << 20,
 		DgramSendQ:        64,
 		DgramRecvQ:        128,
 		DgramStreamQ:      32,
 		DgramRecvSize:     1 << 20,
-		DgramStreamSize:   512 << 10,
+		DgramStreamSize:   DefaultDatagramStreamBytes,
 		DgramTarget:       DefaultDgramTarget,
 		SessionPolicy:     SessionPolicy{Limits: DefaultCapacityLimits()},
 		SpreadChunk:       16384,
@@ -207,7 +220,7 @@ func DefaultConfig() Config {
 	p := &c.Local
 	p.Has = wire.HasIdle | wire.HasMaxData | wire.HasBidiLocal | wire.HasBidiRemote | wire.HasUni |
 		wire.HasStreamsBidi | wire.HasStreamsUni | wire.HasResetAt | wire.HasRecordSize |
-		wire.HasDatagramFamily | wire.HasGoAway | wire.HasPreamble | wire.HasPriority | wire.HasPipeAck | wire.HasLanes
+		wire.HasDatagramFamily | wire.HasGoAway | wire.HasPreamble | wire.HasPriority | wire.HasPipeAck | wire.HasAckTime | wire.HasLanes
 	p.MaxIdleTimeout = uint64(DefaultIdleTimeout / Millisecond)
 	p.InitialMaxData = 1 << 20
 	p.MaxStreamDataBidiLoc = 256 << 10

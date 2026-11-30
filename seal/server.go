@@ -1,6 +1,7 @@
 package seal
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"errors"
@@ -11,9 +12,12 @@ import (
 
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/admit"
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/join"
+	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/seal/proto"
 	"github.com/zmuxio/zmux-go/shaping"
+	"github.com/zmuxio/zmux-go/varint"
 )
 
 // Gate is the server's host: it decides who may establish.
@@ -215,11 +219,9 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	var binding []byte
 	if mode == zmux.RecordBound {
 		var err error
-		// A Hello in Bound is never carrier early data; a carrier without the Bound
-		// contract has no Binding to check it with, which ends as auth.
-		if es, ok := p.W.(zmux.EarlyServerCarrier); ok && es.UsedEarlyData() {
-			return reject(errEarly)
-		}
+		// A carrier without the Bound contract has no Binding to check it
+		// with, which ends as auth. Its early data never reaches this point
+		// before the carrier is complete (zmux.EarlyServerCarrier).
 		if binding, err = readBinding(ctx, p, false); err != nil {
 			return reject(fmt.Errorf("%w: %w", errBinding, err))
 		}
@@ -237,7 +239,11 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 		return reject(err)
 	}
 	early := appData(1, first.AppData)
-	msg, writes, err := c.buildReply(ctx, hs, p, h, src, early)
+	fb := hint.FirstBytes
+	if !first.AcceptsFirstBytes {
+		fb = nil // the client would drop them: the session's first record goes after the handshake
+	}
+	msg, writes, carried, err := c.buildReply(ctx, hs, p, h, src, early, fb)
 	if err != nil {
 		return reject(err)
 	}
@@ -249,6 +255,12 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 		return zmux.PipeIO{}, err
 	}
 	writes[0].Baseline = uint64(len(msg)) - writes[0].Extra
+	if carried > 0 {
+		// The session's first bytes went in message 2 (item 3); its
+		// Locator is registered only once message 3 verified, when the
+		// session starts on the result.
+		hint.FirstBytes.Sent = carried
+	}
 	u.buf = nil
 	finish, _, err := u.frame()
 	if err != nil {
@@ -261,7 +273,7 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	if err != nil {
 		return reject(err)
 	}
-	peer := &Peer{Static: append([]byte(nil), hs.PeerStatic()...), Credential: third.Credential,
+	peer := &Peer{Static: append([]byte(nil), hs.PeerStatic()...), Handle: bytes.Clone(h.Handle), Credential: third.Credential,
 		AppData: append(early, appData(3, third.AppData)...), Profile: h.Profile, RecordMode: mode,
 		PQConfidential: h.Profile.PQConfidential()}
 	if c.ClientAnchor != nil {
@@ -283,6 +295,14 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 		return reject(errMode)
 	}
 	if peer.Value, err = c.Gate.Commit(ctx, CommitRequest{Handle: h.Handle, Source: src, Peer: peer}); err != nil {
+		if carried > 0 {
+			// The client holds the session's parameters from message 2
+			// and may already run it: the refusal goes to it as the
+			// session's CONNECTION_CLOSE, a sealed record after the
+			// handshake, so that it ends at once instead of taking the
+			// carrier's end for a lost pipe.
+			refuseSession(hs, p, u, peer, err)
+		}
 		return reject(fmt.Errorf("%w: %w", errCommit, err))
 	}
 	res, err := hs.Finish()
@@ -294,46 +314,99 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	return q, nil
 }
 
+// RefusalError is the error a Gate.Commit returns to refuse a client with an
+// application error code: a client that already holds the session's
+// parameters (message 2 carried them) ends with the ApplicationError of
+// Code and Reason. Any other Commit error ends it with CONNECTION_REFUSED.
+type RefusalError struct {
+	Reason string
+	Code   zmux.ApplicationErrorCode
+}
+
+func (r *RefusalError) Error() string {
+	return fmt.Sprintf("seal: refused (code %#x): %s", uint64(r.Code), r.Reason)
+}
+
+// refuseSession writes the session's CONNECTION_CLOSE for a refusal at
+// Commit after message 2 carried the session's first bytes: the
+// application close of a RefusalError, else CONNECTION_REFUSED, as the next
+// record after them. A write that fails leaves the carrier's end to tell.
+func refuseSession(hs *proto.Handshake, p zmux.PipeIO, u *unitReader, peer *Peer, cause error) {
+	res, err := hs.Finish()
+	if err != nil {
+		return
+	}
+	q := wrapResult(p, u, res, peer)
+	var frame []byte
+	if r, ok := errors.AsType[*RefusalError](cause); ok {
+		frame = wire.AppendClose(nil, true, uint64(r.Code), 0, []byte(wire.TruncateReason(r.Reason)))
+	} else {
+		frame = wire.AppendClose(nil, false, wire.ConnectionRefused, 0, nil)
+	}
+	if q.Framing != zmux.FramingRecords {
+		frame = append(varint.AppendVarint(nil, uint64(len(frame))), frame...)
+	}
+	_ = carrierio.WriteUnit(q.W, q.Framing == zmux.FramingRecords, frame)
+}
+
 // buildReply holds one execution permit through the last host callback and
 // the completion of message 2. Sending it and waiting for message 3 hold none.
+//
+// With fb, a Profile whose message 2 knows the carrier's first bytes
+// (XXhfs+psk0, secure-carrier/SPEC.md Section 6.3) carries the session's
+// first bytes in it when they all fit; carried is their length, 0 when they
+// follow at completion.
 func (c *ServerConfig) buildReply(ctx context.Context, hs *proto.Handshake, p zmux.PipeIO, h proto.Hello,
-	src netip.AddrPort, early []AppData) (msg []byte, writes shaping.HandshakeWrites, err error) {
+	src netip.AddrPort, early []AppData, fb *zmux.FirstBytes) (msg []byte, writes shaping.HandshakeWrites, carried int, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, writes, err
+		return nil, writes, 0, err
 	}
 	limits := c.handshakeLimits()
 	anon := !h.Profile.HasPSK()
 	if !limits.acquire(anon) {
-		return nil, writes, errHandshakeCapacity
+		return nil, writes, 0, errHandshakeCapacity
 	}
 	defer limits.release(anon)
 	cred, err := c.Gate.Credential(ctx, CredentialRequest{Handle: h.Handle, Profile: h.Profile, Source: src, LocalContext: c.LocalContext})
 	if err != nil {
-		return nil, writes, fmt.Errorf("%w: %w", errGate, err)
+		return nil, writes, 0, fmt.Errorf("%w: %w", errGate, err)
 	}
 	second := proto.Payload{Credential: cred, Proof: proofPlaceholder(c.Signer)}
 	known := &VerifyInput{Role: zmux.RoleClient, Profile: h.Profile, PSKIdentity: h.Handle, PeerAppData: early, LocalContext: c.LocalContext}
 	if second.AppData, err = askAppData(ctx, c.AppData, AppDataRequest{Message: 2, Peer: known}); err != nil {
-		return nil, writes, fmt.Errorf("%w: %w", errGate, err)
+		return nil, writes, 0, fmt.Errorf("%w: %w", errGate, err)
 	}
 	f := framingOf(p)
 	hs.SetHead(proto.FrameHeaderLen(f))
-	if err := shape(ctx, c.Shaper, c.ShapingLimits, c.ShapingProfile, p, msgReply, hs, proto.FrameHeaderLen(f), &second, &writes, 0); err != nil {
-		return nil, writes, err
+	if fb != nil && fb.Bytes != nil && h.Profile.HasPSK() && f == proto.Stream {
+		// What the configuration may depend on is known after message 1:
+		// the PSK identity, the Profile and the record mode.
+		second.FirstBytes = fb.Bytes(zmux.RecordMode(h.Mode), &Peer{Handle: bytes.Clone(h.Handle), Profile: h.Profile,
+			RecordMode: zmux.RecordMode(h.Mode), PQConfidential: h.Profile.PQConfidential()})
 	}
+	if err := shape(ctx, c.Shaper, c.ShapingLimits, c.ShapingProfile, p, msgReply, hs, proto.FrameHeaderLen(f), &second, &writes, 0); err != nil {
+		return nil, writes, 0, err
+	}
+	if n := len(second.FirstBytes); n > 0 {
+		// All of them or none: the rest of a record could not follow it
+		// through every record mode.
+		if room, err := hs.FirstBytesRoom(second); err != nil || room < n {
+			second.FirstBytes = nil
+		}
+	}
+	carried = len(second.FirstBytes)
 	msg, err = writeProof(ctx, hs, second, c.Signer)
 	if err != nil {
-		return nil, writes, err
+		return nil, writes, 0, err
 	}
 	msg, err = proto.AppendFrame(nil, f, msg)
-	return msg, writes, err
+	return msg, writes, carried, err
 }
 
 // Reasons of a refusal that has no error class in the protocol.
 var (
 	errProfile           = errors.New("profile_disabled")
 	errMode              = errors.New("record_mode")
-	errEarly             = errors.New("early_data")
 	errBinding           = errors.New("binding_unavailable")
 	errHandle            = errors.New("unknown_handle")
 	errGate              = errors.New("gate_error")
@@ -397,7 +470,7 @@ func reasonOf(err error) string {
 		name string
 	}{
 		{errProfile, "profile_disabled"}, {errMode, "record_mode"},
-		{errEarly, "early_data"}, {errBinding, "binding_unavailable"}, {errHandle, "unknown_handle"},
+		{errBinding, "binding_unavailable"}, {errHandle, "unknown_handle"},
 		{errGate, "gate_error"}, {errCommit, "commit"}, {errHandshakeCapacity, "handshake_capacity"},
 	} {
 		if errors.Is(err, c.err) {

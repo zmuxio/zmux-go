@@ -3,13 +3,13 @@ module github.com/zmuxio/zmux-go/zmuxquic
 go 1.27
 
 require (
-	github.com/djylb/timeshim v0.0.0-20261127195401-343d87836828
+	github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208
 	github.com/quic-go/quic-go v0.66.0
 	github.com/zmuxio/zmux-go v1.6.3
 )
 
 require (
-	github.com/djylb/netx v0.0.0-20261128125011-ebb3cf26ab7e // indirect
+	github.com/djylb/netx v0.0.0-20261129135958-56ad94a089e3 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect

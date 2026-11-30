@@ -21,7 +21,7 @@ func (d *delayShaper) Plan(_ *shaping.RecordView, p *shaping.RecordPlan) {
 	d.plans++
 	p.Delay = d.delay
 }
-func (d *delayShaper) OnEvent(*shaping.Event, *shaping.Effects) {}
+func (d *delayShaper) OnEvent(_ *shaping.Event, _ *shaping.Effects) {}
 
 // batchFrames returns the frame kinds of each record of a byte-stream
 // batch.
@@ -39,7 +39,7 @@ func batchFrames(t *testing.T, b *Batch) [][]wire.Kind {
 		var kinds []wire.Kind
 		for len(rec) > 0 {
 			var f wire.Frame
-			l, err := wire.DecodeFrame(rec, &f)
+			l, err := decodeTestFrame(rec, &f)
 			if err != nil {
 				t.Fatal(err)
 			}

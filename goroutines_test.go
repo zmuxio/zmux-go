@@ -385,18 +385,19 @@ func TestWriterRequestAllocations(t *testing.T) {
 		for i := 1; i <= n; i++ {
 			pd.lanes[uint64(i)] = &laneOut{writer: laneWriter{ctx: t.Context(), running: true}}
 		}
-		c.lock() // the request walk executes within this single lock entry
-		allocs := testing.AllocsPerRun(100, func() {
-			for i := 1; i <= n; i++ {
-				w := &pd.lanes[uint64(i)].writer
-				w.poll.Ready.Store(true)
-				c.s.QueueWriter(0, uint64(i), &w.poll)
-			}
-			if starts := c.reserveWritersLocked(nil); len(starts) != 0 {
-				t.Fatal("duplicated writer")
-			}
+		var allocs float64
+		c.peek(func() { // the request walk executes within this single lock entry
+			allocs = testing.AllocsPerRun(100, func() {
+				for i := 1; i <= n; i++ {
+					w := &pd.lanes[uint64(i)].writer
+					w.poll.Ready.Store(true)
+					c.s.QueueWriter(0, uint64(i), &w.poll)
+				}
+				if starts := c.reserveWritersLocked(nil); len(starts) != 0 {
+					t.Fatal("duplicated writer")
+				}
+			})
 		})
-		c.unlockPeek()
 		if allocs != 0 {
 			t.Fatalf("%d lanes: %g allocations", n, allocs)
 		}

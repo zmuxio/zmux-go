@@ -145,19 +145,15 @@ func (c *Conn) channelLoop(pd *pipeDrv) {
 	}()
 	var out []core.ChannelOut
 	for {
-		// Deferred unlocks turn a panic of the core into a closed session
-		// (Conn.unlock) instead of leaving the lock held.
 		// The channel is host code: read outside the lock.
 		changed := carrierio.ChannelCapacityChanged(pd.ch)
 		use := pd.channelUse()
 		live := false
-		func() {
-			c.lock()
-			defer c.unlock()
+		c.locked(func() {
 			if !pd.dead {
 				out, live = c.s.PollChannel(pd.id, use, out[:0], c.clk.now())
 			}
-		}()
+		})
 		if !live {
 			return
 		}
@@ -181,14 +177,12 @@ func (c *Conn) channelLoop(pd *pipeDrv) {
 			}
 		}
 		if len(out) > 0 {
-			func() {
-				c.lock()
-				defer c.unlock()
+			c.locked(func() {
 				if totals.ChannelDatagrams != 0 {
 					pd.accountWrite.add(totals, false)
 				}
 				c.s.ChannelDone(out, c.clk.now())
-			}()
+			})
 			clear(out)
 		}
 		if len(out) > 0 {

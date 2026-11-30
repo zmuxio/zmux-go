@@ -1,6 +1,7 @@
 package core
 
 import (
+	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
 )
@@ -10,13 +11,22 @@ import (
 // pipes and processing for outbound ones, with the per-pipe RTT
 // estimator. Single-pipe sessions keep nothing else (no retention).
 type ackState struct {
-	s         *Session
-	threshold uint64   // own zmux_ack_threshold
-	delay     Duration // own zmux_max_ack_delay
-	peerDelay Duration // peer's zmux_max_ack_delay
-	at        Time
-	positions bool // a lane advanced after the last discharged snapshot
-	immediate bool // a PIPE_PING asked for an immediate PIPE_ACK
+	s             *Session
+	qualityAt     Time
+	qualitySeq    uint64
+	qualitySource carrierstats.Source
+	// qualityLossEnd is the end of the latest carrier interval whose loss
+	// pair was reported, per carrier and counter generation: a later report
+	// never repeats counts below it (MULTIPATH.md Section 6.7).
+	qualityLossEnd map[qualityScope]Time
+	ackTime        uint64   // the AckTime of the PIPE_ACK being processed (timed)
+	threshold      uint64   // own zmux_ack_threshold
+	delay          Duration // own zmux_max_ack_delay
+	peerDelay      Duration // peer's zmux_max_ack_delay
+	at             Time
+	positions      bool // a lane advanced after the last discharged snapshot
+	immediate      bool // a PIPE_PING asked for an immediate PIPE_ACK
+	timed          bool // the PIPE_ACK being processed carried ACK Time
 	// An ack-eliciting record arrived on an inbound pipe without a
 	// PIPE_ACK during the preceding zmux_max_ack_delay: acknowledged at
 	// once, so that a sparse record is not held back by the delay and
@@ -43,6 +53,8 @@ const (
 // in send order across its lanes: estimates and
 // detection use its cumulative acknowledgement point.
 type pipeSend struct {
+	qualityPending            *qualityInterval
+	witness                   backlogWitness
 	deliveryRestrictedThrough uint64
 	pace                      Deadline[*Pipe]
 	lim                       *limiter // carrier queue limiter; nil when not paced
@@ -233,7 +245,7 @@ func (a *ackState) wakeWriters(now Time) {
 
 // write adds a PIPE_ACK snapshot when one is due, or when unreported
 // positions can ride along with credit frames (single pipe).
-func (a *ackState) write(w *recWriter, _ *Pipe, now Time) {
+func (a *ackState) write(w *recWriter, now Time) {
 	if a.due(now) || a.unreported() && a.s.creditPending() {
 		a.writeSnapshot(w, true)
 	}
@@ -268,11 +280,16 @@ func (a *ackState) writeSnapshot(w *recWriter, discharge bool) bool {
 		return true
 	}
 	sortEntries(es)
+	timed := a.s.feat.AckTime
+	ackTime := uint64(now.Sub(a.s.start) / Microsecond)
 	for len(es) > 0 {
 		k := len(es)
 		var n int
 		for {
 			n = varint.SizeVarint(wire.TypePipeAck) + varint.SizeVarint(uint64(k))
+			if timed {
+				n += varint.SizeVarint(ackTime)
+			}
 			for _, e := range es[:k] {
 				n += wire.AckEntryLen(e)
 			}
@@ -285,7 +302,7 @@ func (a *ackState) writeSnapshot(w *recWriter, discharge bool) bool {
 		// A position snapshot is feedback. It contributes to the encoded
 		// profile baseline but earns no cover credit or outbound activity.
 		if !w.controlFrame(n, false, true, func(b []byte) []byte {
-			b = wire.AppendPipeAckHeader(b, len(part))
+			b = wire.AppendPipeAckHeader(b, timed, ackTime, len(part))
 			for _, e := range part {
 				b = wire.AppendAckEntry(b, e)
 			}
@@ -295,9 +312,9 @@ func (a *ackState) writeSnapshot(w *recWriter, discharge bool) bool {
 		}
 		es = es[k:]
 	}
-	for _, p := range a.s.pipes {
-		if hasAckEntry(p) {
-			p.in.ackedAt, p.in.acked = now, true
+	for _, q := range a.s.pipes {
+		if hasAckEntry(q) {
+			q.in.ackedAt, q.in.acked = now, true
 		}
 	}
 	if !discharge {
@@ -438,6 +455,7 @@ func cumPoint(d *outDir, ol *outLane) uint64 {
 // onPipeAck processes a PIPE_ACK.
 func (a *ackState) onPipeAck(f *wire.Frame, now Time, received *Pipe) *wire.Error {
 	s := a.s
+	a.ackTime, a.timed = f.AckTime, f.HasAckTime
 	if s.mp != nil {
 		s.endReinjectHolds()
 	}
@@ -529,6 +547,9 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 				quiet := p.mp != nil && s.quiet()
 				minBefore, hadRTT := r.min, r.has
 				ev.rtt = r.update(rtt, minD(ad, a.peerDelay), a.peerDelay, now, quiet)
+				if !hadRTT {
+					s.emit(Event{Kind: EvFirstRTT, Pipe: p.id})
+				}
 				if p.mp != nil {
 					d := &p.mp.health.send
 					if d.running && last.end > d.startPosition {
@@ -538,10 +559,18 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 				s.pathRTTChanged(p, !hadRTT || r.min != minBefore)
 				if quality != nil {
 					quality.sampleRTT(rtt, minD(ad, a.peerDelay), now, quiet)
-					s.RecordProtocolRTT(p.id, quality.rtt, now, now.Add(measurementWindow))
-					s.RecordMinimumRTT(p.id, r.min, r.minAt, r.minAt.Add(300*Second))
+					s.RecordProtocolRTT(p.id, quality.rtt, now, now.Add(s.cfg.RTTEvidenceValidity))
+					s.RecordMinimumRTT(p.id, r.min, r.minAt, r.minAt.Add(s.cfg.MinRTTEvidenceValidity))
 				}
 				ev.rttSentAt = last.sent
+				// The one-way delay of the sampled byte in the peer's clock
+				// less ours: an unknown offset plus the forward delay.
+				if a.timed {
+					// Subtract before scaling the peer clock so a distant
+					// origin cannot wrap the one-way delay.
+					ev.fwd = int64(a.ackTime) - int64(e.Delay) - last.sent.Sub(s.start)/Microsecond
+					ev.hasFwd = true
+				}
 				ps.rttAt = now
 				s.tuneAckSample(r.min)
 			}
@@ -561,8 +590,12 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 				rate := float64(ps.delivered-last.delivered) * 1e9 / float64(iv)
 				ev.rate = ps.re.sample(rate, last.bubble, proven, last.epoch, now, quality)
 			}
-			if quality != nil && ps.prevOK {
-				s.RecordDelivery(p.id, ps.deliveredAt, now, newly, now.Add(rateWindow), last.bubble)
+			if quality != nil || s.feat.PeerQuality {
+				if ps.prevOK {
+					s.RecordDelivery(p.id, ps.deliveredAt, now, newly, now.Add(rateWindow), last.bubble)
+				} else {
+					s.rememberBacklog(p)
+				}
 			}
 			ps.firstSentAt = last.sent
 		}

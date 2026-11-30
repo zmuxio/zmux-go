@@ -39,16 +39,16 @@ type lateTimer struct {
 	run      func()
 }
 
-func (t lateTimer) Stop() bool             { close(t.stopping); go t.run(); return false }
-func (lateTimer) Reset(time.Duration) bool { return false }
+func (t lateTimer) Stop() bool               { close(t.stopping); go t.run(); return false }
+func (lateTimer) Reset(_ time.Duration) bool { return false }
 
 // msgHalf is a message-framed half that holds one message and counts
 // its closes.
 type msgHalf struct{ closed atomic.Int32 }
 
-func (h *msgHalf) Read([]byte) (int, error)                 { return 0, nil }
-func (h *msgHalf) ReadMessage(int) (ReceivedMessage, error) { return OwnMessage([]byte("m")), nil }
-func (h *msgHalf) Close() error                             { h.closed.Add(1); return nil }
+func (h *msgHalf) Read([]byte) (int, error)                   { return 0, nil }
+func (h *msgHalf) ReadMessage(_ int) (ReceivedMessage, error) { return OwnMessage([]byte("m")), nil }
+func (h *msgHalf) Close() error                               { h.closed.Add(1); return nil }
 
 // TestPeekMessageLateTimer forces the timer's Stop to report that the
 // timer already fired while its interruption is still held.
@@ -152,10 +152,10 @@ func TestTakePendingLimitRejects(t *testing.T) {
 // emptyMsgHalf is a message-framed half whose first message is empty.
 type emptyMsgHalf struct{ closed atomic.Int32 }
 
-func (h *emptyMsgHalf) Read([]byte) (int, error)                 { return 0, nil }
-func (h *emptyMsgHalf) ReadMessage(int) (ReceivedMessage, error) { return OwnMessage(nil), nil }
-func (h *emptyMsgHalf) Write(p []byte) (int, error)              { return len(p), nil }
-func (h *emptyMsgHalf) Close() error                             { h.closed.Add(1); return nil }
+func (h *emptyMsgHalf) Read([]byte) (int, error)                   { return 0, nil }
+func (h *emptyMsgHalf) ReadMessage(_ int) (ReceivedMessage, error) { return OwnMessage(nil), nil }
+func (h *emptyMsgHalf) Write(p []byte) (int, error)                { return len(p), nil }
+func (h *emptyMsgHalf) Close() error                               { h.closed.Add(1); return nil }
 
 // TestAdmitEmptyFirstMessageCloses closes a message-framed carrier whose
 // first message is empty without calling Decide: a takeover could not

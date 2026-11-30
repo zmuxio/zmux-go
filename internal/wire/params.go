@@ -34,6 +34,9 @@ const (
 	ParamResume                 uint64 = 0x0d5778ce
 	ParamCarrierDatagrams       uint64 = 0x3d274c5f
 	ParamCarrierDatagramPadding uint64 = 0x2071d4ee
+	ParamPipeHold               uint64 = 0x023f6bbd
+	ParamAckTime                uint64 = 0x3746be20
+	ParamPeerQuality            uint64 = 0x0e078660
 	ParamAppProtocols           uint64 = 0x3d4f9c2a8b1e6075 // the qmux crate's hook
 )
 
@@ -93,11 +96,17 @@ const (
 	HasCarrierDatagrams
 	HasSessionCrypto
 	HasCarrierDatagramPadding
+	// HasPipeHold is zmux_pipe_hold: sent only with zmux_multipath, and
+	// ignored (cleared on decoding) without it.
+	HasPipeHold
+	HasAckTime
+	HasPeerQuality
 )
 
 // HasAnyZmux are the zmux parameters whose presence identifies a zmux peer.
 const HasAnyZmux = HasRole | HasGoAway | HasPreamble | HasPriority | HasDatagramFamily | HasMultipath |
-	HasAckThreshold | HasPipeAck | HasAckDelay | HasLanes | HasResume | HasCarrierDatagrams | HasSessionCrypto | HasCarrierDatagramPadding
+	HasAckThreshold | HasPipeAck | HasAckDelay | HasLanes | HasResume | HasCarrierDatagrams | HasSessionCrypto | HasCarrierDatagramPadding |
+	HasAckTime | HasPeerQuality
 
 // Params is a set of transport parameters.
 type Params struct {
@@ -129,11 +138,12 @@ type Params struct {
 	SessionNonce [16]byte
 	LaneKey      [16]byte
 	SecretFlags  uint8
-	// LegacyFlows (decoding only): the peer sent the retired
-	// zmux_datagram_flows of an earlier datagram encoding. Its datagrams
-	// cannot be interpreted, so neither end uses them; the rest of the
-	// session is unaffected.
-	LegacyFlows bool
+	// LegacyDatagrams (decoding only): an earlier zmux endpoint that
+	// sent zmux evidence but no zmux_datagram_family, with or without
+	// the retired zmux_datagram_flows. It is the same family, but its
+	// datagrams cannot be interpreted, so neither end uses them; the
+	// rest of the session is unaffected.
+	LegacyDatagrams bool
 }
 
 // IsZmux reports whether the parameters identify a zmux endpoint.
@@ -153,6 +163,9 @@ var paramBits = map[uint64]uint32{
 	ParamMaxLanes: HasLanes, ParamResume: HasResume, ParamAppProtocols: HasAppProtocols,
 	ParamCarrierDatagrams:       HasCarrierDatagrams,
 	ParamCarrierDatagramPadding: HasCarrierDatagramPadding,
+	ParamPipeHold:               HasPipeHold,
+	ParamAckTime:                HasAckTime,
+	ParamPeerQuality:            HasPeerQuality,
 }
 
 // DecodeParams decodes and validates a parameter block, those of
@@ -164,6 +177,7 @@ func DecodeParams(b []byte, p *Params) *Error {
 	// of distinct unknown IDs costs no quadratic scan).
 	r := reader{data: Parts{Head: b}}
 	var seenUnknown []uint64
+	retiredFlows := false
 	for r.i < len(b) {
 		id := r.varint()
 		v := r.bytes(r.varint())
@@ -171,13 +185,13 @@ func DecodeParams(b []byte, p *Params) *Error {
 			return ErrParam("truncated parameter block")
 		}
 		if id == ParamRetiredDatagramFlows {
-			if p.LegacyFlows {
+			if retiredFlows {
 				return ErrParam("duplicate parameter")
 			}
 			if len(v) != 0 {
 				return ErrParam("non-empty flag parameter")
 			}
-			p.LegacyFlows = true
+			retiredFlows = true
 			continue
 		}
 		if isProhibited(id) {
@@ -202,12 +216,16 @@ func DecodeParams(b []byte, p *Params) *Error {
 			return ErrParam("duplicate parameter")
 		}
 	}
-	if p.LegacyFlows {
-		// The legacy parameter identified the same family; its datagram
-		// encoding differs, so no datagram is sent to this peer.
+	if retiredFlows || (p.IsZmux() && p.Has&HasDatagramFamily == 0) {
+		// An earlier endpoint of the same family; its datagram encoding
+		// differs, so no datagram is sent to this peer.
+		p.LegacyDatagrams = true
 		p.Has |= HasDatagramFamily
 		p.Has &^= HasDatagram
 		p.MaxDatagramFrameSize = 0
+	}
+	if p.Has&HasMultipath == 0 {
+		p.Has &^= HasPipeHold // meaningful only with zmux_multipath
 	}
 	return p.validate()
 }
@@ -223,7 +241,8 @@ func varintValue(v []byte) (uint64, *Error) {
 func (p *Params) decodeOne(id uint64, v []byte) *Error {
 	var err *Error
 	switch id {
-	case ParamResetStreamAt, ParamGoAway, ParamPriority, ParamDatagramFamily, ParamPipeAck, ParamCarrierDatagrams, ParamCarrierDatagramPadding:
+	case ParamResetStreamAt, ParamGoAway, ParamPriority, ParamDatagramFamily, ParamPipeAck, ParamCarrierDatagrams, ParamCarrierDatagramPadding, ParamPipeHold,
+		ParamAckTime, ParamPeerQuality:
 		if len(v) != 0 {
 			return ErrParam("non-empty flag parameter")
 		}
@@ -334,9 +353,6 @@ func (p *Params) decodeOne(id uint64, v []byte) *Error {
 }
 
 func (p *Params) validate() *Error {
-	if p.IsZmux() && p.Has&HasDatagramFamily == 0 {
-		return ErrParam("zmux evidence without zmux_datagram_family")
-	}
 	ackish := p.Has&(HasMultipath|HasPipeAck) != 0
 	if p.Has&(HasAckThreshold|HasAckDelay|HasLanes) != 0 && !ackish {
 		return ErrParam("companion parameter without zmux_multipath or zmux_pipe_ack")
@@ -446,12 +462,21 @@ func AppendParams(b []byte, p *Params) ([]byte, *Error) {
 		v = append(v, p.Locator...)
 		b = appendParam(b, ParamMultipath, v)
 		b = appendParam(b, ParamSessionCrypto, p.SessionCrypto.Append(nil))
+		if h&HasPipeHold != 0 {
+			b = appendParam(b, ParamPipeHold, nil)
+		}
 	}
 	if h&HasAckThreshold != 0 {
 		b = appendVarintParam(b, ParamAckThreshold, p.AckThreshold)
 	}
 	if h&HasPipeAck != 0 {
 		b = appendParam(b, ParamPipeAck, nil)
+	}
+	if h&HasAckTime != 0 {
+		b = appendParam(b, ParamAckTime, nil)
+	}
+	if h&HasPeerQuality != 0 {
+		b = appendParam(b, ParamPeerQuality, nil)
 	}
 	if h&HasAckDelay != 0 {
 		b = appendVarintParam(b, ParamMaxAckDelay, p.MaxAckDelay)

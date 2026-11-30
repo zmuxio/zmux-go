@@ -177,7 +177,7 @@ func TestPinPQAuth(t *testing.T) {
 // before it returns.
 type cancelAnchor struct{ cancel context.CancelFunc }
 
-func (a cancelAnchor) Verify(context.Context, seal.VerifyInput) (seal.VerifyVerdict, error) {
+func (a cancelAnchor) Verify(_ context.Context, _ seal.VerifyInput) (seal.VerifyVerdict, error) {
 	a.cancel()
 	return seal.VerifyVerdict{Principal: seal.Principal{Type: 9, Bytes: []byte("node")}}, nil
 }
@@ -215,7 +215,7 @@ func TestVerifyThenCancel(t *testing.T) {
 // secretPanic panics with a value that must not reach the error text.
 type secretPanic struct{}
 
-func (secretPanic) Verify(context.Context, seal.VerifyInput) (seal.VerifyVerdict, error) {
+func (secretPanic) Verify(_ context.Context, _ seal.VerifyInput) (seal.VerifyVerdict, error) {
 	panic("token=hunter2")
 }
 

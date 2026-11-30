@@ -53,7 +53,18 @@ const (
 	EvPipePathQuality
 	EvPipeHealth
 	EvShaping
+	// EvPipeHold reports that the hold of an attachment changed: Saturated
+	// is the effective value, Code the HoldSource bits.
+	EvPipeHold
+	EvFirstRTT
 )
+
+func pipeEndCause(err error) error {
+	if err == nil {
+		return ErrPipeGone
+	}
+	return err
+}
 
 // Event is one core event.
 type Event struct {

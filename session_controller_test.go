@@ -215,7 +215,7 @@ func TestPeerMemberRevocationDrains(t *testing.T) {
 		}
 		policy := e.server.cfg.SessionPolicy
 		policy.Revision++
-		policy.AuthGeneration++
+		policy.RevokeJoinAuthorization = true
 		if err := e.server.SetSessionPolicy(policy); err != nil {
 			t.Fatal(err)
 		}

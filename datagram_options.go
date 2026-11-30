@@ -61,13 +61,13 @@ func (p *Pipe) updateDatagramSource(update func(*Conn) error) error {
 		return net.ErrClosed
 	}
 	c := p.c
-	c.lock()
-	defer c.unlock()
-	if pd := c.pipes[p.id]; pd == nil || pd.end != p.end || pd.retiring {
-		return ErrPipeGone
-	}
-	c.s.SetNow(c.clk.now())
-	return update(c)
+	return lockedError(c, func() error {
+		if pd := c.pipes[p.id]; pd == nil || pd.end != p.end || pd.retiring {
+			return ErrPipeGone
+		}
+		c.s.SetNow(c.clk.now())
+		return update(c)
+	})
 }
 
 // DatagramCopyMode selects the local replica policy. Zero inherits.
@@ -182,7 +182,13 @@ const (
 	DatagramDropLimiter           = core.DatagramDropLimiter
 	DatagramDropQueueOverflow     = core.DatagramDropQueueOverflow
 	DatagramDropSequenceExhausted = core.DatagramDropSequenceExhausted
+	// DatagramDropFlowClosed is the drop of a queued packet whose stream
+	// ended its sending part, or whose session closed.
+	DatagramDropFlowClosed = core.DatagramDropFlowClosed
 )
+
+// CapsuleDrops counts dropped PacketStream capsules by reason.
+type CapsuleDrops = core.CapsuleDrops
 
 // DatagramDroppedError describes a send which did not enter the queue.
 type DatagramDroppedError = core.DatagramDroppedError

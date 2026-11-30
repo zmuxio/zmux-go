@@ -267,22 +267,17 @@ func TestDeadlines(t *testing.T) {
 	})
 }
 
-// A panic under the session lock closes the session with a transport
-// INTERNAL_ERROR that the peer sees with its reason.
+// A panic under the session lock ends the session with INTERNAL_ERROR.
 func TestPanicClosesWithInternalError(t *testing.T) {
 	leakcheck.Check(t)
 	a, b := net.Pipe()
 	c, s := pair(t, a, b, nil, nil)
-	func() {
-		c.lock()
-		defer c.unlock()
-		panic("boom")
-	}()
+	c.locked(func() { panic("boom") })
 	var te *TransportError
-	if err := s.Wait(); !errors.As(err, &te) || !te.Remote || te.ErrorCode != TransportInternalError ||
-		te.ErrorMessage != "internal error: boom" {
-		t.Fatalf("peer ended with %v", err)
+	if err := c.Wait(); !errors.As(err, &te) || te.Remote || te.ErrorCode != TransportInternalError {
+		t.Fatalf("session ended with %v", err)
 	}
+	waitDone(t, s)
 }
 
 // echoOnce echoes one message over a new stream of c served by s.

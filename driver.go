@@ -87,6 +87,7 @@ type pipeEnd struct {
 	accounting *pipeAccounting // published under the session lock at carrier handoff
 	join       *joinOutcome    // on additional pipes, persists through retirement
 	err        error
+	firstRTT   firstRTTResult          // session lock
 	drv        atomic.Pointer[pipeDrv] // the current driver (an early-data restart replaces pipe 0's)
 	retired    chan struct{}
 	// waited is Pipe.Done's channel, made on demand; ended is set once
@@ -330,8 +331,8 @@ func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPi
 		a.pd = c.newPipeDrv(id, p)
 		a.pd.physical = physicalCarrierKeys(raw)
 		policy := c.cfg.Accounting
-		if policy.Enabled && policy.Strict {
-			if err := checkAccountingSources(nil, policy.sourceLimit(), p.ReceiveSource, p.SendSource, p.R != nil, p.W != nil); err != nil {
+		if policy.Enabled {
+			if err := checkAccountingSources(nil, policy.SourceLimit, policy.Strict, p.ReceiveSource, p.SendSource, p.R != nil, p.W != nil); err != nil {
 				return err
 			}
 		}
@@ -345,7 +346,7 @@ func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPi
 		}
 		a.info = carrierInfo(p, a.pd.tcp, low)
 		_, reports := p.W.(UnsentReporter)
-		a.info.Backlog = reports || a.pd.tcp.rc != nil && !a.pd.sharedSocket && tcpBacklog
+		a.info.Backlog = reports || !a.pd.sharedSocket && a.pd.tcp.countsUnsent()
 		liveness, err := p.Liveness.core()
 		if err != nil {
 			return err
@@ -368,6 +369,7 @@ func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPi
 				a.pd.recvCarrier = carrierstats.Cached(receiver).ID
 			}
 		}
+		a.info.ReceiveCarrier, a.info.CounterSampler = a.pd.recvCarrier, a.pd.sampler
 		a.pd.maxRec = a.info.MaxRecord
 		return nil
 	})
@@ -399,7 +401,7 @@ func (c *Conn) startPipeLocked(pd *pipeDrv, read, write bool, carrier any, held 
 	pd.hc.take(pd.closeAll)
 	c.pipes[pd.id] = pd
 	c.s.SetNow(c.clk.now())
-	if !c.s.AdmitHandshake(pd.hc.io.HandshakeWrites, c.clk.wall(c.s.Now())) {
+	if !c.s.AdmitHandshake(pd.id, pd.hc.io.HandshakeWrites, c.clk.wall(c.s.Now())) {
 		c.s.FailInternal("carrier handshake exceeds shaping profile")
 		return
 	}
@@ -433,21 +435,95 @@ func (c *Conn) startPipeLocked(pd *pipeDrv, read, write bool, carrier any, held 
 		})
 	}
 	c.startChannel(pd) // its receiver before the first record
-	if read && pd.hc.io.R != nil {
-		flight := *held
-		*held = receiveFlight{}
-		c.side.add()
-		pd.gs.add()
-		labels.Go(pd.lctx, "read", func() {
-			defer pd.gs.done()
-			defer flight.release()
-			c.readLoop(pd, 0, pd.hc.io.R, pd.hc.closeRead, pd.accountRead)
-		})
+	if read {
+		c.startReaderLocked(pd, held)
 	}
 	if write && pd.hc.io.W != nil {
 		pd.writer.ctx = labels.With(pd.lctx, "zmux", "write")
 		c.queuePipeWriterLocked(pd)
 	}
+}
+
+// startReaderLocked starts the reader of lane zero, which takes held.
+func (c *Conn) startReaderLocked(pd *pipeDrv, held *receiveFlight) {
+	if pd.hc.io.R == nil {
+		return
+	}
+	flight := *held
+	*held = receiveFlight{}
+	c.side.add()
+	pd.gs.add()
+	labels.Go(pd.lctx, "read", func() {
+		defer pd.gs.done()
+		defer flight.release()
+		c.readLoop(pd, 0, pd.hc.io.R, pd.hc.closeRead, pd.accountRead)
+	})
+}
+
+// presentBootLocked attaches the bootstrap pipe of a listener's session
+// before its carrier's class is known, held to its parameters record, and
+// starts its writer alone: the record goes out (shaped as any first
+// record) while the listener reads the carrier's first record. Nothing
+// of the carrier is read and the carrier stays the setup's until
+// adoptBootLocked. A record a layer already carried (presented) is taken
+// as written. It reports false when the session failed.
+func (c *Conn) presentBootLocked(a preparedPipe) bool {
+	pd := a.pd
+	pd.nest, _ = nestPipe(c, a.outer) // a new session cannot form a loop
+	c.s.HoldBootstrap()
+	c.s.AttachBootstrap(a.info, a.info, &pd.writer.poll)
+	if p := pd.hc.io.Liveness; p != (PipeLiveness{}) {
+		pd.end.opts.Liveness = Set(p)
+	}
+	c.s.SetPipeKind(0, uint8(pd.hc.io.Carrier)) // before its first record
+	if d, ok := pd.tcp.minRTT(); ok {
+		c.s.SetCarrierMinRTT(core.Duration(d))
+	}
+	pd.lctx = c.pipeLabels(pd.id)
+	c.pipes[pd.id] = pd
+	now := c.clk.now()
+	c.s.SetNow(now)
+	if !c.s.AdmitHandshake(pd.id, pd.hc.io.HandshakeWrites, c.clk.wall(c.s.Now())) {
+		c.s.FailInternal("carrier handshake exceeds shaping profile")
+		return false
+	}
+	if c.cfg.Accounting.Enabled {
+		acct := newPipeAccounting(pd.id, c.cfg.Accounting)
+		pd.end.accounting = acct
+		pd.accountSegment = acct.startSegment()
+		if pd.hc.io.W != nil {
+			pd.accountWrite = pd.accountSegment.startHalf(pd.hc.io.SendSource, true, 0)
+		}
+		pd.gs.onAccounting = pd.accountSegment.finish
+	}
+	c.s.SetCarrierConn(pd.id, a.carrier)
+	if c.presented {
+		// The layer's handshake carried the record: the first batch, which
+		// holds it alone, is taken as written.
+		b := core.GetBatch()
+		if c.s.PollTransmit(0, 0, b, core.DefaultBatch, now) {
+			c.s.WriteDone(b, b.Len(), nil, now)
+		}
+		core.PutBatch(b)
+	}
+	c.startChannel(pd)
+	pd.writer.ctx = labels.With(pd.lctx, "zmux", "write")
+	c.queuePipeWriterLocked(pd)
+	return c.s.State() < core.StateClosing
+}
+
+// adoptBootLocked makes the carrier of a presented bootstrap pipe the
+// session's, with r (its first record replayed) as its receiving half,
+// and starts its reader.
+func (c *Conn) adoptBootLocked(pd *pipeDrv, r io.ReadCloser, wait *attachment, held *receiveFlight) {
+	pd.hc.io.R = r
+	wait.attach(pd)
+	c.bindCarrierLocked(pd)
+	pd.hc.take(pd.closeAll)
+	if pd.accountSegment != nil && r != nil {
+		pd.accountRead = pd.accountSegment.startHalf(pd.hc.io.ReceiveSource, false, 0)
+	}
+	c.startReaderLocked(pd, held)
 }
 
 // bindCarrierLocked transfers a real carrier slot to a driver after admission.
@@ -593,6 +669,42 @@ func (s writerStart) run() {
 }
 
 // addBootstrap attaches pipe 0 and starts its goroutines (under the lock).
+// bootActive holds a responder's bootstrap pipe for Config.BeforeActive.
+type bootActive struct {
+	due, release chan struct{}
+}
+
+// holdBootstrapLocked starts the activation hold of a responder's
+// bootstrap pipe before its first record.
+func (c *Conn) holdBootstrapLocked(admitted any) {
+	c.bootHold = &bootActive{due: make(chan struct{}), release: make(chan struct{})}
+	c.s.HoldBootstrap()
+	go func() {
+		select {
+		case <-c.bootHold.due:
+		case <-c.ctx.Done():
+			return
+		}
+		err := c.beforeActive(ActivePoint{Admitted: admitted, Session: c.id, Bootstrap: true})
+		c.locked(func() {
+			c.s.SetNow(c.clk.now())
+			if err != nil {
+				c.s.FailActive(0, "BeforeActive: "+err.Error())
+			} else {
+				c.s.ReleaseActive(0)
+			}
+			close(c.bootHold.release)
+		})
+	}()
+}
+
+// bootDueLocked reports the bootstrap activation point once.
+func (c *Conn) bootDueLocked() {
+	if c.bootHold != nil && c.s.BootstrapActiveDue() {
+		close(c.bootHold.due)
+	}
+}
+
 func (c *Conn) addBootstrap(a preparedPipe, wait *attachment, held *receiveFlight) {
 	pd := a.pd
 	pd.nest, _ = nestPipe(c, a.outer) // a new session cannot form a loop
@@ -604,7 +716,9 @@ func (c *Conn) addBootstrap(a preparedPipe, wait *attachment, held *receiveFligh
 	if d, ok := pd.tcp.minRTT(); ok {
 		c.s.SetCarrierMinRTT(core.Duration(d))
 	}
-	wait.attach(pd)
+	if wait != nil {
+		wait.attach(pd)
+	}
 	c.startPipeLocked(pd, true, true, a.carrier, held)
 }
 
@@ -684,6 +798,22 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 	if pd.maxRec > 0 {
 		limit = min(limit, pd.maxRec)
 	}
+	if pd.id == 0 && lane == 0 {
+		// Nothing of the bootstrap carrier is delivered before its own
+		// handshake is complete; its early bytes wait in the carrier.
+		if err := awaitCarrierHandshake(c.ctx, pd.hc.io); err != nil {
+			c.locked(func() {
+				if !pd.dead && errors.Is(err, ErrHandshakeFailed) {
+					now := c.clk.now()
+					c.s.CarrierHandshakeFailed(now)
+					c.s.PipeEnded(pd.id, lane, false, false, err, nil, now)
+				}
+			})
+			closeRead()
+			return
+		}
+	}
+	early := newEarlyEnd(c, pd, lane)
 	exp := c.bootstrapExporter(pd, lane)
 	first := true
 	var br byteReadState
@@ -691,6 +821,7 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 	var record ReceivedMessage
 	defer record.Release()
 	reads := 0
+	hold, holding := c.bootHold != nil && pd.id == 0 && lane == 0, false
 	for {
 		var input core.Input
 		var n int
@@ -710,9 +841,7 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 			c.awaitVerdict(pd, lane)
 		}
 		if exp != nil && got {
-			if lerr := exp.load(c.done); lerr != nil {
-				err, input, got = lerr, core.Input{}, false
-			}
+			exp.load()
 			exp = nil
 		}
 		var fault *core.PhysicalFault
@@ -730,10 +859,11 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 				tally = tallyStreamRead(input.Bytes())
 			}
 		}
+		// A carrier that fails before its handshake completed (a TLS
+		// handshake run by the first Read) ends no session but its own.
+		hsFailed := err != nil && pd.id == 0 && lane == 0 && carrierHandshakeIncomplete(pd.hc.io)
 		consumed, dead := 0, false
-		func() {
-			c.lock()
-			defer c.unlock()
+		c.locked(func() {
 			if pd.dead { // replaced: its ID may already belong to another attachment
 				dead = true
 				if account != nil {
@@ -742,6 +872,12 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 				return
 			}
 			now := c.clk.now()
+			if got && early.ended() {
+				c.s.CarrierHandshakeDone()
+			}
+			if hsFailed {
+				c.s.CarrierHandshakeFailed(now)
+			}
 			switch {
 			case messages && got:
 				switch c.s.ReceiveMessage(pd.id, lane, record.span, now) {
@@ -778,7 +914,19 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 					c.s.SetCarrierMinRTT(core.Duration(d))
 				}
 			}
-		}()
+			if hold && c.s.Established() {
+				hold, holding = false, true
+			}
+		})
+		if holding {
+			// The peer's parameters are processed: no further read until
+			// BeforeActive released the bootstrap pipe.
+			holding = false
+			select {
+			case <-c.bootHold.release:
+			case <-c.ctx.Done():
+			}
+		}
 		record.Release()
 		if dead {
 			return
@@ -822,7 +970,7 @@ func (c *Conn) writeLoop(start writerStart) {
 					// A panicking carrier cannot accept another batch.
 					start.writer.ctx = nil
 					start.releaseLocked()
-					c.poison(panicValue)
+					panic(panicValue)
 				}
 			})
 		}
@@ -864,18 +1012,15 @@ func (c *Conn) writeLoop(start writerStart) {
 		var shutdown <-chan struct{}
 		var lowWant uint64 // a low-water mark to set outside the lock
 		produced, stop, wait := false, false, false
-		func() {
-			c.lock()
+		driveErr := c.drive(func() bool {
 			if !requested && !reported && !ending && !pd.dead && !pd.wstop && !pd.retiring && !c.closing &&
 				start.writer.idleAt > 0 && !start.writer.poll.Ready.Load() && start.writer.shutdown == nil {
 				// The timer still owns this parked writer. A stale token
 				// changes neither protocol state nor its expiry.
 				start.writer.wake.Drain()
 				wait = true
-				c.unlockPeek()
-				return
+				return false
 			}
-			defer c.unlock()
 			defer func() {
 				if stop {
 					start.releaseLocked()
@@ -887,11 +1032,11 @@ func (c *Conn) writeLoop(start writerStart) {
 					c.s.WriteDone(b, written, werr, c.clk.now(), fault)
 				}
 				stop = true
-				return
+				return true
 			}
 			if start.writer.idleAt == writerExpired && !start.writer.poll.Ready.Load() && start.writer.shutdown == nil {
 				stop = true
-				return
+				return true
 			}
 			c.writerIdle.Cancel(&start.writer.idle)
 			start.writer.idleAt = 0
@@ -927,7 +1072,14 @@ func (c *Conn) writeLoop(start writerStart) {
 				start.writer.wake.Drain()
 				wait = true
 			}
-		}()
+			return true
+		})
+		if driveErr != nil {
+			if !stop {
+				c.peek(start.releaseLocked)
+			}
+			return
+		}
 		if lowWant > 0 {
 			pd.tcp.setLowWater(int(min(lowWant, uint64(math.MaxInt32))))
 		}
@@ -1135,36 +1287,36 @@ func (c *Conn) openLane(pd *pipeDrv) {
 			source = pd.hc.io.SendSource
 		}
 	}
-	c.lock()
-	defer c.unlock()
-	if pd.retiring || pd.dead || c.pipes[pd.id] != pd {
-		return
-	}
-	if err != nil || c.closing || w == nil {
-		c.s.LaneOpenFailed(pd.id)
-		return
-	}
-	if a := pd.end.accounting; a != nil {
-		if a.checkSources(CarrierHalfSource{}, source, false, true) != nil {
+	c.locked(func() {
+		if pd.retiring || pd.dead || c.pipes[pd.id] != pd {
+			return
+		}
+		if err != nil || c.closing || w == nil {
 			c.s.LaneOpenFailed(pd.id)
 			return
 		}
-	}
-	lo := &laneOut{w: w, writer: laneWriter{ctx: labels.With(pd.lctx, "zmux", "lane-write")}}
-	info := core.CarrierInfo{Framing: core.Framing(pd.framing), Lanes: true, MaxRecord: pd.maxRec}
-	lane, ok := c.s.LaneOpened(pd.id, info, &lo.writer.poll)
-	if !ok {
-		return
-	}
-	if pd.accountSegment != nil {
-		lo.account = pd.accountSegment.startHalf(source, true, lane)
-	}
-	w = nil // The lane now owns its writer.
-	lo.lane = lane
-	if pd.lanes == nil {
-		pd.lanes = map[uint64]*laneOut{}
-	}
-	pd.lanes[lane] = lo
+		if a := pd.end.accounting; a != nil {
+			if a.checkSources(CarrierHalfSource{}, source, false, true) != nil {
+				c.s.LaneOpenFailed(pd.id)
+				return
+			}
+		}
+		lo := &laneOut{w: w, writer: laneWriter{ctx: labels.With(pd.lctx, "zmux", "lane-write")}}
+		info := core.CarrierInfo{Framing: core.Framing(pd.framing), Lanes: true, MaxRecord: pd.maxRec}
+		lane, ok := c.s.LaneOpened(pd.id, info, &lo.writer.poll)
+		if !ok {
+			return
+		}
+		if pd.accountSegment != nil {
+			lo.account = pd.accountSegment.startHalf(source, true, lane)
+		}
+		w = nil // The lane now owns its writer.
+		lo.lane = lane
+		if pd.lanes == nil {
+			pd.lanes = map[uint64]*laneOut{}
+		}
+		pd.lanes[lane] = lo
+	})
 }
 
 // ---- carrier commands ----
@@ -1276,12 +1428,10 @@ func (c *Conn) doAction(pa pendingAct) {
 			labels.Go(pd.lctx, "lane-open", func() { c.openLane(pd) })
 		} else if pd.opener == nil {
 			// A full critical section: the wakes and actions the failure
-			// produces run now, and a panic poisons the session.
-			func() {
-				c.lock()
-				defer c.unlock()
+			// produces run now.
+			c.locked(func() {
 				c.s.LaneOpenFailed(pd.id)
-			}()
+			})
 		}
 	case core.ActResetLane:
 		if lo != nil {
@@ -1379,9 +1529,7 @@ func (pd *pipeDrv) closeHalves(abort bool, bound time.Duration) {
 
 // fail closes the session after a panic outside the lock.
 func (c *Conn) fail(p any) {
-	c.lock()
-	defer c.unlock()
-	c.poison(p)
+	c.locked(func() { panic(p) })
 }
 
 // ---- orphaned handles (GC cleanup) ----

@@ -20,7 +20,7 @@ type gatedCred struct {
 
 var errGated = errors.New("gated credential failed")
 
-func (c *gatedCred) Prefix(*zmux.CarrierInfo) ([]byte, error) {
+func (c *gatedCred) Prefix(_ *zmux.CarrierInfo) ([]byte, error) {
 	if c.calls.Add(1) == 1 {
 		close(c.entered)
 		<-c.gate
@@ -29,7 +29,7 @@ func (c *gatedCred) Prefix(*zmux.CarrierInfo) ([]byte, error) {
 	return []byte{0}, nil
 }
 
-func (*gatedCred) Header(*zmux.CarrierInfo) (name, value string, err error) { return "", "", nil }
+func (*gatedCred) Header(_ *zmux.CarrierInfo) (name, value string, err error) { return "", "", nil }
 
 // fatePolicy reports the members of each decision.
 type fatePolicy chan []uint64

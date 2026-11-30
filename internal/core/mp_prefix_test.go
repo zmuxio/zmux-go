@@ -25,7 +25,7 @@ func newSeededPrefixReplay(t *testing.T, seeds [2]uint64) prefixReplay {
 	for i := range cfg {
 		cfg[i].Policy, cfg[i].TraceStreams, cfg[i].Probation = PolicySpreadETA, true, -1
 		cfg[i].Test.Seed = seeds[i]
-		cfg[i].StabilityHold = -1
+		cfg[i].SessionPolicy.StabilityHold = -1
 	}
 	m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords}, Millisecond)
 	m.established()
@@ -325,89 +325,54 @@ func TestResendTrimsNoncontiguousACK(t *testing.T) {
 	}
 }
 
-func TestPrefixRepairBucketChargeIsCommittedPayload(t *testing.T) {
+// TestPrefixRepairUsesTheCopyBudget: an opportunistic copy is admitted
+// against the one copy budget of the session (the copies still owed and
+// unacknowledged within max(spread_chunk, retransmit budget / 64)), not a
+// separate rate: a repair that does not fit waits, and is admitted once the
+// copies ahead of it are acknowledged.
+func TestPrefixRepairUsesTheCopyBudget(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{3}, 256))
+	bound := s.copyBound()
+	// Copies of other data own all of the budget.
+	other := &copyRec{st: x.st, off: 0, end: bound}
+	s.mp.copies = append(s.mp.copies, other)
 	x.sim.now = s.mp.prefixAt
 	s.HandleTimeout(x.sim.now)
-	n, b := s.mp.prefixPending, &s.mp.prefixBucket
-	if n < 256 || b.tokens != b.burst {
-		t.Fatal("pending reservation spent bucket credit prematurely")
+	if s.mp.prefixPending != 0 || s.mp.prefixBytes != 0 {
+		t.Fatal("a repair was admitted beyond the copy budget")
 	}
-	if len(x.put(x.alt, nil)) == 0 || b.tokens != b.burst-int64(n) || s.mp.prefixPending != 0 ||
-		s.stats.BytesOpportunistic != n {
-		t.Fatalf("commit did not charge exactly %d STREAM bytes", n)
+	// Those copies are done: the next event admits the repair.
+	other.dead = true
+	s.wakePrefix()
+	s.HandleTimeout(x.sim.now)
+	n := s.mp.prefixPending
+	if n < 256 || len(x.put(x.alt, nil)) == 0 || s.stats.BytesOpportunistic != n {
+		t.Fatalf("repair not admitted once the budget had room: pending %d, opportunistic %d", n, s.stats.BytesOpportunistic)
+	}
+	if s.copiesOutstanding() > s.copyBound() {
+		t.Fatal("outstanding copies exceed the budget")
 	}
 	x.ackOriginal()
-	if s.mp.prefixBytes != 0 || b.tokens != b.burst-int64(n) || s.prefixTimers(s.now, false) != Never {
-		t.Fatal("ACK refunded spent bucket credit or left a timer")
+	if s.mp.prefixBytes != 0 || s.prefixTimers(s.now, false) != Never {
+		t.Fatal("ACK left repair bytes or a timer")
 	}
 }
 
-func TestPrefixRepairWaitsForBucketRefill(t *testing.T) {
+// TestPrefixRepairReservationCountsOnce: a pending reservation is part of the
+// outstanding copies, so a second one does not double the first.
+func TestPrefixRepairReservationCountsOnce(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
-	if err := s.SetOpenInfo(x.st, bytes.Repeat([]byte{3}, 256)); err != nil {
-		t.Fatal(err)
-	}
-	x.put(x.source, []byte("request"))
-	if x.st.snd.preLen <= 32 || s.mp.prefixAt == 0 {
-		t.Fatal("fixture did not send and register a preamble exceeding the remaining quota")
-	}
-	x.sim.now = s.mp.prefixAt
-	s.SetNow(x.sim.now)
-	b := &s.mp.prefixBucket
-	*b = tokenBucket{rate: uint64(s.cfg.SpreadChunk), burst: int64(s.cfg.SpreadChunk)}
-	b.reset(usOf(s.now))
-	b.tokens = 32
-	s.HandleTimeout(x.sim.now)
-	ready := s.prefixTimers(s.now, false)
-	if s.mp.prefixPending != 0 || s.mp.prefixBytes != 0 || b.tokens != 32 || ready <= s.now || ready >= s.now.Add(Second) {
-		t.Fatal("low credit did not schedule a one-shot refill for the complete repair")
-	}
-	s.HandleTimeout(ready.Add(-1))
-	if s.mp.prefixPending != 0 || s.prefixTimers(s.now, false) != ready {
-		t.Fatal("candidate retried before credit was ready")
-	}
-	x.sim.now = ready
-	s.HandleTimeout(ready)
-	if s.mp.prefixPending <= 32 || len(x.put(x.alt, nil)) == 0 || s.stats.BytesOpportunistic <= 32 {
-		t.Fatal("refilled credit did not repair the complete preamble")
-	}
-}
-
-func TestPrefixRepairBucketKeepsRefillingOverDays(t *testing.T) {
-	x := newPrefixReplay(t)
-	s := x.sim.end[0]
-	chunk := uint64(s.cfg.SpreadChunk)
 	s.mp.prefixScheduler = &prefixScheduler{}
-	// Exercise reservations and actual-payload accounting without sending
-	// a day's worth of carrier traffic.
-	spendBurst := func(delay Duration) {
-		t.Helper()
-		if !s.reservePrefixCredit(chunk) {
-			t.Fatal("one full burst should be ready")
-		}
-		m := mpSend{repair: prefixRepair{hi: chunk}}
-		if s.reservePrefixCredit(1) {
-			t.Fatal("reserved credit leaked to another stream")
-		}
-		s.SetNow(s.now.Add(delay))
-		s.commitPrefixRepair(&m, 0, chunk)
-		if s.mp.prefixPending != 0 || s.reservePrefixCredit(1) {
-			t.Fatal("same instant admitted more than one burst")
-		}
+	bound := s.copyBound()
+	if !s.reservePrefixCredit(bound) {
+		t.Fatal("the full budget should be available")
 	}
-	start := s.now
-	for range (1<<20)/chunk + 2 {
-		spendBurst(0)
-		s.SetNow(s.now.Add(Second))
-	}
-	s.SetNow(start.Add(3 * 24 * 60 * 60 * Second))
-	spendBurst(Second) // delayed submission must still spend the entire burst at commit
-	if s.mp.prefixBucket.tokens != 0 {
-		t.Fatal("idle time accumulated more than one burst")
+	s.mp.prefixBytes += bound // as queuePrefixRepair does
+	if s.reservePrefixCredit(1) {
+		t.Fatal("a reservation beyond the budget was admitted")
 	}
 }
 
@@ -453,7 +418,7 @@ func TestPrefixRepairResetCancelsPending(t *testing.T) {
 		t.Fatal("no reservation to reset")
 	}
 	s.Reset(x.st, 1)
-	if s.mp.prefixBytes != 0 || s.mp.prefixPending != 0 || s.mp.prefixBucket.tokens != s.mp.prefixBucket.burst {
+	if s.mp.prefixBytes != 0 || s.mp.prefixPending != 0 {
 		t.Fatal("reset left a pending speculative reservation")
 	}
 }
@@ -516,7 +481,7 @@ func TestPrefixRepairClosingDoesNotArmTimer(t *testing.T) {
 	s.Close(0, nil)
 	s.SetNow(deadline)
 	s.wakePrefix()
-	if s.prefixTimers(deadline, true) != Never || s.mp.prefixBucket.rate != 0 || s.mp.prefixPending != 0 {
+	if s.prefixTimers(deadline, true) != Never || s.mp.prefixPending != 0 {
 		t.Fatal("closing session created an anticipatory repair")
 	}
 }
@@ -772,11 +737,10 @@ func TestPrefixRepairNativeLossAfterPartialSubmission(t *testing.T) {
 	}
 
 	stats := s.SessionStats()
-	tokens := s.mp.prefixBucket.tokens
 	x.put(x.alt, nil)
 	got := s.SessionStats()
 	if got.BytesReinjected-stats.BytesReinjected != r.hi-r.sent ||
-		got.BytesOpportunistic != stats.BytesOpportunistic || s.mp.prefixBucket.tokens != tokens {
+		got.BytesOpportunistic != stats.BytesOpportunistic {
 		t.Fatalf("native retransmission used the repair budget: before %+v after %+v", stats, got)
 	}
 	if err := s.mpAckEntry(wire.AckEntry{PipeID: x.alt.id, Position: x.alt.out.lanes[0].pos}, x.sim.now, nil); err != nil {

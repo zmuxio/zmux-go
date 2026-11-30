@@ -8,6 +8,41 @@ import (
 	"time"
 )
 
+// JoinRef identifies one Join of a session in JoinReport: unique within
+// the session, increasing, kept across Resume. Zero means none.
+type JoinRef uint64
+
+// JoinReport is the terminal result of one Join, reported exactly once for
+// each authorized inbound Join and each outbound Join. A nil Err means the
+// pipe is attached and, for an inbound Join, released by BeforeActive.
+// Attempt, Index and Cause identify a controller attempt member (Attempt
+// is zero for an explicit AddPipe). Pipe is UnassignedPipeID when an
+// outbound Join failed before its ID was allocated.
+type JoinReport struct {
+	Err      error
+	Admitted any // the carrier's PipeHint.Admitted (inbound)
+	Ref      JoinRef
+	Pipe     PipeID
+	Attempt  AttemptID
+	Index    int
+	Cause    AttemptCause
+	Inbound  bool
+}
+
+// ActivePoint describes an attached inbound pipe on which no zmux I/O has
+// been released yet.
+type ActivePoint struct {
+	Admitted  any // the pipe's Admitted value
+	Session   SessionID
+	Pipe      PipeID
+	Ref       JoinRef // the Join's reference; zero for the bootstrap pipe
+	Bootstrap bool
+}
+
+// defaultBeforeActiveTimeout bounds a BeforeActive call when
+// Config.BeforeActiveTimeout is zero.
+const defaultBeforeActiveTimeout = 10 * time.Second
+
 // A join owns one immutable result and its absolute confirmation deadline.
 // All competitors settle under the session lock. Hook delivery owns no
 // session worker and releases its private event keys on return.
@@ -21,9 +56,12 @@ type joinOutcome struct {
 	end              *pipeEnd
 	done             chan struct{}
 	cancellation     func() error
+	admitted         any
 	index            int
+	ref              JoinRef
 	id               PipeID
 	settled, inbound bool
+	published        bool
 }
 
 type joinEventHold struct {
@@ -31,12 +69,15 @@ type joinEventHold struct {
 	retired, failed bool
 }
 
-func (c *Conn) newJoinOutcome(parent context.Context, id PipeID, inbound bool, deadline time.Time) *joinOutcome {
-	return &joinOutcome{c: c, id: id, parent: parent, inbound: inbound, done: make(chan struct{}), deadline: deadline}
+func (c *Conn) newJoinOutcome(parent context.Context, id PipeID, inbound bool, deadline time.Time, ref JoinRef) *joinOutcome {
+	return &joinOutcome{c: c, id: id, parent: parent, inbound: inbound, done: make(chan struct{}), deadline: deadline,
+		ref: ref}
 }
+
+func (c *Conn) nextJoinRef() JoinRef { return JoinRef(c.joinRefs.Add(1)) }
 func (o *joinOutcome) holdLocked(id uint64, end *pipeEnd) {
 	o.id, o.end, end.join = PipeID(id), end, o
-	if o.c.cfg.JoinOutcome == nil {
+	if o.c.cfg.JoinReport == nil {
 		return
 	}
 	if o.c.events.held == nil {
@@ -94,13 +135,35 @@ func (o *joinOutcome) finishLocked(err error) {
 
 // publishLocked records the result without changing protocol state.
 func (o *joinOutcome) publishLocked(err error) {
+	o.decideLocked(err)
+	o.releaseLocked()
+}
+
+// decideLocked settles the result: no competitor can change it any more.
+// An activation failure may still rewrite it before releaseLocked.
+func (o *joinOutcome) decideLocked(err error) {
 	o.settled, o.err, o.parent, o.cancellation = true, err, nil, nil
+}
+
+// releaseLocked publishes the settled result once.
+func (o *joinOutcome) releaseLocked() {
+	if o.published {
+		return
+	}
+	o.published = true
+	if o.end != nil && o.err != nil {
+		o.end.firstRTT.resolve(o.err)
+	}
 	close(o.done)
 	if o.attempt != nil {
-		o.attempt.attachedLocked(o.index, err)
+		o.attempt.attachedLocked(o.index, o.err)
 	}
-	if o.c.cfg.JoinOutcome != nil {
-		go o.deliver()
+	if o.c.cfg.JoinReport != nil {
+		r := JoinReport{Err: o.err, Admitted: o.admitted, Ref: o.ref, Pipe: o.id, Index: o.index, Inbound: o.inbound}
+		if a := o.attempt; a != nil {
+			r.Attempt, r.Cause = a.view.ID, a.view.Cause
+		}
+		go o.deliver(r)
 	}
 }
 
@@ -117,7 +180,7 @@ func (o *joinOutcome) repliedLocked() error {
 	o.parent = nil
 	return nil
 }
-func (o *joinOutcome) deliver() {
+func (o *joinOutcome) deliver(r JoinReport) {
 	c := o.c
 	if keys := o.keys; keys != nil {
 		defer c.locked(func() {
@@ -137,5 +200,5 @@ func (o *joinOutcome) deliver() {
 			q.waiters = q.waiters[:0]
 		})
 	}
-	safeLog(c.cfg.Logger, "Config.JoinOutcome", func() { c.cfg.JoinOutcome(c, o.id, o.err) })
+	safeLog(c.cfg.Logger, "Config.JoinReport", func() { c.cfg.JoinReport(c, r) })
 }

@@ -52,7 +52,7 @@ func (d *diffShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
 	}
 }
 
-func (d *diffShaper) OnEvent(*shaping.Event, *shaping.Effects) {}
+func (d *diffShaper) OnEvent(_ *shaping.Event, _ *shaping.Effects) {}
 
 // shapeTrace is the (time, record length) sequence of a session under d.
 func shapeTrace(t *testing.T, d *diffShaper) string {

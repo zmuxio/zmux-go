@@ -46,3 +46,36 @@ func TestLateAckSamplesOnlyStalePipes(t *testing.T) {
 		t.Fatalf("late entry 1 s after the last sample was not sampled: %d", ps.rttAt)
 	}
 }
+
+func TestAckRTTEvidenceValidity(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		current, minimum Duration
+	}{
+		{"default", 30 * Second, 300 * Second},
+		{"configured", 2 * Second, 4 * Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			if tc.name == "configured" {
+				cfg.RTTEvidenceValidity = tc.current
+				cfg.MinRTTEvidenceValidity = tc.minimum
+			}
+			s, p := probeSession(cfg)
+			s.EnableMemberFeedback()
+			a := newAckState(s)
+			ol, ps := p.out.lanes[0], &p.out.snd
+			ol.pos, ol.acked, ps.so = 100, 100, 100
+			ol.segs = []sendSeg{{end: 100}}
+			sampled := Time(2 * Second)
+			ps.samples = []sample{{end: 100, sent: sampled.Add(-Millisecond)}}
+			s.SetNow(sampled)
+			a.advanced(p, ol, wire.AckEntry{Position: 100}, sampled)
+			got := s.DirectionQuality(p.id)
+			if got.RTT == 0 || got.Minimum == 0 ||
+				got.RTTExpiry != sampled.Add(tc.current) || got.MinimumExpiry != sampled.Add(tc.minimum) {
+				t.Fatalf("RTT evidence: %+v", got)
+			}
+		})
+	}
+}

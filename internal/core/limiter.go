@@ -44,6 +44,8 @@ type limiter struct {
 	heldMin    winMin
 	recent     winMin // u over max(srtt/2, the gap since the last sample)
 	bottleneck winMax // bottleneck rate samples (r_q)
+	rev        winMax // reverse excess: u - uq over the last loop
+	recentRaw  winMin // the raw samples' minimum over the span of recent
 	// Probe (base refresh).
 	pr limProbeState
 	// Startup: the last growth step and the round trips since without
@@ -62,16 +64,20 @@ type limiter struct {
 	baseD               Duration
 	lastSample          Time
 	roundMax            float64
+	fwdMin              int64    // smallest fwd in microseconds, kept as RTT_base is
+	revD                Duration // D_p at the last acknowledgement
+	revOnly             Duration // its reverse part
 	boundSet            Time
 	// The one-byte fields, together for the layout: the mode, the flags
 	// of tokens and release above, then those of baseD, lastSample and
-	// boundSet.
+	// boundSet, and fwdMin.
 	mode          limMode
 	hasTokens     bool
 	held          bool
 	baseHas       bool
 	hasLastSample bool
 	boundHas      bool
+	fwdHas        bool
 }
 
 type limProbeState struct {
@@ -81,6 +87,7 @@ type limProbeState struct {
 	drainedAt  Time
 	oldBase    Duration
 	afterDrain Duration
+	afterFwd   int64
 	rq         float64
 	drained    bool
 	hasAfter   bool
@@ -131,7 +138,7 @@ func (l *limiter) baseOr(srtt Duration) Duration {
 func (l *limiter) unit(srtt Duration) Duration { return maxD(l.baseOr(srtt), limGranularity) }
 
 func (l *limiter) downDone(rate float64, srtt Duration, p *limParams) bool {
-	bdp := uint64(rate * float64(l.baseOr(srtt)) / 1e9)
+	bdp := uint64(rate * float64(l.baseOr(srtt)+l.revOnly) / 1e9)
 	return l.inFlight <= bdp+p.slack(rate)
 }
 
@@ -246,7 +253,7 @@ func (l *limiter) cap(rate float64, srtt Duration, p *limParams) uint64 {
 	if l.mode == limProbe {
 		return a
 	}
-	return uint64(2*rate*float64(l.baseOr(srtt)+p.budget)/1e9) + a
+	return uint64(rate*float64(2*(l.baseOr(srtt)+p.budget)+l.revD)/1e9) + a
 }
 
 // room is the stream data the pipe may take now, rounded up to whole
@@ -299,11 +306,13 @@ func (l *limiter) standing(srtt Duration) Duration {
 type limAck struct {
 	rtt       Duration // adjusted RTT sample; 0: none
 	rttSentAt Time
+	fwd       int64   // one-way delay plus clock offset in microseconds
 	rate      float64 // bottleneck rate sample; 0: none
+	acked     uint64  // the cumulative point
+	sent      uint64  // end of the last ack-eliciting byte (at least acked)
+	held      uint64  // held bytes left out (lanes)
 	roundEnd  bool
-	acked     uint64 // the cumulative point
-	sent      uint64 // end of the last ack-eliciting byte (at least acked)
-	held      uint64 // held bytes left out (lanes)
+	hasFwd    bool
 }
 
 func (l *limiter) onAck(now Time, ev *limAck, e *rateEst, srtt Duration, p *limParams) {
@@ -313,8 +322,19 @@ func (l *limiter) onAck(now Time, ev *limAck, e *rateEst, srtt Duration, p *limP
 		l.maybeProbe(now, ev, srtt)
 	}
 	aTime := timeAt(p.slack(rate), rate)
+	l.revOnly = l.revExcess(now, srtt)
+	l.revD = l.revOnly
+	if m, ok := l.recentRaw.get(); ok && l.fwdHas {
+		// With ACK Time only (without it the cap is the one before ACK
+		// timing): delay that varies, such as loss repair below the
+		// carrier, at most one base RTT. Unbounded, a growing forward
+		// queue would widen the cap that lets it grow: two base RTTs let
+		// a queue of 720 ms build after a rate drop, against 300 ms.
+		base := l.baseOr(srtt)
+		l.revD = maxD(l.revD, min(srtt-maxD(m, base)-aTime, base))
+	}
 	if ev.rtt > 0 {
-		l.rttSample(now, ev.rtt, ev.rttSentAt, srtt, p, aTime)
+		l.rttSample(now, l.forwardU(now, ev, srtt), ev.rtt, ev.fwd, ev.rttSentAt, srtt, p, aTime)
 	}
 	base := l.baseOr(srtt)
 	if ev.rate > 0 {
@@ -334,7 +354,7 @@ func (l *limiter) onAck(now Time, ev *limAck, e *rateEst, srtt Duration, p *limP
 	case limStartup, limCruise:
 		// Phase changes come from refresh below.
 	case limDrain:
-		bdp := uint64(rate * float64(base) / 1e9)
+		bdp := uint64(rate * float64(base+l.revOnly) / 1e9)
 		if l.standing(srtt) <= p.budget || inFlight <= max64(bdp, p.slack(rate)) {
 			l.mode, l.phase, l.phaseSince = limCruise, 0, now
 		}
@@ -354,23 +374,55 @@ func (l *limiter) onAck(now Time, ev *limAck, e *rateEst, srtt Duration, p *limP
 // pingSample is the QX_PING round trip of a single pipe's first record.
 func (l *limiter) pingSample(now Time, rtt Duration, e *rateEst, srtt Duration, p *limParams) {
 	rate := e.value()
-	l.rttSample(now, rtt, now.Add(-rtt), srtt, p, timeAt(p.slack(rate), rate))
+	l.rttSample(now, rtt, rtt, 0, now.Add(-rtt), srtt, p, timeAt(p.slack(rate), rate))
 }
 
-func (l *limiter) rttSample(now Time, u Duration, sentAt Time, srtt Duration, p *limParams, aTime Duration) {
+// forwardU is the sample as the pipe's own queue sees it: RTT_base plus the
+// forward delay above its minimum; the sample itself without a forward
+// delay. The reverse excess, the rest, is kept for the cap.
+func (l *limiter) forwardU(now Time, ev *limAck, srtt Duration) Duration {
+	if !ev.hasFwd {
+		return ev.rtt
+	}
+	if !l.fwdHas || ev.fwd < l.fwdMin {
+		l.fwdMin, l.fwdHas = ev.fwd, true
+	}
+	base := l.baseOr(srtt)
+	if !l.baseHas || ev.rtt < base {
+		base = ev.rtt
+	}
+	excess := uint64(ev.fwd) - uint64(l.fwdMin)
+	uq := ev.rtt
+	if base < ev.rtt && excess <= uint64((ev.rtt-base)/Microsecond) {
+		uq = base + int64(excess)*Microsecond
+	}
+	l.rev.update(now, float64(ev.rtt-uq), maxD(srtt, l.unit(srtt)))
+	return uq
+}
+
+// revExcess is the reverse excess the cap covers: the largest over the
+// last round trip.
+func (l *limiter) revExcess(now Time, srtt Duration) Duration {
+	v, _ := l.rev.get(now, maxD(srtt, l.unit(srtt)))
+	return Duration(v)
+}
+
+func (l *limiter) rttSample(now Time, u, raw Duration, fwd int64, sentAt Time, srtt Duration, p *limParams, aTime Duration) {
 	gap := Duration(0)
 	if l.hasLastSample {
 		gap = now.Sub(l.lastSample)
 	}
 	l.recent.update(now, float64(u), maxD(srtt/2, gap))
+	l.recentRaw.update(now, float64(raw), maxD(srtt/2, gap))
 	l.lastSample, l.hasLastSample = now, true
 	if l.mode == limProbe && l.pr.drained && sentAt >= l.pr.drainedAt {
 		if !l.pr.hasAfter || u < l.pr.afterDrain {
 			l.pr.afterDrain, l.pr.hasAfter = u, true
+			l.pr.afterFwd = fwd
 		}
 	}
-	if !l.baseHas || u < l.baseD {
-		l.baseD, l.baseHas = u, true
+	if !l.baseHas || raw < l.baseD {
+		l.baseD, l.baseHas = raw, true
 	}
 	base := l.baseOr(srtt)
 	if u <= base+p.budget+aTime+base/baseTolerance {
@@ -422,6 +474,9 @@ func (l *limiter) endProbe(now Time, e *rateEst, p *limParams) {
 		l.boundSet, l.boundHas = now, true
 		l.baseD, l.baseHas = pr.oldBase, true
 	case pr.hasAfter:
+		if l.fwdHas && pr.afterDrain > l.baseD {
+			l.fwdMin = pr.afterFwd
+		}
 		l.baseD, l.baseHas = pr.afterDrain, true
 	}
 	l.nearAt, l.explainedAt = now, now

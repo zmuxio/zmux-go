@@ -146,9 +146,14 @@ func AppendPriorityUpdate(b []byte, id, seq uint64, urgency uint8, incr bool) []
 	return append(b, PriorityByte(urgency, incr))
 }
 
-// AppendPipeAckHeader appends the type and entry count; entries follow.
-func AppendPipeAckHeader(b []byte, count int) []byte {
-	return varint.AppendVarint(varint.AppendVarint(b, TypePipeAck), uint64(count))
+// AppendPipeAckHeader appends the type, the ACK Time when timed (zmux_ack_time
+// in use), and the entry count; entries follow.
+func AppendPipeAckHeader(b []byte, timed bool, ackTime uint64, count int) []byte {
+	b = varint.AppendVarint(b, TypePipeAck)
+	if timed {
+		b = varint.AppendVarint(b, ackTime)
+	}
+	return varint.AppendVarint(b, uint64(count))
 }
 
 func AppendAckEntry(b []byte, e AckEntry) []byte {
@@ -250,10 +255,17 @@ func AppendFrame(b []byte, f *Frame) []byte {
 	case KindPriorityUpdate:
 		return AppendPriorityUpdate(b, f.StreamID, f.Seq, f.Urgency, f.Incr)
 	case KindPipeAck:
-		b = AppendPipeAckHeader(b, f.Count)
+		b = AppendPipeAckHeader(b, f.HasAckTime, f.AckTime, f.Count)
 		it := f.Iter()
 		for e, ok := it.Next(); ok; e, ok = it.Next() {
 			b = AppendAckEntry(b, e)
+		}
+		return b
+	case KindPipeQuality:
+		b = AppendPipeQualityHeader(b, f.Seq, f.Count)
+		it := f.QualityEntries()
+		for entry, ok := it.Next(); ok; entry, ok = it.Next() {
+			b = AppendQualityEntry(b, entry)
 		}
 		return b
 	case KindPipeLane:

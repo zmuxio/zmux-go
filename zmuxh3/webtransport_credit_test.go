@@ -91,7 +91,7 @@ func testWebTransportStreamCredit(t *testing.T, borrowed bool) {
 			t.Fatal(err)
 		}
 		defer func() { _ = qc.CloseWithError(0, "") }()
-		cc, err := transport.NewClientConn(qc)
+		cc, err := transport.NewClientConn(ctx, qc)
 		if err != nil {
 			t.Fatal(err)
 		}

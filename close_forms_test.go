@@ -218,7 +218,7 @@ func (c *closeReceived) CloseWrite() error {
 
 func (c *closeReceived) TLSRecords() bool { return tlsRecords(c.Conn) }
 
-func (c *closeReceived) RecordCloseCode(ApplicationErrorCode, string) {
+func (c *closeReceived) RecordCloseCode(_ ApplicationErrorCode, _ string) {
 	c.once.Do(func() { close(c.received) })
 }
 

@@ -4,7 +4,7 @@ import (
 	"crypto/tls"
 	"testing"
 
-	zmux "github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go"
 )
 
 type stater struct{ alpn string }

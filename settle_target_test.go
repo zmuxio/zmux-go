@@ -47,3 +47,105 @@ func TestRenewedReplacementWaitsForSettle(t *testing.T) {
 		}
 	})
 }
+
+func TestReplacementBatchHeadroom(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		batch, headroom, want int
+	}{
+		{"default", 0, 2, 1},
+		{"two", 2, 2, 2},
+		{"clamped", 2, 1, 1},
+		{"no_headroom", 2, 0, 0},
+		{"half_group", 3, 3, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk, client, server := fakeConfigs(func(cfg *Config) {
+					cfg.MaxIdleTimeout = -1
+					cfg.SessionPolicy.Limits.SteadyAttachments = 3
+					cfg.SessionPolicy.Limits.JoinHeadroom = &tc.headroom
+				})
+				env := newMemMPEnv(t, client, server)
+				cleanupFakeMPEnv(t, env, clk)
+				old := []MemberID{
+					testMember(t, env, "repair", Both).Member,
+					testMember(t, env, "repair", Both).Member,
+				}
+				sc := installTestController(t, "replacement-batch", env, nil)
+				base, err := env.client.MemberOf(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				old = append(old, base)
+				target := SessionTarget{Revision: 1, Groups: []GroupTarget{{
+					ID: "pool", MaxReplaceBatch: tc.batch,
+					Quotas: []MemberQuota{{ID: "service", Count: 3, Directions: Both, Candidates: []TargetCandidate{{ID: "repair"}}}},
+				}}, Replace: []ReplaceIntent{{ID: "migrate", Members: old}}}
+				if err := sc.SetTarget(target); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				view, err := sc.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := view.Capacity.OwnAttachments; got != 3+tc.want {
+					t.Fatalf("attachments = %d, want %d (block %v)", got, 3+tc.want, view.Block)
+				}
+				if tc.want == 0 && !errors.Is(view.Block, ErrNoJoinCapacity) {
+					t.Fatalf("block = %v, want no_join_capacity", view.Block)
+				}
+			})
+		})
+	}
+}
+
+func TestSessionPolicyUpdatesStabilityHold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, client, server := fakeConfigs(func(cfg *Config) {
+			cfg.MaxIdleTimeout = -1
+		})
+		env := newMemMPEnv(t, client, server)
+		cleanupFakeMPEnv(t, env, clk)
+		member := testMember(t, env, "old", Both)
+		p, _ := env.client.Pipe(member.Pipes[0])
+		if err := p.Revalidate(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		advanceClock(clk, 5*time.Second-time.Microsecond)
+		initial, _ := p.Health()
+		if initial.Send.Settled {
+			t.Fatal("settled before the default five seconds")
+		}
+		advanceClock(clk, time.Microsecond)
+		first, _ := p.Health()
+		if !first.Send.Settled {
+			t.Fatal("did not settle at the default five seconds")
+		}
+
+		policy := client.SessionPolicy
+		policy.Revision = 1
+		policy.StabilityPolicy.HoldFor = Set(time.Duration(0))
+		if err := env.client.SetSessionPolicy(policy); err != nil {
+			t.Fatal(err)
+		}
+		next := testMember(t, env, "new", Both)
+		p, _ = env.client.Pipe(next.Pipes[0])
+		env.client.locked(func() {
+			if err := env.client.s.RevalidatePipes(uint64(next.Pipes[0]), false, env.client.clk.now()); err != nil {
+				t.Error(err)
+			}
+			h, _ := env.client.s.PipeHealth(uint64(next.Pipes[0]))
+			if h.Send.Settled {
+				t.Error("zero hold settled before a round trip")
+			}
+		})
+		synctest.Wait()
+		h, _ := p.Health()
+		if !h.Send.Settled || h.Send.Proof == PipeHealthProofNone {
+			t.Fatalf("new policy did not settle with current proof: %+v", h.Send)
+		}
+	})
+}

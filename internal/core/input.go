@@ -87,7 +87,7 @@ func (s *Session) ReceiveTracked(pipe, lane uint64, input Input, now Time, valid
 		rec := rest.Slice(n, end)
 		consumed += end
 		if mode == inputScan {
-			if recordHasClose(rec.Bytes()) {
+			if recordHasClose(rec.Bytes(), s.syntax()) {
 				s.peerCloseRead(p)
 				return total
 			}
@@ -103,7 +103,7 @@ func (s *Session) ReceiveTracked(pipe, lane uint64, input Input, now Time, valid
 
 func (s *Session) receiveLane(pipe, lane uint64) (*Pipe, *inLane) {
 	p := s.pipe(pipe)
-	if p == nil || p.in == nil || p.mp != nil && p.mp.hs {
+	if p == nil || p.in == nil || p.mp != nil && p.mp.gated() {
 		return nil, nil
 	}
 	il := p.in.lane(lane)
@@ -148,7 +148,7 @@ func (s *Session) ReceiveMessage(pipe, lane uint64, input Span, now Time) Record
 	}
 	msg := input.Bytes()
 	if mode == inputScan {
-		if lane == 0 && !p.in.ccRead && !il.noScan && recordHasClose(wire.Parts{Head: msg}) {
+		if lane == 0 && !p.in.ccRead && !il.noScan && recordHasClose(wire.Parts{Head: msg}, s.syntax()) {
 			s.peerCloseRead(p)
 		}
 		return RecordUnclassified
@@ -192,12 +192,13 @@ func (s *Session) checkFirstRecord(b wire.Parts) *wire.Error {
 
 // recordFacts is what one processed record carried.
 type recordFacts struct {
-	elicit   bool
-	other    bool // an ack-eliciting frame other than PIPE_PING
-	activity bool
-	onlyPad  bool
-	pipePing bool
-	traffic  bool // a traffic frame: activity without QX_PING
+	elicit       bool
+	other        bool // an ack-eliciting frame other than PIPE_PING
+	activity     bool
+	onlyPad      bool
+	ack, quality bool
+	pipePing     bool
+	traffic      bool // a traffic frame: activity without QX_PING
 }
 
 // processRecord applies every frame of one complete record, then counts it
@@ -209,7 +210,7 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 	var f wire.Frame
 	idx := 0
 	for rec.Len() > 0 {
-		n, e := wire.DecodeFrameParts(rec.Bytes(), &f)
+		n, e := wire.DecodeFrameWith(rec.Bytes(), &f, s.syntax())
 		if e == nil && f.Kind == wire.KindTransportParams && (!first || idx != 0) {
 			var tp wire.Params
 			if pe := wire.DecodeParams(f.Data, &tp); pe != nil {
@@ -281,6 +282,14 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 			s.failLocal(ge)
 			return RecordProtocolInvalid
 		}
+		if f.Kind == wire.KindPipeQuality {
+			s.receivePipeQuality(p, il, &f, &facts)
+			facts.onlyPad = false
+			rec = rec.Slice(n, rec.Len())
+			idx++
+			continue
+		}
+		s.heldArrival(p, &f)
 		if f.Kind != wire.KindPadding {
 			facts.onlyPad = false
 		}
@@ -298,7 +307,7 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 		case wire.KindPadding, wire.KindMaxData, wire.KindMaxStreamData, wire.KindMaxStreams,
 			wire.KindDataBlocked, wire.KindStreamDataBlocked, wire.KindStreamsBlocked, wire.KindClose,
 			wire.KindTransportParams, wire.KindGoAway, wire.KindPriorityUpdate,
-			wire.KindPipeAck, wire.KindPipeLane, wire.KindPipeAbandon, wire.KindPipeStatus, wire.KindSessionEpoch, wire.KindDatagramAck:
+			wire.KindPipeAck, wire.KindPipeLane, wire.KindPipeAbandon, wire.KindPipeStatus, wire.KindSessionEpoch, wire.KindDatagramAck, wire.KindPipeQuality:
 			// Neither activity nor a PIPE_PING.
 		}
 		if s.state >= StateClosing && (!s.closeFr.waitLanes || !closeWaitFrame(f.Kind)) {
@@ -324,6 +333,14 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 		if pe := s.dispatch(p, &f, payload); pe != nil {
 			s.failLocal(pe)
 			return RecordProtocolInvalid
+		}
+		if f.Kind == wire.KindPipeAck {
+			// ACK Time observes this inbound lane even when none of the
+			// entries acknowledged new bytes.
+			facts.ack = true
+			if f.HasAckTime {
+				s.observeAckTiming(p, il, f.AckTime)
+			}
 		}
 		rec = rec.Slice(n, rec.Len())
 		idx++
@@ -374,7 +391,7 @@ func closeWaitFrame(k wire.Kind) bool {
 	case wire.KindPadding, wire.KindStream, wire.KindResetStream, wire.KindResetStreamAt,
 		wire.KindStopSending, wire.KindMaxStreams, wire.KindDataBlocked, wire.KindStreamDataBlocked,
 		wire.KindStreamsBlocked, wire.KindClose, wire.KindDatagram, wire.KindTransportParams,
-		wire.KindPing, wire.KindGoAway, wire.KindPriorityUpdate, wire.KindPipeLane, wire.KindSessionEpoch, wire.KindDatagramAck:
+		wire.KindPing, wire.KindGoAway, wire.KindPriorityUpdate, wire.KindPipeLane, wire.KindSessionEpoch, wire.KindDatagramAck, wire.KindPipeQuality:
 	}
 	return false
 }
@@ -382,9 +399,9 @@ func closeWaitFrame(k wire.Kind) bool {
 // dispatch applies one decoded frame.
 func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 	switch f.Kind {
-	case wire.KindPadding, wire.KindTransportParams:
-		// Padding carries nothing; TRANSPORT_PARAMETERS is only the first
-		// frame of the first record, consumed before dispatch.
+	case wire.KindPadding, wire.KindTransportParams, wire.KindPipeQuality:
+		// Padding carries nothing. The other frames need record context
+		// and are handled in processRecord.
 	case wire.KindStream:
 		eff, e := s.onStream(f, payload)
 		if e != nil {
@@ -557,10 +574,10 @@ func (s *Session) onClose(f *wire.Frame) {
 // are looked through for the peer's CONNECTION_CLOSE (SPEC.md Section 6.5
 // step 3), the rest of a partial record is kept for the next call.
 // recordHasClose reports whether a complete record decodes to a close.
-func recordHasClose(rec wire.Parts) bool {
+func recordHasClose(rec wire.Parts, syn wire.Syntax) bool {
 	var f wire.Frame
 	for rec.Len() > 0 {
-		n, e := wire.DecodeFrameParts(rec, &f)
+		n, e := wire.DecodeFrameWith(rec, &f, syn)
 		if e != nil {
 			return false
 		}
@@ -680,6 +697,7 @@ func (s *Session) PipeWriteFailed(pipe, lane uint64, err error, fault *PhysicalF
 		// that side, bounded by the linger timeout.
 		if !p.out.failed {
 			p.out.failed = true
+			s.emit(Event{Kind: EvFirstRTT, Pipe: p.id, Cause: pipeEndCause(err)})
 			s.writeLostErr = err
 			s.timers.writeLost = s.now.Add(s.lingerTimeout())
 		}

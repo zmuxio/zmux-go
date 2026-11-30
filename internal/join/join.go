@@ -187,8 +187,18 @@ type Pipe struct {
 	FateGroup uint64
 	Priority  uint64
 	Direction uint8 // 0 up, 1 down, 2 bidi
-	Standby   bool
+	// Status is 0 available, 1 standby or 2 held (MULTIPATH.md Section
+	// 9.1); Accept refuses 2 unless holding is negotiated and the first
+	// batch is empty.
+	Status uint8
 }
+
+// Join pipe Status values.
+const (
+	StatusAvailable uint8 = 0
+	StatusStandby   uint8 = 1
+	StatusHeld      uint8 = 2
+)
 
 // HelloPayload is the content of a Hello.
 type HelloPayload struct {
@@ -229,17 +239,14 @@ func appendItem(b []byte, typ uint64, val []byte) []byte {
 
 // EncodePipe returns the value of the pipe item.
 func EncodePipe(p Pipe) ([]byte, error) {
-	if p.Direction > 2 || p.ID > varint.MaxVarint || p.FateGroup > varint.MaxVarint || p.Priority > varint.MaxVarint {
+	if p.Direction > 2 || p.Status > StatusHeld || p.ID > varint.MaxVarint || p.FateGroup > varint.MaxVarint || p.Priority > varint.MaxVarint {
 		return nil, fmt.Errorf("%w: pipe fields", ErrInvalidConfig)
 	}
 	v := varint.AppendVarint(nil, p.ID)
 	v = append(v, p.Direction)
 	v = varint.AppendVarint(v, p.FateGroup)
 	v = varint.AppendVarint(v, p.Priority)
-	if p.Standby {
-		return append(v, 1), nil
-	}
-	return append(v, 0), nil
+	return append(v, p.Status), nil
 }
 
 func decodePipe(v []byte) (Pipe, error) {
@@ -269,10 +276,10 @@ func decodePipe(v []byte) (Pipe, error) {
 	if len(v) != 1 {
 		return Pipe{}, ErrTLVTruncated
 	}
-	if v[0] > 1 {
+	if v[0] > StatusHeld {
 		return Pipe{}, ErrBadField
 	}
-	p.Standby = v[0] == 1
+	p.Status = v[0]
 	return p, nil
 }
 
@@ -905,8 +912,10 @@ type Acceptor struct {
 // Groups usable in the session. A Hello in Bound without a Binding is ErrAuth,
 // unopened; otherwise any disagreement fails as the AEAD does. Exchange then does
 // this end's side of the key exchange. In Bound, passing here is already
-// Confirmed. The payload aliases nothing of the input.
-func Accept(h Hello, f Framing, psk, binding []byte, usable func(group uint64) bool) (*Acceptor, HelloPayload, error) {
+// Confirmed. hold says whether holding is negotiated in the session: a join
+// pipe Status 2 is ErrBadField without it, and with a first batch. The
+// payload aliases nothing of the input.
+func Accept(h Hello, f Framing, psk, binding []byte, usable func(group uint64) bool, hold bool) (*Acceptor, HelloPayload, error) {
 	if h.Suite == nil {
 		return nil, HelloPayload{}, fmt.Errorf("%w: suite", ErrInvalidConfig)
 	}
@@ -928,6 +937,9 @@ func Accept(h Hello, f Framing, psk, binding []byte, usable func(group uint64) b
 	p, err := parseHelloPayload(plain, usable)
 	if err != nil {
 		return nil, HelloPayload{}, err
+	}
+	if p.Pipe.Status == StatusHeld && (!hold || len(p.FirstBatch) > 0) {
+		return nil, HelloPayload{}, ErrBadField
 	}
 	a.group, _ = LookupGroup(p.KeyShare.Group)
 	a.share = p.KeyShare.Share

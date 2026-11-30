@@ -129,11 +129,11 @@ func (s *Session) pipeHealth(p *Pipe) PipeHealth {
 }
 
 func (s *Session) healthHold() Duration {
-	if s.cfg.StabilityHold >= 0 {
-		if s.cfg.StabilityHold == 0 {
+	if s.policy.StabilityHold >= 0 {
+		if s.policy.StabilityHold == 0 {
 			return 5 * Second
 		}
-		return s.cfg.StabilityHold
+		return s.policy.StabilityHold
 	}
 	return 0
 }

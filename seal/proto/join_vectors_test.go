@@ -324,11 +324,11 @@ func genReceivers(t testing.TB) receiverVectors {
 	add("msg1-even-type-of-another-message", "responder", hello(crafted{v: p1, raw: [][]byte{item(6, 1, 0)}}.run(t)[0]))
 	add("msg1-ignorable-types", "responder", hello(crafted{v: p1, raw: [][]byte{ignorable}}.run(t)[0]))
 	add("msg2-ignorable-types", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, append(item(0, 1, 9), item(6, 0)...)}}.run(t)[1]))
-	// Unassigned even types are skipped whatever their values.
-	add("msg2-unassigned-even-types", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, slices.Concat(item(4, 3, 1, 2, 3), item(10, 1, 0))}}.run(t)[1]))
+	// Unknown even types are skipped whatever their values.
+	add("msg2-unknown-even-types", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, slices.Concat(item(4, 3, 1, 2, 3), item(10, 1, 0))}}.run(t)[1]))
 	m3 := crafted{v: p1, raw: [][]byte{nil, nil, slices.Concat(item(4, 0), item(10, 1, 0), item(12, 1, 0))}}.run(t)
 	add("msg3-even-types-of-other-messages", "responder", hello(m3[0]), write, read(m3[2]))
-	add("msg1-unassigned-even-types", "responder", hello(crafted{v: p1, raw: [][]byte{append(item(4, 2, 1, 2), item(10, 1, 0)...)}}.run(t)[0]))
+	add("msg1-accepts-first-bytes-and-unassigned-type", "responder", hello(crafted{v: p1, raw: [][]byte{append(item(4, 0), item(10, 1, 0)...)}}.run(t)[0]))
 	add("msg2-unassigned-type-12", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, item(12, 1, 0)}}.run(t)[1]))
 	add("msg2-app-data-empty", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, item(2, 0)}}.run(t)[1]))
 	add("msg1-app-data-at-the-bound", "responder", hello(crafted{v: p1, raw: [][]byte{item(2, DefaultMaxAppData, make([]byte, DefaultMaxAppData)...)}}.run(t)[0]))
@@ -347,7 +347,7 @@ func genReceivers(t testing.TB) receiverVectors {
 			v := append(varint.AppendVarint(nil, g), s...)
 			return item(9, len(v), v...)
 		}
-		// Type 8 is known in Establish messages only; 2, 4, 10 and 12 are unassigned.
+		// Type 8 is known in Establish messages only; 2 and 4 are unknown in Join, and 10 and 12 are unassigned.
 		v := c
 		v.HelloPayload = slices.Concat(item(2, 1, 0), item(4, 2, 1, 2), item(5, len(pipe), pipe...), item(8, 3, 1, 2, 3), share(si), item(10, 0), item(12, 32, make([]byte, 32)...))
 		w := v.helloOf(t, Stream, v.HelloPayload)

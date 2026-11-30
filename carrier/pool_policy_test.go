@@ -627,6 +627,9 @@ func TestPoolPolicyTrafficRetiresAndSetsNewLeaseLiveness(t *testing.T) {
 	cfg := zmux.PipeLiveness{ProbeInterval: 2 * time.Second, ProbeJitter: -1}
 	var sent atomic.Uint64
 	closed := make(chan int, 2)
+	firstDecision := make(chan struct{})
+	allowDecision := sync.OnceFunc(func() { close(firstDecision) })
+	defer allowDecision()
 	dials := 0
 	p := &ConnPool[int]{
 		Dial: func(context.Context) (int, error) {
@@ -642,6 +645,7 @@ func TestPoolPolicyTrafficRetiresAndSetsNewLeaseLiveness(t *testing.T) {
 		},
 		Policy: policyFunc(func(v *ConnectionView, d *ConnectionDecision) {
 			if len(v.Members) != 0 {
+				<-firstDecision
 				d.Liveness = cfg
 			}
 			for _, m := range v.Members {
@@ -660,13 +664,14 @@ func TestPoolPolicyTrafficRetiresAndSetsNewLeaseLiveness(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(l.Release)
-		p.settle()
 		return l
 	}
 	first := get()
 	if first.Liveness != (zmux.PipeLiveness{}) {
 		t.Fatalf("first lease liveness %+v", first.Liveness)
 	}
+	allowDecision()
+	p.settle()
 	reused := get()
 	if reused.Conn != first.Conn || reused.Liveness != cfg {
 		t.Fatalf("reused connection %d, liveness %+v", reused.Conn, reused.Liveness)

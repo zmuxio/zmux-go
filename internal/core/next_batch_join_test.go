@@ -58,8 +58,7 @@ func TestNextBatchHJoinEpochAuthorization(t *testing.T) {
 			changeAuthorization := func() {
 				policy := s.SessionPolicy()
 				policy.Revision++
-				policy.AuthGeneration++
-				if err := s.SetSessionPolicy(policy); err != nil {
+				if err := s.SetSessionPolicy(policy, true); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -3,9 +3,9 @@ module github.com/zmuxio/zmux-go/interop/dgpeer
 go 1.27
 
 require (
-	github.com/djylb/timeshim v0.0.0-20261127195401-343d87836828
+	github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208
 	github.com/quic-go/quic-go v0.66.0
-	github.com/quic-go/webtransport-go v0.13.0
+	github.com/quic-go/webtransport-go v0.14.0
 	github.com/zmuxio/zmux-go v1.6.3
 	github.com/zmuxio/zmux-go/zmuxh3 v1.6.0
 	github.com/zmuxio/zmux-go/zmuxquic v1.6.0
@@ -13,7 +13,7 @@ require (
 )
 
 require (
-	github.com/djylb/netx v0.0.0-20261128125011-ebb3cf26ab7e // indirect
+	github.com/djylb/netx v0.0.0-20261129135958-56ad94a089e3 // indirect
 	github.com/dunglas/httpsfv v1.1.2 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	golang.org/x/crypto v0.59.0 // indirect

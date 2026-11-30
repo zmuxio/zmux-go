@@ -36,6 +36,7 @@ type attachment struct {
 	onEnd         func()
 	head          func(context.Context) error
 	pair          *attachment // aggregate physical lifetime after split pairing
+	boot          *bootParams // the session a bidirectional carrier would start, prepared before its class is known
 	done          chan struct{}
 	pipe          PipeIO
 	state         atomic.Uint32

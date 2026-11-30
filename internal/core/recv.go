@@ -737,6 +737,7 @@ func (s *Session) failAllStreams() {
 
 // releaseAll drops every buffer of the session (CLOSED).
 func (s *Session) releaseAll() {
+	s.closePacketQueues()
 	s.closeDatagramSends()
 	s.closeDatagramReceives()
 	// Each stream leaves the scheduler and the control list through their

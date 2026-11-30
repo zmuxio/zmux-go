@@ -72,18 +72,18 @@ func (c *Conn) HandleUniStreams(f func(*ReceiveStream), maxConcurrent int) error
 }
 
 func (c *Conn) registerStreams(bidi bool, limit int, call func(*handle)) error {
-	c.lock()
-	defer c.unlock()
-	if c.handlers != nil && c.handlers.stream(bidi).limit != 0 {
-		return ErrHandlerRegistered
-	}
-	if c.closing || c.s.State() >= core.StateClosing {
-		return c.errLocked()
-	}
-	h := c.handlersLocked().stream(bidi)
-	h.call, h.limit = call, limit
-	c.s.WakeAcceptWaiters(bidi)
-	return nil
+	return lockedError(c, func() error {
+		if c.handlers != nil && c.handlers.stream(bidi).limit != 0 {
+			return ErrHandlerRegistered
+		}
+		if c.closing || c.s.State() >= core.StateClosing {
+			return c.errLocked()
+		}
+		h := c.handlersLocked().stream(bidi)
+		h.call, h.limit = call, limit
+		c.s.WakeAcceptWaiters(bidi)
+		return nil
+	})
 }
 
 func (c *Conn) collectStreamsLocked() (work []func()) {
@@ -118,18 +118,18 @@ func (c *Conn) HandleEvents(f func(Event)) error {
 	if f == nil {
 		return ErrInvalidConfig
 	}
-	c.lock()
-	defer c.unlock()
-	if c.handlers != nil && c.handlers.eventsRegistered {
-		return ErrHandlerRegistered
-	}
-	if c.events.frozen && c.events.head == nil && len(c.events.held) == 0 {
-		return c.errLocked()
-	}
-	h := c.handlersLocked()
-	h.event, h.eventsRegistered = f, true
-	c.s.EnablePathAdvice()
-	return nil
+	return lockedError(c, func() error {
+		if c.handlers != nil && c.handlers.eventsRegistered {
+			return ErrHandlerRegistered
+		}
+		if c.events.frozen && c.events.head == nil && len(c.events.held) == 0 {
+			return c.errLocked()
+		}
+		h := c.handlersLocked()
+		h.event, h.eventsRegistered = f, true
+		c.s.EnablePathAdvice()
+		return nil
+	})
 }
 
 // StopEvents unregisters HandleEvents and releases the advice subscription
@@ -140,16 +140,16 @@ func (c *Conn) StopEvents() error {
 	if c == nil {
 		return net.ErrClosed
 	}
-	c.lock()
-	defer c.unlock()
-	c.events.pollAdvice = false
-	if h := c.handlers; h != nil {
-		h.event, h.eventsRegistered = nil, false
-	}
-	if c.cfg.Tracer == nil || c.cfg.Tracer.Event == nil {
-		c.s.DisablePathAdvice()
-	}
-	return nil
+	return lockedError(c, func() error {
+		c.events.pollAdvice = false
+		if h := c.handlers; h != nil {
+			h.event, h.eventsRegistered = nil, false
+		}
+		if c.cfg.Tracer == nil || c.cfg.Tracer.Event == nil {
+			c.s.DisablePathAdvice()
+		}
+		return nil
+	})
 }
 
 func (c *Conn) prepareEventsLocked() bool {
@@ -175,18 +175,20 @@ func (c *Conn) deliverEvents() {
 	// the queue again while deciding whether to start a successor.
 	defer c.locked(func() { c.handlers.eventRunning = false })
 	for {
-		c.lock()
-		f := c.handlers.event
-		if f == nil {
-			c.unlock()
-			return
-		}
-		ev, ok := c.events.pop()
+		var f func(Event)
+		var ev Event
+		ok := lockedValue(c, func() bool {
+			f = c.handlers.event
+			if f == nil {
+				return false
+			}
+			var ok bool
+			ev, ok = c.events.pop()
+			return ok
+		})
 		if !ok {
-			c.unlock()
 			return
 		}
-		c.unlock()
 		_ = hostCall(c.cfg.Logger, "HandleEvents", func() error { f(ev); return nil })
 	}
 }

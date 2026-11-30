@@ -44,18 +44,29 @@ type CandidateRule struct {
 
 // SessionPolicy declares the host's local capacity and Join authorization.
 type SessionPolicy struct {
-	AuthorizeJoin  JoinAuthorizer
-	Topology       []CandidateRule
-	Limits         CapacityLimits
-	Revision       uint64
-	AuthGeneration uint64
+	StabilityPolicy StabilityPolicy
+	AuthorizeJoin   JoinAuthorizer
+	Topology        []CandidateRule
+	Limits          CapacityLimits
+	Revision        uint64
+	// RevokeJoinAuthorization advances the authorization generation and revokes
+	// previously authorized inbound members when this policy is committed.
+	RevokeJoinAuthorization bool
 }
 
 func (p SessionPolicy) resolve() (core.SessionPolicy, error) {
 	limits, err := p.Limits.resolve()
-	r := core.SessionPolicy{Revision: p.Revision, AuthGeneration: p.AuthGeneration, Limits: limits}
+	r := core.SessionPolicy{Revision: p.Revision, Limits: limits}
 	if err != nil {
 		return r, err
+	}
+	hold, set := p.StabilityPolicy.HoldFor.get()
+	if hold < 0 {
+		return r, fmt.Errorf("%w: negative StabilityPolicy.HoldFor", ErrInvalidConfig)
+	}
+	r.StabilityHold = core.Duration(hold)
+	if set && hold == 0 {
+		r.StabilityHold = -1
 	}
 	if len(p.Topology) > 0 {
 		r.Topology = make(map[string]core.Directions, len(p.Topology))
@@ -70,9 +81,9 @@ func (p SessionPolicy) resolve() (core.SessionPolicy, error) {
 	return r, nil
 }
 
-// SetSessionPolicy applies a newer local policy revision. The callback may
-// change only with a higher authorization generation. An authenticated Join
-// must use the same generation at authorization, Claim and confirmation.
+// SetSessionPolicy applies a newer local policy revision. The authorizer
+// applies to subsequent Joins. RevokeJoinAuthorization also invalidates
+// earlier authorizations at Claim and confirmation.
 func (c *Conn) SetSessionPolicy(policy SessionPolicy) error {
 	if c == nil {
 		return net.ErrClosed
@@ -81,22 +92,22 @@ func (c *Conn) SetSessionPolicy(policy SessionPolicy) error {
 	if err != nil {
 		return err
 	}
-	c.lock()
-	defer c.unlock()
-	if c.closing {
-		return c.errLocked()
-	}
-	current := c.s.SessionPolicy()
-	if err := c.s.SetSessionPolicy(next); err != nil {
-		return apiErr(err)
-	}
-	var cause error
-	if next.AuthGeneration != current.AuthGeneration {
+	return lockedError(c, func() error {
+		if c.closing {
+			return c.errLocked()
+		}
+		c.s.SetNow(c.clk.now())
+		if err := c.s.SetSessionPolicy(next, policy.RevokeJoinAuthorization); err != nil {
+			return apiErr(err)
+		}
 		c.authorizeJoin = policy.AuthorizeJoin
-		cause = ErrJoinAuthorizationChanged
-	}
-	for len(c.changes) != 0 {
-		c.changes[0].cancelWithCauseLocked(cause)
-	}
-	return nil
+		var cause error
+		if policy.RevokeJoinAuthorization {
+			cause = ErrJoinAuthorizationChanged
+		}
+		for len(c.changes) != 0 {
+			c.changes[0].cancelWithCauseLocked(cause)
+		}
+		return nil
+	})
 }

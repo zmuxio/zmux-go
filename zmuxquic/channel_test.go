@@ -54,7 +54,7 @@ func (d *dropWarmup) TryAcquire(_, n int64) (int64, error) {
 	}
 	return n, nil
 }
-func (*dropWarmup) Refund(int64) {}
+func (*dropWarmup) Refund(_ int64) {}
 
 // Datagrams on the QUIC connection's datagram channel can pass a blocked
 // stream write. Record datagrams on that same ordered stream follow it.

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/zmuxio/zmux-go/internal/core"
 )
 
 // heldCarrier holds a joiner's carrier after the join for a while: its
@@ -20,6 +22,8 @@ type heldCarrier struct {
 	closed        chan struct{}
 	once          sync.Once
 	writes, reads atomic.Int32
+	mu            sync.Mutex
+	head          []byte // what was read, until past the parameters record
 }
 
 func newHeldCarrier(c net.Conn) *heldCarrier {
@@ -45,12 +49,21 @@ func (c *heldCarrier) Write(b []byte) (int, error) {
 }
 
 func (c *heldCarrier) Read(b []byte) (int, error) {
-	if c.reads.Add(1) > 1 {
+	// The listener's parameters record (SPEC.md Section 13.2 rule 7) and
+	// the one read past it, the Reply, pass; later reads wait.
+	if c.reads.Load() > 1 {
 		if err := c.hold(); err != nil {
 			return 0, err
 		}
 	}
-	return c.Conn.Read(b)
+	n, err := c.Conn.Read(b)
+	c.mu.Lock()
+	c.head = append(c.head, b[:n]...)
+	if cl, rn := core.Classify(c.head, MaxRecordSize); cl != core.ClassSession || rn > 0 && len(c.head) > rn {
+		c.reads.Add(1)
+	}
+	c.mu.Unlock()
+	return n, err
 }
 
 // CloseWrite keeps the half close of a receive-only pipe's carrier.

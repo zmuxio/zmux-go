@@ -73,6 +73,7 @@ func (s *Session) EarlyDiscarded() {
 	}
 	if l := p.out.lane(0); l != nil {
 		l.tpSent = false
+		s.wakePipe(p)
 	}
 }
 
@@ -231,6 +232,7 @@ func assumedBelow(a, p *wire.Params) bool {
 		below = true
 	}
 	if a.Has&wire.HasPipeAck != 0 && p.Has&wire.HasPipeAck == 0 ||
+		a.Has&wire.HasAckTime != 0 && p.Has&wire.HasAckTime == 0 ||
 		a.Has&wire.HasResetAt != 0 && p.Has&wire.HasResetAt == 0 {
 		below = true
 	}
@@ -262,3 +264,17 @@ func (s *Session) CarrierEarlyIn() { s.carrierEarlyIn = true }
 // are not replayable, while a stream that arrived in early data stays so
 // (its request may have been repeated whatever followed).
 func (s *Session) CarrierHandshakeDone() { s.carrierEarlyIn = false }
+
+// CarrierHandshakeFailed ends a session whose bootstrap carrier failed its
+// handshake before completion (SPEC.md Section 6.1, carrier handshake
+// completion, rule 5): the carrier is closed without CONNECTION_CLOSE and
+// the session ends with the local reason HANDSHAKE_FAILED. It does nothing
+// once the peer's parameters were processed, which needs a complete
+// carrier.
+func (s *Session) CarrierHandshakeFailed(now Time) {
+	s.SetNow(now)
+	if s.peerSeen || s.state >= StateClosing {
+		return
+	}
+	s.closeWith(&SessionError{Kind: CloseHandshakeFailed}, nil)
+}

@@ -94,6 +94,14 @@ func (s *Session) beginCapacityBatch(revision, minEpoch uint64, deadline Time, a
 	return b, nil
 }
 
+// ReplacementJoinRoom is the temporary attachment space available to local replacements.
+func (s *Session) ReplacementJoinRoom() int {
+	if s.mp == nil {
+		return 0
+	}
+	return max(0, min(s.policy.Limits.JoinHeadroom, s.joinCap(true)-s.ownGoing()-s.mp.reservedJoins))
+}
+
 func (s *Session) allowCapacityBatch(n int, directions Directions, removing int, need Directions) error {
 	m := s.mp
 	if m.keysPending {
@@ -249,6 +257,14 @@ func (b *CapacityBatch) CommitWithRetirement(admit func([]uint64) error) ([]Memb
 	if b.recovery {
 		return nil, ErrChangePending
 	}
+	var pipes []uint64
+	for _, id := range b.drain {
+		var ok bool
+		pipes, ok = b.s.MemberPipes(id, pipes)
+		if !ok {
+			return nil, ErrUnknownMember
+		}
+	}
 	if b.s.Epoch() < b.minEpoch {
 		return nil, ErrChangePending
 	}
@@ -263,14 +279,6 @@ func (b *CapacityBatch) CommitWithRetirement(admit func([]uint64) error) ([]Memb
 	}
 	if pending {
 		return nil, ErrChangePending
-	}
-	var pipes []uint64
-	for _, id := range b.drain {
-		var ok bool
-		pipes, ok = b.s.MemberPipes(id, pipes)
-		if !ok {
-			return nil, ErrUnknownMember
-		}
 	}
 	if len(pipes) != 0 {
 		if err := b.s.drainAttachments(pipes, admit); err != nil {

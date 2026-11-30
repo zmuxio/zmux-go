@@ -380,7 +380,7 @@ func genHandshakes(t testing.TB) []handshakeVector {
 	}
 	cred := testPayload(Payload{Padding: 5, Credential: &Credential{Type: 77, Data: []byte("opaque credential")}})
 	firstBytes := func(p Profile) handshakeVector {
-		return genHandshake(t, fmt.Sprintf("profile%d-sealed-first-bytes", p), defaults(p, Sealed), [][]byte{nil,
+		return genHandshake(t, fmt.Sprintf("profile%d-sealed-first-bytes", p), defaults(p, Sealed), [][]byte{testPayload(Payload{AcceptsFirstBytes: true}),
 			testPayload(Payload{Credential: &Credential{Type: 1}, FirstBytes: []byte("server first record")}),
 			testPayload(Payload{FirstBytes: []byte("client first record")})})
 	}

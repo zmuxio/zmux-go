@@ -27,6 +27,9 @@ type Peer struct {
 	Credential *Credential
 	// Static is the peer's static key.
 	Static []byte
+	// Handle is the PSK identity of the handshake (server side), nil
+	// without a PSK.
+	Handle []byte
 	// AppData is the application data the peer sent, in message order (from a
 	// client messages 1 and 3, from a server message 2).
 	AppData []AppData
@@ -42,6 +45,15 @@ type Peer struct {
 	PQConfidential  bool
 	PQAuthenticated bool
 }
+
+// PSKIdentity is the handshake's PSK identity, nil without a PSK
+// (zmux.CarrierInfo.SealPSKIdentity).
+func (p *Peer) PSKIdentity() []byte { return p.Handle }
+
+// legacyClient makes Establish behave as a client from before
+// Payload.AcceptsFirstBytes, which neither offers to take the server's first
+// bytes in message 2 nor keeps them; only tests set it (export_test.go).
+var legacyClient bool
 
 // PeerOf returns the Peer of a carrier Establish returned.
 func PeerOf(p zmux.PipeIO) (*Peer, bool) {
@@ -193,6 +205,7 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 	var writes shaping.HandshakeWrites
 	first := proto.Payload{}
 	if profile.HasPSK() {
+		first.AcceptsFirstBytes = !legacyClient // handled below (the reply's FirstBytes)
 		if first.AppData, err = askAppData(ctx, cfg.AppData, AppDataRequest{Message: 1}); err != nil {
 			return q, err
 		}
@@ -270,6 +283,17 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 		return q, err
 	}
 	q = wrapResult(p, u, res, peer)
+	if len(pl.FirstBytes) > 0 && !legacyClient {
+		// The server's first bytes (message 2 item 3) reach zmux before any
+		// later byte, and only now that the server is trusted and message 3
+		// is out (secure-carrier/SPEC.md Section 6.2): a record of a sealed
+		// carrier, the start of the byte stream otherwise.
+		if q.Framing == zmux.FramingRecords {
+			q = zmux.PrefixedMessagePipe(q, zmux.CopyMessage(pl.FirstBytes), nil)
+		} else {
+			q = zmux.PrefixedPipe(q, bytes.Clone(pl.FirstBytes))
+		}
+	}
 	q.HandshakeWrites = writes
 	return q, nil
 }

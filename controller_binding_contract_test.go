@@ -32,18 +32,18 @@ func TestTakeOverCompetingPreparedHandles(t *testing.T) {
 		}
 		results := make(chan result, 2)
 		first, second := newCtl("first"), newCtl("second")
-		env.client.lock()
-		for _, ctl := range []*SessionController{first, second} {
-			go func() { h, e := ctl.TakeOver(old, SessionTarget{Revision: 1}); results <- result{h, e} }()
-			for {
-				s := ctl.Snapshot()
-				if s.ProvisionalEntries == 1 {
-					break
+		env.client.locked(func() {
+			for _, ctl := range []*SessionController{first, second} {
+				go func() { h, e := ctl.TakeOver(old, SessionTarget{Revision: 1}); results <- result{h, e} }()
+				for {
+					s := ctl.Snapshot()
+					if s.ProvisionalEntries == 1 {
+						break
+					}
+					<-s.Changed
 				}
-				<-s.Changed
 			}
-		}
-		env.client.unlock()
+		})
 		var winner *SessionControl
 		var rejected int
 		for range 2 {
@@ -84,7 +84,7 @@ func TestTakeOverFailureLeavesBindingUntouched(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, bad := range []string{"key", "kind", "layout", "clock", "unregistered", "closed"} {
+		for _, bad := range []string{"key", "kind", "layout", "clock", "unregistered", "closed", "queue-full"} {
 			candidate := old.ctl.opts.Candidates[0]
 			domain := client.ClockDomain
 			var options []ManageOptions
@@ -104,15 +104,28 @@ func TestTakeOverFailureLeavesBindingUntouched(t *testing.T) {
 				want = ErrNoEligibleCandidate
 			case "closed":
 				want = net.ErrClosed
+			case "queue-full":
+				want = ErrControllerQueueFull
 			}
-			ctl, err := NewSessionController(ControllerOptions{Domain: bad, ClockDomain: domain, Candidates: []Candidate{candidate}})
+			ctl, err := NewSessionController(ControllerOptions{Domain: bad, ClockDomain: domain, Candidates: []Candidate{candidate},
+				Limits: ControllerLimits{PendingOwners: 1}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if bad == "closed" {
+			switch bad {
+			case "closed":
 				_ = ctl.Close()
+			case "queue-full":
+				ctl.mu.Lock()
+				ctl.preparing++ // another owner holds the only pending slot
+				ctl.mu.Unlock()
 			}
 			h, err := ctl.TakeOver(old, SessionTarget{Revision: 1}, options...)
+			if bad == "queue-full" {
+				ctl.mu.Lock()
+				ctl.preparing--
+				ctl.mu.Unlock()
+			}
 			_ = ctl.Close()
 			<-ctl.Done()
 			if h != nil || !errors.Is(err, want) {

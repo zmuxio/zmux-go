@@ -104,22 +104,22 @@ type duplicateInput struct {
 }
 
 func duplicateSnapshot(c *Conn) duplicateInput {
-	c.lock()
-	defer c.unlock()
-	local := c.s.LocalParams()
-	peer, ok := c.s.PeerParams()
-	result := duplicateInput{dialer: c.dialed, established: ok && !c.closing && c.s.State() < core.StateClosing}
-	if !result.established {
+	return lockedValue(c, func() duplicateInput {
+		local := c.s.LocalParams()
+		peer, ok := c.s.PeerParams()
+		result := duplicateInput{dialer: c.dialed, established: ok && !c.closing && c.s.State() < core.StateClosing}
+		if !result.established {
+			return result
+		}
+		result.multipath = c.s.Features().Multipath
+		result.autoRole = local.Has&wire.HasRole != 0 && peer.Has&wire.HasRole != 0 && local.Role == wire.RoleAuto && peer.Role == wire.RoleAuto
+		params := local
+		if result.dialer != EndpointLocal {
+			params = peer
+		}
+		result.sessionNonce, result.roleNonce = params.SessionNonce, params.RoleNonce
 		return result
-	}
-	result.multipath = c.s.Features().Multipath
-	result.autoRole = local.Has&wire.HasRole != 0 && peer.Has&wire.HasRole != 0 && local.Role == wire.RoleAuto && peer.Role == wire.RoleAuto
-	params := local
-	if result.dialer != EndpointLocal {
-		params = peer
-	}
-	result.sessionNonce, result.roleNonce = params.SessionNonce, params.RoleNonce
-	return result
+	})
 }
 
 // Endpoint names one end of a session, seen from this end.
@@ -145,12 +145,12 @@ func (e Endpoint) String() string {
 // carrier is symmetric (role auto), for ResolveDuplicate. A value other
 // than EndpointLocal or EndpointPeer forgets the designation.
 func (c *Conn) DesignateDialer(e Endpoint) {
-	c.lock()
-	defer c.unlock()
-	switch e {
-	case EndpointLocal, EndpointPeer:
-		c.dialed = e
-	default:
-		c.dialed = 0
-	}
+	c.locked(func() {
+		switch e {
+		case EndpointLocal, EndpointPeer:
+			c.dialed = e
+		default:
+			c.dialed = 0
+		}
+	})
 }

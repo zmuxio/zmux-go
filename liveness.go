@@ -141,10 +141,10 @@ func (c *Conn) SetLiveness(l Liveness) error {
 	if err != nil {
 		return err
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.SetLiveness(cl)
-	return nil
+	return lockedError(c, func() error {
+		c.s.SetLiveness(cl)
+		return nil
+	})
 }
 
 // PipeLiveness holds the Liveness fields that can be set for one pipe
@@ -223,11 +223,11 @@ func (c *Conn) RaiseIncomingStreams(bidi, uni int64) error {
 	if bidi < 0 || uni < 0 || bidi > MaxStreamCredit || uni > MaxStreamCredit {
 		return fmt.Errorf("%w: RaiseIncomingStreams %d, %d outside [0, MaxStreamCredit]", ErrInvalidConfig, bidi, uni)
 	}
-	c.lock()
-	defer c.unlock()
-	c.s.RaiseIncomingStreams(true, uint64(bidi))
-	c.s.RaiseIncomingStreams(false, uint64(uni))
-	return nil
+	return lockedError(c, func() error {
+		c.s.RaiseIncomingStreams(true, uint64(bidi))
+		c.s.RaiseIncomingStreams(false, uint64(uni))
+		return nil
+	})
 }
 
 // PipePathQualityReason is the evidence for EventPipePathQuality.

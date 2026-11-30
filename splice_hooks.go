@@ -90,8 +90,6 @@ type SpliceWait struct {
 // SpliceLimits bounds the units and queues of each direction. Zero fields
 // select defaults. Capsule and datagram unit sizes obey protocol limits.
 type SpliceLimits struct {
-	HookSteps            int           // maximum hooks per shape (default 16)
-	OutputItems          int           // number of outputs of one input (default 16)
 	OutputBytes          int           // logical bytes of one output group (default 256 KiB)
 	BackingBytes         int           // input and replacement backing per group (default 1 MiB)
 	Segments             int           // payload descriptors per group (default 256)
@@ -113,7 +111,6 @@ func (l SpliceLimits) defaults(unit int) (SpliceLimits, error) {
 		field *int
 		def   int
 	}{
-		{&l.HookSteps, 16}, {&l.OutputItems, 16}, {&l.OutputBytes, l.OutputBytes},
 		{&l.BackingBytes, max(1<<20, unit+l.OutputBytes)}, {&l.Segments, 256},
 		{&l.ReliableCleanupSlots, 1}, {&l.DatagramCleanupSlots, 4}, {&l.QueueItems, 64}, {&l.QueueBytes, max(4<<20, unit)},
 	} {
@@ -127,11 +124,7 @@ func (l SpliceLimits) defaults(unit int) (SpliceLimits, error) {
 	if l.Residence == 0 {
 		l.Residence = 30 * time.Second
 	}
-	// A single select covers control, session events, the latest
-	// timer and every pending one-shot resume. Reflect limits it to 65536 channels.
-	const maxResumes = 65536 - 16
-	if l.Segments < 2 || l.QueueItems >= maxResumes ||
-		l.HookSteps > (maxResumes-l.QueueItems)/(l.QueueItems+1) || l.OutputBytes < unit || l.QueueBytes < unit ||
+	if l.Segments < 2 || l.OutputBytes < unit || l.QueueBytes < unit ||
 		l.BackingBytes < unit || l.BackingBytes-unit < l.OutputBytes {
 		return l, fmt.Errorf("%w: splice budgets cannot hold the largest unit and its outputs", ErrInvalidConfig)
 	}
@@ -145,14 +138,11 @@ func (l SpliceLimits) deadline(admitted core.Time) core.Time {
 	return admitted.Add(core.Duration(l.Residence))
 }
 
-func (h SpliceHooks) freeze(packet bool, maxSteps int) (SpliceHooks, error) {
+func (h SpliceHooks) freeze(packet bool) (SpliceHooks, error) {
 	if packet && len(h.Stream) != 0 || !packet && len(h.Capsule) != 0 {
 		return SpliceHooks{}, fmt.Errorf("%w: hook chain does not match splice mode", ErrInvalidConfig)
 	}
 	for _, chain := range [...][]SpliceHook{h.Stream, h.Capsule, h.Datagram} {
-		if len(chain) > maxSteps {
-			return SpliceHooks{}, ErrInvalidConfig
-		}
 		if slices.ContainsFunc(chain, func(h SpliceHook) bool { return h == nil }) {
 			return SpliceHooks{}, fmt.Errorf("%w: nil splice hook", ErrInvalidConfig)
 		}
@@ -225,7 +215,7 @@ func (u SpliceUnit) AllocBacking(n, capacity int) (SplicePayload, error) {
 	if !s.open {
 		return SplicePayload{}, ErrSplicePayload
 	}
-	if n < 0 || n > s.maxItem || capacity < n || capacity > s.left || s.handles == 0 || s.segments == 0 {
+	if n < 0 || n > s.maxItem || capacity < n || capacity > s.left || s.segments == 0 {
 		s.failed = true
 		return SplicePayload{}, ErrSpliceBudget
 	}
@@ -254,18 +244,17 @@ type splicePayloadView struct {
 }
 
 type spliceScope struct {
-	copied                           uint64
-	views                            []splicePayloadView
-	maxItem, left, handles, segments int
-	mu                               sync.Mutex
-	failed                           bool
-	open                             bool
+	copied                  uint64
+	views                   []splicePayloadView
+	maxItem, left, segments int
+	mu                      sync.Mutex
+	failed                  bool
+	open                    bool
 }
 
 func (s *spliceScope) add(v splicePayloadView) SplicePayload {
 	p := SplicePayload{s, len(s.views)}
 	s.views = append(s.views, v)
-	s.handles--
 	return p
 }
 
@@ -369,7 +358,7 @@ func (p SplicePayload) Slice(lo, hi int) (SplicePayload, error) {
 	if v == nil || v.writable || lo < 0 || hi < lo || hi > v.n {
 		return SplicePayload{}, ErrSplicePayload
 	}
-	if s.handles == 0 {
+	if s.segments == 0 {
 		s.failed = true
 		return SplicePayload{}, ErrSpliceBudget
 	}
@@ -387,7 +376,7 @@ func (p SplicePayload) Slice(lo, hi int) (SplicePayload, error) {
 		lo = max(0, lo-len(part.Data))
 		hi -= len(part.Data)
 	}
-	s.segments -= len(parts)
+	s.segments -= max(1, len(parts))
 	return s.add(splicePayloadView{parts: parts, n: n}), nil
 }
 
@@ -436,7 +425,7 @@ func releaseSpliceMembers(group []spliceMember) {
 func spliceGroupCost(group []spliceMember) (bytes, segments int) {
 	seen := make(map[*core.Buf]struct{})
 	for _, member := range group {
-		segments += len(member.parts)
+		segments += max(1, len(member.parts))
 		for _, ch := range member.parts {
 			if ch.buf == nil {
 				bytes += cap(ch.Data)
@@ -455,7 +444,7 @@ func (s *spliceScope) capture(outputs []SplicePayload, l SpliceLimits) ([]splice
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.closeLocked()
-	if len(outputs) > l.OutputItems {
+	if len(outputs) > l.Segments {
 		return nil, ErrSpliceBudget
 	}
 	group := make([]spliceMember, 0, len(outputs))
@@ -466,11 +455,12 @@ func (s *spliceScope) capture(outputs []SplicePayload, l SpliceLimits) ([]splice
 		if v == nil {
 			return nil, ErrSplicePayload
 		}
-		if v.n > s.maxItem || v.n > bytes || len(v.parts) > segments {
+		descriptors := max(1, len(v.parts))
+		if v.n > s.maxItem || v.n > bytes || descriptors > segments {
 			return nil, ErrSpliceBudget
 		}
 		bytes -= v.n
-		segments -= len(v.parts)
+		segments -= descriptors
 
 		group = append(group, spliceMember{parts: v.parts, n: v.n})
 	}

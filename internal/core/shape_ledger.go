@@ -26,8 +26,11 @@ type shapeBin struct {
 }
 
 type shapeDispatch struct {
-	second int64
-	extra  uint64
+	pipe       *Pipe // whose output it is, for the grant stats
+	grantParts []grantPart
+	second     int64
+	extra      uint64
+	granted    uint64 // the part of extra granted bytes admitted
 }
 
 func (s *Session) shapeSecond() int64 { return s.now.Sub(s.start) / Second }
@@ -120,12 +123,19 @@ func (s *Session) shapeRoomExcluding(own uint64) uint64 {
 		}
 		room = min(room, m.AllowanceBytes-min(m.AllowanceBytes, satAdd(m.ConsumedBytes, m.ReservedBytes)))
 	}
-	return room
+	if room == math.MaxUint64 {
+		return room
+	}
+	return satAdd(room, s.grantRoom()) // granted bytes admit first, then the window
 }
 
-func (s *Session) reserveShape(extra uint64) shapeDispatch {
-	s.shapeLedger.reserved = satAdd(s.shapeLedger.reserved, extra)
-	return shapeDispatch{second: s.shapeSecond(), extra: extra}
+// reserveShape reserves an ongoing increment of p's output: granted bytes
+// first, oldest grant first, then the window allowance.
+func (s *Session) reserveShape(p *Pipe, extra uint64) shapeDispatch {
+	d := shapeDispatch{pipe: p, second: s.shapeSecond(), extra: extra}
+	d.granted, d.grantParts = s.grantFor(extra, nil)
+	s.shapeLedger.reserved = satAdd(s.shapeLedger.reserved, extra-d.granted)
+	return d
 }
 
 func (s *Session) shapeBin(second int64) *shapeBin {
@@ -137,21 +147,51 @@ func (s *Session) shapeBin(second int64) *shapeBin {
 	return &l.bins[i]
 }
 
+// settleShape proves extra bytes of reservation d with baseline ordinary
+// bytes, then releases what remains of it.
 func (s *Session) settleShape(d shapeDispatch, baseline, extra uint64) {
+	s.proveShape(&d, baseline, extra)
+	s.shapeLedger.reserved -= d.extra - d.granted
+	s.releaseGrants(&d)
+}
+
+// proveShape converts extra proved bytes of reservation d, which stays
+// live with the rest: proved bytes use its granted part first, oldest grant
+// first; the window ledger charges the rest in d's dispatch bin.
+func (s *Session) proveShape(d *shapeDispatch, baseline, extra uint64) {
 	l := &s.shapeLedger
-	l.reserved -= d.extra
+	granted := s.useGrants(d, extra)
+	window := extra - granted
+	// A proved amount above the reservation charges the window as well.
+	l.reserved -= min(window, d.extra-granted-d.granted)
+	d.extra -= min(extra, d.extra)
 	l.measured = satAdd(l.measured, extra)
+	if window != 0 && s.shp != nil {
+		s.shp.stats.Grants.OngoingUsed = satAdd(s.shp.stats.Grants.OngoingUsed, window)
+		if d.pipe != nil {
+			d.pipe.grants.OngoingUsed = satAdd(d.pipe.grants.OngoingUsed, window)
+		}
+	}
 	if d.second < s.pruneShape() {
-		if extra > 0 {
+		if window > 0 {
 			l.forget(d.second)
 		}
 		return
 	}
-	if baseline|extra != 0 {
+	if baseline|window != 0 {
 		b := s.shapeBin(d.second)
 		b.baseline = satAdd(b.baseline, baseline)
-		b.consumed = satAdd(b.consumed, extra)
+		b.consumed = satAdd(b.consumed, window)
 	}
+}
+
+// unknownShape ends a reservation whose terminal result cannot be identified:
+// its granted part stays used, and the rest of unresolved is retained in its
+// dispatch bin (retainUnknown).
+func (s *Session) unknownShape(d *shapeDispatch, unresolved uint64) {
+	kept := s.useGrants(d, min(d.granted, unresolved))
+	d.extra -= kept
+	s.retainUnknown(d.second, unresolved-kept)
 }
 
 // An unidentified terminal result keeps the unproved increment in its original
@@ -194,6 +234,7 @@ type JoinWrite struct {
 	shaping.UnitPlan
 	Changed  <-chan struct{}
 	s        *Session
+	pipe     uint64
 	reserved uint64
 	second   int64
 	offset   int
@@ -209,9 +250,9 @@ func (w *JoinWrite) recheck() {
 		}
 	}
 }
-func (w *JoinWrite) prepare(s *Session, extra, offset int) {
+func (w *JoinWrite) prepare(s *Session, pipe uint64, extra, offset int) {
 	if w != nil {
-		w.s, w.reserved, w.offset, w.second = s, uint64(extra), offset, s.shapeSecond()
+		w.s, w.pipe, w.reserved, w.offset, w.second = s, pipe, uint64(extra), offset, s.shapeSecond()
 		h := &s.shapeLedger.handshake
 		h.ReservedBytes = satAdd(h.ReservedBytes, w.reserved)
 	}
@@ -227,6 +268,8 @@ func (w *JoinWrite) Complete(prefix int, unknown bool) {
 	h.ReservedBytes -= w.reserved
 	h.ConsumedBytes = satAdd(h.ConsumedBytes, extra)
 	w.s.settleShape(shapeDispatch{second: w.second}, uint64(max(0, prefix))-extra, 0)
+	// Structural padding has its own account; it still counts as wire bytes.
+	w.s.observeHandshake(w.pipe, uint64(max(0, prefix)))
 	if unknown {
 		h.UnresolvedBytes = satAdd(h.UnresolvedBytes, w.reserved-extra)
 	}

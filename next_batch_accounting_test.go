@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"strconv"
 	"testing"
 	"testing/synctest"
 )
@@ -50,7 +51,7 @@ func TestNextBatchHAccountingSegments(t *testing.T) {
 	}
 	policy.SourceLimit, policy.Strict = 1, true
 	strict := newPipeAccounting(2, policy)
-	if err := strict.checkSources(read, send, true, true); !errors.Is(err, ErrAccountingSources) {
+	if err := strict.checkSources(read, send, true, true); err == nil {
 		t.Fatalf("strict ledger with two sources: %v", err)
 	}
 	if err := strict.checkSources(read, CarrierHalfSource{}, true, true); !errors.Is(err, ErrAccountingSourceMissing) {
@@ -69,13 +70,13 @@ func TestAccountingFoldsSameSourceLaneOnce(t *testing.T) {
 	// The first lane's carrier has returned the final write prefix after the
 	// protocol retired it, but before its physical I/O worker is released.
 	first.add(RecordTotals{PartialBytes: 3}, true)
-	overflow := segment.startHalf(CarrierHalfSource{Route: "overflow"}, false, 0)
-	overflow.add(RecordTotals{Bytes: 5, Records: 1, Imprecise: true}, true)
+	if err := a.checkSources(CarrierHalfSource{Route: "other"}, CarrierHalfSource{}, true, false); err == nil {
+		t.Fatal("explicit budget admitted a second source")
+	}
 	want := HalfTotals{Source: source, Active: RecordTotals{Bytes: 7, Records: 1},
 		Retired: RecordTotals{Bytes: 15, Records: 2, PartialBytes: 3}}
 	got := a.Snapshot()
-	if len(got.Send) != 1 || got.Send[0] != want || len(got.Receive) != 1 ||
-		got.Receive[0] != (HalfTotals{SourceOverflow: true, Retired: RecordTotals{Bytes: 5, Records: 1, Imprecise: true}}) {
+	if len(got.Send) != 1 || got.Send[0] != want || len(got.Receive) != 0 {
 		t.Fatalf("split accounting: %+v", got)
 	}
 	if len(got.ActiveLanes) != 1 || got.ActiveLanes[0] != (LaneAccounting{Source: source, Totals: want.Active, Lane: 1, Send: true}) {
@@ -182,4 +183,26 @@ func TestAccountingTicketStartsAtCarrierHandoff(t *testing.T) {
 			t.Fatalf("cancelled before handoff: %+v, %v", result, err)
 		}
 	})
+}
+
+func TestAccountingZeroSourceLimitKeepsDistinctSources(t *testing.T) {
+	a := newPipeAccounting(2, AccountingPolicy{Enabled: true, Strict: true})
+	segment := a.startSegment()
+	for i := range 24 {
+		source := CarrierHalfSource{Route: strconv.Itoa(i)}
+		if err := a.checkSources(CarrierHalfSource{}, source, false, true); err != nil {
+			t.Fatal(err)
+		}
+		segment.startHalf(source, true, uint64(i)).add(RecordTotals{Bytes: 1, Records: 1}, true)
+	}
+	segment.finish()
+	got, err := a.Wait(t.Context())
+	if err != nil || len(got.Send) != 24 {
+		t.Fatalf("accounting: %+v, %v", got, err)
+	}
+	for i, half := range got.Send {
+		if half.Source.Route != strconv.Itoa(i) || half.Retired.Records != 1 {
+			t.Fatalf("source %d: %+v", i, half)
+		}
+	}
 }

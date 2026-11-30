@@ -121,6 +121,13 @@ const (
 	EventRedialCalled
 	// EventRedialFinished reports the terminal outcome of that invocation.
 	EventRedialFinished
+	// EventPipeHold reports that the hold of an attachment changed: its
+	// effective value or the ends holding it (Pipe, Held, HeldBy).
+	EventPipeHold
+	// EventQuotaCarrierChanged reports a committed change of an affinity
+	// quota's anchor candidate (Group, Quota, FromCandidate, ToCandidate,
+	// AffinityCause and, for a failover, Blocker).
+	EventQuotaCarrierChanged
 )
 
 var pipeEventNames = [...]string{"", "PipeAdded", "PipeJoined", "PipeSuspect", "PipeRecovered", "PipeFailed",
@@ -128,7 +135,7 @@ var pipeEventNames = [...]string{"", "PipeAdded", "PipeJoined", "PipeSuspect", "
 	"SessionResumed", "GoAwayReceived", "ResumeUnattended", "PipeQualityChanged", "CapacityBelow",
 	"CapacityRestored", "CarrierCandidate", "CarrierChosen", "PipesRetired", "EpochCommitted", "EpochDeleted",
 	"DatagramPathChanged", "StreamPlaced", "StreamGapStarted", "StreamGapFilled", "PipePathQuality", "PipeHealthChanged", "Shaping",
-	"TargetChanged", "BatchReserved", "DrainCommitted", "BatchRolledBack", "RedialCalled", "RedialFinished"}
+	"TargetChanged", "BatchReserved", "DrainCommitted", "BatchRolledBack", "RedialCalled", "RedialFinished", "PipeHold", "QuotaCarrierChanged"}
 
 func (k EventKind) String() string {
 	if int(k) < len(pipeEventNames) {
@@ -173,6 +180,10 @@ type Event struct {
 	Variant string
 	Source  string
 	Last    []PipeID
+	// Group, Quota, FromCandidate and ToCandidate of EventQuotaCarrierChanged.
+	Group                      GroupID
+	Quota                      QuotaID
+	FromCandidate, ToCandidate CandidateID
 	// Batch, Attempt, Member and Revision identify controller commits.
 	BindingGeneration, PreviousGeneration uint64
 	BindingCause                          BindingCause
@@ -232,6 +243,9 @@ type Event struct {
 	// (EventTierSaturation).
 	Standby   bool
 	Saturated bool
+	// Held and HeldBy of EventPipeHold.
+	Held   bool
+	HeldBy HoldSource
 	// NativeDatagramAvailable reports whether the event's path has a carrier datagram channel.
 	NativeDatagramAvailable bool
 	// Reason of EventJoinAuthFailed.
@@ -242,6 +256,9 @@ type Event struct {
 	Carrier CarrierKind
 	// PathQuality is the reason for EventPipePathQuality.
 	PathQuality PipePathQualityReason
+	// AffinityCause and, for a failover, Blocker of EventQuotaCarrierChanged.
+	AffinityCause AffinityCause
+	Blocker       AffinityBlocker
 }
 
 // retiredLast is the number of IDs EventPipesRetired keeps.
@@ -272,7 +289,7 @@ var pipeKeys = [...]struct {
 }{
 	{EventPipeAdded, false}, {EventPipeJoined, false}, {EventPipePriorityChanged, false},
 	{EventPipeQualityChanged, false}, {EventPipePathQuality, false}, {EventPipeSuspect, true}, {EventPipeRecovered, true},
-	{EventPipeFailed, true}, {EventPipeClosed, true}, {EventPipeHealthChanged, true},
+	{EventPipeFailed, true}, {EventPipeClosed, true}, {EventPipeHealthChanged, true}, {EventPipeHold, false},
 }
 
 // pipeEvent reports whether events of kind k belong to a pipe (Pipe set).
@@ -309,7 +326,8 @@ func keyOf(ev *Event) eventKey {
 		EventGoAwayReceived, EventResumeUnattended, EventCapacityBelow, EventCapacityRestored, EventCarrierChosen,
 		EventPipesRetired, EventEpochCommitted, EventEpochDeleted, EventDatagramPathChanged,
 		EventStreamPlaced, EventStreamGapStarted, EventStreamGapFilled, EventPipePathQuality, EventPipeHealthChanged, EventShaping,
-		EventTargetChanged, EventBatchReserved, EventDrainCommitted, EventBatchRolledBack, EventRedialCalled, EventRedialFinished:
+		EventTargetChanged, EventBatchReserved, EventDrainCommitted, EventBatchRolledBack, EventRedialCalled, EventRedialFinished, EventPipeHold,
+		EventQuotaCarrierChanged:
 		// Keyed by the kind alone (the pipe events above by their entry in pipeKeys).
 	}
 	return k
@@ -447,7 +465,8 @@ func (e *eventQueue) push(ev Event) {
 	}
 	var k eventKey
 	switch ev.Kind {
-	case EventTargetChanged, EventBatchReserved, EventDrainCommitted, EventBatchRolledBack, EventRedialCalled, EventRedialFinished:
+	case EventTargetChanged, EventBatchReserved, EventDrainCommitted, EventBatchRolledBack, EventRedialCalled, EventRedialFinished,
+		EventQuotaCarrierChanged:
 		k = eventKey{kind: EventTargetChanged, controller: e.controllerNext}
 		e.controllerNext++
 	default:
@@ -568,6 +587,7 @@ func (c *Conn) endPipeLocked(id uint64, failed bool, cause error) {
 	if e.join != nil {
 		_ = e.join.settleLocked(ErrPipeGone)
 	}
+	e.firstRTT.end(cause)
 	pd.accountSegment.retire()
 	close(e.retired)
 	// Pipe.Done closes once the driver's goroutines have ended too.
@@ -599,6 +619,10 @@ func (c *Conn) drainEventsLocked() (wakeWaiters bool) {
 			c.traceStream(e, EventStreamGapStarted, DirectionReceiveOnly)
 		case core.EvStreamGapFilled:
 			c.traceStream(e, EventStreamGapFilled, DirectionReceiveOnly)
+		case core.EvFirstRTT:
+			if pd := c.pipes[e.Pipe]; pd != nil {
+				pd.end.firstRTT.resolve(e.Cause)
+			}
 		case core.EvPipeState:
 			if pd := c.pipes[e.Pipe]; pd != nil && pd.end.join != nil && !pd.end.join.settled {
 				switch {
@@ -609,6 +633,11 @@ func (c *Conn) drainEventsLocked() (wakeWaiters bool) {
 				case e.Dir == core.DirOut && (e.OutState == core.OutFailed || e.OutState == core.OutClosed || e.OutState == core.OutDraining),
 					e.Dir == core.DirIn && e.InState == core.InEnded && pd.end.opts.Direction == DirectionReceiveOnly:
 					_ = pd.end.join.settleLocked(ErrPipeGone)
+				}
+			}
+			if e.Dir == core.DirOut && (e.OutState == core.OutFailed || e.OutState == core.OutClosed) {
+				if pd := c.pipes[e.Pipe]; pd != nil {
+					pd.end.firstRTT.end(e.Cause)
 				}
 			}
 			c.pipeStateEvent(e)
@@ -664,6 +693,9 @@ func (c *Conn) drainEventsLocked() (wakeWaiters bool) {
 		case core.EvPipePriority:
 			q.push(Event{Kind: EventPipePriorityChanged, PipeID: PipeID(e.Pipe), Priority: e.Code, Standby: e.Saturated,
 				Weight: e.Count, Source: e.Source, Carrier: CarrierKind(c.s.PipeKind(e.Pipe))})
+		case core.EvPipeHold:
+			q.push(Event{Kind: EventPipeHold, PipeID: PipeID(e.Pipe), Held: e.Saturated, HeldBy: HoldSource(e.Code),
+				Carrier: CarrierKind(c.s.PipeKind(e.Pipe))})
 		case core.EvPipeAttached:
 			if pd := c.pipes[e.Pipe]; pd != nil {
 				if o := pd.end.join; o != nil {
@@ -689,9 +721,10 @@ func (c *Conn) drainEventsLocked() (wakeWaiters bool) {
 			}
 		case core.EvShaping:
 			c.hk.trace(traceItem{ev: Event{Kind: EventShaping, PipeID: PipeID(e.Pipe), Shaping: e.Shape}})
-		case core.EvClosed, core.EvDatagramDropped:
-			// The end surfaces through Wait and the drops through the
-			// statistics; neither is a pipe event.
+		case core.EvClosed:
+			c.endFirstRTTLocked()
+		case core.EvDatagramDropped:
+			// Drops surface through the statistics.
 		}
 	}
 	if c.control != nil {
@@ -805,45 +838,50 @@ func (c *Conn) NextEvent(ctx context.Context) (Event, error) {
 	sig := core.NewSignal()
 	first := true
 	for {
-		c.lock()
-		q := &c.events
-		if c.handlers != nil && c.handlers.eventsRegistered {
-			c.unlock()
-			return Event{}, ErrHandlerRegistered
+		var ev Event
+		var popped, closing bool
+		var sessionDone <-chan struct{}
+		err := lockedError(c, func() error {
+			q := &c.events
+			if c.handlers != nil && c.handlers.eventsRegistered {
+				return ErrHandlerRegistered
+			}
+			if first && !q.frozen && !q.pollAdvice {
+				q.pollAdvice = true
+				c.s.EnablePathAdvice()
+			}
+			first = false
+			ev, popped = q.pop()
+			if popped {
+				return nil
+			}
+			if !c.closing {
+				sessionDone = c.done
+			}
+			closing = c.closing && len(q.held) == 0
+			if !closing {
+				sig.Drain()
+				q.waiters = append(q.waiters, sig)
+			}
+			return nil
+		})
+		if err != nil || popped {
+			return ev, err
 		}
-		if first && !q.frozen && !q.pollAdvice {
-			q.pollAdvice = true
-			c.s.EnablePathAdvice()
-		}
-		first = false
-		if ev, ok := q.pop(); ok {
-			c.unlock()
-			return ev, nil
-		}
-		sessionDone := c.done
-		closing := c.closing && len(q.held) == 0
-		if c.closing {
-			sessionDone = nil
-		}
-		if !closing {
-			sig.Drain()
-			q.waiters = append(q.waiters, sig)
-		}
-		c.unlock()
 		if closing {
 			return Event{}, c.closedErr()
 		}
 		select {
 		case <-sig.C:
 		case <-ctx.Done():
-			c.lock()
-			for i, w := range c.events.waiters {
-				if w == sig {
-					c.events.waiters = append(c.events.waiters[:i], c.events.waiters[i+1:]...)
-					break
+			c.locked(func() {
+				for i, w := range c.events.waiters {
+					if w == sig {
+						c.events.waiters = append(c.events.waiters[:i], c.events.waiters[i+1:]...)
+						break
+					}
 				}
-			}
-			c.unlock()
+			})
 			return Event{}, ctx.Err()
 		case <-sessionDone:
 		}

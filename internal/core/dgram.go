@@ -200,6 +200,7 @@ type channelReceipt struct {
 	dispatch  shapeDispatch
 	handoff   *Handoff
 	stream    *Stream
+	obs       obsDispatch
 	flow      *datagramFlow
 	payload   int
 	seq       uint64
@@ -391,7 +392,7 @@ func (s *Session) channelOut(p *Pipe, ps *pipeShape, ch ChannelUse, data dgramVi
 	if !s.datagramMemory.adjust(nBytes) {
 		return ChannelOut{}, false
 	}
-	dispatch := s.reserveShape(uint64(pad))
+	dispatch := s.reserveShape(p, uint64(pad))
 	s.datagramDispatchPending(p, seq)
 	// Transfer the queue charge to the receipt before removing the entry.
 	if flow == nil {
@@ -401,10 +402,15 @@ func (s *Session) channelOut(p *Pipe, ps *pipeShape, ch ChannelUse, data dgramVi
 		s.dg.nativeCount++
 		s.dg.nativeBytes += cost
 		flow.nativeCount++
-		flow.nativeBytes += cost
+		flow.nativeBytes += n
 	}
-	return ChannelOut{Frame: data.channelDatagram(ch, pad), Deadline: deadline, channelReceipt: &channelReceipt{stream: st, payload: n,
-		replica: flow == nil, flow: flow, pipe: p, seq: seq, shape: ps, dispatch: dispatch, handoff: handoff.hold(), charged: nBytes, queueCost: cost}}, true
+	frame := data.channelDatagram(ch, pad)
+	var obs obsDispatch
+	if p.sh != nil && p.sh.sh != nil {
+		obs = p.sh.obs.dispatch(len(frame))
+	}
+	return ChannelOut{Frame: frame, Deadline: deadline, channelReceipt: &channelReceipt{stream: st, payload: n,
+		replica: flow == nil, flow: flow, pipe: p, seq: seq, shape: ps, dispatch: dispatch, handoff: handoff.hold(), charged: nBytes, queueCost: cost, obs: obs}}, true
 }
 
 // ChannelDone counts the channel datagrams of out that PollChannel
@@ -418,6 +424,11 @@ func (s *Session) ChannelDone(out []ChannelOut, now Time) {
 		}
 		x.handoff.datagramDone(!x.Failed)
 		x.handoff = nil
+		if x.Failed {
+			x.obs.progress(0, true)
+		} else {
+			x.obs.progress(len(x.Frame), true)
+		}
 		s.datagramDispatchDone(x.pipe, x.seq, x.Failed)
 		switch {
 		case x.Failed:
@@ -450,7 +461,7 @@ func (s *Session) ChannelDone(out []ChannelOut, now Time) {
 			}
 		} else {
 			if x.Unknown {
-				s.retainUnknown(x.dispatch.second, x.dispatch.extra)
+				s.unknownShape(&x.dispatch, x.dispatch.extra)
 			}
 			s.settleShape(x.dispatch, 0, 0)
 		}
@@ -463,7 +474,7 @@ func (s *Session) ChannelDone(out []ChannelOut, now Time) {
 			s.dg.nativeBytes -= x.queueCost
 			f := x.flow
 			f.nativeCount--
-			f.nativeBytes -= x.queueCost
+			f.nativeBytes -= x.payload
 			s.dg.releaseDatagramFlow(f)
 			s.wakeSendRoom(1)
 		}
@@ -686,7 +697,19 @@ func (s *Session) rejectDatagram(reason DatagramDropReason) error {
 		s.stats.DatagramNativeDropped++
 	case DatagramDropLimiter:
 		s.stats.DatagramsDroppedLimit++
-	case DatagramDropSequenceExhausted, DatagramDropQueueOverflow:
+	case DatagramDropSequenceExhausted, DatagramDropQueueOverflow, DatagramDropFlowClosed:
+	}
+	return DatagramDroppedError{Reason: reason}
+}
+
+// rejectCapsule is rejectDatagram for a packet already in capsule form:
+// it counts in CapsulesDroppedSend, never in DatagramsDroppedSend.
+func (s *Session) rejectCapsule(st *Stream, reason DatagramDropReason) error {
+	if reason == DatagramDropDeadline {
+		s.stats.CapsulesDroppedSend.Deadline++
+		if st != nil && st.pkt != nil {
+			st.pkt.stats.DroppedDeadline++
+		}
 	}
 	return DatagramDroppedError{Reason: reason}
 }
@@ -720,7 +743,7 @@ func (s *Session) AdmitDatagram(r DatagramRequest) (DatagramAdmission, error) {
 	}
 	s.pruneDatagramHeads()
 	d := s.dgState()
-	data, copied, err := s.allocateDatagram(r, plan.prefix[:plan.prefixLen], d)
+	data, copied, err := s.allocateDatagram(r, plan.prefix[:plan.prefixLen])
 	if err != nil {
 		return DatagramRefused, err
 	}
@@ -761,6 +784,9 @@ func (s *Session) planDatagram(r DatagramRequest, largest int) (datagramPlan, Da
 		return plan, DatagramRefused, err
 	}
 	if deadline <= s.now {
+		if r.Representation == CapsuleOnly {
+			return plan, DatagramRefused, s.rejectCapsule(st, DatagramDropDeadline)
+		}
 		return plan, DatagramRefused, s.rejectDatagram(DatagramDropDeadline)
 	}
 	if r.Representation == CapsuleOnly {
@@ -821,17 +847,11 @@ func (s *Session) pinDatagramStream(st *Stream) error {
 	return nil
 }
 
-func (s *Session) allocateDatagram(r DatagramRequest, prefix []byte, d *dgramState) (dgramView, int, error) {
+func (s *Session) allocateDatagram(r DatagramRequest, prefix []byte) (dgramView, int, error) {
 	st, p, buf, owned := r.Stream, r.Payload, r.Backing, r.Owned
 	if buf != nil {
 		space := s.datagramSendRoom()
-		if s.feat.DatagramFamily {
-			flowSpace := s.cfg.DatagramFlowBytes
-			if f := d.flows[st]; f != nil {
-				flowSpace -= f.bytes + f.nativeBytes
-			}
-			space = min(space, flowSpace)
-		}
+		space = min(space, s.streamSendRoom(st))
 		// Share a backing when it fits. Otherwise use only the bytes
 		// needed by this view, before evicting other flows.
 		if cap(buf.B)+len(prefix) > space && len(p)+len(prefix) <= space {
@@ -889,9 +909,13 @@ func (s *Session) datagramEntry(r DatagramRequest, plan datagramPlan, data dgram
 }
 
 func (s *Session) attachDatagramHandoff(entry *outDgram, r DatagramRequest) {
-	if r.Report != nil && len(r.Payload) != 0 || r.FirstDatagram != nil {
+	var pq *packetQueue
+	if r.Stream != nil {
+		pq = r.Stream.pkt
+	}
+	if r.Report != nil && len(r.Payload) != 0 || r.FirstDatagram != nil || pq != nil {
 		ticket := s.newHandoff(len(r.Payload), r.Report)
-		ticket.datagram = r.FirstDatagram
+		ticket.datagram, ticket.pkt = r.FirstDatagram, pq
 		entry.handoff = ticket
 	}
 }
@@ -1011,7 +1035,7 @@ func (s *Session) DeliverDatagram(p PendingDatagram, drop bool) bool {
 // onDatagram processes a received DATAGRAM, from a carrier datagram
 // channel when ch is set.
 func (s *Session) onDatagram(p *Pipe, f *wire.Frame, buf *Buf, ch bool) *wire.Error {
-	if s.feat.LegacyFlows {
+	if s.feat.LegacyDatagrams {
 		s.dropRecv(1)
 		return nil
 	}

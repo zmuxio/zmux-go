@@ -237,8 +237,8 @@ func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 			if pathWork {
 				s.mpPipeFrames(w, p, prim, second)
 			}
-			if control && (prim == p || prim == nil) {
-				s.writeControl(w, p)
+			if control && s.carriesPrimary(p, prim) {
+				s.writeControl(w)
 			}
 		}
 	}
@@ -301,8 +301,11 @@ func (s *Session) releaseTierWaiters(blocker *Pipe) {
 func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 	a := p.mp
 	m := s.mp
-	first, pair := a.firstRecord, m.pairAcks.contains(p)
-	isPrim := p == prim || prim == nil
+	// A held pipe carries the answer to its own PIPE_PING, never the first
+	// record's snapshot or the primary acknowledgement.
+	ctl := holdAdmits(a, sendControl)
+	first, pair := a.firstRecord && ctl, m.pairAcks.contains(p)
+	isPrim := s.carriesPrimary(p, prim)
 	if s.ack != nil {
 		pairOnly := s.ackPairOnly()
 		switch {
@@ -374,6 +377,9 @@ func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 		}
 	}
 	for id, pending := range m.owedAbandons() {
+		if !ctl {
+			break // IDs without attachment never go on a held pipe
+		}
 		code := pending.code
 		n := varint.SizeVarint(wire.TypePipeAbandon) + varint.SizeVarint(id) + varint.SizeVarint(code)
 		if !w.controlFrame(n, true, pending.repeated, func(b []byte) []byte { return wire.AppendPipeAbandon(b, id, code) }) {
@@ -382,7 +388,9 @@ func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 		w.logFrame(frameDesc{kind: dAbandonID, id: id, val: code})
 		delete(m.pendAbandon, id)
 	}
-	s.writeEpoch(w, p)
+	if ctl {
+		s.writeEpoch(w, p)
+	}
 	// PIPE_STATUS requests: only for ACTIVE attachments.
 	for i := 0; i < len(m.statusQ); {
 		q := m.statusQ[i]
@@ -566,6 +574,9 @@ func (s *Session) mpAfterBatch(w *recWriter, p *Pipe, ol *outLane, start uint64,
 
 // abandonGoesOn reports whether q's queued PIPE_ABANDON goes on p.
 func (s *Session) abandonGoesOn(q, p, prim *Pipe) bool {
+	if !holdAdmits(p.mp, sendControl) {
+		return q == p // a held pipe carries only its own attachment's
+	}
 	qa := q.mp
 	selfGraceful := qa.abandonCode == wire.NoError && q.out != nil && qa.liveOut() && !qa.drainSuspect
 	if selfGraceful {
@@ -597,4 +608,10 @@ func (s *Session) writeCreditCopies(w *recWriter) {
 		}
 		st = next
 	}
+}
+
+// carriesPrimary reports whether p carries the frames of the primary
+// control pipe prim: p is prim, or there is none and p is not held.
+func (s *Session) carriesPrimary(p, prim *Pipe) bool {
+	return p == prim || prim == nil && holdAdmits(p.mp, sendControl)
 }

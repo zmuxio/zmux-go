@@ -156,6 +156,7 @@ type rlane struct {
 
 type rpipe struct {
 	lanes    map[uint64]*rlane
+	held     []map[string]any // peer_send steps held until the carrier handshake completes
 	acc      *join.Acceptor
 	hello    []byte
 	replyIn  []byte
@@ -167,6 +168,9 @@ type rpipe struct {
 	// A local join: joining until the Reply; hello holds what JoinHello wrote and
 	// acc reads it as the peer (Hello last read).
 	joining bool
+	// The carrier handshake is pending (pipe_up handshake): peer bytes are
+	// carrier early data, held by the adapter until it completes.
+	hsPending bool
 }
 
 func (p *rpipe) lane(l uint64) *rlane {
@@ -178,6 +182,8 @@ func (p *rpipe) lane(l uint64) *rlane {
 
 type rcarrier struct {
 	slot                 *core.PendingSlot // listener slot held until the first record
+	up                   map[string]any    // the pipe_up step of a carrier whose handshake is pending
+	held                 []map[string]any  // peer_send steps held until its handshake completes
 	heldHello            *join.Hello
 	pendingAuthorization *core.PeerJoin
 	pj                   *core.PeerJoin
@@ -424,7 +430,14 @@ func (r *runner) step(st map[string]any) error {
 			r.s.SetWritable(p.id, ln, p.writable, r.now)
 		}
 		return nil
+	case "carrier_handshake_done":
+		return r.handshakeDone(st)
+	case "carrier_handshake_failed":
+		return r.handshakeFailed(st)
 	case "peer_send":
+		if r.holdEarly(st) {
+			return nil
+		}
 		if getB(st, "carrier_early") {
 			r.s.CarrierEarlyIn()
 			defer r.s.CarrierHandshakeDone()
@@ -519,6 +532,97 @@ func (r *runner) pipeUp(st map[string]any) error {
 	if conn != "" {
 		r.s.SetCarrierConn(id, conn)
 	}
+	r.drainEvents()
+	if _, ok := st["handshake"]; ok {
+		// The local endpoint writes before completion: a responder its
+		// parameters with its first handshake flight (SPEC.md Section 6.1
+		// rule 4), an initiator what it sends as carrier early data.
+		p.hsPending = true
+		r.flush()
+	}
+	return nil
+}
+
+// holdEarly holds a peer_send on a carrier whose handshake is pending: the
+// adapter delivers nothing of it before completion.
+func (r *runner) holdEarly(st map[string]any) bool {
+	if cn, ok := st["carrier"].(string); ok {
+		if c := r.carriers[cn]; c != nil && c.up != nil {
+			c.held = append(c.held, st)
+			return true
+		}
+		return false
+	}
+	if p := r.pipes[num(st["pipe"])]; p != nil && p.hsPending {
+		p.held = append(p.held, st)
+		return true
+	}
+	return false
+}
+
+// handshakeDone completes a pending carrier handshake: the held bytes are
+// delivered in order. With early_data "rejected" what the local endpoint
+// wrote before is discarded, as the carrier does.
+func (r *runner) handshakeDone(st map[string]any) error {
+	if cn, ok := st["carrier"].(string); ok {
+		c := r.carriers[cn]
+		if c == nil || c.up == nil {
+			return fmt.Errorf("carrier %s has no pending handshake", cn)
+		}
+		up, held := c.up, c.held
+		delete(up, "handshake")
+		r.pending.Leave(c.slot) // listenerUp takes the carrier's slot again
+		if err := r.listenerUp(up); err != nil {
+			return err
+		}
+		for _, h := range held {
+			if err := r.peerSend(h); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	p := r.pipes[num(st["pipe"])]
+	if p == nil || !p.hsPending {
+		return fmt.Errorf("pipe %v has no pending handshake", st["pipe"])
+	}
+	p.hsPending = false
+	if st["early_data"] == "rejected" {
+		for _, l := range p.lanes {
+			l.frames, l.first, l.recIdx, l.recs, l.written = nil, nil, nil, 0, 0
+		}
+		r.s.EarlyDiscarded()
+		r.drainEvents()
+	}
+	held := p.held
+	p.held = nil
+	for _, h := range held {
+		if err := r.peerSend(h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// handshakeFailed fails a pending carrier handshake: its held bytes are
+// dropped with it. On the bootstrap the session ends with HANDSHAKE_FAILED;
+// a listener carrier is closed alone.
+func (r *runner) handshakeFailed(st map[string]any) error {
+	if cn, ok := st["carrier"].(string); ok {
+		c := r.carriers[cn]
+		if c == nil || c.up == nil {
+			return fmt.Errorf("carrier %s has no pending handshake", cn)
+		}
+		c.up, c.held = nil, nil
+		r.closeCarrier(c, "reject")
+		return nil
+	}
+	p := r.pipes[num(st["pipe"])]
+	if p == nil || !p.hsPending {
+		return fmt.Errorf("pipe %v has no pending handshake", st["pipe"])
+	}
+	p.hsPending, p.held = false, nil
+	r.s.CarrierHandshakeFailed(r.now)
 	r.drainEvents()
 	return nil
 }
@@ -778,7 +882,7 @@ func (r *runner) capture(p *rpipe, lane uint64) {
 		l.recs++
 		var f wire.Frame
 		for len(rec) > 0 {
-			n, err := wire.DecodeFrame(rec, &f)
+			n, err := wire.DecodeFrameWith(wire.Parts{Head: rec}, &f, wire.Syntax{AckTime: r.s.Features().AckTime})
 			if err != nil {
 				r.t.Fatalf("local endpoint wrote an undecodable frame: %v", err)
 			}
@@ -1125,6 +1229,8 @@ func errorObj(e *core.SessionError) map[string]any {
 		o["space"], o["code"] = "local", "IDLE_TIMEOUT"
 	case core.CloseHandshakeTimeout:
 		o["space"], o["code"] = "local", "HANDSHAKE_TIMEOUT"
+	case core.CloseHandshakeFailed:
+		o["space"], o["code"] = "local", "HANDSHAKE_FAILED"
 	case core.CloseEarlyRejected:
 		o["space"], o["code"] = "local", "EARLY_DATA_REJECTED"
 	case core.ClosePipesLost:
@@ -1234,13 +1340,13 @@ func (r *runner) expectState(st map[string]any) error {
 	return nil
 }
 
-var featureNames = []string{"role", "goaway", "preamble", "priority", "multipath", "pipe_ack", "resume"}
+var featureNames = []string{"role", "goaway", "preamble", "priority", "multipath", "pipe_ack", "ack_time", "resume", "peer_quality"}
 
 func eventObj(e core.Event) (string, map[string]any) {
 	switch e.Kind {
 	case core.EvEstablished:
 		f := e.Features
-		on := []bool{f.Role, f.GoAway, f.Preamble, f.Priority, f.Multipath, f.PipeAck, f.Resume}
+		on := []bool{f.Role, f.GoAway, f.Preamble, f.Priority, f.Multipath, f.PipeAck, f.AckTime, f.Resume, f.PeerQuality}
 		var fs []any
 		for i, n := range featureNames {
 			if on[i] {
@@ -1273,7 +1379,7 @@ func eventObj(e core.Event) (string, map[string]any) {
 	case core.EvTierSaturation, core.EvPipePriority, core.EvPipeQuality,
 		core.EvCapacityBelow, core.EvCapacityRestored, core.EvJoinKeys, core.EvPipeAttached,
 		core.EvEpochCommitted, core.EvEpochDeleted, core.EvLocatorAdded, core.EvLocatorRemoved, core.EvDatagramPath,
-		core.EvStreamPlaced, core.EvStreamGapStarted, core.EvStreamGapFilled, core.EvPipePathQuality, core.EvPipeHealth, core.EvShaping:
+		core.EvStreamPlaced, core.EvStreamGapStarted, core.EvStreamGapFilled, core.EvPipePathQuality, core.EvPipeHealth, core.EvShaping, core.EvPipeHold, core.EvFirstRTT:
 		// Not in the trace vocabulary.
 	}
 	return "other", nil

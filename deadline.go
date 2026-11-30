@@ -46,9 +46,9 @@ func (d *deadline) setLocked(t time.Time, clk timeshim.Clock) bool {
 	if closed || d.cancel == nil {
 		d.cancel = make(chan struct{})
 	}
-	if dur := timeshim.Until(clk, t); dur > 0 {
+	if timeshim.Until(clk, t) > 0 {
 		ch, expired := d.cancel, d.expired
-		d.timer = clk.AfterFunc(dur, func() {
+		d.timer = timeshim.AfterFuncAt(clk, t, func() {
 			close(ch)
 			if expired != nil {
 				expired()

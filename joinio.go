@@ -83,15 +83,21 @@ type AllowRecordMode func(c RecordPolicyInput, m RecordMode, peer any) bool
 // JoinAuthorization is a value snapshot of an authenticated Hello. Direction,
 // ReceiveSource and SendSource are relative to this endpoint.
 type JoinAuthorization struct {
-	Principal                 any
+	Principal any
+	// Admitted is the carrier's PipeHint.Admitted, the value Pipe.Admitted
+	// returns once it is attached (a split carrier: its uplink's).
+	Admitted                  any
 	ReceiveSource, SendSource CarrierHalfSource
 	FirstBatch                JoinFirstBatch
 	AuthGeneration            uint64
-	Session                   SessionID
-	PipeID                    PipeID
-	Epoch                     uint64
-	Direction                 Direction
-	RecordMode                RecordMode
+	// Ref identifies this Join in its JoinReport, which follows exactly
+	// once when the authorizer permits it.
+	Ref        JoinRef
+	Session    SessionID
+	PipeID     PipeID
+	Epoch      uint64
+	Direction  Direction
+	RecordMode RecordMode
 }
 
 // JoinFirstBatch describes the structure of an authenticated Hello's first
@@ -492,13 +498,15 @@ func (c *Conn) joinedAlive(id uint64) bool {
 // ctx or the session.
 func (c *Conn) joinPlan(ctx context.Context, p PipeIO, msg string) (core.JoinWrite, error) {
 	var plan core.JoinWrite
-	c.lock()
-	hook := c.handshakeShaper
-	if hook != nil && c.handshakeChange == nil {
-		c.handshakeChange = make(chan struct{})
-	}
-	changed := c.handshakeChange
-	c.unlockPeek()
+	var hook shaping.HandshakeShaper
+	var changed chan struct{}
+	c.peek(func() {
+		hook = c.handshakeShaper
+		if hook != nil && c.handshakeChange == nil {
+			c.handshakeChange = make(chan struct{})
+		}
+		changed = c.handshakeChange
+	})
 	if hook == nil {
 		return plan, nil
 	}
@@ -529,7 +537,7 @@ func (c *Conn) joinPlan(ctx context.Context, p PipeIO, msg string) (core.JoinWri
 	if wait != nil {
 		defer c.locked(func() { c.s.FinishHandshakeWait(wait, c.clk.now()) })
 		ready := make(chan struct{})
-		timer := c.clk.afterFunc(c.clk.until(wait.Deadline()), func() { close(ready) })
+		timer := c.clk.afterFuncAt(wait.Deadline(), func() { close(ready) })
 		defer timer.Stop()
 		select {
 		case <-ready:
@@ -564,9 +572,9 @@ func joinFraming(p PipeIO) join.Framing {
 
 // helloWithoutBinding counts a Hello in Bound on a carrier that has no Binding.
 func (c *Conn) helloWithoutBinding() {
-	c.lock()
-	defer c.unlock()
-	c.s.HelloWithoutBinding()
+	c.locked(func() {
+		c.s.HelloWithoutBinding()
+	})
 }
 
 // heldJoin is an Unconfirmed carrier as the session keeps it, for the
@@ -640,7 +648,7 @@ func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, binding 
 	}
 	defer c.locked(func() { c.s.EndPeerAuthorization(pj) })
 	authInput := JoinAuthorization{
-		AuthGeneration: pj.AuthGeneration(), Session: c.id, Principal: c.admitted,
+		AuthGeneration: pj.AuthGeneration(), Session: c.id, Principal: c.admitted, Admitted: admitted, Ref: c.nextJoinRef(),
 		PipeID: PipeID(pj.Pipe.ID), Epoch: pj.Epoch(), RecordMode: RecordMode(pj.Mode),
 		ReceiveSource: p.ReceiveSource, SendSource: p.SendSource,
 	}
@@ -654,7 +662,8 @@ func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, binding 
 	if err := c.authorizeHello(ctx, p, authorize, authInput); err != nil {
 		return err
 	}
-	out := c.newJoinOutcome(parent, authInput.PipeID, true, deadline)
+	out := c.newJoinOutcome(parent, authInput.PipeID, true, deadline, authInput.Ref)
+	out.admitted = admitted
 	out.cancellation = func() error { return wait.cancellation(parent) }
 	held := &heldJoin{out: out, p: p, cancel: cancel}
 	stop := interruptOnCancel(ctx, func() { c.locked(func() { _ = out.settleLocked(ctx.Err()) }) })
@@ -749,7 +758,7 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 		if closing = out.settled; closing {
 			return
 		}
-		if pj.AuthGeneration() != c.s.SessionPolicy().AuthGeneration {
+		if pj.AuthGeneration() != c.s.AuthGeneration() {
 			res = core.JoinAuthorizationChanged
 			return
 		}
@@ -823,12 +832,18 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 		q = sealResult(q, result)
 	}
 	id := pj.Pipe.ID
-	confirmed := false
+	confirmed, hold := false, c.cfg.BeforeActive != nil
 	attachment, err := c.preparePipe(id, q, p, multiLowWater)
 	if err != nil {
 		return errRejected
 	}
 	pd, ci := attachment.pd, attachment.info
+	switch {
+	case !dirOut:
+		pd.end.opts.Direction = DirectionReceiveOnly
+	case !dirIn:
+		pd.end.opts.Direction = DirectionSendOnly
+	}
 	// The handover: from here p is the session's, so the bound must not
 	// close it any more; one that already did failed the join.
 	if !stopCarrier() {
@@ -848,7 +863,7 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 				return false
 			}
 			res = c.s.ConfirmJoin(pj, core.Carrier{HasIn: dirIn, HasOut: dirOut, In: ci, Out: ci,
-				OutSig: &pd.writer.poll, Kind: uint8(p.Carrier), Refuse: !c.s.CanAcquireCarriers(physical)})
+				OutSig: &pd.writer.poll, Kind: uint8(p.Carrier), Refuse: !c.s.CanAcquireCarriers(physical), HoldActive: hold})
 			return res == core.JoinAccepted
 		}) {
 			if res == core.JoinAuthorizationChanged {
@@ -860,9 +875,17 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 		}
 		pd.admitted = admitted
 		out.holdLocked(id, pd.end)
+		if hold {
+			// Attachment settles the Join; the pipe and the result wait
+			// for BeforeActive.
+			out.decideLocked(nil)
+			confirmed = true
+			return
+		}
 		pd.nest, edge = edge, nil // the session's now: its pipe's end drops the edge
 		wait.attach(pd)
 		c.startPipeLocked(pd, dirIn, dirOut, attachment.carrier, &flight)
+		c.lst.pipeAttachedLocked(c, id, pd.end)
 		out.publishLocked(nil)
 		confirmed = true
 	})
@@ -872,7 +895,51 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 	if !confirmed {
 		return errRefused
 	}
+	if !hold {
+		return nil
+	}
+	herr := c.beforeActive(ActivePoint{Admitted: admitted, Session: c.id, Pipe: PipeID(id), Ref: out.ref})
+	released := false
+	c.locked(func() {
+		c.s.SetNow(c.clk.now())
+		switch {
+		case herr != nil:
+			c.s.FailActive(id, herr.Error())
+			out.err = fmt.Errorf("%w: %w", ErrJoinRefused, herr)
+		case c.closing || c.s.Err() != nil:
+			out.err = c.errLocked()
+		case !c.s.ReleaseActive(id):
+			out.err = ErrPipeGone
+		default:
+			pd.nest, edge = edge, nil
+			wait.attach(pd)
+			c.startPipeLocked(pd, dirIn, dirOut, attachment.carrier, &flight)
+			c.lst.pipeAttachedLocked(c, id, pd.end)
+			released = true
+		}
+		out.releaseLocked()
+	})
+	if !released {
+		// The session never took the carrier: the caller closes it.
+		return errRefused
+	}
 	return nil
+}
+
+// beforeActive runs Config.BeforeActive outside the session lock with a
+// context that ends with the session or the callback's own bound.
+func (c *Conn) beforeActive(p ActivePoint) error {
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	if d := c.cfg.BeforeActiveTimeout; d >= 0 {
+		if d == 0 {
+			d = defaultBeforeActiveTimeout
+		}
+		var stop context.CancelFunc
+		ctx, stop = timeshim.WithTimeout(ctx, c.clk.source(), d)
+		defer stop()
+	}
+	return hostCall(c.cfg.Logger, "Config.BeforeActive", func() error { return c.cfg.BeforeActive(ctx, p) })
 }
 
 // PairedPipe makes one carrier of two unidirectional ones, the local endpoint's

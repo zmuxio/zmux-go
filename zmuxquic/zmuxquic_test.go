@@ -22,8 +22,8 @@ import (
 func tlsConfigs(t testing.TB) (*tls.Config, *tls.Config) {
 	t.Helper()
 	cert, trust := testcert.Local(t)
-	srv := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"zmux"}}
-	cli := &tls.Config{RootCAs: trust, ServerName: testcert.LocalName, NextProtos: []string{"zmux"},
+	srv := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{zmux.DefaultALPN}}
+	cli := &tls.Config{RootCAs: trust, ServerName: testcert.LocalName, NextProtos: []string{zmux.DefaultALPN},
 		ClientSessionCache: &ticketCache{ClientSessionCache: tls.NewLRUClientSessionCache(4), ready: make(chan struct{})}}
 	return srv, cli
 }

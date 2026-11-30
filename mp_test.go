@@ -17,6 +17,7 @@ import (
 	"github.com/djylb/timeshim"
 
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
+	"github.com/zmuxio/zmux-go/zmuxtest"
 )
 
 // mpEnv is a listener on TCP (newMPEnv) or in memory (newMemMPEnv, for
@@ -120,6 +121,28 @@ func startMPEnv(t testing.TB, ccfg *Config, lcfg *ListenerConfig, ln net.Listene
 		cancel()
 	})
 	return e
+}
+
+// addRelayedPipe attaches a client pipe through an in-memory
+// zmuxtest.Relay to e's listener, so a test can script its faults:
+// Blackhole drops its bytes without ending it, CutAll then fails it.
+// Usable in a testing/synctest bubble with newMemMPEnv.
+func (e *mpEnv) addRelayedPipe(t testing.TB, o PipeOptions) (*Pipe, *zmuxtest.Relay) {
+	t.Helper()
+	ln := netx.NewChanListener(nil, 0)
+	rl := zmuxtest.NewRelayOn(ln, e.dial, zmuxtest.RelayOptions{})
+	t.Cleanup(func() { _ = rl.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	nc, err := ln.Dial(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.client.AddPipe(ctx, NetPipe(nc), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, rl
 }
 
 func (e *mpEnv) addPipe(t testing.TB, o PipeOptions) *Pipe {

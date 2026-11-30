@@ -3,14 +3,11 @@ package zmuxhttp
 import (
 	"bufio"
 	"bytes"
-	"context"
-	"errors"
 	"fmt"
 	"io"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"sync"
 	"testing"
@@ -52,14 +49,21 @@ type faultProxy struct {
 	counts      [faultCount]int
 	wg          sync.WaitGroup
 	downSeq     uint64
+	replaySeq   uint64 // the piece answered with the replay
 	reorderSeq  uint64
 	reorderSize int64
 	mu          sync.Mutex
+	verdict     chan struct{}
 	// replayDown serves, once, the earliest DOWN response that carried
 	// data to a later DOWN request for another piece (the origin still
 	// processes the request): a deterministic cache replay.
-	replayDown  bool
-	replayed    bool
+	replayDown bool
+	replayed   bool
+	// reasked: the client requested piece replaySeq again after the
+	// replay; decided: a request acknowledged piece replaySeq, closing
+	// verdict with reasked final.
+	reasked     bool
+	decided     bool
 	reorderHeld bool
 	cutDown     bool
 }
@@ -73,7 +77,8 @@ func newFaultProxy(t *testing.T, origin string, seed uint64, set func(*faultProx
 		t.Fatal(err)
 	}
 	p := &faultProxy{ln: ln, origin: origin, rng: mrand.New(mrand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
-		conns: map[net.Conn]struct{}{}, done: make(chan struct{}), reorderGate: make(chan struct{})}
+		conns: map[net.Conn]struct{}{}, done: make(chan struct{}), reorderGate: make(chan struct{}),
+		verdict: make(chan struct{})}
 	set(p)
 	p.wg.Add(1)
 	go p.serve()
@@ -200,6 +205,7 @@ func (p *faultProxy) exchange(c net.Conn) {
 		return
 	}
 	q, _ := parseExRequest(body)
+	p.observe(q)
 	target := req.URL.RequestURI()
 	if p.cut(q) {
 		_, _ = p.forward(target, body, true)
@@ -258,7 +264,7 @@ func (p *faultProxy) replay(random bool, reqBody, resp []byte) []byte {
 			case p.downResp == nil && len(resp)-bytes.Index(resp, []byte("\r\n\r\n"))-4 > exRespHdr:
 				p.downResp, p.downSeq = resp, q.seq
 			case p.downResp != nil && !p.replayed && q.seq > p.downSeq:
-				p.replayed = true
+				p.replayed, p.replaySeq = true, q.seq
 				p.counts[faultReplay]++
 				out = p.downResp
 			}
@@ -271,6 +277,24 @@ func (p *faultProxy) replay(random bool, reqBody, resp []byte) []byte {
 		}
 	}
 	return out
+}
+
+// observe follows the client's requests after the replay: whether it asks
+// for the replayed piece again (it rejected the replay) before a Down Ack
+// covers that piece (it took the piece as delivered).
+func (p *faultProxy) observe(q exReq) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.replayed || p.decided {
+		return
+	}
+	switch {
+	case q.kind == exKindDown && q.seq == p.replaySeq:
+		p.reasked = true
+	case q.ack > p.replaySeq:
+		p.decided = true
+		close(p.verdict)
+	}
 }
 
 // forward sends one HTTP/1.0 request to the origin and returns the
@@ -364,8 +388,17 @@ func TestHTTPExchangeFaults(t *testing.T) {
 
 // TestHTTPExchangeReplayNeedsMAC is the negative control of the replay
 // run: the proxy serves one earlier DOWN response in place of a later one.
-// With the response MAC checked the session completes; with the check
-// disabled the replayed piece is taken as data and the session breaks.
+// With the response MAC checked the client rejects it, asks for the piece
+// again and the session completes; with the check disabled it takes the
+// replay as the piece. What the session does with the wrong bytes then
+// depends on where the piece boundaries fall in the records and on the
+// payload: a protocol error, records zmux recovers, or bytes that parse
+// as records to skip and leave the stream waiting. The cause is the broken
+// carrier integrity: the session acknowledges the replaced bytes as
+// received, so the stream data they carried is never sent again, and
+// keep-alives keep the session from going idle. Such a stall ends only at
+// the caller's deadline. The test therefore judges the client's
+// acceptance, not the session's end.
 func TestHTTPExchangeReplayNeedsMAC(t *testing.T) {
 	for _, skip := range []bool{false, true} {
 		t.Run(fmt.Sprintf("skip=%v", skip), func(t *testing.T) {
@@ -385,17 +418,34 @@ func TestHTTPExchangeReplayNeedsMAC(t *testing.T) {
 			px.mu.Lock()
 			px.replayDown = true
 			px.mu.Unlock()
-			err := e.echoErr(1<<20, time.Minute)
+			done := make(chan error, 1)
+			go func() { done <- e.echoErr(1<<20, time.Minute) }()
+			var err error
+			if skip {
+				// The wrong bytes may stall the session: stop once the
+				// client has acknowledged the replayed piece.
+				select {
+				case <-px.verdict:
+					_ = e.client.Close()
+					err = <-done
+				case err = <-done:
+				}
+			} else {
+				err = <-done
+			}
 			if px.count(faultReplay) != 1 {
 				t.Fatalf("%d replays, want 1", px.count(faultReplay))
 			}
+			px.mu.Lock()
+			reasked := px.reasked
+			px.mu.Unlock()
 			switch {
 			case !skip && err != nil:
 				t.Fatalf("with the MAC check: %v", err)
-			case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, errExchangeDeadline):
-				t.Fatalf("replay test timed out: %v", err)
-			case skip && err == nil:
-				t.Fatal("a replayed response was not noticed without the MAC check")
+			case !skip && !reasked:
+				t.Fatal("with the MAC check the replayed piece was not requested again")
+			case skip && reasked:
+				t.Fatal("without the MAC check the replayed piece was requested again")
 			}
 		})
 	}

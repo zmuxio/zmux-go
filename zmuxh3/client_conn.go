@@ -29,9 +29,10 @@ import (
 // unidirectional streams. t supplies the HTTP/3 settings and must not be
 // modified while in use. Dial, TLSClientConfig and QUICConfig are unused.
 //
-// Request cancellation and http.Client.CloseIdleConnections leave qc open.
+// ctx bounds the wait for the QUIC handshake. Request cancellation and
+// http.Client.CloseIdleConnections leave qc open.
 // The caller manages the lifetime of qc and its socket.
-func ClientConnTransport(t *http3.Transport, qc *quic.Conn, authority string) (http.RoundTripper, error) {
+func ClientConnTransport(ctx context.Context, t *http3.Transport, qc *quic.Conn, authority string) (http.RoundTripper, error) {
 	if t == nil || qc == nil || qc.Context() == nil {
 		return nil, errors.New("zmuxh3: an HTTP/3 transport and QUIC connection are required")
 	}
@@ -39,23 +40,13 @@ func ClientConnTransport(t *http3.Transport, qc *quic.Conn, authority string) (h
 	if err != nil {
 		return nil, err
 	}
-	select {
-	case <-qc.HandshakeComplete():
-	default:
-		return nil, errors.New("zmuxh3: QUIC handshake is incomplete")
+	if err := waitQUICHandshake(ctx, qc.Context(), qc.HandshakeComplete()); err != nil {
+		return nil, err
 	}
-	state := qc.ConnectionState()
-	if state.TLS.NegotiatedProtocol != http3.NextProtoH3 {
-		return nil, errors.New("zmuxh3: the QUIC connection did not negotiate HTTP/3")
-	}
-	return bindClient(t, qc, authority, state)
+	return bindClient(t, qc, authority, qc.ConnectionState())
 }
 
 func bindClient(t *http3.Transport, qc *quic.Conn, authority string, state quic.ConnectionState) (*clientConnTransport, error) {
-	if t.EnableDatagrams && !state.SupportsDatagrams.Local {
-		return nil, errors.New("zmuxh3: HTTP/3 datagrams require local QUIC datagram support")
-	}
-
 	boundClients.Lock()
 	ctx := qc.Context()
 	if err := context.Cause(ctx); err != nil {
@@ -83,6 +74,20 @@ func bindClient(t *http3.Transport, qc *quic.Conn, authority string, state quic.
 	r.client = t.NewClientConn(qc)
 	close(r.ready)
 	return r, nil
+}
+
+func waitQUICHandshake(ctx, connCtx context.Context, complete <-chan struct{}) error {
+	select {
+	case <-complete:
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		return context.Cause(connCtx)
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-connCtx.Done():
+		return context.Cause(connCtx)
+	}
 }
 
 var boundClients = struct {

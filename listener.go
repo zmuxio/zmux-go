@@ -23,6 +23,7 @@ import (
 	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/internal/labels"
 	"github.com/zmuxio/zmux-go/internal/wire"
+	"github.com/zmuxio/zmux-go/varint"
 )
 
 // ListenerConfig configures a Listener under the Settings rules of the
@@ -53,6 +54,11 @@ type ListenerConfig struct {
 	// (MessageBatchWriter) counts as one write, which the layer may turn
 	// into one write of p.
 	WrapPipe PipeWrapper
+	// OnPipeAttached is scheduled once for each accepted bootstrap or Join.
+	// It runs outside the session lock and may wait for the pipe's first RTT.
+	// Callbacks may run concurrently with each other, in no guaranteed order,
+	// and possibly before Accept returns the connection.
+	OnPipeAttached func(*Conn, *Pipe)
 	// Config is the configuration of the sessions it accepts. NewListener
 	// takes a shallow copy and validates it for server sessions. Its
 	// HandshakeTimeout also bounds the wait for a split-bootstrap partner
@@ -157,8 +163,10 @@ type ListenerConfig struct {
 	// negative value or one beyond the address length makes NewListener
 	// fail with ErrInvalidConfig; there is no off setting.
 	SourcePrefixV4, SourcePrefixV6 int
-	// Backlog is the number of sessions waiting for Accept (zero: 128); a new
-	// session beyond it is refused with CONNECTION_REFUSED.
+	// Backlog bounds established sessions waiting for Accept (zero: 1024).
+	// A bootstrap that finds the queue full sends its transport parameters
+	// and then CONNECTION_CLOSE with CONNECTION_REFUSED.
+	// Establishment runs concurrently, so queue order follows publication.
 	Backlog int
 }
 
@@ -166,7 +174,7 @@ type ListenerConfig struct {
 // recommends the others).
 const (
 	defaultMaxSuspended = 1024
-	defaultBacklog      = 128
+	defaultBacklog      = 1024
 	defaultMemoryBudget = 1 << 30
 	// The default source prefixes: an IPv4 address on its own, an IPv6
 	// address to its /64.
@@ -289,6 +297,25 @@ type PipeHint struct {
 	// pair is complete.
 	Pair   string
 	Uplink bool
+	// FirstBytes, for WrapPipe, offers the start of the zmux byte stream that
+	// a session started on the carrier writes first, for a layer whose
+	// handshake carries it before it completes (a secure carrier's message 2,
+	// SPEC.md Section 6.1 rule 4); nil when the listener has none to offer.
+	FirstBytes *FirstBytes
+}
+
+// FirstBytes is the start of a session's zmux byte stream, the record with
+// its transport parameters, offered to a WrapPipe layer (PipeHint).
+type FirstBytes struct {
+	// Bytes returns the bytes for a session over a layer of that record
+	// mode, nil when there are none. peer is what the layer learned of the
+	// peer from its handshake so far (seal: a *seal.Peer with the PSK
+	// identity), the admitted value ListenerConfig.SessionConfig is given
+	// for them; they depend on no early data or zmux byte of the carrier.
+	Bytes func(mode RecordMode, peer any) []byte
+	// Sent is set by the layer to the number of bytes it carried, all of
+	// Bytes or none: the session writes them only when Sent is 0.
+	Sent int
 }
 
 // Listener is the server side of zmux: it accepts sessions and the pipes
@@ -342,7 +369,10 @@ type Listener struct {
 	mu                 sync.RWMutex  // read: a new session's handoff to Accept, the checks of closed and draining
 	// pmu guards the pending carriers' slots, apart from mu: every carrier
 	// takes and gives back slots, so they do not wait for the session
-	// registry. A leaf: nothing is locked under it.
+	// registry. A leaf: nothing is locked under it, and it is never taken
+	// while holding mu or a session lock. Lock order elsewhere: session
+	// lock, then mu, then the registry shard; the setup gap of a bootstrap
+	// (leave, enqueue) holds none.
 	pmu    sync.Mutex
 	suspMu sync.Mutex // protects the global oldest-first suspension limit
 	// served is set by the first carrier: SetLimits starts the memory
@@ -353,6 +383,7 @@ type Listener struct {
 	closed       bool        // under mu
 	draining     bool        // under mu: policy for new bootstraps
 	shuttingDown bool        // under mu
+	queueHeld    int         // under mu: published sessions that reserved a place in accept and are not queued yet
 }
 
 // ListenerStats are the counts of a listener since it was made. The
@@ -409,6 +440,7 @@ type ListenerStats struct {
 type listenerCounters struct {
 	adm                                                         admissionCounters
 	sessions, joins, setupFailures, rejected, refused, timedOut atomic.Uint64
+	pendingJoins                                                atomic.Int64 // joins waiting for a presented Locator
 }
 
 // Stats returns the listener's counts. A nil l returns zero counts.
@@ -422,8 +454,7 @@ func (l *Listener) Stats() ListenerStats {
 }
 
 // VariantStats returns the admission outcomes by Decision.Variant, a copy
-// sorted by Name, with the bucket of the variants past
-// MaxAdmissionVariants last; their sums are AdmissionStats.Accepted,
+// sorted by Name. Their sums are AdmissionStats.Accepted,
 // Fallback, Takeover, Stalled + StallOverflow and Closed + TooLarge, respectively.
 // Takeover is recorded as the carrier enters the host callback. A nil l returns nil.
 func (l *Listener) VariantStats() []VariantStat {
@@ -616,7 +647,9 @@ func (l *Listener) largestSuspended() suspension {
 	return best
 }
 
-// Accept returns the next session a carrier started.
+// Accept returns a session published by a completed bootstrap. When it
+// returns successfully, the bootstrap has released both pending slots.
+// Concurrent bootstraps publish in the order they complete admission.
 func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 	select {
 	case <-l.drain: // first: after Close or Shutdown, never a session
@@ -844,11 +877,50 @@ func (l *Listener) take(hint PipeHint, wait *attachment) (func(context.Context) 
 		return nil, errRefused
 	}
 	return func(ctx context.Context) error {
+		var err error
 		if hint.Pair != "" {
-			return l.handlePair(ctx, p, hint, wait)
+			err = l.handlePair(ctx, p, hint, wait)
+		} else {
+			err = l.handleAdmitted(ctx, hint, wait)
 		}
-		return l.handleAdmitted(ctx, hint, wait)
+		return l.stopCause(err)
 	}, nil
+}
+
+// awaitPresented waits, within the handshake timeout, for the session
+// whose Locator k went out in parameters before the session was
+// registered (a peer that read them may join at once), and returns it
+// once registered; nil at once when no such session is pending, and when
+// it is dropped (refused, failed, the listener closed) or the wait ends.
+func (l *Listener) awaitPresented(ctx context.Context, k string) *Conn {
+	done := l.registry.pendingLocator(k)
+	if done == nil {
+		return nil
+	}
+	bound, cancel := timeshim.WithTimeout(ctx, l.clk, l.cfg.Config.handshakeTimeout())
+	defer cancel()
+	l.st.pendingJoins.Add(1)
+	defer l.st.pendingJoins.Add(-1)
+	select {
+	case <-done:
+	case <-bound.Done():
+		return nil
+	case <-l.stopCtx.Done():
+		return nil
+	}
+	return l.registry.lookup(k)
+}
+
+// stopCause is err for a carrier's setup that ended with the listener: a
+// cancellation seen once the listener's Close began reports net.ErrClosed,
+// as every other step does, whichever step saw it first (the halves of a
+// split pair share that outcome, a half whose request was cancelled before
+// included).
+func (l *Listener) stopCause(err error) error {
+	if errors.Is(err, context.Canceled) && l.stopCtx.Err() != nil {
+		return net.ErrClosed
+	}
+	return err
 }
 
 // wrapPipe applies ListenerConfig.WrapPipe to p, within the handshake
@@ -945,14 +1017,83 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 		return err
 	}
 	defer flight.release()
+	if l.cfg.WrapPipe != nil {
+		// The layer reads the carrier: it starts once the carrier below
+		// it is complete.
+		if err := l.awaitHandshake(ctx, wait.pipe); err != nil {
+			return err
+		}
+	}
+	var early *bootParams // prepared when the layer asks for its parameters
+	if l.cfg.WrapPipe != nil && wait.pipe.R != nil && wait.pipe.W != nil && wait.head == nil {
+		// The layer may carry the session's parameters in its handshake; the
+		// configuration is resolved when it asks, from what it learned of
+		// the peer by then (SPEC.md Section 6.1 rule 4).
+		raw := wait.pipe
+		hint.FirstBytes = &FirstBytes{Bytes: func(mode RecordMode, peer any) []byte {
+			early.release()
+			early = l.prepareSession(ctx, raw, peer, hint.Source)
+			return early.offerBytes(mode)
+		}}
+	}
 	p, err := l.wrapPipe(ctx, wait.pipe, hint, wait)
 	if err != nil {
+		early.release()
 		return err
 	}
 	wait.pipe = p
-	first, cls, err := l.readFirst(ctx, p)
+	if p.R != nil && p.W != nil && wait.head == nil {
+		// A bidirectional carrier may start a session: its parameters go
+		// out before its first record is read (SPEC.md Section 13.2 rule 7).
+		// A carrier whose head waits for acceptance (an HTTP response that
+		// a fallback may still take) allows no write before; its session
+		// writes them first once accepted.
+		bp := early
+		if bp != nil {
+			carried, err := bp.carried(hint.FirstBytes, p)
+			if err != nil {
+				bp.release()
+				closePipe(p)
+				l.countSetupFailure()
+				return err
+			}
+			if !carried {
+				bp.release()
+				bp = nil
+			}
+		}
+		if bp == nil {
+			// SessionConfig sees the carrier's handshake metadata (SNI,
+			// ALPN): a TLS handshake that only completes here, since
+			// crypto/tls writes nothing before, runs first.
+			if hs := pendingHandshake(p); hs != nil {
+				hctx, cancel := timeshim.WithTimeout(ctx, l.clk, l.cfg.Config.handshakeTimeout())
+				err := hostCall(l.cfg.Logger, "HandshakeContext", func() error { return hs(hctx) })
+				cancel()
+				if err != nil {
+					closePipe(p)
+					l.countSetupFailure()
+					return err
+				}
+			}
+			admitted := hint.Admitted
+			if v := carrierPeer(p); v != nil {
+				admitted = v
+			}
+			bp = l.prepareSession(ctx, p, admitted, hint.Source)
+			l.present(ctx, p, bp)
+		}
+		wait.boot = bp
+		defer bp.release()
+	} else {
+		early.release()
+	}
+	if err := l.awaitHandshake(ctx, p); err != nil {
+		return err
+	}
+	first, cls, err := l.readFirst(ctx, p, wait.boot)
 	if err != nil {
-		closePipe(p)
+		wait.boot.closeSent(p, nil) // an abandoned read has already closed the carrier
 		if tlsSetupFailed(p) {
 			l.countSetupFailure()
 		} else {
@@ -961,11 +1102,29 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 		return err
 	}
 	defer first.release()
-	stop := wait.watch(ctx, p)
-	defer stop()
 	if (cls == core.ClassSession || cls == core.ClassJoin) && (p.R == nil || p.W == nil) {
 		l.rejectedBy(errRejected)
 		return errRejected
+	}
+	if cls == core.ClassJoin || cls == core.ClassLane {
+		if err := wait.cancellation(ctx); err != nil {
+			wait.boot.closeSent(p, nil)
+			return err
+		}
+		// A joiner discards the parameters; nothing else of the session
+		// goes on the carrier, and nothing of the join before them.
+		if err := wait.boot.disarm(); err != nil {
+			closePipe(p)
+			l.countSetupFailure()
+			return err
+		}
+	}
+	// The provisional bootstrap keeps its writer until setupCore adopts
+	// it or sends the close. Setup cancellation must not close underneath it.
+	if cls == core.ClassJoin || cls == core.ClassLane ||
+		(cls == core.ClassSession && (wait.boot == nil || !wait.boot.made)) {
+		stop := wait.watch(ctx, p)
+		defer stop()
 	}
 	switch cls {
 	case core.ClassSession:
@@ -985,31 +1144,61 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 		return handleLane(ctx, l, first.replay(p), first.laneBody, wait)
 	case core.ClassMore, core.ClassReject:
 	}
-	closePipe(p)
+	wait.boot.closeSent(p, nil)
 	l.st.rejected.Add(1)
 	return errRejected
+}
+
+// awaitHandshake holds p until its own handshake is complete, within the
+// handshake timeout: nothing of it is read before (SPEC.md Section 6.1,
+// carrier handshake completion). A carrier that fails or times out is
+// closed and counted as a failed setup.
+func (l *Listener) awaitHandshake(ctx context.Context, p PipeIO) error {
+	if len(pendingHandshakes(p)) == 0 {
+		return nil
+	}
+	hctx, cancel := timeshim.WithTimeout(ctx, l.clk, l.cfg.Config.handshakeTimeout())
+	defer cancel()
+	err := awaitCarrierHandshake(hctx, p)
+	if err != nil {
+		closePipe(p)
+		l.countSetupFailure()
+	}
+	return err
 }
 
 // readFirst reads until the first record is complete (or rejected),
 // within the first-record timeout; ctx ending or the listener closing
 // abandon the carrier as well. It reads on the caller's goroutine: the
-// timeout and the two ends close the carrier from callbacks, with no
-// goroutine or shared channel per carrier.
-func (l *Listener) readFirst(ctx context.Context, p PipeIO) (firstInput, core.Class, error) {
-	return readFirstWithin(ctx, l.stopCtx, l.clk, l.lim.Load().firstRecord(), p)
+// timeout and the two ends close the carrier from callbacks, after the
+// parameters bp sent have been followed by their refusal.
+func (l *Listener) readFirst(ctx context.Context, p PipeIO, bp *bootParams) (firstInput, core.Class, error) {
+	return readFirstWithin(ctx, l.stopCtx, l.clk, l.lim.Load().firstRecord(), p, bp.closeSent)
 }
 
 // readFirstWithin reads the first record of p within d on clk; ctx or stop
 // ending abandons the carrier as well (stop ends as net.ErrClosed).
-func readFirstWithin(ctx, stop context.Context, clk timeshim.Clock, d time.Duration, p PipeIO) (firstInput, core.Class, error) {
+func readFirstWithin(ctx, stop context.Context, clk timeshim.Clock, d time.Duration, p PipeIO, closeCarrier func(PipeIO, <-chan struct{})) (firstInput, core.Class, error) {
 	var once sync.Once
+	var abandoned chan struct{}
 	var why error
+	readDone := make(chan struct{})
 	abandon := func(err func() error) func() {
 		return func() {
+			var done chan struct{}
 			once.Do(func() {
-				why = err()
-				closePipe(p) // interrupts the read
+				done = make(chan struct{})
+				why, abandoned = err(), done
 			})
+			if done == nil {
+				return
+			}
+			defer close(done)
+			if closeCarrier != nil {
+				closeCarrier(p, readDone)
+			} else {
+				closePipe(p)
+			}
 		}
 	}
 	t := clk.AfterFunc(d, abandon(func() error { return errTimedOut }))
@@ -1018,12 +1207,15 @@ func readFirstWithin(ctx, stop context.Context, clk timeshim.Clock, d time.Durat
 	var b firstInput
 	var cls core.Class
 	err := hostCall(nil, "first record", func() error { var e error; b, cls, e = readFirstRecord(p); return e })
+	close(readDone)
 	t.Stop()
 	stopCtx()
 	stopListener()
-	abandoned := true
-	once.Do(func() { abandoned = false }) // waits for an abandon under way
-	if abandoned {
+	once.Do(func() {})
+	if abandoned != nil {
+		// Join the cancellation callback so caller cleanup cannot close
+		// the carrier while it delivers the refusal or drains peer input.
+		<-abandoned
 		err = why
 	}
 	if err != nil {
@@ -1188,29 +1380,59 @@ func readFirstRecord(p PipeIO) (firstInput, core.Class, error) {
 	}
 }
 
-// startSession starts a server session on a carrier whose first record is
-// QX_TRANSPORT_PARAMETERS; admitted is the carrier's admission value,
-// src its PipeHint.Source.
-func (l *Listener) startSession(ctx context.Context, p PipeIO, admitted, entry any, src netip.AddrPort, wait *attachment) error {
-	// Snapshot the policy once, when this carrier is classified as a
-	// bootstrap (after pairing for split). Undrain cannot reverse its decision.
+// bootParams is the session a carrier of the listener starts: its
+// configuration, resolved once, and the session itself once made before
+// the carrier's class is known (present, or offerBytes for a layer that
+// carries its parameters), whose bootstrap writer sent them.
+type bootParams struct {
+	err error     // SessionConfig or the configuration refused the session
+	cfg *Config   // the session's configuration
+	l   *Listener // the listener that prepared it
+	// c is the session made before classification and a its bootstrap
+	// pipe; take hands them to the session's start, closeSent, disarm and
+	// release end them otherwise (guarded by mu: those may race).
+	c *Conn
+	a preparedPipe
+	// endLocator ends the pending registration of the made session's
+	// Locator (sessionRegistry.presented): registered or dropped.
+	endLocator func()
+	// layer: the exporters of a session made for a layer (offerBytes), filled
+	// once the layer is in place; mode its record mode and sent the bytes
+	// offered.
+	layer *lateExporter
+	sent  int
+	// drainReason and draining: the listener's drain policy when the
+	// session was prepared.
+	drainReason string
+	cc          core.Config
+	mu          sync.Mutex
+	// made: a session was made (c, until taken); started: startSession
+	// claimed it, so that only setupCore takes it.
+	made, started bool
+	mode          RecordMode
+	draining      bool
+	taken         bool // cc's reservation is owned elsewhere: a session made from it
+}
+
+// prepareSession resolves the configuration of the session that p would
+// start, Session Locator included: every value of the local parameters is
+// fixed before a byte of the carrier is read.
+func (l *Listener) prepareSession(ctx context.Context, p PipeIO, admitted any, src netip.AddrPort) *bootParams {
+	// Snapshot the drain policy once, before the session's configuration
+	// (after pairing for split). Undrain cannot reverse its decision.
+	bp := &bootParams{l: l}
 	l.mu.RLock()
-	refuse, reason := l.draining, l.drainReason
-	if wait != nil && !refuse {
-		wait.stopHandshake = l.drain
-	}
+	bp.draining, bp.drainReason = l.draining, l.drainReason
 	l.mu.RUnlock()
 	cfg, err := l.sessionConfig(ctx, p, admitted, src)
 	if err != nil {
-		closePipe(p)
-		l.st.rejected.Add(1)
-		return err
+		bp.err = err
+		return bp
 	}
 	cc, err := cfg.coreConfig(core.RoleResponder, core.RoleResponder)
 	if err != nil {
-		closePipe(p)
-		l.st.rejected.Add(1)
-		return err
+		bp.err = err
+		return bp
 	}
 	loc := make([]byte, 16)
 	n := copy(loc, l.cfg.InstanceID)
@@ -1220,7 +1442,280 @@ func (l *Listener) startSession(ctx context.Context, p PipeIO, admitted, entry a
 		cc.LocatorPrefix = loc[:n]
 	}
 	cc.Budget = l.budget
+	// The receive window in the parameters is what the budget grants: it is
+	// reserved now, before they are written.
+	if err := cc.ReserveReceive(); err != nil {
+		bp.err = err
+		return bp
+	}
+	bp.cfg, bp.cc = cfg, cc
+	return bp
+}
+
+// present makes the session of a new bidirectional carrier p before its
+// class is known and starts its bootstrap writer, which sends the
+// parameters, the session's own first record (shaped like any), beside
+// the read of the first record, which a peer may send before it reads
+// anything (SPEC.md Section 13.2 rule 7, Section 6.1 rule 4). A session
+// started on the carrier goes on with it; a joiner discards the record.
+func (l *Listener) present(ctx context.Context, p PipeIO, bp *bootParams) {
+	if bp.err != nil || bp.draining || ctx.Err() != nil {
+		return // a carrier the listener would refuse now gets none
+	}
+	c, a, err := prepareConn(p, bp.cfg, bp.cc, false)
+	if err != nil {
+		if errors.Is(err, ErrInvalidConfig) {
+			return // a session refused at its start writes nothing before; a join goes on
+		}
+		bp.taken, bp.err = true, err // the aborted session released the reservation
+		return
+	}
+	bp.taken, bp.made = true, true // the session owns the reservation
+	bp.endLocator = l.registry.presented(string(bp.cc.Local.Locator))
+	var ok bool
+	c.locked(func() { ok = c.presentBootLocked(a) })
+	bp.c, bp.a = c, a
+	if !ok {
+		bp.drop()
+		bp.err = errRejected
+	}
+}
+
+// claim reserves the session made before classification for the
+// session's start (setupCore takes it); false when one was made and
+// already ended (an abandoned carrier), so that none starts.
+func (bp *bootParams) claim() bool {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	if bp.made && bp.c == nil {
+		return false
+	}
+	bp.started = true
+	return true
+}
+
+// takeStarted hands the session claimed to setupCore.
+func (bp *bootParams) takeStarted() (*Conn, preparedPipe) {
+	if bp == nil {
+		return nil, preparedPipe{}
+	}
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	c, a := bp.c, bp.a
+	bp.c, bp.a = nil, preparedPipe{}
+	return c, a
+}
+
+// take ends bp's hold of the session made before classification and
+// returns it, for its end; nil when there is none or setupCore has it.
+func (bp *bootParams) take() *Conn {
+	if bp == nil {
+		return nil
+	}
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	if bp.started {
+		return nil // setupCore's
+	}
+	c := bp.c
+	bp.c, bp.a = nil, preparedPipe{}
+	return c
+}
+
+// drop ends the session made before classification, if any, without
+// waiting for its record: the carrier is being closed.
+func (bp *bootParams) drop() {
+	if c := bp.take(); c != nil {
+		defer bp.locatorDone()
+		c.stopBootWriter(bp.l.cfg.Config.handshakeTimeout())
+		c.locked(func() {
+			c.detachBootLocked()
+			c.s.SetNow(c.clk.now())
+			c.s.Discard()
+		})
+	}
+}
+
+// release gives back what a session never started from bp holds: a join,
+// a lane or a failed carrier.
+func (bp *bootParams) release() {
+	if bp == nil {
+		return
+	}
+	bp.drop()
+	bp.locatorDone()
+	if !bp.taken {
+		bp.taken = true
+		bp.cc.ReleaseReserved()
+	}
+}
+
+// offerBytes is the parameters record of the session bp makes for a
+// layer of mode, for the layer to carry (PipeHint.FirstBytes); nil when it
+// has none. The session is made here, with the exporters of the layer
+// to come; carried binds it to the layer once in place.
+func (bp *bootParams) offerBytes(mode RecordMode) []byte {
+	if bp.err != nil || bp.draining || bp.cfg.Shaping != nil {
+		return nil // a shaped first record is its shaper's to plan
+	}
+	cc := bp.cc
+	secureFirstConfig(&cc, mode)
+	exp := &lateExporter{}
+	cc.Exporter = exp.value
+	c, err := newBootConn(bp.cfg, cc)
+	if err != nil {
+		return nil
+	}
+	// c is aborted on every path that does not hand it to bp.
+	handed := false
+	defer func() {
+		if !handed {
+			c.Abort(0, "")
+		}
+	}()
+	bp.taken = true // the session owns the reservation
+	framing := core.FramingBytes
+	if mode == RecordSealed {
+		framing = core.FramingRecords // a sealed carrier's records
+	}
+	var local *wire.Params
+	c.locked(func() { local = c.s.PresentParams() })
+	rec, werr := paramsRecordBytes(local, framing)
+	if werr != nil {
+		return nil
+	}
+	c.exp, c.boot, c.presented = exp, exp, true
+	bp.made = true
+	bp.endLocator = bp.l.registry.presented(string(bp.cc.Local.Locator))
+	bp.c, bp.layer, bp.mode, bp.sent = c, exp, mode, len(rec)
+	handed = true
+	return rec
+}
+
+// paramsRecordBytes is the record with the transport parameters local
+// alone, as a bootstrap pipe of framing writes it first.
+func paramsRecordBytes(local *wire.Params, framing core.Framing) ([]byte, *wire.Error) {
+	block, err := wire.AppendParams(nil, local)
+	if err != nil {
+		return nil, err
+	}
+	frame := wire.AppendTransportParams(nil, block)
+	if framing == core.FramingRecords {
+		return frame, nil
+	}
+	return append(varint.AppendVarint(nil, uint64(len(frame))), frame...), nil
+}
+
+// carried reports whether the layer carried bp's parameters (fb.Sent);
+// the session made for them then goes on over p, the layer, with its
+// bootstrap pipe attached. An error when the layer carried them but the
+// session cannot go on over p.
+func (bp *bootParams) carried(fb *FirstBytes, p PipeIO) (bool, error) {
+	if bp.layer == nil || fb == nil || fb.Sent == 0 || fb.Sent != bp.sent {
+		return false, nil
+	}
+	c := bp.take()
+	if c == nil {
+		return false, nil
+	}
+	fail := func(err error) (bool, error) {
+		c.Abort(0, "")
+		return false, err
+	}
+	mode, secure := secureFirstMode(p)
+	if !secure || mode != bp.mode || (p.Framing == FramingRecords) != (mode == RecordSealed) {
+		return fail(fmt.Errorf("%w: the layer that carried the parameters is not a secure first pipe of their mode", ErrInvalidConfig))
+	}
+	boot := bootExporters(p, false)
+	if boot == nil {
+		return fail(fmt.Errorf("%w: a secure first pipe without an exporter", ErrInvalidConfig))
+	}
+	bp.layer.up, bp.layer.down = boot.up, boot.down
+	if !p.HandshakeWrites.Fits(bp.cc.ShapeBudget.Profile, bp.cc.ShapeLimits.Profile) {
+		return fail(fmt.Errorf("%w: Establish exceeds shaping profile", ErrInvalidConfig))
+	}
+	a, err := c.bindBoot(p)
+	if err != nil {
+		c.Abort(0, bootAbortReason(err))
+		return false, err
+	}
+	var ok bool
+	c.locked(func() { ok = c.presentBootLocked(a) })
+	bp.mu.Lock()
+	bp.c, bp.a = c, a
+	bp.mu.Unlock()
+	if !ok {
+		bp.drop()
+		return false, errRejected
+	}
+	return true, nil
+}
+
+// disarm ends bp's session for a carrier that is no session's (a Join or
+// a lane), before anything else is written on it: once its parameters are
+// out, its writer stops and it is discarded. An error when the record or
+// the writer did not finish within the handshake timeout.
+func (bp *bootParams) disarm() error {
+	c := bp.take()
+	if c == nil {
+		return nil
+	}
+	bp.locatorDone() // the carrier is no session's: a join naming it waits no longer
+	if !c.discardBoot(bp.l.cfg.Config.handshakeTimeout()) {
+		return errTimedOut
+	}
+	return nil
+}
+
+// closeSent ends bp's session when it is not started after its
+// parameters went out: the peer counts it established, so it gets a
+// CONNECTION_CLOSE with NO_ERROR after them. It owns the carrier through
+// the close and, when a first record is being read, waits for that reader
+// before draining the remainder.
+func (bp *bootParams) closeSent(p PipeIO, readDone <-chan struct{}) {
+	if c := bp.take(); c != nil {
+		bp.locatorDone()
+		c.closeUnstarted(p, readDone)
+		return
+	}
+	closePipe(p)
+}
+
+// locatorDone ends the pending registration of the made session's
+// Locator: it was registered or dropped.
+func (bp *bootParams) locatorDone() {
+	if bp != nil && bp.endLocator != nil {
+		bp.endLocator()
+	}
+}
+
+// startSession starts a server session on a carrier whose first record is
+// QX_TRANSPORT_PARAMETERS; admitted is the carrier's admission value,
+// src its PipeHint.Source.
+func (l *Listener) startSession(ctx context.Context, p PipeIO, admitted, entry any, src netip.AddrPort, wait *attachment) error {
+	var bp *bootParams
+	if wait != nil {
+		bp = wait.boot
+	}
+	if bp == nil {
+		bp = l.prepareSession(ctx, p, admitted, src)
+	}
+	bp.taken = true // its reservation is the session's from here on
+	refuse, reason := bp.draining, bp.drainReason
+	if wait != nil && !refuse {
+		wait.stopHandshake = l.drain
+	}
+	if bp.err == nil && !bp.claim() {
+		bp.err = net.ErrClosed // the carrier was abandoned after its parameters
+	}
+	if bp.err != nil {
+		closePipe(p)
+		l.st.rejected.Add(1)
+		return bp.err
+	}
+	cfg, cc := bp.cfg, bp.cc
 	if err := wait.acceptHead(ctx); err != nil {
+		cc.ReleaseReserved() // a head waits for acceptance: no session was made before
 		return err
 	}
 	markTaken(p)
@@ -1249,52 +1744,98 @@ func (l *Listener) startSession(ctx context.Context, p PipeIO, admitted, entry a
 // The provisional driver runs the bootstrap handshake under setup
 // ownership. Publication or refusal decides the attachment only after
 // establishment. The listener lock serializes publishers with its cutoff.
+//
+// Publication runs in three steps so that no lock waits on pmu: under the
+// session lock and mu it commits, registers the session and reserves its
+// place in the Accept queue (a full queue refuses here); with both locks
+// released it gives back the pending slots; and under mu alone it queues
+// the session. Accept therefore returns a session only after its slots are
+// free. A Close or Shutdown in between returns the reservation and aborts
+// the session, which is already registered and so was or will be closed.
 func (l *Listener) publishBootstrap(ctx context.Context, c *Conn, wait *attachment, refuse bool, reason string) (bool, error) {
-	c.lock()
-	defer c.unlock()
-	if c.closing || c.s.State() >= core.StateClosing {
-		return false, c.errLocked()
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if l.stopCtx.Err() != nil {
-		return false, net.ErrClosed
-	}
-	state := setupAttached
-	switch {
-	case refuse:
-	case l.shuttingDown:
-		refuse, reason = true, l.drainReason
-	case len(l.accept) == cap(l.accept):
-		refuse, reason = true, "backlog"
-	}
-	if refuse {
-		state = setupRejecting
-	}
-	if wait != nil {
-		if err := wait.commitLocked(ctx, setupBootstrap, state); err != nil {
+	queued := false
+	refuse, err := lockedResult(c, func() (bool, error) {
+		if c.closing || c.s.State() >= core.StateClosing {
+			return false, c.errLocked()
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-	}
-	if refuse {
-		c.s.SetNow(c.clk.now())
-		c.s.Refuse(reason)
-	} else {
-		if !l.registry.publish(c) {
+		if l.stopCtx.Err() != nil {
 			return false, net.ErrClosed
 		}
-		l.st.sessions.Add(1)
+		state := setupAttached
+		switch {
+		case refuse:
+		case l.shuttingDown:
+			refuse, reason = true, l.drainReason
+		case len(l.accept)+l.queueHeld >= cap(l.accept):
+			refuse, reason = true, "backlog"
+		}
+		if refuse {
+			state = setupRejecting
+		}
+		if wait != nil {
+			if err := wait.commitLocked(ctx, setupBootstrap, state); err != nil {
+				return false, err
+			}
+		}
+		if refuse {
+			c.s.SetNow(c.clk.now())
+			c.s.Refuse(reason)
+		} else {
+			if !l.registry.publish(c) {
+				return false, net.ErrClosed
+			}
+			l.st.sessions.Add(1)
+			l.queueHeld++
+			queued = true
+			l.pipeAttachedLocked(c, 0, c.endLocked(0))
+		}
+		c.provisional = false
+		if c.publication != nil {
+			close(c.publication)
+			c.publication = nil
+		}
+		return refuse, nil
+	})
+	if queued {
+		l.enqueue(c, wait, err == nil)
+	}
+	return refuse, err
+}
+
+// enqueue completes a publication with no lock held: the slots go back
+// first, then the session takes the place it reserved. The place cannot be
+// lost to another publisher, so the send never blocks.
+// A publication that failed after reserving (ok false) only returns the
+// reservation and the slots: the caller ends the session.
+func (l *Listener) enqueue(c *Conn, wait *attachment, ok bool) {
+	if wait != nil {
+		wait.leave()
+	}
+	l.mu.Lock()
+	l.queueHeld--
+	stopped := l.closed || l.shuttingDown
+	if ok && !stopped {
 		l.accept <- c
 	}
-	c.provisional = false
-	if c.publication != nil {
-		close(c.publication)
-		c.publication = nil
+	l.mu.Unlock()
+	if ok && stopped {
+		c.Abort(0, "")
 	}
-	return refuse, nil
+}
+
+func (l *Listener) pipeAttachedLocked(c *Conn, id uint64, end *pipeEnd) {
+	if cb := l.cfg.OnPipeAttached; cb != nil {
+		p := &Pipe{c: c, id: id, end: end}
+		go func() {
+			c.peek(func() {})
+			safeLog(l.cfg.Logger, "ListenerConfig.OnPipeAttached", func() { cb(c, p) })
+		}()
+	}
 }
 
 // A locator can be visible before the bootstrap has reached the backlog.
@@ -1339,6 +1880,9 @@ func (l *Listener) sessionConfig(ctx context.Context, p PipeIO, admitted any, sr
 	}
 	if cs, ok := TerminatedTLS(p); ok {
 		info.TLS = &cs
+	}
+	if v, ok := admitted.(interface{ PSKIdentity() []byte }); ok {
+		info.SealPSKIdentity = v.PSKIdentity()
 	}
 	var cfg *Config
 	var err error
@@ -1413,6 +1957,9 @@ func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, 
 		return reject(0, "malformed")
 	}
 	c := l.registry.lookup(string(h.Locator))
+	if c == nil {
+		c = l.awaitPresented(ctx, string(h.Locator))
+	}
 	if l.stopCtx.Err() != nil {
 		closePipe(p)
 		l.st.refused.Add(1)
@@ -1426,34 +1973,6 @@ func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, 
 		susp := c.inSusp.Load()
 		if !susp {
 			return reject(RecordMode(h.Mode), "memory_pressure")
-		}
-	}
-	// A Hello that arrived as carrier early data waits for the carrier's handshake, as
-	// its Binding does.
-	if es, ok := p.W.(EarlyServerCarrier); ok && es.UsedEarlyData() {
-		timer := timeshim.NewTimer(l.clk, l.cfg.Config.handshakeTimeout())
-		defer timer.Stop()
-		var failed <-chan struct{}
-		if f, ok := es.(interface{ HandshakeFailed() <-chan struct{} }); ok {
-			failed = f.HandshakeFailed()
-		}
-		select {
-		case <-failed:
-			closePipe(p)
-			l.countSetupFailure()
-			return errRejected
-		case <-es.HandshakeComplete():
-		case <-timer.C:
-			closePipe(p)
-			l.countSetupFailure()
-			return errRejected
-		case <-ctx.Done():
-		case <-l.done:
-		}
-		if ctx.Err() != nil || l.isClosed() {
-			closePipe(p)
-			l.countSetupFailure()
-			return errRejected
 		}
 	}
 	var binding []byte
@@ -1631,6 +2150,11 @@ func (l *Listener) handlePair(ctx context.Context, p PipeIO, hint PipeHint, wait
 	n, err := base64.RawURLEncoding.Strict().Decode(t[:], []byte(hint.Pair))
 	if err != nil || n != len(t) {
 		return reject()
+	}
+	// A half is paired only once its own handshake is complete; until then
+	// it holds no unpaired slot (SPEC.md Section 6.1.1).
+	if err := l.awaitHandshake(ctx, p); err != nil {
+		return err
 	}
 	hto := l.cfg.Config.handshakeTimeout()
 	me := &pairWait{ctx: ctx, p: p, admitted: hint.Admitted, wait: wait, done: make(chan error, 1)}

@@ -122,7 +122,7 @@ func TestHandleWithoutPSK(t *testing.T) {
 
 type panicAnchor struct{}
 
-func (panicAnchor) Verify(context.Context, seal.VerifyInput) (seal.VerifyVerdict, error) {
+func (panicAnchor) Verify(_ context.Context, _ seal.VerifyInput) (seal.VerifyVerdict, error) {
 	panic("anchor")
 }
 

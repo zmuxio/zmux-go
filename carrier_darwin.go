@@ -21,7 +21,8 @@ func setNotsentLowat(fd uintptr, n int) error {
 // milliseconds, which is not a minimum.
 func tcpMinRTT(_ uintptr) (time.Duration, bool) { return 0, false }
 
-const tcpBacklog = false
+// countsUnsent: the platform reports no count of unsent bytes alone.
+func (tcpInfo) countsUnsent() bool { return false }
 
 // tcpUnsent: the platform reports no count of unsent bytes alone.
 func tcpUnsent(_ uintptr) (uint64, bool) { return 0, false }

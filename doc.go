@@ -89,10 +89,10 @@
 // # Errors
 //
 // A session's end is one of *ApplicationError, *TransportError,
-// *IdleTimeoutError, *HandshakeTimeoutError, *EarlyDataRejectedError,
-// *ResumeTimeoutError or *PipesLostError. Every one matches net.ErrClosed
-// with errors.Is; the last five also match their sentinel
-// (ErrIdleTimeout, ErrHandshakeTimeout, ErrEarlyDataRejected,
+// *IdleTimeoutError, *HandshakeTimeoutError, *HandshakeFailedError,
+// *EarlyDataRejectedError, *ResumeTimeoutError or *PipesLostError. Every one
+// matches net.ErrClosed with errors.Is; the last six also match their sentinel
+// (ErrIdleTimeout, ErrHandshakeTimeout, ErrHandshakeFailed, ErrEarlyDataRejected,
 // ErrResumeTimeout, ErrPipesLost), and the two that a lost pipe caused
 // unwrap to that pipe's error. A session's end is never a timeout of the
 // call that observed it: none of these matches os.ErrDeadlineExceeded, and

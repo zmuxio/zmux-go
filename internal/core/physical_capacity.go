@@ -41,19 +41,15 @@ func (s *Session) ReleaseCarriers(keys CarrierKeys) {
 
 func (s *Session) CarrierCount() int { return len(s.carriers) }
 
-// CanReserveOpener checks actual host execution capacity. A cancelled
-// attempt still occupies its slot until the opener returns.
-func (s *Session) CanReserveOpener() bool {
-	return s.openers < s.cfg.SessionPolicy.Limits.Envelope()
-}
-
-// ReserveOpener commits one checked slot under the same session owner.
-func (s *Session) ReserveOpener() {
-	if !s.CanReserveOpener() {
-		panic("zmux: opener capacity changed during reservation")
+// TryReserveOpener reserves a slot for host execution. A cancelled attempt
+// still occupies its slot until the opener returns.
+func (s *Session) TryReserveOpener() bool {
+	if s.openers >= s.cfg.SessionPolicy.Limits.Envelope() {
+		return false
 	}
 	s.openers++
 	s.NotifyCapacity()
+	return true
 }
 
 func (s *Session) ReleaseOpener() {

@@ -457,7 +457,7 @@ func testHTTP3FallbackAndTakeover(t *testing.T, withNext bool) {
 	}
 }
 
-func TestQUICSamplerSharedWithNativeStream(t *testing.T) {
+func TestQUICSamplerUsesUnderlyingConnection(t *testing.T) {
 	serverTLS, clientTLS := tlsConfigs(t)
 	serverTLS.NextProtos = clientTLS.NextProtos
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -472,13 +472,8 @@ func TestQUICSamplerSharedWithNativeStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	p, err := zmuxquic.ConnPipe(ctx, qc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.W.Close() }()
 	h3 := (quicState{qc: qc}).CarrierSampler()
-	if native := carrierstats.ProviderOf(p.W); native == nil || native != h3 {
-		t.Fatal("native and HTTP/3 carriers on one QUIC connection must share a sampler")
+	if native := zmuxquic.ConnectionSampler(qc); native == nil || native != h3 {
+		t.Fatal("HTTP/3 must use the sampler of the underlying QUIC connection")
 	}
 }

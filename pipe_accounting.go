@@ -13,25 +13,15 @@ import (
 	"github.com/zmuxio/zmux-go/varint"
 )
 
-// ErrAccountingSources reports exhaustion of a strict source budget.
-var ErrAccountingSources = errors.New("zmux: accounting source limit")
-
 // ErrAccountingSourceMissing reports an unattributed half under strict accounting.
 var ErrAccountingSourceMissing = errors.New("zmux: accounting source missing")
 
 // AccountingPolicy enables completed-record accounting on every attachment.
-// SourceLimit bounds distinct sources per attachment; zero uses 16.
+// SourceLimit bounds distinct sources per attachment; zero is unlimited.
 type AccountingPolicy struct {
 	SourceLimit int
 	Enabled     bool
 	Strict      bool
-}
-
-func (p AccountingPolicy) sourceLimit() int {
-	if p.SourceLimit == 0 {
-		return 16
-	}
-	return p.SourceLimit
 }
 
 // RecordTotals gives protocol bytes, including record and channel framing.
@@ -100,7 +90,6 @@ func addAccounting(a, b uint64) uint64 {
 type HalfTotals struct {
 	Source          CarrierHalfSource
 	Active, Retired RecordTotals
-	SourceOverflow  bool
 }
 
 // PipeAccounting is the accounting of an attachment, including retired lanes.
@@ -111,7 +100,7 @@ type PipeAccounting struct {
 }
 
 // LaneAccounting identifies a live half and its totals. Retired lanes are
-// folded into the ticket's bounded source buckets.
+// folded into the ticket's source totals.
 type LaneAccounting struct {
 	Source CarrierHalfSource
 	Totals RecordTotals
@@ -138,8 +127,12 @@ type pipeAccounting struct {
 }
 
 func newPipeAccounting(id uint64, policy AccountingPolicy) *pipeAccounting {
-	return &pipeAccounting{done: make(chan struct{}), totals: PipeAccounting{PipeID: PipeID(id)},
-		sources: make(map[CarrierHalfSource]struct{}), limit: policy.sourceLimit(), strict: policy.Strict}
+	a := &pipeAccounting{done: make(chan struct{}), totals: PipeAccounting{PipeID: PipeID(id)},
+		limit: policy.SourceLimit, strict: policy.Strict}
+	if a.limit > 0 {
+		a.sources = make(map[CarrierHalfSource]struct{})
+	}
+	return a
 }
 
 func (a *pipeAccounting) startSegment() *accountSegment {
@@ -150,17 +143,20 @@ func (a *pipeAccounting) startSegment() *accountSegment {
 }
 
 func (a *pipeAccounting) checkSources(receive, send CarrierHalfSource, read, write bool) error {
-	if !a.strict {
-		return nil
+	if a.limit == 0 {
+		return checkAccountingSources(nil, 0, a.strict, receive, send, read, write)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return checkAccountingSources(a.sources, a.limit, receive, send, read, write)
+	return checkAccountingSources(a.sources, a.limit, a.strict, receive, send, read, write)
 }
 
-func checkAccountingSources(sources map[CarrierHalfSource]struct{}, limit int, receive, send CarrierHalfSource, read, write bool) error {
-	if read && receive == (CarrierHalfSource{}) || write && send == (CarrierHalfSource{}) {
+func checkAccountingSources(sources map[CarrierHalfSource]struct{}, limit int, strict bool, receive, send CarrierHalfSource, read, write bool) error {
+	if strict && (read && receive == (CarrierHalfSource{}) || write && send == (CarrierHalfSource{})) {
 		return ErrAccountingSourceMissing
+	}
+	if limit == 0 {
+		return nil
 	}
 	if !read {
 		receive = CarrierHalfSource{}
@@ -178,7 +174,7 @@ func checkAccountingSources(sources map[CarrierHalfSource]struct{}, limit int, r
 		}
 	}
 	if len(sources)+extra > limit {
-		return ErrAccountingSources
+		return errors.New("zmux: accounting source budget exhausted")
 	}
 	return nil
 }
@@ -231,26 +227,16 @@ func (s *accountSegment) startHalf(source CarrierHalfSource, send bool, lane uin
 	a := s.a
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	overflow := false
-	if source != (CarrierHalfSource{}) {
-		if _, ok := a.sources[source]; !ok {
-			switch {
-			case len(a.sources) < a.limit:
-				a.sources[source] = struct{}{}
-			case a.strict:
-				panic(ErrAccountingSources)
-			default:
-				source, overflow = CarrierHalfSource{}, true
-			}
-		}
+	if a.sources != nil && source != (CarrierHalfSource{}) {
+		a.sources[source] = struct{}{}
 	}
 	totals := a.totals.half(send)
 	i := slices.IndexFunc(*totals, func(e HalfTotals) bool {
-		return e.Source == source && e.SourceOverflow == overflow
+		return e.Source == source
 	})
 	if i < 0 {
 		i = len(*totals)
-		*totals = append(*totals, HalfTotals{Source: source, SourceOverflow: overflow})
+		*totals = append(*totals, HalfTotals{Source: source})
 	}
 	h := &accountHalf{segment: s, send: send, index: i, lane: lane}
 	if a.active == nil {

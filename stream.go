@@ -256,25 +256,25 @@ func (h *handle) tryRead(p []byte) (int, error) {
 	}
 	defer h.rmu.Unlock()
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	n, fin, err := c.s.Read(h.st, p)
-	if fin || err != nil {
-		h.released(c.s.ReleaseRecv(h.st))
-	}
-	switch {
-	case n > 0:
-		return n, nil
-	case fin:
-		return 0, io.EOF
-	case err != nil:
-		return 0, apiErr(err)
-	case len(p) == 0:
-		return 0, nil
-	case h.readDeadlinePassed():
-		return 0, os.ErrDeadlineExceeded
-	}
-	return 0, ErrWouldBlock
+	return lockedResult(c, func() (int, error) {
+		n, fin, err := c.s.Read(h.st, p)
+		if fin || err != nil {
+			h.released(c.s.ReleaseRecv(h.st))
+		}
+		switch {
+		case n > 0:
+			return n, nil
+		case fin:
+			return 0, io.EOF
+		case err != nil:
+			return 0, apiErr(err)
+		case len(p) == 0:
+			return 0, nil
+		case h.readDeadlinePassed():
+			return 0, os.ErrDeadlineExceeded
+		}
+		return 0, ErrWouldBlock
+	})
 }
 
 // readDeadlinePassed reports whether the read deadline has passed.
@@ -305,7 +305,7 @@ func (h *handle) notifyReadable(f func()) func() bool {
 	}
 	ready := h.readDeadlinePassed()
 	h.c.peek(func() {
-		h.rsig.Make() // the core wakes (and FireAll calls the Hook of) a slot with its channel only
+		h.rsig.Make() // the core wakes (and the driver calls the Hook of) a slot with its channel only
 		if !ready {
 			r, end := h.c.s.ReadReady(h.st)
 			ready = r > 0 || end
@@ -377,14 +377,14 @@ func (h *handle) awaitReadable(ctx context.Context) error {
 
 func (h *handle) cancelRead(code StreamErrorCode) {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	if code == StreamPacketError {
-		c.s.StopInvalidPacket(h.st)
-	} else {
-		c.s.Stop(h.st, uint64(code))
-	}
-	h.released(c.s.ReleaseRecv(h.st))
+	c.locked(func() {
+		if code == StreamPacketError {
+			c.s.StopInvalidPacket(h.st)
+		} else {
+			c.s.Stop(h.st, uint64(code))
+		}
+		h.released(c.s.ReleaseRecv(h.st))
+	})
 }
 
 // ---- writing ----
@@ -421,28 +421,28 @@ func (h *handle) writeBatch(b *core.Batch) (int, error) {
 
 func (h *handle) close() error {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	err := c.s.Finish(h.st)
-	h.released(c.s.ReleaseSend(h.st))
-	return apiErr(err)
+	return lockedError(c, func() error {
+		err := c.s.Finish(h.st)
+		h.released(c.s.ReleaseSend(h.st))
+		return apiErr(err)
+	})
 }
 
 func (h *handle) cancelWrite(code StreamErrorCode) {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	c.s.Reset(h.st, uint64(code))
-	h.released(c.s.ReleaseSend(h.st))
+	c.locked(func() {
+		c.s.SetNow(c.clk.now())
+		c.s.Reset(h.st, uint64(code))
+		h.released(c.s.ReleaseSend(h.st))
+	})
 }
 
 func (h *handle) streamID() (StreamID, error) {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	id, err := c.s.PinID(h.st)
-	return StreamID(id), apiErr(err)
+	return lockedResult(c, func() (StreamID, error) {
+		id, err := c.s.PinID(h.st)
+		return StreamID(id), apiErr(err)
+	})
 }
 
 // flush sends the opening frame and the buffered data, waiting until they
@@ -761,15 +761,15 @@ type StreamStats struct {
 
 func (h *handle) stats() StreamStats {
 	c := h.c
-	c.lock()
-	defer c.unlock()
-	in := c.s.StreamInfo(h.st)
-	return StreamStats{BytesWritten: in.BytesWritten, BytesSent: in.BytesSent,
-		BytesAcknowledged: in.BytesAcknowledged, BytesReceived: in.BytesReceived, BytesRead: in.BytesRead,
-		DatagramsSent: in.DatagramsSent, DatagramsReceived: in.DatagramsReceived,
-		DatagramsDroppedRecv: in.DatagramsDroppedRecv, DatagramBytesSent: in.DatagramBytesSent,
-		DatagramBytesReceived: in.DatagramBytesReceived, SendBuffered: in.SendBuffered,
-		RecvBuffered: in.RecvBuffered, RecvWindow: in.RecvWindow, PipeID: PipeID(in.Pipe), PipeBound: in.PipeBound}
+	return lockedValue(c, func() StreamStats {
+		in := c.s.StreamInfo(h.st)
+		return StreamStats{BytesWritten: in.BytesWritten, BytesSent: in.BytesSent,
+			BytesAcknowledged: in.BytesAcknowledged, BytesReceived: in.BytesReceived, BytesRead: in.BytesRead,
+			DatagramsSent: in.DatagramsSent, DatagramsReceived: in.DatagramsReceived,
+			DatagramsDroppedRecv: in.DatagramsDroppedRecv, DatagramBytesSent: in.DatagramBytesSent,
+			DatagramBytesReceived: in.DatagramBytesReceived, SendBuffered: in.SendBuffered,
+			RecvBuffered: in.RecvBuffered, RecvWindow: in.RecvWindow, PipeID: PipeID(in.Pipe), PipeBound: in.PipeBound}
+	})
 }
 
 // Stats returns a snapshot of the stream's statistics; a nil s returns

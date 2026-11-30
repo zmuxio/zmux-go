@@ -90,6 +90,9 @@ func TestExportedDefaults(t *testing.T) {
 // TestDatagramStreamBytesSetting: zero is 512 KiB, a negative value
 // unlimited, a positive value itself.
 func TestDatagramStreamBytesSetting(t *testing.T) {
+	if d := core.DefaultConfig(); d.DgramStreamSize != DefaultDatagramStreamBytes || d.DatagramFlowQ != 64 {
+		t.Fatalf("core defaults: %d bytes, %d entries", d.DgramStreamSize, d.DatagramFlowQ)
+	}
 	for v, want := range map[int64]uint64{0: 512 << 10, -1: 0, 4096: 4096} {
 		cc, err := (&Config{DatagramStreamBytes: v}).coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if err != nil {

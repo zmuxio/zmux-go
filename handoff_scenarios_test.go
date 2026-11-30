@@ -15,6 +15,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/core"
+
 	"github.com/djylb/netx"
 	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
@@ -358,10 +360,13 @@ func TestListenerStopBeforeRefusalClaim(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
 		out := make(chan error, 2)
-		cfg.JoinOutcome = func(_ *Conn, _ PipeID, err error) { out <- err }
+		cfg.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; out <- err }
 		e := newMemMPEnv(t, mpConfig(), cfg)
 		x, y := net.Pipe()
-		r := &gatedIdentity{y, make(chan struct{}), make(chan struct{}), e.server}
+		// The first four identity reads (its physical keys, its identity and
+		// its sampler) are the session's the listener makes for the carrier
+		// before its class is known; the gated one is the join's.
+		r := &gatedIdentity{y, make(chan struct{}), make(chan struct{}), e.server, 4}
 		w := &countedReply{Conn: y}
 		server, client := make(chan error, 1), make(chan error, 1)
 		go func() { server <- e.lst.HandlePipe(t.Context(), PipeIO{R: r, W: w}, PipeHint{}) }()
@@ -395,10 +400,30 @@ func TestListenerStopBeforeRefusalClaim(t *testing.T) {
 
 type countedReply struct {
 	net.Conn
+	mu     sync.Mutex
+	head   []byte // the leading parameters record, while it is incomplete
 	writes atomic.Int32
+	past   bool
 }
 
-func (w *countedReply) Write(p []byte) (int, error) { w.writes.Add(1); return w.Conn.Write(p) }
+// Write counts writes past the listener's parameters record, which leads
+// every carrier (SPEC.md Section 13.2 rule 7).
+func (w *countedReply) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.past {
+		w.writes.Add(1)
+	} else {
+		w.head = append(w.head, p...)
+		if cl, n := core.Classify(w.head, MaxRecordSize); cl != core.ClassMore && (cl != core.ClassSession || n > 0) {
+			w.past = true
+			if cl != core.ClassSession || n < len(w.head) {
+				w.writes.Add(1)
+			}
+		}
+	}
+	w.mu.Unlock()
+	return w.Conn.Write(p)
+}
 
 // HS-42. Either request can leave during configuration of the paired session.
 func TestPairedSetupSurvivesOneWithdrawal(t *testing.T) {

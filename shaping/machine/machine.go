@@ -63,6 +63,9 @@ func compileMachines(defs []machineDef, includeControl bool, src rand.Source, sh
 				a := &st.enter[k]
 				fix(&a.a)
 				fix(&a.b)
+				if a.op == opReset || a.op == opInject && a.to {
+					c.caps |= shaping.CapBudget
+				}
 				if a.op == opSet || a.op == opAdd || a.op == opSub {
 					c.queue++
 				}
@@ -103,8 +106,9 @@ func (c *Compiled) factory() zmux.ShaperFactory {
 	return func(zmux.ShapedPipe) shaping.Shaper { return m.newShaper() }
 }
 
-// Policy returns the candidate plans and their rate certificate. When installing
-// a bundle, use its direction budget for the complete set of selected candidates.
+// Policy returns the candidate plans and their rate certificate. A whole
+// bundle is installed with bundle.Bundle.Policy, which shapes each kind by
+// its candidate's Policy and carries the bundle's direction budgets.
 func (c *Compiled) Policy() *zmux.ShapingPolicy {
 	p := &zmux.ShapingPolicy{Factory: c.factory(), Handshake: c.handshake()}
 	if gate := c.c.gate; gate.MinGateRate != 0 {
@@ -119,8 +123,10 @@ type mstate struct {
 	gen    uint64
 	rate   uint64
 	burst  uint64
+	window uint64 // the observation window
 	cur    int32
 	weight uint32
+	reset  bool // the window moved in this entry
 }
 
 const noTime = int64(math.MinInt64)
@@ -147,8 +153,11 @@ type shaper struct {
 	pk                        []uint64
 	pset                      []bool
 	m                         shaping.Meters
-	injection                 shaping.Injection
-	now                       int64 // microseconds on the session clock
+	injection                 shaping.Injection // the current request; ID 0: none
+	resets                    []shaping.WindowReset
+	grants                    []uint64 // the grant actions of the current entry
+	stream                    uint64   // the entry's stream context
+	now                       int64    // microseconds on the session clock
 	n                         uint64
 	seq                       uint64
 	pauseUntil                int64
@@ -156,10 +165,10 @@ type shaper struct {
 	lastWake                  int64
 	lastPause                 int64
 	lastRate, lastBurst       uint64
-	injectionOwner            int32
 	lastWeight                uint32
+	hasStream, streamOpen     bool
+	peerUni                   bool
 	stopped                   bool
-	canInject                 bool
 }
 
 func (c *compiledMachines) newShaper() *shaper {
@@ -180,6 +189,7 @@ func (c *compiledMachines) newShaper() *shaper {
 	}
 	s.q = make([]item, 0, c.queue)
 	s.dues = make([]due, 0, c.ntimer)
+	s.resets = make([]shaping.WindowReset, 0, len(c.ms))
 	s.pk = make([]uint64, c.npipe)
 	s.pset = make([]bool, c.npipe)
 	return s
@@ -202,7 +212,7 @@ func (s *shaper) val(v *value) uint64 {
 
 // Plan draws the record's fields and advances its planning entrance.
 func (s *shaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
-	s.now, s.m = int64(v.Now/time.Microsecond), v.Meters
+	s.begin(int64(v.Now/time.Microsecond), &v.Meters, nil)
 	for i := range s.ms {
 		r := s.c.ms[i].states[s.ms[i].cur].rec
 		if r == nil {
@@ -221,7 +231,7 @@ func (s *shaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
 }
 
 func (s *shaper) PlanDatagram(v *shaping.DatagramView, p *shaping.DatagramPlan) {
-	s.now, s.m = int64(v.Now/time.Microsecond), v.Meters
+	s.begin(int64(v.Now/time.Microsecond), &v.Meters, nil)
 	for i := range s.ms {
 		if r := s.c.ms[i].states[s.ms[i].cur].datagram; r != nil {
 			s.drawUnit(r, &p.UnitPlan)
@@ -256,11 +266,28 @@ func (s *shaper) drawUnit(r *record, p *shaping.UnitPlan) (target int) {
 	return target
 }
 
-// OnEvent runs an event entrance.
+// begin starts an entry at now (microseconds); e is its event, if any. The
+// enter, zero and restart chain inherits the time and stream context.
+func (s *shaper) begin(now int64, m *shaping.Meters, e *shaping.Event) {
+	s.now, s.m = now, *m
+	s.stream, s.hasStream, s.streamOpen, s.peerUni = 0, false, false, false
+	if e != nil {
+		s.stream, s.hasStream = e.Stream, e.HasStream
+		s.streamOpen, s.peerUni = e.Kind == shaping.EventStreamOpen, e.PeerUni
+	}
+	for i := range s.ms {
+		s.ms[i].reset = false
+	}
+	s.grants = s.grants[:0]
+}
+
+// OnEvent runs an event entrance. Exit notifications and carrier completion
+// are read only.
 func (s *shaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
-	s.now = int64(e.Now / time.Microsecond)
-	s.m = e.Meters
-	s.canInject = e.Kind == shaping.EventOutbound || e.Kind == shaping.EventTimer
+	if s.stopped || e.Kind.ReadOnly() {
+		return
+	}
+	s.begin(int64(e.Now/time.Microsecond), &e.Meters, e)
 	switch e.Kind {
 	case shaping.EventStart:
 		for i := range s.ms {
@@ -270,12 +297,19 @@ func (s *shaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	case shaping.EventOutbound:
 		s.fire(onOutbound, 0, uint64(e.Len), -1)
 	case shaping.EventInjectionAccepted, shaping.EventInjectionRejected:
-		if e.RequestID != 0 && e.RequestID == s.injection.ID {
-			s.injection = shaping.Injection{}
+		// The host adjudicated the request: its feedback runs whether or
+		// not a newer request took the slot, which it does not clear.
+		// A request in the slot must match its owner too; the answer to the
+		// one dispatch carries what its transitions arm.
+		if e.RequestID != 0 && int(e.RequestOwner) < len(s.ms) &&
+			(s.injection.ID != e.RequestID || s.injection.Owner == e.RequestOwner) {
+			if s.injection.ID == e.RequestID {
+				s.injection = shaping.Injection{}
+			}
 			if e.Kind == shaping.EventInjectionAccepted {
-				s.fire(onInjectionAccepted, 0, uint64(e.Len), -1)
+				s.fire(onInjectionAccepted, 0, uint64(max(e.Len, 0)), -1)
 			} else {
-				s.fire(onInjectionRejected, 0, 0, s.injectionOwner)
+				s.fire(onInjectionRejected, 0, 0, int32(e.RequestOwner))
 			}
 		}
 	case shaping.EventTimer:
@@ -287,7 +321,6 @@ func (s *shaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	default:
 		return
 	}
-	s.canInject = false
 	s.effects(r)
 	if s.stopped {
 		r.Set |= shaping.EffectStop
@@ -386,6 +419,17 @@ func (s *shaper) cond(m int32, tr *transition) bool {
 		x = s.m.EarnedBytes
 	case whatWirePPM:
 		x = shaping.WirePPM(s.m.WireSpent, s.m.EarnedBytes)
+	case whatWireOut:
+		x = s.m.WireOut
+	case whatWindowOut:
+		// A window moved in this entry has nothing dispatched yet.
+		switch {
+		case s.ms[m].reset:
+		case int(m) < len(s.m.WindowOut):
+			x = s.m.WindowOut[m]
+		case s.ms[m].window == 0:
+			x = s.m.WireOut // the first window spans the lifetime
+		}
 	}
 	y := s.val(&tr.val)
 	switch tr.cmp {
@@ -425,14 +469,32 @@ func (s *shaper) act(m int32, a *action) {
 	switch a.op {
 	case opInject:
 		if a.cancel {
-			if s.injectionOwner == m {
+			if s.injection.ID != 0 && s.injection.Owner == uint32(m) {
 				s.injection = shaping.Injection{}
 			}
-		} else if s.canInject {
-			s.requestSeq++
-			after := s.val(&a.a)
-			s.injection = shaping.Injection{ID: s.requestSeq, At: micros(uint64(s.now) + after), PadBytes: int(s.val(&a.b))}
-			s.injectionOwner = m
+			return
+		}
+		after, amount := s.val(&a.a), s.val(&a.b)
+		first := a.place == shaping.PlaceMergeStreamFirstFrame && s.streamOpen
+		if first && s.peerUni {
+			return // no local first frame: no intent
+		}
+		s.requestSeq++
+		in := shaping.Injection{ID: s.requestSeq, NotBefore: micros(uint64(s.now) + after), Owner: uint32(m), Place: a.place}
+		if a.to {
+			in.Target, in.To, in.Window = true, amount, ms.window
+		} else {
+			in.PadBytes = int(amount)
+		}
+		if first {
+			in.Stream, in.HasStream = s.stream, s.hasStream
+		}
+		s.injection = in
+	case opReset:
+		ms.window++
+		ms.reset = true
+		if s.injection.ID != 0 && s.injection.Owner == uint32(m) && s.injection.Target {
+			s.injection = shaping.Injection{} // its window is gone
 		}
 	case opPause:
 		s.pauseUntil = max(s.pauseUntil, s.now+int64(s.val(&a.a)))
@@ -469,6 +531,10 @@ func (s *shaper) act(m int32, a *action) {
 		if w := s.val(&a.a); w != 0 {
 			ms.weight = uint32(w)
 		}
+	case opGrant:
+		if n := s.val(&a.a); n > 0 {
+			s.grants = append(s.grants, n)
+		}
 	case opStop:
 		s.stopped = true
 	case opRestart:
@@ -481,6 +547,20 @@ func (s *shaper) effects(r *shaping.Effects) {
 		s.lastInjection = s.injection.ID
 		r.Set |= shaping.EffectInject
 		r.Injection = s.injection
+	}
+	s.resets = s.resets[:0]
+	for i := range s.ms {
+		if s.ms[i].reset {
+			s.resets = append(s.resets, shaping.WindowReset{Owner: uint32(i), Window: s.ms[i].window})
+		}
+	}
+	if len(s.resets) > 0 {
+		r.Set |= shaping.EffectReset
+		r.Resets = s.resets
+	}
+	if len(s.grants) > 0 {
+		r.Set |= shaping.EffectGrant
+		r.Grants = s.grants
 	}
 	wake := noTime
 	for i := range s.ms {

@@ -10,11 +10,10 @@ import (
 	"testing"
 )
 
-// TestSessionLockEntries: the session lock is taken only through lock and
-// peek and released only by their epilogues, so that every critical
-// section converts a panic into the session's end (RA-A2).
+// TestSessionLockEntries keeps production lock access within the drive
+// and its completion paths.
 func TestSessionLockEntries(t *testing.T) {
-	allowed := map[string]bool{"lock": true, "peek": true, "unlockPeek": true, "unlockWith": true, "salvage": true}
+	allowed := map[string]bool{"drive": true, "finishDrive": true, "endDrive": true}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)

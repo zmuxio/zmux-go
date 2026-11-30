@@ -53,26 +53,31 @@ func (l CapacityLimits) Envelope() int { return l.SteadyAttachments + l.JoinHead
 // SessionPolicy describes policy state needed by the core. Host callbacks
 // associated with it are installed by the driver under the same lock.
 type SessionPolicy struct {
-	Topology       map[string]Directions
-	Limits         CapacityLimits
-	Revision       uint64
-	AuthGeneration uint64
+	StabilityHold Duration
+	Topology      map[string]Directions
+	Limits        CapacityLimits
+	Revision      uint64
 }
 
 func (s *Session) SessionPolicy() SessionPolicy { return s.policy }
 
-func (s *Session) SetSessionPolicy(next SessionPolicy) error {
+func (s *Session) AuthGeneration() uint64 { return s.authGeneration }
+
+func (s *Session) SetSessionPolicy(next SessionPolicy, revokeJoinAuthorization bool) error {
 	if s.isClosing() {
 		return s.err
 	}
 	if !next.Limits.Valid() || next.Limits.Envelope() > s.cfg.SessionPolicy.Limits.Envelope() {
 		return ErrInvalid
 	}
-	if next.Revision <= s.policy.Revision || next.AuthGeneration < s.policy.AuthGeneration {
+	if next.Revision <= s.policy.Revision {
 		return ErrPolicyConflict
 	}
 	current := s.policy
 	s.policy = next
+	if revokeJoinAuthorization {
+		s.authGeneration++
+	}
 	if s.mp != nil {
 		if next.Limits.SteadyAttachments < current.Limits.SteadyAttachments ||
 			next.Limits.Envelope() < current.Limits.Envelope() {
@@ -81,9 +86,12 @@ func (s *Session) SetSessionPolicy(next SessionPolicy) error {
 		s.joinHoldChanged()
 		for _, p := range s.pipes {
 			s.applyMemberTopology(p)
+			if next.StabilityHold != current.StabilityHold {
+				s.syncPipeHealth(p)
+			}
 		}
-		if next.AuthGeneration > current.AuthGeneration {
-			s.revokePeerMembers(next.AuthGeneration)
+		if revokeJoinAuthorization {
+			s.revokePeerMembers(s.authGeneration)
 		}
 	}
 	s.NotifyCapacity()
@@ -153,7 +161,16 @@ const (
 // RequiredDirections reports the directions the session must keep covered.
 func (*Session) RequiredDirections() Directions { return DirectionBoth }
 
+// directionCoverage is what p covers: nothing while it is held.
 func (s *Session) directionCoverage(p *Pipe) (covered, stable Directions) {
+	if p.mp != nil && p.mp.keepaliveOnly() {
+		return 0, 0 // a held attachment covers neither direction
+	}
+	return s.healthCoverage(p)
+}
+
+// healthCoverage is what p's health covers, whether or not it is held.
+func (s *Session) healthCoverage(p *Pipe) (covered, stable Directions) {
 	h := s.pipeHealth(p)
 	if !h.PeerAttached {
 		return 0, 0

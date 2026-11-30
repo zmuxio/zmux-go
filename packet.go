@@ -12,11 +12,12 @@ import (
 	"sync/atomic"
 
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
 )
 
 // capsuleDatagram is the RFC 9297 DATAGRAM capsule type.
-const capsuleDatagram = 0x00
+const capsuleDatagram = wire.CapsuleDatagram
 
 // DefaultMaxPacket is the default PacketOptions.MaxPacket.
 const DefaultMaxPacket = 65535
@@ -28,11 +29,14 @@ const packetChunk = 64 << 10
 type PacketPolicy uint8
 
 const (
-	// PacketPreferDatagram sends a packet as a datagram when the stream has
-	// datagrams and the packet fits the stream's MaxDatagramPayload at
-	// that moment, otherwise as a capsule in the stream. A datagram that
-	// the send queue or a limiter drops is lost; it is never resent as a
-	// capsule.
+	// PacketPreferDatagram sends a packet as a datagram when the stream
+	// can, and as a capsule in the stream when the session or next hop has
+	// no datagrams or the packet exceeds the structural datagram limit
+	// negotiated with the peer. A packet that exceeds only the current
+	// path or record limit (a TLS record, say) is refused with
+	// *DatagramTooLargeError and counted in DroppedTooLarge. A datagram
+	// that the send queue, a limiter or its deadline drops is lost; it is
+	// never resent as a capsule.
 	PacketPreferDatagram PacketPolicy = iota
 	// PacketStreamOnly sends every packet as a capsule: in order and
 	// reliably.
@@ -54,6 +58,34 @@ func (p PacketPolicy) String() string {
 		return "datagram only"
 	}
 	return "PacketPolicy(?)"
+}
+
+// PacketForm is how TryWritePacket sent a packet.
+type PacketForm uint8
+
+const (
+	// PacketFormDatagram is a packet admitted as a datagram.
+	PacketFormDatagram PacketForm = iota + 1
+	// PacketFormCapsule is a capsule committed whole to the stream's send
+	// buffer; it is sent reliably from there.
+	PacketFormCapsule
+	// PacketFormCapsuleQueued is a queued capsule. It is committed when
+	// the stream drains, or dropped later (queue_overflow, deadline,
+	// flow_closed), which only the counters report.
+	PacketFormCapsuleQueued
+)
+
+// String returns the form's name ("capsule_queued").
+func (f PacketForm) String() string {
+	switch f {
+	case PacketFormDatagram:
+		return "datagram"
+	case PacketFormCapsule:
+		return "capsule"
+	case PacketFormCapsuleQueued:
+		return "capsule_queued"
+	}
+	return "PacketForm(?)"
 }
 
 // PacketOptions configure a PacketStream; the zero value is the default.
@@ -78,15 +110,29 @@ type Packet struct {
 	Datagram bool
 }
 
-// PacketStats are the counts of a PacketStream.
+// PacketStats are the counts of a PacketStream. The send counts belong to
+// the session core; the receive counts to the PacketStream.
 type PacketStats struct {
-	// SentDatagrams and SentCapsules count the packets sent each way.
+	// SentDatagrams counts the datagrams handed to a carrier, SentCapsules
+	// the capsules committed to the stream (each once).
 	SentDatagrams, SentCapsules uint64
-	// DroppedTooLarge counts the packets PacketDatagramOnly did not send
-	// because they did not fit; DroppedLimited those the session's
-	// datagram send limiter refused. Datagrams dropped later, from a full
-	// send queue, are counted by the session (DatagramsDroppedSend).
+	// DroppedTooLarge counts the packets of any policy not sent because
+	// they did not fit; DroppedLimited those the session's datagram send
+	// limiter refused.
 	DroppedTooLarge, DroppedLimited uint64
+	// QueuedCapsules counts the capsules that were queued rather than
+	// committed at once.
+	QueuedCapsules uint64
+	// DroppedOverflow counts the stream's packets, of either form, dropped
+	// as the oldest to fit a newer one within DatagramStreamBytes (an
+	// evicted datagram is also in the session's DatagramsDroppedSend);
+	// DroppedDeadline the capsules whose deadline passed in the queue;
+	// DroppedClosed the capsules queued when the sending part or the
+	// session ended (flow_closed).
+	DroppedOverflow, DroppedDeadline, DroppedClosed uint64
+	// PendingCapsuleBytes is the payload of the capsules queued or
+	// committed but not yet written (a gauge).
+	PendingCapsuleBytes uint64
 	// ReceivedDatagrams and ReceivedCapsules count the packets received
 	// each way; SkippedCapsules the capsules of other types skipped.
 	ReceivedDatagrams, ReceivedCapsules, SkippedCapsules uint64
@@ -112,16 +158,20 @@ var (
 // the others; those sent as capsules arrive in order. Capsules of other
 // types are skipped.
 //
+// Capsules wait in one queue of the session, shared by WritePacket and
+// TryWritePacket, and move whole into the stream as it drains; the stream
+// order is the queue order. The queue and the stream's queued datagrams
+// share the stream's DatagramStreamBytes budget: a packet that does not
+// fit drops the oldest queued datagrams and TryWritePacket capsules.
+//
 // A PacketStream owns its stream: once wrapped, the stream's bytes and
 // datagrams are read and written only through it. Its deadlines still
 // apply. ReadPacket and WritePacket may run concurrently with each other
 // (one reader and one writer); concurrent calls of the same method are
-// serialized. Close, CancelRead, CancelWrite and Stats may be called at
-// any time.
+// serialized. TryWritePacket, Close, CancelRead, CancelWrite and Stats may
+// be called at any time.
 type PacketStream struct {
 	st   *Stream
-	wbuf []byte // capsule header being written (under wmu)
-	werr error  // the write side's capsule framing broke (under wmu)
 	rerr error  // the read side ended for good (under rmu)
 	dst  []byte // payload of the capsule being read
 	ch   Chunk  // bytes read from the stream, from off on unparsed
@@ -131,7 +181,7 @@ type PacketStream struct {
 	max  int
 	hn   int // bytes in hdr
 	rmu  sync.Mutex
-	wmu  sync.Mutex
+	wmu  sync.Mutex // one blocking writer waits on the stream at a time
 	cnt  packetCounters
 	hdr  [3 * 8]byte
 	// inValue: the header of cur is complete; dstOwned: dst is not the
@@ -140,8 +190,9 @@ type PacketStream struct {
 	policy            PacketPolicy
 }
 
+// packetCounters are the receive counts.
 type packetCounters struct {
-	sentDgram, sentCapsule, tooLarge, limited, recvDgram, recvCapsule, skipped atomic.Uint64
+	recvDgram, recvCapsule, skipped atomic.Uint64
 }
 
 // NewPacketStream wraps a bidirectional stream, opened or accepted, as a
@@ -161,38 +212,79 @@ func NewPacketStream(st *Stream, opts *PacketOptions) (*PacketStream, error) {
 	if o.MaxPacket == 0 {
 		o.MaxPacket = DefaultMaxPacket
 	}
+	h := st.h
+	h.c.locked(func() { h.c.s.EnablePacketStream(h.st, o.MaxPacket) })
 	return &PacketStream{st: st, max: o.MaxPacket, policy: o.Policy}, nil
 }
 
 // WritePacket sends a packet with Context ID contextID (0 when the
 // application uses none) as the policy says. A datagram never blocks; a
-// capsule waits for room in the stream until ctx ends or the write
-// deadline passes. A ctx that has ended before the call sends nothing, and
-// a capsule given up before its first byte is never sent later. A capsule
-// interrupted part-way leaves the stream
-// unusable for packets: its sending part is reset with ZMUX_CANCELLED and
-// later writes fail.
+// capsule enters the stream's capsule queue and waits there, never
+// dropped for a newer packet, until it is committed whole to the stream,
+// ctx ends or the write deadline passes. A ctx that has ended before the
+// call sends nothing, and a capsule given up before it was committed is
+// never sent and leaves the stream usable.
 func (p *PacketStream) WritePacket(ctx context.Context, contextID uint64, b []byte) error {
 	return p.WritePacketWith(ctx, contextID, b, DatagramSendOptions{})
 }
 
 // WritePacketWith applies the datagram options for one hop.
 func (p *PacketStream) WritePacketWith(ctx context.Context, contextID uint64, b []byte, o DatagramSendOptions) error {
+	if err := ctx.Err(); err != nil {
+		if p == nil || p.st == nil {
+			return net.ErrClosed
+		}
+		return err // ended before any byte: nothing is sent later
+	}
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	_, w, err := p.send(ctx, contextID, b, o, true)
+	if w == nil || err != nil {
+		return err
+	}
+	h := p.st.h
+	c := h.c
+	cut, err := h.waitOn(ctx, &h.wsig, nil, h.wwait, func() (bool, error) { return w.Done() }, nil)
+	if cut {
+		c.locked(func() {
+			if !c.s.CancelCapsule(h.st, w) {
+				if _, e := w.Done(); e == nil {
+					err = nil // committed meanwhile: it is sent
+				}
+			}
+		})
+	}
+	return err
+}
+
+// TryWritePacket sends a packet as WritePacket does without ever waiting:
+// a capsule that cannot be committed at once is queued
+// (PacketFormCapsuleQueued) and may be dropped later as the oldest when
+// the stream's DatagramStreamBytes budget overflows. Errors are those of
+// WritePacket that need no wait.
+func (p *PacketStream) TryWritePacket(contextID uint64, b []byte) (PacketForm, error) {
+	return p.TryWritePacketWith(contextID, b, DatagramSendOptions{})
+}
+
+// TryWritePacketWith applies the datagram options for one hop.
+func (p *PacketStream) TryWritePacketWith(contextID uint64, b []byte, o DatagramSendOptions) (PacketForm, error) {
+	f, _, err := p.send(context.Background(), contextID, b, o, false)
+	return f, err
+}
+
+func (p *PacketStream) send(ctx context.Context, contextID uint64, b []byte, o DatagramSendOptions, wait bool) (PacketForm, *core.CapsuleWait, error) {
 	if p == nil || p.st == nil {
-		return net.ErrClosed
+		return 0, nil, net.ErrClosed
 	}
 	if err := o.validate(); err != nil {
-		return err
+		return 0, nil, err
 	}
 	defer runtime.KeepAlive(p.st)
 	if len(b) > p.max {
-		return ErrPacketTooLarge
-	}
-	if err := ctx.Err(); err != nil {
-		return err // ended before any byte: nothing is sent later
+		return 0, nil, ErrPacketTooLarge
 	}
 	if contextID > varint.MaxVarint {
-		return fmt.Errorf("%w: Context ID above 2^62-1", ErrInvalidConfig)
+		return 0, nil, fmt.Errorf("%w: Context ID above 2^62-1", ErrInvalidConfig)
 	}
 	h := p.st.h
 	representation := core.DatagramOnly
@@ -203,56 +295,10 @@ func (p *PacketStream) WritePacketWith(ctx context.Context, contextID uint64, b 
 		representation = core.DatagramOrCapsule
 	case PacketDatagramOnly:
 	}
-	admission, err := h.c.admitDatagram(ctx, core.DatagramRequest{
+	return h.c.admitPacket(ctx, core.DatagramRequest{
 		Stream: h.st, Context: contextID, Payload: b, Options: h.c.clk.datagramOptions(o), At: h.c.clk.now(),
-		Representation: representation, FirstDatagram: p.countSentDatagram,
-	})
-	if admission == core.DatagramCapsule {
-		return p.writeCapsule(ctx, contextID, b)
-	}
-	if drop, ok := errors.AsType[DatagramDroppedError](err); ok && drop.Reason == DatagramDropLimiter {
-		p.cnt.limited.Add(1)
-	}
-	if _, ok := errors.AsType[*DatagramTooLargeError](err); ok {
-		p.cnt.tooLarge.Add(1)
-	}
-	return err
-}
-
-func (p *PacketStream) countSentDatagram(_ bool) { p.cnt.sentDgram.Add(1) }
-
-func (p *PacketStream) writeCapsule(ctx context.Context, cx uint64, b []byte) error {
-	p.wmu.Lock()
-	defer p.wmu.Unlock()
-	if p.werr != nil {
-		return p.werr
-	}
-	p.wbuf = appendCapsuleHeader(p.wbuf[:0], cx, len(b))
-	h := p.st.h
-	n, err := h.write(ctx, p.wbuf)
-	if err == nil {
-		var m int
-		m, err = h.write(ctx, b)
-		n += m
-	}
-	if err != nil {
-		if n > 0 {
-			// The peer would read the next capsule from inside this one.
-			h.cancelWrite(StreamCancelled)
-			p.werr = fmt.Errorf("zmux: packet stream write interrupted: %w", err)
-		}
-		return err
-	}
-	p.cnt.sentCapsule.Add(1)
-	return nil
-}
-
-// appendCapsuleHeader appends the Type, Length and Context ID of a
-// DATAGRAM capsule with an n-byte payload.
-func appendCapsuleHeader(b []byte, cx uint64, n int) []byte {
-	b = varint.AppendVarint(b, capsuleDatagram)
-	b = varint.AppendVarint(b, uint64(varint.SizeVarint(cx)+n))
-	return varint.AppendVarint(b, cx)
+		Representation: representation,
+	}, wait)
 }
 
 // ReadPacket returns the next packet, waiting until ctx ends or the read
@@ -405,12 +451,13 @@ func (p *PacketStream) fail(err error) error {
 	return err
 }
 
-// Close finishes the sending part (FIN) once queued capsules are sent;
-// packets can still be read.
+// Close finishes the sending part (FIN) after the capsules committed to
+// the stream; capsules still queued are dropped (flow_closed) and a
+// waiting WritePacket fails. Packets can still be read.
 func (p *PacketStream) Close() error { return p.st.Close() }
 
-// CancelWrite resets the sending part with code; queued capsules are
-// discarded.
+// CancelWrite resets the sending part with code; queued and committed
+// capsules are discarded.
 func (p *PacketStream) CancelWrite(code StreamErrorCode) { p.st.CancelWrite(code) }
 
 // CancelRead stops the receiving part with code.
@@ -418,77 +465,39 @@ func (p *PacketStream) CancelRead(code StreamErrorCode) { p.st.CancelRead(code) 
 
 // Stats returns the stream's packet counts.
 func (p *PacketStream) Stats() PacketStats {
+	h := p.st.h
+	var sc core.PacketSendStats
+	h.c.locked(func() { sc = h.c.s.PacketStats(h.st) })
 	c := &p.cnt
 	return PacketStats{
-		SentDatagrams: c.sentDgram.Load(), SentCapsules: c.sentCapsule.Load(),
-		DroppedTooLarge: c.tooLarge.Load(), DroppedLimited: c.limited.Load(),
-		ReceivedDatagrams: c.recvDgram.Load(), ReceivedCapsules: c.recvCapsule.Load(),
+		SentDatagrams: sc.SentDatagrams, SentCapsules: sc.SentCapsules,
+		DroppedTooLarge: sc.DroppedTooLarge, DroppedLimited: sc.DroppedLimited,
+		QueuedCapsules: sc.QueuedCapsules, DroppedOverflow: sc.DroppedOverflow,
+		DroppedDeadline: sc.DroppedDeadline, DroppedClosed: sc.DroppedClosed,
+		PendingCapsuleBytes: sc.PendingCapsuleBytes,
+		ReceivedDatagrams:   c.recvDgram.Load(), ReceivedCapsules: c.recvCapsule.Load(),
 		SkippedCapsules: c.skipped.Load(),
 	}
 }
 
-// capsuleHeader is a parsed capsule header; for DATAGRAM it includes the
-// Context ID, and payload is the rest of the Value.
+// capsuleHeader is a parsed capsule header (wire.CapsuleHeader).
 type capsuleHeader struct {
 	typ, cx, payload uint64
 	n                int // header bytes
 }
 
-// varintNeed returns how many more bytes the varint starting b needs.
-func varintNeed(b []byte) int {
-	if len(b) == 0 {
-		return 1
-	}
-	return 1<<(b[0]>>6) - len(b)
-}
-
 func packetUnknownLimit(maxPayload int) uint64 { return min(MaxRecordSize, uint64(maxPayload)+8) }
 
-// parseCapsuleHeader parses a capsule header (Type, Length, and for
-// DATAGRAM the Context ID) at the start of b with a receive bound of limit
-// payload bytes; need is the bytes still missing (0: complete). A Length
-// above maxUnknown for an unknown type, a DATAGRAM payload above limit, and a DATAGRAM
-// Value too short for its Context ID are errors.
-func parseCapsuleHeader(b []byte, limit int, maxUnknown uint64) (h capsuleHeader, need int, err error) {
-	typ, i := varint.ConsumeVarint(b)
-	if i == 0 {
-		return h, varintNeed(b), nil
+// parseCapsuleHeader is wire.ParseCapsuleHeader with the package's errors.
+func parseCapsuleHeader(b []byte, limit int, maxUnknown uint64) (capsuleHeader, int, error) {
+	h, need, err := wire.ParseCapsuleHeader(b, limit, maxUnknown)
+	switch {
+	case errors.Is(err, wire.ErrCapsuleOversized):
+		err = errCapsuleOversized
+	case errors.Is(err, wire.ErrCapsuleTruncated):
+		err = errCapsuleTruncated
 	}
-	ln, k := varint.ConsumeVarint(b[i:])
-	if k == 0 {
-		return h, varintNeed(b[i:]), nil
-	}
-	i += k
-	h.typ = typ
-	if typ != capsuleDatagram {
-		if ln > maxUnknown {
-			return h, 0, errCapsuleOversized
-		}
-		h.payload, h.n = ln, i
-		return h, 0, nil
-	}
-	if ln > uint64(limit)+8 {
-		return h, 0, errCapsuleOversized
-	}
-	if ln == 0 {
-		return h, 0, errCapsuleTruncated
-	}
-	if len(b) == i {
-		return h, 1, nil
-	}
-	l := 1 << (b[i] >> 6)
-	if uint64(l) > ln {
-		return h, 0, errCapsuleTruncated
-	}
-	if len(b) < i+l {
-		return h, i + l - len(b), nil
-	}
-	h.cx, _ = varint.ConsumeVarint(b[i:])
-	h.payload, h.n = ln-uint64(l), i+l
-	if h.payload > uint64(limit) {
-		return h, 0, errCapsuleOversized
-	}
-	return h, 0, nil
+	return capsuleHeader{typ: h.Type, cx: h.Context, payload: h.Payload, n: h.Len}, need, err
 }
 
 // waitPacket waits until the stream has a datagram (returned, ok true) or
@@ -517,8 +526,8 @@ func (h *handle) waitPacket(ctx context.Context) (uint64, []byte, bool, error) {
 func (h *handle) tryPacket() (uint64, []byte, bool) {
 	h.rmu.Lock()
 	defer h.rmu.Unlock()
-	h.c.lock()
-	defer h.c.unlock()
-	h.c.s.SetNow(h.c.clk.now()) // sojourns are current (DatagramQueueDelay)
-	return h.c.s.RecvStreamDatagram(h.st)
+	return lockedTriple(h.c, func() (uint64, []byte, bool) {
+		h.c.s.SetNow(h.c.clk.now()) // sojourns are current (DatagramQueueDelay)
+		return h.c.s.RecvStreamDatagram(h.st)
+	})
 }

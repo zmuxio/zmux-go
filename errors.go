@@ -132,6 +132,20 @@ func (e *HandshakeTimeoutError) Is(t error) bool {
 	return t == ErrHandshakeTimeout || t == net.ErrClosed
 }
 
+// HandshakeFailedError reports that the bootstrap carrier's own handshake
+// (TLS, QUIC, a secure carrier Establish) failed before it completed: no
+// session existed and nothing was sent in reply to the peer's early bytes.
+// It matches ErrHandshakeFailed and net.ErrClosed.
+type HandshakeFailedError struct{}
+
+// Error describes the failure.
+func (e *HandshakeFailedError) Error() string { return "zmux: carrier handshake failed" }
+
+// Is matches ErrHandshakeFailed and net.ErrClosed.
+func (e *HandshakeFailedError) Is(t error) bool {
+	return t == ErrHandshakeFailed || t == net.ErrClosed
+}
+
 // EarlyDataRejectedError reports that the peer could not take early data
 // and processed none of it: retry on a new session (see EarlyData). It
 // matches ErrEarlyDataRejected and net.ErrClosed, and IsRetryable reports
@@ -284,6 +298,9 @@ var (
 	// ErrHandshakeTimeout reports that the peer's transport parameters did not
 	// arrive in time (*HandshakeTimeoutError).
 	ErrHandshakeTimeout = errors.New("zmux: handshake timeout")
+	// ErrHandshakeFailed reports that the bootstrap carrier's handshake
+	// failed before completion (*HandshakeFailedError).
+	ErrHandshakeFailed = errors.New("zmux: carrier handshake failed")
 	// ErrEarlyDataRejected reports that the peer rejected early data and
 	// processed none of it (*EarlyDataRejectedError).
 	ErrEarlyDataRejected = errors.New("zmux: early data rejected")
@@ -394,6 +411,8 @@ var (
 	// ErrPipeGone is returned by Pipe methods once the session no longer
 	// knows the attachment.
 	ErrPipeGone = core.ErrPipeGone
+	// ErrPipeDirection means the attachment has no send direction.
+	ErrPipeDirection = errors.New("zmux: pipe has no send direction")
 	// ErrPipeAborted is what Pipe.Wait returns for a pipe this endpoint
 	// removed abruptly with Pipe.Abort or to make room for another.
 	// It also matches ErrPipeGone through errors.Is.
@@ -436,6 +455,8 @@ func sessionErr(e *core.SessionError) error {
 		return &IdleTimeoutError{Remote: e.Remote}
 	case core.CloseHandshakeTimeout:
 		return &HandshakeTimeoutError{}
+	case core.CloseHandshakeFailed:
+		return &HandshakeFailedError{}
 	case core.CloseEarlyRejected:
 		return &EarlyDataRejectedError{}
 	case core.CloseResumeTimeout:

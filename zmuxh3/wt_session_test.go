@@ -62,7 +62,7 @@ func draft16Peers(t *testing.T, ctx context.Context, config *quic.Config, before
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = qc.CloseWithError(0, "") })
-	cc, err := tr.NewClientConn(qc)
+	cc, err := tr.NewClientConn(ctx, qc)
 	if err != nil {
 		t.Fatal(err)
 	}

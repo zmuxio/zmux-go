@@ -219,18 +219,18 @@ func (l *laneStream) Abort(_ error) { _ = l.finish(true, l.outer.releaseNestedLa
 // lanesPayOff: over a single TCP pipe the outer streams share one ordered
 // byte stream and lanes would recover nothing.
 func (c *Conn) lanesPayOff() bool {
-	c.lock()
-	defer c.unlock()
-	n := 0
-	for _, id := range c.s.PipeIDs(nil) {
-		if pi, ok := c.s.PipeInfo(id); ok && pi.HasOut && (pi.OutState == core.OutActive || pi.OutState == core.OutJoining) {
-			n++
-			if pi.LanesOut > 1 {
-				return true
+	return lockedValue(c, func() bool {
+		n := 0
+		for _, id := range c.s.PipeIDs(nil) {
+			if pi, ok := c.s.PipeInfo(id); ok && pi.HasOut && (pi.OutState == core.OutActive || pi.OutState == core.OutJoining) {
+				n++
+				if pi.LanesOut > 1 {
+					return true
+				}
 			}
 		}
-	}
-	return n > 1
+		return n > 1
+	})
 }
 
 // openNestedLane opens an outer stream as a lane of a nested pipe in one
@@ -242,26 +242,26 @@ func (c *Conn) openNestedLane() (*Stream, bool) {
 	if !c.lanesPayOff() {
 		return nil, false
 	}
-	c.lock()
-	defer c.unlock()
-	p, ok := c.s.PeerParams()
-	if !ok || uint64(c.nestedLanes+1) > p.MaxStreamsBidi/2 || c.s.OpenersWaiting(true) {
-		return nil, false
-	}
-	st, err := c.s.OpenStream(true)
-	if err != nil {
-		return nil, false
-	}
-	c.nestedLanes++
-	return newStream(c.newHandle(st)), true
+	return lockedPair(c, func() (*Stream, bool) {
+		p, ok := c.s.PeerParams()
+		if !ok || uint64(c.nestedLanes+1) > p.MaxStreamsBidi/2 || c.s.OpenersWaiting(true) {
+			return nil, false
+		}
+		st, err := c.s.OpenStream(true)
+		if err != nil {
+			return nil, false
+		}
+		c.nestedLanes++
+		return newStream(c.newHandle(st)), true
+	})
 }
 
 func (c *Conn) releaseNestedLane() {
-	c.lock()
-	defer c.unlock()
-	if c.nestedLanes > 0 {
-		c.nestedLanes--
-	}
+	c.locked(func() {
+		if c.nestedLanes > 0 {
+			c.nestedLanes--
+		}
+	})
 }
 
 // ---- loops ----

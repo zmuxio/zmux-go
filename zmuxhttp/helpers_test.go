@@ -87,7 +87,7 @@ func doReqHeader(t *testing.T, c *http.Client, method, url string, body []byte, 
 // variantNamed is the per-variant count of name (zero if none).
 func variantNamed(vs []zmux.VariantStat, name string) zmux.VariantStat {
 	for _, v := range vs {
-		if !v.Overflow && v.Name == name {
+		if v.Name == name {
 			return v
 		}
 	}

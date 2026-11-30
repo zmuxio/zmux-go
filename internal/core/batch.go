@@ -29,7 +29,8 @@ type Batch struct {
 	msgs                         [][]byte             // Messages' result, reused
 	mbuf                         carrierio.FlatBuffer // message and flat-write storage, reused
 	cover                        coverResult
-	extraSpans                   [][2]int // encoded byte ranges introduced by shaping
+	obs                          obsDispatch // the pipe instance's observation of this submission
+	extraSpans                   [][2]int    // encoded byte ranges introduced by shaping
 	dispatch                     shapeDispatch
 	n                            int
 	pos                          uint64 // the lane position bytes of the batch, owed to WriteDone
@@ -124,7 +125,7 @@ func (b *Batch) reset() {
 	b.recs = b.recs[:0]
 	b.n = 0
 	b.pos = 0
-	b.owner, b.shape, b.cover, b.provisional = nil, nil, coverResult{}, false
+	b.owner, b.shape, b.cover, b.provisional, b.obs = nil, nil, coverResult{}, false, obsDispatch{}
 	b.dispatch = shapeDispatch{}
 	b.trackProgress = false
 	b.Shutdown = false
@@ -210,6 +211,8 @@ func (b *Batch) release() {
 type recWriter struct {
 	b         *Batch
 	stopShape *pipeShape
+	quality   *ackState // PIPE_QUALITY source for the records of qualityOn
+	qualityOn *Pipe
 	pipe      *Pipe // the pipe of the batch (multipath retention)
 	sh        *pipeShape
 	// The shaping gate of the batch's pipe, read live: a gate that a
@@ -237,6 +240,8 @@ type recWriter struct {
 	dataSpent                                            uint64 // stream data bytes charged to the room
 	baseFrames, padStart, padLen, lengthStart, lengthLen int
 	added                                                uint64
+	qualityStart, qualityLen                             int
+	qualityLengthStart, qualityLengthLen                 int
 	coverStart, coverLen                                 int
 	dataRoom                                             int64  // stream data the limiter lets through; <0: no limit
 	cut                                                  int    // largest frames bytes of the open record when below recMax; 0: none
@@ -502,6 +507,9 @@ func (w *recWriter) stream(id, off uint64, data []byte, pn pin, fin bool, own in
 	}
 	w.begin()
 	w.flushPend(true)
+	if off == 0 {
+		w.streamFirstFrame(id)
+	}
 	w.pend = pendStream{on: true, id: id, off: off, data: data, pin: pn, fin: fin, n: len(data)}
 	w.pendPins = len(w.b.pins)
 	if !pn.none() {
@@ -708,11 +716,15 @@ func (w *recWriter) end() {
 	if !w.open {
 		return
 	}
+	if a := w.quality; a != nil && a.qualityAdmits(w, w.qualityOn) {
+		a.writeQuality(w)
+	}
 	if w.sh != nil && w.sh.planned && w.recBytes+w.pendLen(false) > 0 {
 		w.endShaped()
 	} else {
 		w.flushPend(false)
 	}
+	w.endMerge()
 	w.open = false
 	if w.recBytes == 0 {
 		// Nothing was added: drop the reserved Size segment.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,14 +11,16 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zmuxio/zmux-go"
 )
 
 // The test binary is its own peer: with DGPEER_RUN set it runs main instead
@@ -109,12 +112,38 @@ func TestEchoOverTheChannel(t *testing.T) {
 		t.Fatalf("no LISTEN line: %q", lines.Text())
 	}
 
-	client, err := peerCmd(ctx, "client", addr, strconv.Itoa(n)).Output()
-	if err != nil {
+	ready := func(c *zmux.Conn) error {
+		// A reliable echo proves that the server accepted the session and
+		// processed our parameters before we send the first datagram.
+		stream, err := c.OpenStreamSync(ctx)
+		if err != nil {
+			return err
+		}
+		deadline, _ := ctx.Deadline()
+		if err := stream.SetDeadline(deadline); err != nil {
+			return err
+		}
+		if _, err := stream.Write([]byte{1}); err != nil {
+			return err
+		}
+		if err := stream.Close(); err != nil {
+			return err
+		}
+		var reply [1]byte
+		if _, err := io.ReadFull(stream, reply[:]); err != nil {
+			return err
+		}
+		if reply[0] != 1 {
+			return fmt.Errorf("unexpected readiness echo %x", reply)
+		}
+		return nil
+	}
+	var client bytes.Buffer
+	if err := dial(ctx, addr, n, &client, ready); err != nil {
 		t.Fatalf("client: %v", err)
 	}
 	want := [4]int{n, n, n, n}
-	if got := counts(t, strings.TrimSpace(string(client))); got != want {
+	if got := counts(t, strings.TrimSpace(client.String())); got != want {
 		t.Fatalf("client counts %v, want %v", got, want)
 	}
 

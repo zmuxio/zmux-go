@@ -404,8 +404,8 @@ func (s *Session) checkResumed() {
 	}
 	act, open := false, false
 	for _, p := range s.pipes {
-		if p.mp == nil || p.mp.retired {
-			continue
+		if p.mp == nil || p.mp.retired || p.mp.keepaliveOnly() {
+			continue // a held pipe ends no suspension
 		}
 		if p.out != nil && p.mp.out == OutActive {
 			act = true

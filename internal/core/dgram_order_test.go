@@ -24,7 +24,7 @@ func batchFrameOrder(t *testing.T, b *Batch) string {
 		all = all[n+int(size):]
 		for len(rec) > 0 {
 			var f wire.Frame
-			l, err := wire.DecodeFrame(rec, &f)
+			l, err := decodeTestFrame(rec, &f)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -135,7 +135,7 @@ func TestStreamDatagramsFollowUnackedOpening(t *testing.T) {
 			all = all[n+int(size):]
 			for len(rec) > 0 {
 				var f wire.Frame
-				l, err := wire.DecodeFrame(rec, &f)
+				l, err := decodeTestFrame(rec, &f)
 				if err != nil {
 					t.Fatal(err)
 				}

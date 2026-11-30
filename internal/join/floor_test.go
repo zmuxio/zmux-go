@@ -45,7 +45,7 @@ func TestHandshakeMessageFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, _, err := Accept(mustHello(t, j), Stream, psk, nil, anyGroup)
+	a, _, err := Accept(mustHello(t, j), Stream, psk, nil, anyGroup, false)
 	if err != nil {
 		t.Fatal(err)
 	}

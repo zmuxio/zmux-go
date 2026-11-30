@@ -14,7 +14,6 @@ import (
 // Errors rejected before a segment profile is installed.
 var (
 	ErrRange      = errors.New("range")
-	ErrVersion    = errors.New("unsupported_version")
 	ErrCapability = errors.New("unsupported_capability")
 )
 
@@ -32,10 +31,7 @@ type Profile struct {
 }
 
 // Compile validates the entire table before it can replace a live profile.
-func Compile(version uint32, limits shaping.ProfileLimits, ranges []Range) (*Profile, error) {
-	if version != 1 {
-		return nil, ErrVersion
-	}
+func Compile(limits shaping.ProfileLimits, ranges []Range) (*Profile, error) {
 	if !limits.Valid() {
 		return nil, ErrRange
 	}

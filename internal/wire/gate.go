@@ -11,6 +11,8 @@ type Gates struct {
 	Priority      bool
 	Multipath     bool
 	PipeAck       bool
+	PeerQuality   bool
+	Hold          bool // zmux_pipe_hold negotiated: PIPE_STATUS may carry Status 2
 	Lanes         bool // lanes available toward the receiver
 	DatagramAck   bool // the peer can report this endpoint's datagrams
 }
@@ -43,10 +45,14 @@ func CheckGate(f *Frame, g *Gates) *Error {
 		ok = g.GoAway
 	case KindPriorityUpdate:
 		ok = g.Priority
-	case KindPipePing, KindPipeAbandon, KindPipeStatus, KindSessionEpoch:
+	case KindPipeStatus:
+		ok = g.Multipath && (f.Status != PipeStatusHeld || g.Hold)
+	case KindPipePing, KindPipeAbandon, KindSessionEpoch:
 		ok = g.Multipath
 	case KindPipeAck:
 		ok = g.Multipath || g.PipeAck
+	case KindPipeQuality:
+		ok = g.PeerQuality
 	case KindPipeLane:
 		ok = g.Lanes
 	case KindDatagramAck:

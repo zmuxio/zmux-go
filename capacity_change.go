@@ -171,72 +171,72 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 		plans[i], ready[i] = m, plan
 	}
 
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	if owner != nil {
-		if !owner.currentLocked(revision) || owner.ctx.Err() != nil {
-			return nil, ErrStaleBinding
-		}
-		if cause == AttemptReplace {
-			if err := owner.checkQualityLocked(owner.target, false); err != nil {
-				return nil, err
+	return lockedResult(c, func() (*CapacityChange, error) {
+		c.s.SetNow(c.clk.now())
+		if owner != nil {
+			if !owner.currentLocked(revision) || owner.ctx.Err() != nil {
+				return nil, ErrStaleBinding
+			}
+			if cause == AttemptReplace {
+				if err := owner.checkQualityLocked(owner.target, false); err != nil {
+					return nil, err
+				}
+			}
+			if owner.batch != nil {
+				return nil, ErrChangePending
+			}
+			if len(plans) > 1 && cause != AttemptReplace {
+				return nil, errControllerBatchLayout
 			}
 		}
-		if owner.batch != nil {
-			return nil, ErrChangePending
+		if c.nextCapacityBatch == ^uint64(0) {
+			return nil, ErrInvalidConfig
 		}
-		if len(plans) > 1 {
-			return nil, errControllerBatchLayout
+		timeout := req.Timeout
+		if timeout == 0 {
+			timeout = c.cfg.joinTimeout()
 		}
-	}
-	if c.nextCapacityBatch == ^uint64(0) {
-		return nil, ErrInvalidConfig
-	}
-	timeout := req.Timeout
-	if timeout == 0 {
-		timeout = c.cfg.joinTimeout()
-	}
-	end := c.s.Now().Add(core.Duration(timeout))
-	var b *core.CapacityBatch
-	var err error
-	if cause == AttemptRecovery {
-		if len(ready) != 0 || len(req.Drain) != 0 || req.MinEpoch != 0 {
-			return nil, errControllerBatchLayout
+		end := c.s.Now().Add(core.Duration(timeout))
+		var b *core.CapacityBatch
+		var err error
+		if cause == AttemptRecovery {
+			if len(ready) != 0 || len(req.Drain) != 0 || req.MinEpoch != 0 {
+				return nil, errControllerBatchLayout
+			}
+			b, err = c.s.BeginRecoveryBatch(req.PolicyRevision)
+		} else {
+			b, err = c.s.BeginCapacityBatch(req.PolicyRevision, req.MinEpoch, end, ready, req.Drain)
 		}
-		b, err = c.s.BeginRecoveryBatch(req.PolicyRevision)
-	} else {
-		b, err = c.s.BeginCapacityBatch(req.PolicyRevision, req.MinEpoch, end, ready, req.Drain)
-	}
-	if err != nil {
-		return nil, apiErr(err)
-	}
-	var deadline time.Time
-	var setup context.Context
-	var cancel context.CancelFunc
-	if cause == AttemptRecovery {
-		setup, cancel = context.WithCancel(ctx)
-	} else {
-		deadline = c.clk.wall(end)
-		setup, cancel = timeshim.WithDeadline(ctx, c.clk.source(), deadline)
-	}
-	tx := &CapacityChange{c: c, batch: b, plans: plans, attempts: make([]*Attempt, len(plans)),
-		ctx: setup, cancel: cancel, deadline: deadline, trialTimeout: timeout, cause: cause}
-	if owner != nil {
-		owner.batch = tx
-	}
-	c.nextCapacityBatch++
-	tx.id = c.nextCapacityBatch
-	tx.owner = c.control
-	if tx.owner != nil {
-		tx.generation = tx.owner.view.BindingGeneration
-		tx.targetRevision = tx.owner.target.Revision
-	}
-	c.changes = append(c.changes, tx)
-	tx.stopEnd = context.AfterFunc(c.ctx, cancel)
-	tx.stop = context.AfterFunc(setup, func() { _ = tx.Cancel() })
-	c.events.push(Event{Kind: EventBatchReserved, BindingGeneration: tx.generation, Batch: tx.id, Revision: tx.targetRevision})
-	return tx, nil
+		if err != nil {
+			return nil, apiErr(err)
+		}
+		var deadline time.Time
+		var setup context.Context
+		var cancel context.CancelFunc
+		if cause == AttemptRecovery {
+			setup, cancel = context.WithCancel(ctx)
+		} else {
+			deadline = c.clk.wall(end)
+			setup, cancel = timeshim.WithDeadline(ctx, c.clk.source(), deadline)
+		}
+		tx := &CapacityChange{c: c, batch: b, plans: plans, attempts: make([]*Attempt, len(plans)),
+			ctx: setup, cancel: cancel, deadline: deadline, trialTimeout: timeout, cause: cause}
+		if owner != nil {
+			owner.batch = tx
+		}
+		c.nextCapacityBatch++
+		tx.id = c.nextCapacityBatch
+		tx.owner = c.control
+		if tx.owner != nil {
+			tx.generation = tx.owner.view.BindingGeneration
+			tx.targetRevision = tx.owner.target.Revision
+		}
+		c.changes = append(c.changes, tx)
+		tx.stopEnd = context.AfterFunc(c.ctx, cancel)
+		tx.stop = context.AfterFunc(setup, func() { _ = tx.Cancel() })
+		c.events.push(Event{Kind: EventBatchReserved, BindingGeneration: tx.generation, Batch: tx.id, Revision: tx.targetRevision})
+		return tx, nil
+	})
 }
 
 func (tx *CapacityChange) currentLocked() bool {
@@ -254,25 +254,31 @@ func (tx *CapacityChange) commit(admitRetirement func([]uint64) error) (ChangeRe
 		return ChangeResult{}, net.ErrClosed
 	}
 	c := tx.c
-	c.lock()
-	defer c.unlock()
-	c.s.SetNow(c.clk.now())
-	if !tx.currentLocked() {
-		return ChangeResult{}, ErrStaleBinding
-	}
-	if tx.ctx.Err() != nil && !tx.done {
-		tx.cancelLocked()
-		return ChangeResult{}, tx.ctx.Err()
-	}
-	ids, err := tx.batch.CommitWithRetirement(admitRetirement)
-	if err != nil {
-		return ChangeResult{Capacity: c.capacityLocked()}, apiErr(err)
-	}
-	for _, id := range ids {
-		c.events.push(Event{Kind: EventDrainCommitted, BindingGeneration: tx.generation, Batch: tx.id, Member: id})
-	}
-	tx.finishLocked()
-	return ChangeResult{Capacity: c.capacityLocked(), Draining: ids}, nil
+	return lockedResult(c, func() (ChangeResult, error) {
+		c.s.SetNow(c.clk.now())
+		if !tx.currentLocked() {
+			return ChangeResult{}, ErrStaleBinding
+		}
+		if tx.ctx.Err() != nil && !tx.done {
+			tx.cancelLocked()
+			return ChangeResult{}, tx.ctx.Err()
+		}
+		ids, err := tx.batch.CommitWithRetirement(admitRetirement)
+		if err != nil {
+			return ChangeResult{Capacity: c.capacityLocked()}, apiErr(err)
+		}
+		for _, id := range ids {
+			c.events.push(Event{Kind: EventDrainCommitted, BindingGeneration: tx.generation, Batch: tx.id, Member: id})
+			if sc := tx.owner; sc != nil && intentsName(sc.target.Replace, id) {
+				if sc.replaced == nil {
+					sc.replaced = make(map[MemberID]bool)
+				}
+				sc.replaced[id] = true
+			}
+		}
+		tx.finishLocked()
+		return ChangeResult{Capacity: c.capacityLocked(), Draining: ids}, nil
+	})
 }
 
 // Cancel withdraws uncommitted work. New members supplying unique coverage
@@ -444,7 +450,7 @@ func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.Chan
 	open CarrierOpener, beforeStart func() error, work *controllerWork) (*Attempt, error) {
 	var a *Attempt
 	var err error
-	tx.c.locked(func() {
+	driveErr := tx.c.drive(func() bool {
 		a, err = tx.startLocked(index, len(plan.Attachments), alt, reservedAt)
 		if a != nil {
 			a.work = work
@@ -453,7 +459,11 @@ func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.Chan
 			// its reservations and parks the recovery round.
 			_, work.round.refusalWatch = tx.c.s.WatchCapacity()
 		}
+		return true
 	})
+	if a == nil && driveErr != nil {
+		return nil, driveErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -473,7 +483,7 @@ func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.Chan
 	return a, nil
 }
 
-func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMember, reservedAt time.Time) (*Attempt, error) {
+func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMember, reservedAt time.Time) (attempt *Attempt, err error) {
 	c := tx.c
 	c.s.SetNow(c.clk.now())
 	if !tx.currentLocked() {
@@ -489,9 +499,14 @@ func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMem
 	if c.nextAttempt == ^AttemptID(0) {
 		return nil, ErrAttemptIDExhausted
 	}
-	if !c.s.CanReserveOpener() {
+	if !c.s.TryReserveOpener() {
 		return nil, ErrCarrierCapacity
 	}
+	defer func() {
+		if attempt == nil {
+			c.s.ReleaseOpener()
+		}
+	}()
 	m, r, needed, err := tx.reserveMember(index, alt)
 	if err != nil {
 		return nil, apiErr(err)
@@ -501,7 +516,6 @@ func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMem
 			candidate.recordAttribution(m)
 		}
 	}
-	c.s.ReserveOpener()
 	life, endLife := context.WithCancel(c.ctx)
 	a := &Attempt{tx: tx, member: m, reserve: r, ctx: newAttemptDeadline(tx.ctx, deadline), life: life, endLife: endLife,
 		ready: make(chan struct{}), doneCh: make(chan struct{}), closedWork: make(chan struct{}), live: 1}
@@ -510,7 +524,7 @@ func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMem
 	for i := range a.view.Attachments {
 		a.view.Attachments[i].Pipe = UnassignedPipeID
 	}
-	a.armDeadlineLocked(c.clk.source().Now())
+	a.armDeadlineLocked()
 	if tx.cause == AttemptRecovery {
 		tx.attempts = slices.DeleteFunc(tx.attempts, func(old *Attempt) bool { return old.done })
 		tx.attempts = append(tx.attempts, a)
@@ -543,13 +557,17 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func() er
 	}
 	var request OpenRequest
 	c.locked(func() {
+		if a.done {
+			c.s.ReleaseOpener()
+			return
+		}
 		c.s.SetNow(c.clk.now())
 		need := a.view.Need
-		if a.tx.cause == AttemptRecovery && !a.done {
+		if a.tx.cause == AttemptRecovery {
 			need = a.member.Expected & a.tx.batch.RecoveryNeed()
 		}
 		switch {
-		case a.done || !a.tx.currentLocked() || a.tx.ctx.Err() != nil || !c.clk.source().Now().Before(a.deadlineAt()):
+		case !a.tx.currentLocked() || a.tx.ctx.Err() != nil || !c.clk.source().Now().Before(a.deadlineAt()):
 			c.s.ReleaseOpener()
 			a.finishLocked(a.cancellation(), a.tx.ctx.Err(), 0)
 		case need == 0:
@@ -646,7 +664,7 @@ func closeReturned(ps []PipeIO) {
 func (a *Attempt) join(index int, p PipeIO, spec AttachmentSpec) {
 	defer func() { a.closedWork <- struct{}{} }()
 	c := a.tx.c
-	out := c.newJoinOutcome(a.ctx, UnassignedPipeID, false, time.Time{})
+	out := c.newJoinOutcome(a.ctx, UnassignedPipeID, false, time.Time{}, c.nextJoinRef())
 	out.attempt, out.index = a, index
 	opts := spec.Options
 	opts.Direction, opts.ReturnOnReply = attachmentDirection(spec.Directions), false

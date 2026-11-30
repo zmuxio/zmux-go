@@ -202,9 +202,13 @@ func addrPort(a net.Addr) netip.AddrPort {
 	return ap
 }
 
-// streamPipe adapts a bidirectional QUIC stream to a pipe input.
+// streamPipe adapts a bidirectional QUIC stream the peer opened to a pipe
+// input. A stream of a connection whose handshake is still running is read
+// from now on into its early bytes (earlyIn).
 func streamPipe(qc *quic.Conn, s *quic.Stream) zmux.PipeIO {
-	return (&qStream{qc: qc, s: s}).pipe()
+	q := &qStream{qc: qc, s: s}
+	q.in = readEarlyIn(qc, s)
+	return q.pipe()
 }
 
 // openPipe opens the first bidirectional stream of *qc (see openStream) as a
@@ -225,14 +229,18 @@ type qStream struct {
 	// rec, when set, records the close code of the pipe's session for its
 	// connection (zmux.CloseCodeRecorder); lease, when set, ends the pooled
 	// connection's lease once both halves have ended.
-	rec    *streamio.CloseRecord
-	lease  *carrierio.HalfLease
-	send   streamio.Writer
-	wEnd   sync.Once
-	rOnce  sync.Once
-	mu     sync.Mutex
-	closed bool // Dial's session ended: a replacement connection is closed
-	early  bool // Dial sent the stream in 0-RTT
+	rec   *streamio.CloseRecord
+	lease *carrierio.HalfLease
+	send  streamio.Writer
+	in    *earlyIn // what a server stream received before the handshake completed
+	wEnd  sync.Once
+	rOnce sync.Once
+	mu    sync.Mutex
+	// lastEarly: the last Read returned bytes of in (ReadEarly), used
+	// by the reading goroutine alone.
+	lastEarly bool
+	closed    bool // Dial's session ended: a replacement connection is closed
+	early     bool // Dial sent the stream in 0-RTT
 }
 
 // pipe is the pipe input over q.
@@ -396,6 +404,10 @@ func (q *qStream) HandshakeComplete() <-chan struct{} {
 	return qc.HandshakeComplete()
 }
 
+// ReadEarly reports whether the last Read returned bytes that arrived
+// before the handshake completed (zmux.EarlyServerCarrier).
+func (q *qStream) ReadEarly() bool { return q.lastEarly }
+
 // HandshakeFailed is closed when the connection ended; a handshake that
 // completed before is not waited for (zmux.EarlyServerCarrier).
 func (q *qStream) HandshakeFailed() <-chan struct{} {
@@ -428,7 +440,15 @@ func (r *restarted) Close() error {
 type qReader qStream
 
 func (r *qReader) Read(p []byte) (int, error) {
-	_, s := (*qStream)(r).cur()
+	q := (*qStream)(r)
+	if q.in != nil {
+		n, ok, err := q.in.read(p)
+		q.lastEarly = ok
+		if ok || err != nil {
+			return n, err
+		}
+	}
+	_, s := q.cur()
 	n, err := s.Read(p)
 	if err != nil && errors.Is(err, io.EOF) {
 		return n, io.EOF
@@ -617,7 +637,11 @@ func (p *ConnPool) open(ctx context.Context, pc *pooled) (zmux.PipeIO, error) {
 
 // SetReadDeadline bounds reads of the receiving half.
 func (r *qReader) SetReadDeadline(t time.Time) error {
-	_, s := (*qStream)(r).cur()
+	q := (*qStream)(r)
+	if q.in != nil {
+		return q.in.setDeadline(t)
+	}
+	_, s := q.cur()
 	return s.SetReadDeadline(t)
 }
 

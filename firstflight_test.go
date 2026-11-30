@@ -221,9 +221,7 @@ func TestHoldFirstFlightClosed(t *testing.T) {
 	}
 	_ = c.Close()
 	waitDone(t, c)
-	c.lock()
-	held := c.firstTimer != nil
-	c.unlock()
+	held := lockedValue(c, func() bool { return c.firstTimer != nil })
 	if held {
 		t.Fatal("the first flight timer outlived the session")
 	}

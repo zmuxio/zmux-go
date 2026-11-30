@@ -82,6 +82,7 @@ const (
 	knownAppData
 	knownFirstBytes
 	knownProof
+	knownAcceptFirstBytes
 )
 
 // shape is a handshake pattern with what each of its messages can carry.
@@ -131,7 +132,7 @@ func (p *pattern) usesStatic(initiator bool) bool {
 }
 
 var (
-	knownPSK = []payloadSet{knownAppData, knownCredential | knownAppData | knownFirstBytes | knownProof, knownCredential | knownAppData | knownFirstBytes | knownProof}
+	knownPSK = []payloadSet{knownAppData | knownAcceptFirstBytes, knownCredential | knownAppData | knownFirstBytes | knownProof, knownCredential | knownAppData | knownFirstBytes | knownProof}
 	// The msg2 of XX does not authenticate the client, so it takes no first
 	// bytes of a carrier.
 	knownNoPSK = []payloadSet{0, knownCredential | knownAppData | knownProof, knownCredential | knownAppData | knownFirstBytes | knownProof}

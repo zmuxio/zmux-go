@@ -80,9 +80,7 @@ func TestSetShaperNilBudgetIsUnset(t *testing.T) {
 		t.Fatalf("left %d with a budget", got)
 	}
 	mustSetShaper(t, e.client, func(ShapedPipe) shaping.Shaper { return nil }, nil)
-	e.client.lock()
-	eff := e.client.s.ShapeLimitsInForce()
-	e.client.unlock()
+	eff := lockedValue(e.client, e.client.s.ShapeLimitsInForce)
 	if left := e.client.ShapingMeters().WireLeft; left != 0 || eff.Wire != nil || eff.NoInjection {
 		t.Fatalf("left %d, limits %+v", left, eff)
 	}

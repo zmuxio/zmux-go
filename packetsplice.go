@@ -6,7 +6,7 @@ import (
 	"io"
 
 	"github.com/zmuxio/zmux-go/internal/core"
-	"github.com/zmuxio/zmux-go/varint"
+	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
 // SplicePackets forwards two streams whose endpoints use packet mode.
@@ -184,17 +184,9 @@ func (d *spliceRelay) badCapsule(ctx context.Context, err error) {
 	d.resetAfterPrefix(ctx, SpliceEnd{Kind: SplicePacketError, Code: StreamPacketError})
 }
 
-func encodeSpliceCapsule(dst []byte, typ, cx uint64, n int) []byte {
-	if typ == capsuleDatagram {
-		return appendCapsuleHeader(dst, cx, n)
-	}
-	h := varint.AppendVarint(dst, typ)
-	return varint.AppendVarint(h, uint64(n))
-}
-
 func spliceCapsuleCost(g *spliceGroup, limits SpliceLimits) (total, backing int, err error) {
 	backing, segments := spliceGroupCost(g.parts)
-	if len(g.parts) > limits.OutputItems || segments > limits.Segments-len(g.parts) {
+	if segments > limits.Segments-len(g.parts) {
 		return 0, 0, ErrSpliceBudget
 	}
 	for _, m := range g.parts {
@@ -220,7 +212,7 @@ func (d *spliceRelay) prepareCapsules(g *spliceGroup) error {
 		m := &g.parts[i]
 		h := g.raw
 		if h == nil {
-			h = encodeSpliceCapsule(make([]byte, 0, spliceCapsuleHeaderLen(g, m.n)), g.meta.Type, g.meta.ContextID, m.n)
+			h = wire.AppendCapsuleHeader(make([]byte, 0, spliceCapsuleHeaderLen(g, m.n)), g.meta.Type, g.meta.ContextID, m.n)
 		}
 		m.wire = len(h) + m.n
 		if g.raw != nil {
@@ -244,9 +236,5 @@ func spliceCapsuleHeaderLen(g *spliceGroup, n int) int {
 	if g.raw != nil {
 		return len(g.raw)
 	}
-	contextSize := 0
-	if g.meta.Type == capsuleDatagram {
-		contextSize = varint.SizeVarint(g.meta.ContextID)
-	}
-	return varint.SizeVarint(g.meta.Type) + varint.SizeVarint(uint64(n+contextSize)) + contextSize
+	return wire.CapsuleHeaderLen(g.meta.Type, g.meta.ContextID, n)
 }

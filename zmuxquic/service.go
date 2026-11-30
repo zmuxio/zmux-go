@@ -85,6 +85,9 @@ func AdoptConn(admitCtx context.Context, l *zmux.Listener, qc *quic.Conn) (*Conn
 	if err := admitCtx.Err(); err != nil {
 		return nil, err
 	}
+	if qc.Context().Err() != nil {
+		return nil, errConnectionEnded
+	}
 	if !registerReceiver(qc) {
 		if qc.Context().Err() != nil {
 			return nil, errConnectionEnded

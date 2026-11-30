@@ -115,7 +115,7 @@ func (d *planShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
 	d.lanes = append(d.lanes, v.Lane)
 	p.Delay, p.PadTo = d.delay, d.padTo
 }
-func (d *planShaper) OnEvent(*shaping.Event, *shaping.Effects) {}
+func (d *planShaper) OnEvent(_ *shaping.Event, _ *shaping.Effects) {}
 
 // A lane's PIPE_LANE record is a record of its pipe like any other:
 // the pipe's Shaper plans it, its delay holds it and,

@@ -163,7 +163,7 @@ func (s *SpliceControl) finishCommand(cmd *spliceCommand, r spliceCommandReply) 
 // ReplaceHooks freezes and installs hooks at the next admission boundary.
 // It returns the new generation. Existing work keeps its earlier generation.
 func (s *SpliceControl) ReplaceHooks(ctx context.Context, hooks SpliceHooks) (uint64, error) {
-	h, err := hooks.freeze(s.packet, s.limits.HookSteps)
+	h, err := hooks.freeze(s.packet)
 	if err != nil {
 		return 0, err
 	}
@@ -301,7 +301,7 @@ func startSplice(ctx context.Context, a, b *Stream, opts *SpliceOptions, packet,
 	}
 	hooks := [2]SpliceHooks{o.HooksAtoB, o.HooksBtoA}
 	for i, h := range hooks {
-		hooks[i], err = h.freeze(packet, limits.HookSteps)
+		hooks[i], err = h.freeze(packet)
 		if err != nil {
 			return nil, err
 		}
@@ -339,7 +339,11 @@ func startSplice(ctx context.Context, a, b *Stream, opts *SpliceOptions, packet,
 		} else {
 			controller.AtoB = control
 		}
-		d := &spliceRelay{input: r.h, target: w.h, packet: packet, limit: lim, options: dg,
+		route := SpliceAtoB
+		if reverse {
+			route = SpliceBtoA
+		}
+		d := &spliceRelay{progress: newSpliceProgress(route, o.OnProgress), input: r.h, target: w.h, packet: packet, limit: lim, options: dg,
 			onEvent: onEvent, control: control, hooks: hooks[i], generation: 1, reverse: reverse, sourceTag: source, targetTag: target,
 			clock: r.h.c.clk, limits: limits, sizes: sizes, mirror: mirror, bothFinished: closed, reliableDone: func() {
 				if reliable.Add(-1) == 0 {

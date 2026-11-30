@@ -395,7 +395,11 @@ func TestAdmissionFakeClock(t *testing.T) {
 	})
 	t.Run("first record", func(t *testing.T) {
 		e := newFakeEnv(t, nil, 3*time.Second)
-		e.advance(t, 1, 3*time.Second)
+		// The listener's session for the carrier writes its parameters,
+		// then CONNECTION_CLOSE at the timeout: the peer takes them. Its
+		// timer and the first-record timer are the two pending.
+		go func() { _, _ = io.Copy(io.Discard, e.peer) }()
+		e.advance(t, 2, 3*time.Second)
 		e.ended(t)
 		if st := e.lst.Stats(); st.TimedOut != 1 {
 			t.Fatalf("stats %+v", st)

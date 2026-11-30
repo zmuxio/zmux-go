@@ -136,6 +136,11 @@ type CarrierInfo struct {
 	// that carries the request. It is nil where TLS ended at an
 	// intermediary.
 	TLS *tls.ConnectionState
+	// SealPSKIdentity is the PSK identity (Handle) of the carrier's secure
+	// carrier Establish, nil without a PSK; for ListenerConfig.SessionConfig
+	// it is known after message 1 of Profiles 1 and 3, before the session's
+	// parameters go out in message 2.
+	SealPSKIdentity []byte
 	// Request is the request of an HTTP carrier. Its body must not be read
 	// by Decide; the bytes the listener read are the prefix.
 	Request *http.Request
@@ -384,7 +389,7 @@ type Decision struct {
 	// Listener.VariantStats; on VerdictAccept it is the PipeIO.Variant
 	// handed to WrapPipe (which may change it). "" for none. Use one of a
 	// few constants of the host, never a value derived from the peer's
-	// bytes: at most MaxAdmissionVariants are counted apart.
+	// bytes.
 	Variant string
 	// Skip is the number of leading prefix bytes that are not carrier bytes
 	// (VerdictAccept only); the rest is replayed to the Listener.
@@ -397,10 +402,8 @@ type Decision struct {
 // VariantStat are the admission outcomes of one Decision.Variant
 // (Listener.VariantStats).
 type VariantStat struct {
-	// Name is the label, empty for the Overflow bucket.
+	// Name is the label supplied by the host.
 	Name string
-	// Overflow marks the bucket of the variants past MaxAdmissionVariants.
-	Overflow bool
 
 	Accepted, Fallback uint64
 	// Takeover counts carriers delivered to the byte-stream target on VerdictTakeover.
@@ -411,12 +414,6 @@ type VariantStat struct {
 	// Closed counts Close outcomes labeled with this variant.
 	Closed uint64
 }
-
-// MaxAdmissionVariants bounds the distinct Decision.Variant values a
-// listener counts apart; the outcomes of further values are counted in one
-// VariantStat with Overflow set. Variants are meant to be a few constants
-// of the host, never derived from what the peer sent.
-const MaxAdmissionVariants = 64
 
 // AdmissionStats are the outcomes of a listener's admission,
 // each carrier that took its source slot and whose outcome is known
@@ -449,7 +446,6 @@ type AdmissionStats struct {
 
 type admissionCounters struct {
 	variants                                                                                              map[string]*VariantStat
-	overflow                                                                                              *VariantStat // the variants past MaxAdmissionVariants
 	accepted, fallback, takeover, stalled, closed, stallOverflow, tooLarge, peekTimedOut, handshakeFailed atomic.Uint64
 	mu                                                                                                    sync.Mutex
 }
@@ -462,19 +458,12 @@ func (c *admissionCounters) variant(v string, verdict AdmissionVerdict) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	vs := c.variants[v]
-	switch {
-	case vs != nil:
-	case len(c.variants) < MaxAdmissionVariants:
+	if vs == nil {
 		if c.variants == nil {
 			c.variants = map[string]*VariantStat{}
 		}
 		vs = &VariantStat{Name: v}
 		c.variants[v] = vs
-	default:
-		if c.overflow == nil {
-			c.overflow = &VariantStat{Overflow: true}
-		}
-		vs = c.overflow
 	}
 	switch verdict {
 	case VerdictAccept:
@@ -496,22 +485,18 @@ func (c *admissionCounters) snapshot() AdmissionStats {
 		HandshakeFailed: c.handshakeFailed.Load()}
 }
 
-// variantStats copies the per-variant counts, sorted by Name, the Overflow
-// bucket last.
+// variantStats copies the per-variant counts, sorted by Name.
 func (c *admissionCounters) variantStats() []VariantStat {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.variants) == 0 {
 		return nil
 	}
-	out := make([]VariantStat, 0, len(c.variants)+1)
+	out := make([]VariantStat, 0, len(c.variants))
 	for _, v := range c.variants {
 		out = append(out, *v)
 	}
 	slices.SortFunc(out, func(a, b VariantStat) int { return strings.Compare(a.Name, b.Name) })
-	if c.overflow != nil {
-		out = append(out, *c.overflow)
-	}
 	return out
 }
 
@@ -1509,7 +1494,7 @@ type peekMore func(have []byte, need int) (prefix []byte, fired, resumable, fail
 func (a *Arrival) peekPipe(ctx context.Context, p PipeIO, have []byte, n int, deadline time.Time, fallbackOnTimeout bool) (prefix []byte, fired, resumable, failed bool) {
 	var deadlined bool
 	done := make(chan struct{})
-	t := a.l.clk.AfterFunc(deadline.Sub(a.l.clk.Now()), func() {
+	t := timeshim.AfterFuncAt(a.l.clk, deadline, func() {
 		defer close(done)
 		fired = true
 		deadlined = a.interruptRead(p)
@@ -1549,7 +1534,7 @@ func (a *Arrival) peekPipe(ctx context.Context, p PipeIO, have []byte, n int, de
 // message is failed too.
 func (a *Arrival) peekMessage(ctx context.Context, p PipeIO, limit int, deadline time.Time) (msg ReceivedMessage, tooLong, failed, fired bool) {
 	done := make(chan struct{})
-	t := a.l.clk.AfterFunc(deadline.Sub(a.l.clk.Now()), func() {
+	t := timeshim.AfterFuncAt(a.l.clk, deadline, func() {
 		defer close(done)
 		a.interruptRead(p)
 	})
@@ -2005,7 +1990,7 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 			var readErr error
 			more = func(have []byte, need int) ([]byte, bool, bool, bool) {
 				done := make(chan struct{})
-				timer := l.clk.AfterFunc(deadline.Sub(l.clk.Now()), func() {
+				timer := timeshim.AfterFuncAt(l.clk, deadline, func() {
 					defer close(done)
 					interrupt(false)
 				})

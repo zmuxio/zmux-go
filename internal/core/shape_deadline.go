@@ -16,6 +16,7 @@ const (
 	shapeDelayUntil
 	shapeGateUntil
 	shapeNativeAt
+	shapeFeedbackAt
 	shapeDeadlineCount
 )
 
@@ -127,12 +128,10 @@ func (ps *pipeShape) fireDeadline(reason shapeDeadlineReason, now Time) {
 	case shapeWakeAt:
 		ps.event(shaping.EventTimer)
 	case shapeInjectAt:
-		if !s.coverEligible(ps.p) {
-			ps.clearInjection()
-			return
-		}
-		ps.injDue = true
+		ps.reqDue = true
 		s.wakePipe(ps.p)
+	case shapeFeedbackAt:
+		s.dispatchFeedback()
 	case shapeDelayUntil:
 		s.shp.delayed--
 		s.wakePipe(ps.p)

@@ -70,7 +70,7 @@ func TestSessionSettingGetters(t *testing.T) {
 
 type noPick struct{}
 
-func (noPick) Pick([]PickRequest, []PickPipe, []PickAnswer) {}
+func (noPick) Pick(_ []PickRequest, _ []PickPipe, _ []PickAnswer) {}
 
 // A custom policy reads back as a Scheduler of its own that is not a
 // built-in one.

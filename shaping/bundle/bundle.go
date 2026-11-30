@@ -134,6 +134,54 @@ func (b *Bundle) DirectionBudget(dir string, o machine.Options) func() shaping.B
 	return b.budgets[dir].Compile(o)
 }
 
+// Policy returns the shaping policy of the whole bundle: each pipe and
+// handshake is shaped by the candidate chosen for its carrier's kind (its
+// DefaultKind candidate for a kind the bundle does not list), compiled once
+// with o, and a session without an explicit Budget takes the session_budget
+// of the direction its role sends (DirectionBudget). Each candidate's own
+// Compiled.Policy is the same path for one kind.
+func (b *Bundle) Policy(o machine.Options) *zmux.ShapingPolicy {
+	byKind := make(map[zmux.CarrierKind]*zmux.ShapingPolicy, len(b.byKind))
+	for k, e := range b.byKind {
+		byKind[k] = e.Candidate.Compile(o).Policy()
+	}
+	var def *zmux.ShapingPolicy
+	if b.def != nil {
+		def = b.def.Candidate.Compile(o).Policy()
+	}
+	of := func(k zmux.CarrierKind) *zmux.ShapingPolicy {
+		if p, ok := byKind[k]; ok {
+			return p
+		}
+		return def
+	}
+	up, down := b.DirectionBudget("up", o), b.DirectionBudget("down", o)
+	return &zmux.ShapingPolicy{
+		Factory: func(sp zmux.ShapedPipe) shaping.Shaper {
+			if p := of(sp.Carrier); p != nil && p.Factory != nil {
+				return p.Factory(sp)
+			}
+			return nil
+		},
+		Handshake: func(v *shaping.HandshakeView, plan *shaping.UnitPlan) bool {
+			if p := of(kindByName[v.Kind]); p != nil && p.Handshake != nil {
+				return p.Handshake(v, plan)
+			}
+			return false
+		},
+		DirectionBudget: func(r zmux.Role) func() shaping.Budget {
+			switch r {
+			case zmux.RoleClient:
+				return up
+			case zmux.RoleServer:
+				return down
+			case zmux.RoleAuto:
+			}
+			return nil
+		},
+	}
+}
+
 // Lookup returns the entry the bundle lists for k, and whether it lists
 // one, without falling back to DefaultKind.
 func (b *Bundle) Lookup(k zmux.CarrierKind) (*Entry, bool) {

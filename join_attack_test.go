@@ -27,6 +27,7 @@ import (
 
 	"github.com/djylb/timeshim"
 
+	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
@@ -340,10 +341,10 @@ var atkGroup, _ = join.LookupGroup(join.GroupX25519)
 // keyOf returns join_psk of the client's role, as both ends derive it.
 func (e *atkEnv) keyOf() (su *join.Suite, psk, locator []byte) {
 	e.t.Helper()
-	e.c.lock()
-	defer e.c.unlock()
-	l := e.c.s.LocalParams()
-	p, _ := e.c.s.PeerParams()
+	l, p := lockedPair(e.c, func() (*wire.Params, *wire.Params) {
+		p, _ := e.c.s.PeerParams()
+		return e.c.s.LocalParams(), p
+	})
 	su = join.Preferred([]uint64{join.SuiteAES})
 	enc, err := join.SessionCrypto(l.SessionCrypto, p.SessionCrypto)
 	if err != nil {
@@ -379,7 +380,7 @@ func (e *atkEnv) openHello(hello []byte) join.HelloPayload {
 		e.t.Fatal(err)
 	}
 	_, psk, _ := e.keyOf()
-	_, pl, err := join.Accept(h, join.Stream, psk, nil, func(uint64) bool { return true })
+	_, pl, err := join.Accept(h, join.Stream, psk, nil, func(uint64) bool { return true }, false)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -394,11 +395,29 @@ func (e *atkEnv) offer(b []byte) (net.Conn, bool) {
 	if _, err := nc.Write(b); err != nil {
 		e.t.Fatal(err)
 	}
-	var one [1]byte
 	_ = nc.SetReadDeadline(time.Now().Add(10 * time.Second))
-	_, err := io.ReadFull(nc, one[:])
+	one, err := readPastParams(nc)
 	_ = nc.SetReadDeadline(time.Time{})
-	return nc, err == nil && one[0] == join.ReplyType
+	return nc, err == nil && one == join.ReplyType
+}
+
+// readPastParams returns the first byte after the parameters record that
+// a listener sends first on every carrier (SPEC.md Section 13.2 rule 7).
+func readPastParams(r io.Reader) (byte, error) {
+	var head [8]byte
+	if _, err := io.ReadFull(r, head[:1]); err != nil {
+		return 0, err
+	}
+	n := 1 << (head[0] >> 6)
+	if _, err := io.ReadFull(r, head[1:n]); err != nil {
+		return 0, err
+	}
+	size, _ := varint.ConsumeVarint(head[:n])
+	if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+		return 0, err
+	}
+	_, err := io.ReadFull(r, head[:1])
+	return head[0], err
 }
 
 // rejoin joins the origin and checks that msg, written earlier, arrives whole.
@@ -444,7 +463,7 @@ func TestJoinThirdParty(t *testing.T) {
 		}{
 			{name: "A1 silent", answer: nil},
 			{name: "A2 forged acknowledgement", answer: func(uint64) []byte {
-				return framed(wire.AppendAckEntry(wire.AppendPipeAckHeader(nil, 1), wire.AckEntry{PipeID: 2, Position: 1 << 16}))
+				return framed(wire.AppendAckEntry(wire.AppendPipeAckHeader(nil, false, 0, 1), wire.AckEntry{PipeID: 2, Position: 1 << 16}))
 			}},
 			{name: "A3 forged stream data", answer: func(id uint64) []byte {
 				return framed(append(wire.AppendStreamHeader(nil, id, 0, 6, true, true), "FORGED"...))
@@ -925,15 +944,15 @@ func TestReplayBoundOtherCarrierFails(t *testing.T) {
 	if n := e.s.ConnectionStats().JoinAuthFailures; n != 1 {
 		t.Fatalf("%d authentication failures, want 1", n)
 	}
-	if n, err := other.Read(make([]byte, 1)); n != 0 || err == nil {
-		t.Fatalf("answered on the other carrier: %d, %v", n, err)
+	// Only the listener's parameters (SPEC.md Section 13.2 rule 7), then the end.
+	if _, err := readPastParams(other); err == nil {
+		t.Fatal("answered on the other carrier")
 	}
 	// Control: on its own carrier the same Hello gets a Reply.
 	if _, err := carrier.Write(hello); err != nil {
 		t.Fatal(err)
 	}
-	var one [1]byte
-	if _, err := io.ReadFull(carrier, one[:]); err != nil || one[0] != join.ReplyType {
+	if one, err := readPastParams(carrier); err != nil || one != join.ReplyType {
 		t.Fatalf("control: %x, %v", one, err)
 	}
 }
@@ -1269,6 +1288,20 @@ func testUnconfirmedEviction(t *testing.T, limit int) {
 		if err := r.more(); err != nil {
 			t.Fatal(err)
 		}
+		for {
+			// The listener's parameters lead the carrier (SPEC.md Section 13.2 rule 7).
+			if cl, n := core.Classify(r.buf, MaxRecordSize); cl == core.ClassSession && n > 0 {
+				r.buf = r.buf[n:]
+				if len(r.buf) > 0 {
+					break
+				}
+			} else if cl != core.ClassMore {
+				break
+			}
+			if err := r.more(); err != nil {
+				t.Fatal(err)
+			}
+		}
 		reply, _, err := joiner.ReadReply(r.buf)
 		if err != nil || reply.Decision != join.DecisionAccept {
 			t.Fatalf("Hello %d: reply %+v, %v", i, reply, err)
@@ -1548,8 +1581,13 @@ func checkRejectedJoinClose(t *testing.T, l *Listener, hello []byte, stall time.
 	}
 	done := make(chan readResult, 1)
 	go func() {
-		n, err := io.Copy(io.Discard, a)
-		done <- readResult{err, n}
+		// The listener's parameters lead the carrier (SPEC.md Section 13.2
+		// rule 7); nothing else may follow them.
+		if _, err := readPastParams(a); err != nil {
+			done <- readResult{nil, 0}
+			return
+		}
+		done <- readResult{nil, 1}
 	}()
 	if stall > 0 {
 		synctest.Sleep(stall - time.Nanosecond)
@@ -1611,7 +1649,7 @@ type laneConn struct {
 
 func (c laneConn) CarrierConn() any { return c.id }
 
-func (c laneConn) OpenLane(context.Context) (io.WriteCloser, error) {
+func (c laneConn) OpenLane(_ context.Context) (io.WriteCloser, error) {
 	c.opens.Add(1)
 	return nil, errors.New("no lane in this test")
 }

@@ -505,8 +505,15 @@ func TestHTTPExchangeBodyLimits(t *testing.T) {
 	read := func(p zmux.PipeIO) error {
 		errc := make(chan error, 1)
 		go func() {
-			_, err := p.R.Read(make([]byte, 16))
-			errc <- err
+			// The listener's parameters may come first (SPEC.md Section
+			// 13.2 rule 7); the deadline ends the reads.
+			b := make([]byte, 16)
+			for {
+				if _, err := p.R.Read(b); err != nil {
+					errc <- err
+					return
+				}
+			}
 		}()
 		defer func() { _ = p.R.Close(); _ = p.W.Close() }()
 		select {
@@ -915,7 +922,7 @@ func (t lateTimer) Stop() bool {
 	close(t.stopping)
 	return false
 }
-func (lateTimer) Reset(time.Duration) bool { return false }
+func (lateTimer) Reset(_ time.Duration) bool { return false }
 
 // deadlineWriter records the read deadlines set on a response.
 type deadlineWriter struct {

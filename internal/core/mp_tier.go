@@ -76,6 +76,37 @@ func (a *attach) awaitingFailback() bool {
 
 func (a *attach) inProbation() bool { return a.prob.on }
 
+// sendClass is the class of an outbound frame for the hold gate
+// (MULTIPATH.md Section 11 S1a).
+type sendClass uint8
+
+const (
+	// sendData: STREAM (retransmission and reinjection included), the
+	// first batch, DATAGRAM originals, copies and replicas, prefix and
+	// shaping data.
+	sendData sendClass = iota
+	// sendControl: every other session frame.
+	sendControl
+	// sendHeldAllowed: PIPE_PING, the PIPE_ACK answering a PIPE_PING of
+	// the same attachment, the attachment's own PIPE_STATUS and
+	// PIPE_ABANDON, CONNECTION_CLOSE and PADDING.
+	sendHeldAllowed
+)
+
+// holdAdmits is the hold gate: a held outbound direction carries only
+// frames of class sendHeldAllowed. maySend applies it to data and
+// control; the pipe-level writers ask it for the frames they place.
+func holdAdmits(a *attach, c sendClass) bool {
+	return a == nil || c == sendHeldAllowed || !a.keepaliveOnly()
+}
+
+func controlClass(control bool) sendClass {
+	if control {
+		return sendControl
+	}
+	return sendData
+}
+
 // maySend is the common outbound protocol gate. Control retains its
 // existing allowance for live pre-confirmation, suspect and drain lanes.
 func maySend(p *Pipe, control bool) bool {
@@ -86,7 +117,7 @@ func maySend(p *Pipe, control bool) bool {
 	if a == nil {
 		return true
 	}
-	return !a.hs && !a.retired && !a.topologyOut &&
+	return holdAdmits(a, controlClass(control)) && !a.gated() && !a.retired && !a.topologyOut &&
 		(a.out == OutActive || control && a.liveOut())
 }
 
@@ -95,7 +126,7 @@ func mayReceive(p *Pipe) bool {
 		return false
 	}
 	a := p.mp
-	return a == nil || !a.hs && !a.retired && !a.draining && !a.topologyIn && a.in == InOpen
+	return a == nil || !a.gated() && !a.retired && !a.draining && !a.topologyIn && a.in == InOpen
 }
 
 // pipeUsable reports whether an outbound pipe is usable for data; probOK
@@ -551,13 +582,16 @@ func (st *Stream) waitStart() Time {
 // PipeSettings changes the tier settings of an attachment; nil fields
 // stay. ClearSend* return a field to the peer's request.
 type PipeSettings struct {
-	SendPriority      *uint64
-	SendStandby       *bool
-	RecvPriority      *uint64
-	RecvStandby       *bool
-	Weight            *uint64
-	Probation         *Duration // <0: the session default; 0 disables
-	Liveness          *PipeLiveness
+	SendPriority *uint64
+	SendStandby  *bool
+	RecvPriority *uint64
+	RecvStandby  *bool
+	Weight       *uint64
+	Probation    *Duration // <0: the session default; 0 disables
+	Liveness     *PipeLiveness
+	// Hold sets or clears the local hold of the attachment (MULTIPATH.md
+	// Section 9.1); ErrNotNegotiated when holding is not negotiated.
+	Hold              *bool
 	ClearSendPriority bool
 	ClearSendStandby  bool
 }
@@ -572,6 +606,9 @@ func (s *Session) SetPipe(id uint64, o PipeSettings) error {
 		return ErrInvalid
 	}
 	a := p.mp
+	if o.Hold != nil && !s.feat.Hold {
+		return ErrNotNegotiated
+	}
 	bp, bs := a.effPrio()
 	bw := a.weight
 	wasProbation := a.prob.on
@@ -615,6 +652,12 @@ func (s *Session) SetPipe(id uint64, o PipeSettings) error {
 		s.syncPipeHealth(p)
 		s.capacityChanged()
 	}
+	if o.Hold != nil && *o.Hold != a.keepaliveLocal {
+		bh, bl, bpe := a.keepaliveOnly(), a.keepaliveLocal, a.keepalivePeer
+		a.keepaliveLocal = *o.Hold
+		req = true
+		defer s.holdChanged(p, bh, bl, bpe)
+	}
 	if req {
 		s.requestStatus(p)
 	}
@@ -641,8 +684,9 @@ func (s *Session) emitPriority(p *Pipe) {
 // statusReq is one PIPE_STATUS owed.
 type statusReq struct {
 	seq     uint64
-	standby bool
 	prio    uint64
+	standby bool
+	held    bool // Status 2: the local hold
 }
 
 const statusOwedMax = 8
@@ -682,7 +726,7 @@ func (s *Session) queueStatus(p *Pipe, seq uint64) {
 	if len(a.statusQ) == 0 {
 		s.mp.statusQ.add(p)
 	}
-	a.statusQ = append(a.statusQ, statusReq{seq, a.recvStandby && !a.takeover, a.recvPrio})
+	a.statusQ = append(a.statusQ, statusReq{seq: seq, prio: a.recvPrio, standby: a.recvStandby && !a.takeover, held: a.keepaliveLocal})
 	s.wakeAllWriters()
 }
 
@@ -702,8 +746,17 @@ func (s *Session) onPipeStatus(f *wire.Frame) *wire.Error {
 		return nil
 	}
 	bp, bs := a.effPrio()
+	bh, bl, bpe := a.keepaliveOnly(), a.keepaliveLocal, a.keepalivePeer
 	a.peerSeq = f.Seq
-	a.peerPrio, a.peerStandby = f.Priority, f.Status == 1
+	// Status 2 holds the attachment and its Priority is ignored; a later
+	// Status 0 or 1 is the holder's release with its complete request.
+	a.keepalivePeer = f.Status == wire.PipeStatusHeld
+	if !a.keepalivePeer {
+		a.peerPrio, a.peerStandby = f.Priority, f.Status == wire.PipeStatusStandby
+	}
+	if bpe != a.keepalivePeer {
+		defer s.holdChanged(q, bh, bl, bpe)
+	}
 	if ap, as := a.effPrio(); ap != bp || as != bs {
 		m.control.valid = false
 		m.invalidateCandidates()
@@ -745,9 +798,12 @@ func (s *Session) writeStatus(w *recWriter, q *Pipe) bool {
 	for len(qa.statusQ) > 0 {
 		r := qa.statusQ[0]
 		id := q.id
-		st := uint64(0)
-		if r.standby {
-			st = 1
+		st := wire.PipeStatusAvailable
+		switch {
+		case r.held:
+			st = wire.PipeStatusHeld
+		case r.standby:
+			st = wire.PipeStatusStandby
 		}
 		n := 4 + varint.SizeVarint(id) + varint.SizeVarint(r.seq) + varint.SizeVarint(st) + varint.SizeVarint(r.prio)
 		if !w.controlFrame(n, true, r.seq <= qa.statusWritten, func(b []byte) []byte { return wire.AppendPipeStatus(b, id, r.seq, st, r.prio) }) {
@@ -768,6 +824,9 @@ func statusReady(q, p *Pipe) bool {
 	qa := q.mp
 	if qa == nil || len(qa.statusQ) == 0 || qa.retired || qa.hs || q.in == nil || qa.in != InOpen {
 		return false
+	}
+	if q != p && !holdAdmits(p.mp, sendControl) {
+		return false // a held pipe carries only its own attachment's
 	}
 	return !qa.statusHeld || q == p
 }

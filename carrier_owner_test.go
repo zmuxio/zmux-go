@@ -1,6 +1,7 @@
 package zmux
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,9 +10,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/core"
+
 	"github.com/djylb/netx"
+	"github.com/djylb/timeshim"
+	"github.com/zmuxio/zmux-go/internal/join"
 )
 
 // countingCarrier is one carrier used as both halves: Read blocks until it
@@ -56,13 +62,133 @@ func (c *countingCarrier) checkOnce(t *testing.T) {
 // The first-record timeout closes the carrier to end the read, and the
 // rejection that follows does not close it again.
 func TestFirstRecordTimeoutClosesCarrierOnce(t *testing.T) {
-	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), FirstRecordTimeout: 10 * time.Millisecond})
-	defer func() { _ = lst.Close() }()
-	cc := newCountingCarrier()
-	if err := lst.HandlePipe(context.Background(), cc.pipe(), PipeHint{}); err == nil {
-		t.Fatal("a silent carrier was taken")
+	synctest.Test(t, func(t *testing.T) {
+		clk := timeshim.NewFake(time.Unix(1, 0))
+		cfg := mpConfig()
+		cfg.ClockDomain = NewClockDomain(clk)
+		lst := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 10 * time.Millisecond})
+		defer func() { _ = lst.Close() }()
+		cc := newCountingCarrier()
+		result := make(chan error, 1)
+		go func() { result <- lst.HandlePipe(t.Context(), cc.pipe(), PipeHint{}) }()
+		advanceClock(clk, 10*time.Millisecond-time.Nanosecond)
+		if cc.closes.Load() != 0 {
+			t.Fatal("closed before the first-record timeout")
+		}
+		advanceClock(clk, time.Nanosecond)
+		if err := <-result; err == nil {
+			t.Fatal("a silent carrier was taken")
+		}
+		cc.checkOnce(t)
+	})
+}
+
+// TestHandlePipeClosesOnEveryFailure: HandlePipe owns the carrier from the
+// call on and closes it exactly once on each failure (audit item 7).
+func TestHandlePipeClosesOnEveryFailure(t *testing.T) {
+	for _, why := range []string{"pending-slots", "admission", "canceled", "first-record", "closed"} {
+		t.Run(why, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := timeshim.NewFake(time.Unix(1, 0))
+				cfg := mpConfig()
+				cfg.ClockDomain = NewClockDomain(clk)
+				lcfg := &ListenerConfig{Config: cfg, FirstRecordTimeout: time.Second}
+				switch why {
+				case "pending-slots":
+					lcfg.MaxPending = 1
+				case "admission":
+					lcfg.Admission = &Admission{PeekTimeout: time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision {
+						return Decision{Verdict: VerdictClose}
+					}}
+				}
+				lst := mustNewListener(lcfg)
+				defer func() { _ = lst.Close() }()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var holder *countingCarrier
+				if why == "pending-slots" {
+					holder = newCountingCarrier()
+					go func() { _ = lst.HandlePipe(ctx, holder.pipe(), PipeHint{}) }()
+					synctest.Wait()
+				}
+				switch why {
+				case "canceled":
+					cancel()
+				case "closed":
+					_ = lst.Close()
+				}
+				cc := newCountingCarrier()
+				result := make(chan error, 1)
+				go func() { result <- lst.HandlePipe(ctx, cc.pipe(), PipeHint{}) }()
+				advanceClock(clk, 2*time.Second)
+				if err := <-result; err == nil {
+					t.Fatal("the carrier was taken")
+				}
+				cc.checkOnce(t)
+				if holder != nil {
+					cancel()
+					synctest.Wait()
+					holder.checkOnce(t)
+				}
+			})
+		})
 	}
-	cc.checkOnce(t)
+}
+
+// TestListenerCloseKeepsLiveStreams: closing the listener leaves a handed
+// off session and its streams working, and refuses new Joins (audit item 7).
+func TestListenerCloseKeepsLiveStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, client, server := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		env := newMemMPEnv(t, client, server)
+		cleanupFakeMPEnv(t, env, clk)
+		cs, err := env.client.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		half := []byte("first half;")
+		if _, err := cs.Write(half); err != nil {
+			t.Fatal(err)
+		}
+		ss, err := env.server.AcceptStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, len(half))
+		if _, err := io.ReadFull(ss, buf); err != nil {
+			t.Fatal(err)
+		}
+		_ = env.lst.Close()
+		synctest.Wait()
+		rest := []byte("second half")
+		if _, err := cs.Write(rest); err != nil {
+			t.Fatal(err)
+		}
+		_ = cs.Close()
+		if _, err := ss.Write([]byte("reply")); err != nil {
+			t.Fatal(err)
+		}
+		_ = ss.Close()
+		got, err := io.ReadAll(ss)
+		if err != nil || !bytes.Equal(got, rest) {
+			t.Fatalf("server read %q, %v", got, err)
+		}
+		reply, err := io.ReadAll(cs)
+		if err != nil || string(reply) != "reply" {
+			t.Fatalf("client read %q, %v", reply, err)
+		}
+		a, b := net.Pipe()
+		go func() { _ = env.lst.HandlePipe(t.Context(), NetPipe(b), PipeHint{}) }()
+		if _, err := env.client.AddPipe(t.Context(), NetPipe(a), PipeOptions{}); err == nil {
+			t.Fatal("a closed listener took a new pipe")
+		}
+		if env.client.closingNow() || env.server.closingNow() {
+			t.Fatal("a session ended with the listener")
+		}
+		if _, err := env.client.Ping(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // A WrapPipe layer that closes its PipeConn when the handshake bound ends
@@ -172,51 +298,55 @@ func TestHandlePipeReplaySharesClose(t *testing.T) {
 
 // Serve cancellation ends a pending setup and leaves the accepted session usable.
 func TestServeCancelAfterHandoff(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	ln := netx.NewChanListener(nil, 0)
-	l := mustNewListener(nil)
-	defer func() { _ = l.Close() }()
-	serving, stop := context.WithCancel(ctx)
-	defer stop()
-	result := make(chan error, 1)
-	go func() { result <- l.Serve(serving, ln) }()
-	nc, err := ln.Dial(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, err := Client(ctx, nc, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close(); waitDone(t, c) }()
-	s, err := l.Accept(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close(); waitDone(t, s) }()
-	pending, err := ln.Dial(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = pending.Close() }()
-	stop()
-	select {
-	case err := <-result:
-		if !errors.Is(err, context.Canceled) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := timeshim.NewFake(time.Unix(1, 0))
+		cfg := &Config{ClockDomain: NewClockDomain(clk)}
+		ctx := t.Context()
+		ln := netx.NewChanListener(nil, 0)
+		l := mustNewListener(&ListenerConfig{Config: cfg})
+		defer func() { _ = l.Close() }()
+		serving, stop := context.WithCancel(ctx)
+		defer stop()
+		result := make(chan error, 1)
+		go func() { result <- l.Serve(serving, ln) }()
+		nc, err := ln.Dial(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := Client(ctx, nc, &Config{ClockDomain: cfg.ClockDomain})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close(); advanceClock(clk, time.Minute); waitDone(t, c) }()
+		s, err := l.Accept(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close(); advanceClock(clk, time.Minute); waitDone(t, s) }()
+		pending, err := ln.Dial(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pending.Close() }()
+		synctest.Wait()
+		stop()
+		if err := <-result; !errors.Is(err, context.Canceled) {
 			t.Fatalf("Serve: %v", err)
 		}
-	case <-ctx.Done():
-		t.Fatal("Serve did not stop")
-	}
-	deadline, _ := ctx.Deadline()
-	_ = pending.SetReadDeadline(deadline)
-	if _, err := pending.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-		t.Fatalf("pending setup: %v", err)
-	}
-	if _, err := c.Ping(ctx); err != nil {
-		t.Fatalf("accepted session: %v", err)
-	}
+		// The carrier got the listener's parameters (SPEC.md Section 13.2
+		// rule 7), then CONNECTION_CLOSE(NO_ERROR), then its end.
+		got, err := io.ReadAll(pending)
+		if err != nil {
+			t.Fatalf("pending setup: %v", err)
+		}
+		cl, n := core.Classify(got, MaxRecordSize)
+		if cl != core.ClassSession || n == 0 || len(got) < n+3 || got[n+1] != 0x1c || got[n+2] != 0 {
+			t.Fatalf("pending setup read %x", got)
+		}
+		if _, err := c.Ping(ctx); err != nil {
+			t.Fatalf("accepted session: %v", err)
+		}
+	})
 }
 
 // Take waits for the attached join even after its setup context is cancelled,
@@ -282,4 +412,42 @@ func TestListenerTakeWaitsForJoin(t *testing.T) {
 	if _, err := s.Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// helloCarrier delivers one prepared first record, then reads block until
+// it is closed; Close counts its calls.
+type helloCarrier struct {
+	*countingCarrier
+	hello []byte
+	sent  atomic.Bool
+}
+
+func (c *helloCarrier) Read(b []byte) (int, error) {
+	if !c.sent.Swap(true) {
+		return copy(b, c.hello), nil
+	}
+	return c.countingCarrier.Read(b)
+}
+
+// The unknown-Suite row of TestHandlePipeClosesOnEveryFailure. A Hello
+// that names a live session needs its keys, which the attack environment
+// provides (it runs on sockets, so outside synctest; no timer is involved).
+func TestHandlePipeClosesUnknownSuiteJoin(t *testing.T) {
+	e := newAtkEnv(t, atkOpts{})
+	su, psk, loc := e.keyOf()
+	j, err := join.NewJoiner(join.JoinerConfig{Suite: su, Group: atkGroup, Mode: join.Sealed, Framing: join.Stream, Locator: loc, PSK: psk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello, err := j.WriteHello(nil, join.HelloPayload{Pipe: join.Pipe{ID: 44, Direction: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello[1] = 62 // a Suite outside the implementation
+	cc := &helloCarrier{countingCarrier: newCountingCarrier(), hello: hello}
+	if err := e.lst.HandlePipe(e.ctx, PipeIO{R: cc, W: cc}, PipeHint{}); err == nil {
+		t.Fatal("an unknown Suite was taken")
+	}
+	cc.checkOnce(t)
+	e.alive(e.s)
 }

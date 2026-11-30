@@ -57,9 +57,7 @@ func TestOrphanReleasedInBubble(t *testing.T) {
 		}()
 		time.Sleep(orphanSweep)
 		synctest.Wait()
-		client.lock()
-		n := client.handles
-		client.unlock()
+		n := lockedValue(client, func() int { return client.handles })
 		if n != 0 {
 			t.Fatalf("%d handles unreleased after the sweep", n)
 		}

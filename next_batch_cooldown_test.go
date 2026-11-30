@@ -71,9 +71,14 @@ func TestPhysicalFaultOneCooldownForTwoMembers(t *testing.T) {
 		}
 		for _, half := range halves {
 			close(half.fail)
-			_ = half.Close()
+			// Deliver the adapter's read error while the peer's carrier is
+			// still open. Closing net.Pipe here can let the peer's untagged
+			// PIPE_ABANDON win before the read reports the physical fault.
+			if err := half.SetReadDeadline(time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
 		}
-		synctest.Wait()
 		key := candKey(choice.CacheKey, choice)
 		cache.mu.Lock()
 		entry := cache.entry(key)

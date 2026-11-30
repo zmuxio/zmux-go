@@ -67,7 +67,7 @@ func (s *Session) refreshPathTopology() {
 				c.inOnly = append(c.inOnly, p)
 			}
 		}
-		if p.out != nil && a.out == OutActive {
+		if p.out != nil && a.out == OutActive && !a.keepaliveOnly() {
 			c.activeOut++
 		}
 		if a.abandonAcked && !a.abandonRecv && !a.unilateral {
@@ -163,7 +163,7 @@ func (s *Session) armPathDeadline(p *Pipe, kind pathDeadlineKind) {
 	if kind == pathProbe {
 		c := &s.mp.clock
 		a := p.mp
-		if a.needPing && !a.topologyOut && !a.retired && !a.hs && p.out != nil && !p.out.failed {
+		if a.needPing && !a.topologyOut && !a.retired && !a.gated() && p.out != nil && !p.out.failed {
 			c.ping.add(p)
 		} else {
 			c.ping.remove(p)
@@ -205,7 +205,7 @@ func (s *Session) TightenJoinDeadline(id uint64, deadline Time) {
 
 func (s *Session) pathDeadlineAt(p *Pipe, kind pathDeadlineKind) Time {
 	a, c := p.mp, &s.mp.clock
-	if a.retired || s.state == StateClosed {
+	if a.retired || a.activeHeld || s.state == StateClosed {
 		return Never
 	}
 	switch kind {
@@ -261,7 +261,13 @@ func (s *Session) pathDeadlineAt(p *Pipe, kind pathDeadlineKind) Time {
 			return Never
 		}
 		wait := s.probeWait(p)
-		if sp := s.cfg.StandbyProbe; sp > 0 && s.now < s.mp.busyUntil && s.backup(p) && (wait == 0 || sp < wait) {
+		if a.keepaliveOnly() {
+			// Held: probed every StandbyProbe, busy or not, whatever turns
+			// probes off.
+			if hp := s.heldProbe(); wait == 0 || hp < wait {
+				wait = hp
+			}
+		} else if sp := s.cfg.StandbyProbe; sp > 0 && s.now < s.mp.busyUntil && s.backup(p) && (wait == 0 || sp < wait) {
 			wait = sp
 		}
 		if wait > 0 {
@@ -384,6 +390,7 @@ func (s *Session) firePathDeadline(p *Pipe, kind pathDeadlineKind) {
 		s.act(Action{Kind: ActAbort, Pipe: p.id, Dir: DirBidi})
 		if p.out != nil && a.out != OutFailed {
 			a.out = OutClosed
+			s.emit(Event{Kind: EvFirstRTT, Pipe: p.id, Cause: ErrPipeGone})
 		}
 		if p.in != nil {
 			a.in = InEnded

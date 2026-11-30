@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"strconv"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -181,7 +182,7 @@ func timedCover(every time.Duration, samples int, accepted func()) ShaperFactory
 				r.Set, r.HasWake, r.Wake = shaping.EffectWake, true, e.Now+every
 			case shaping.EventTimer:
 				r.Set = shaping.EffectInject
-				r.Injection = shaping.Injection{ID: uint64(count + 1), At: e.Now, PadBytes: 19}
+				r.Injection = shaping.Injection{ID: uint64(count + 1), NotBefore: e.Now, PadBytes: 19}
 			case shaping.EventInjectionAccepted:
 				count++
 				if count < samples {
@@ -285,7 +286,7 @@ func TestShapingInjectZmuxPeer(t *testing.T) {
 				pad++
 			}
 		}
-		if pad <= 16 || st.InjectionAccepted != count || st.InjectionSentBytes != count*19 || st.InjectionRejected != 0 {
+		if pad <= 16 || st.Injections.Accepted != count || st.InjectionSentBytes != count*19 || st.Injections.Rejected != 0 {
 			t.Fatalf("stats %+v, %d records of PADDING only", st, pad)
 		}
 	})
@@ -415,8 +416,14 @@ func TestShapingExactSize(t *testing.T) {
 						t.Fatalf("record of %d wire bytes, want %d mod %d (sizes %v)", w, p.pad, p.mult, sizes)
 					}
 				}
-				if p.maxLen > 0 && c.ShapingStats().RuntimeReasons[shaping.ReasonUnsupportedCapability] == 0 {
-					t.Fatal("unpriced segmentation was not reported")
+				// MaxLen stays effective under the profile: each boundary is
+				// priced as a split, never refused as a capability.
+				st := c.ShapingStats()
+				if st.RuntimeReasons[shaping.ReasonUnsupportedCapability] != 0 {
+					t.Fatal("a record split was refused as unsupported")
+				}
+				if p.maxLen > 0 && p.maxLen <= 1000 && st.RecordSplits+st.RecordSplitsRejected == 0 { // inside the record limit
+					t.Fatal("no record split was priced")
 				}
 			})
 		})
@@ -544,6 +551,73 @@ func TestRecordCaptureStartsInsideRecord(t *testing.T) {
 		sizes, _ := rc.records(false)
 		if len(sizes) != 1 || sizes[0] != 4 {
 			t.Fatalf("record sizes %v, want [4]", sizes)
+		}
+	})
+}
+
+// An overhead grant admits the record split framing that the ongoing window
+// allowance refuses; without the grant the records stay whole.
+func TestGrantAdmitsSplit(t *testing.T) {
+	for _, granted := range []bool{false, true} {
+		t.Run(strconv.FormatBool(granted), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				profile := &shaping.ProfileLimits{WindowSeconds: 10, FloorBytes: 1, MaxAddedDelay: 2 * time.Millisecond}
+				c, s, _ := shapedPair(t, &Config{ShapingLimits: shaping.Limits{Profile: profile}}, false)
+				budget := shaping.Budget{Profile: profile}
+				if granted {
+					budget.Grant = &shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20}
+				}
+				grants := []uint64{4096}
+				mustSetShaper(t, c, planShaper(func(rp *shaping.RecordPlan) {
+					rp.MaxLen = 600
+					rp.Effects.Set, rp.Effects.Grants = shaping.EffectGrant, grants
+				}), func() shaping.Budget { return budget })
+				transfer(t, c, s, 20000)
+				st := c.ShapingStats()
+				switch {
+				case !granted && (st.RecordSplits != 0 || st.RecordSplitsRejected == 0 || st.Grants.Granted != 0):
+					t.Fatalf("without a grant: %+v", st)
+				case granted && (st.RecordSplits == 0 || st.Grants.Granted == 0 || st.Grants.Used == 0):
+					t.Fatalf("with a grant: %+v", st)
+				}
+			})
+		})
+	}
+}
+
+// Once its shaper is cleared a session charges nothing more to the shaping
+// ledger: its PIPE_QUALITY reports, ordinary output, are no shaping
+// increment although the session keeps its shaping state.
+func TestClearedShapingChargesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		profile := &shaping.ProfileLimits{WindowSeconds: 10, ExtraBytesPPM: 1000000, FloorBytes: 1 << 20, MaxAddedDelay: 2 * time.Millisecond}
+		ccfg, scfg := mpConfig(), mpConfig()
+		for _, x := range []*Config{ccfg, scfg} {
+			x.PeerQuality, x.ShapingLimits = true, shaping.Limits{Profile: profile}
+		}
+		e := newMemMPEnv(t, ccfg, scfg)
+		c, s := e.client, e.server
+		for _, x := range []*Conn{c, s} {
+			mustSetShaper(t, x, planShaper(func(rp *shaping.RecordPlan) { rp.Pad = 16 }), nil)
+		}
+		transfer(t, c, s, 20000)
+		transfer(t, s, c, 20000)
+		for _, x := range []*Conn{c, s} {
+			if err := x.SetShaper(nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		before := [2]uint64{c.ShapingMeters().ConsumedBytes, s.ShapingMeters().ConsumedBytes}
+		for range 20 { // reports go out on the pipes' own schedule
+			transfer(t, c, s, 20000)
+			transfer(t, s, c, 20000)
+			time.Sleep(time.Second)
+		}
+		synctest.Wait()
+		if after := [2]uint64{c.ShapingMeters().ConsumedBytes, s.ShapingMeters().ConsumedBytes}; after != before {
+			t.Fatalf("charged after clearing: %v -> %v", before, after)
 		}
 	})
 }

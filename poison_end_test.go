@@ -1,26 +1,60 @@
 package zmux
 
 import (
+	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/djylb/timeshim"
 )
 
-// TestPoisonedSessionEnds: a panic under the lock ends the session even
-// when the core did not reach CLOSED (its FailInternal panicked in turn):
-// done is published and Wait returns.
-func TestPoisonedSessionEnds(t *testing.T) {
+type panicTimerClock struct {
+	timeshim.Clock
+	fail atomic.Bool
+}
+
+func (c *panicTimerClock) AfterFunc(d time.Duration, f func()) timeshim.Timer {
+	if c.fail.Swap(false) {
+		panic("session timer arm")
+	}
+	return c.Clock.AfterFunc(d, f)
+}
+
+func TestSessionDrivePanicDuringCompletion(t *testing.T) {
+	clk := &panicTimerClock{Clock: timeshim.NewFake(time.Unix(0, 0))}
 	a, b := tcpPair(t)
-	c, _ := pair(t, a, b, nil, nil)
-	func() {
-		defer func() { _ = recover() }()
-		c.locked(func() {
-			c.poisonSt = poisonTorn // as if FailInternal had panicked: the core is not closed
-			panic("torn")
-		})
-	}()
+	c, peer := pair(t, a, b, &Config{ClockDomain: NewClockDomain(clk)}, nil)
+	pipe, ok := c.Pipe(0)
+	if !ok {
+		t.Fatal("missing bootstrap")
+	}
+	view, err := c.Capacity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fault := c.drive(func() bool {
+		if c.timer != nil {
+			c.timer.Stop()
+		}
+		c.timer = nil
+		c.timerAt = -1
+		clk.fail.Store(true)
+		return true
+	})
+	var te *TransportError
+	if !errors.As(fault, &te) || te.ErrorCode != TransportInternalError {
+		t.Fatalf("drive returned %v", fault)
+	}
 	waitDone(t, c)
-	if c.Wait() == nil {
-		t.Fatal("poisoned session ended without an error")
+	waitDone(t, peer)
+	for _, done := range []<-chan struct{}{pipe.Done(), view.Changed, c.Context().Done()} {
+		select {
+		case <-done:
+		default:
+			t.Fatal("waiter was left blocked")
+		}
 	}
 }
 
