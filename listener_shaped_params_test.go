@@ -11,7 +11,6 @@ import (
 
 	"github.com/djylb/timeshim"
 
-	"github.com/djylb/netx"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 	"github.com/zmuxio/zmux-go/shaping"
@@ -109,25 +108,32 @@ func TestShapedListenerJoinGetsParamsThenReply(t *testing.T) {
 		},
 		Budget: func() shaping.Budget { return shaping.Budget{Profile: cfg.ShapingLimits.Profile} },
 	}
-	ln := netx.NewChanListener(nil, 0)
-	var used0 uint64
-	var rec []*readRecorder
-	var mu sync.Mutex
-	e := startMPEnv(t, mpConfig(), &ListenerConfig{Config: cfg}, ln, func(ctx context.Context) (net.Conn, error) {
-		c, err := ln.Dial(ctx, nil)
-		if err != nil {
-			return nil, err
-		}
-		r := &readRecorder{Conn: c}
-		mu.Lock()
-		rec = append(rec, r)
-		mu.Unlock()
-		return r, nil
-	})
-	e.addPipe(t, PipeOptions{})
-	mu.Lock()
-	join := rec[1]
-	mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	l := mustNewListener(&ListenerConfig{Config: cfg})
+	defer func() { _ = l.Close() }()
+	handle := func() (net.Conn, <-chan error) {
+		a, b := net.Pipe()
+		done := make(chan error, 1)
+		go func() { done <- l.HandlePipe(ctx, NetPipe(b), PipeHint{}) }()
+		return a, done
+	}
+	a, bootstrapDone := handle()
+	client, err := Client(ctx, a, mpConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close(); waitDone(t, client) })
+	server, err := l.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close(); waitDone(t, server) })
+	b, joinDone := handle()
+	join := &readRecorder{Conn: b}
+	if _, err := client.AddPipe(ctx, NetPipe(join), PipeOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	got := join.read()
 	cl, n := core.Classify(got, MaxRecordSize)
 	if cl != core.ClassSession || n != 300 {
@@ -139,13 +145,23 @@ func TestShapedListenerJoinGetsParamsThenReply(t *testing.T) {
 	if got := shapers.Load(); got < 2 {
 		t.Fatalf("%d shapers made, want the session's and the join carrier's", got)
 	}
-	// Everything the listener's budget holds is the sessions': the session
-	// dropped for the join holds nothing once they end.
-	_ = e.client.Close()
-	_ = e.server.Close()
-	waitDone(t, e.client)
-	waitDone(t, e.server)
-	if after := e.lst.budget.Used(); after != used0 {
-		t.Fatalf("listener budget %d after the sessions ended, want %d", after, used0)
+	// HandlePipe releases its classification reservation on return. The
+	// sessions or the peer can finish independently of these handlers.
+	for _, done := range []<-chan error{bootstrapDone, joinDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("listener setup: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("waiting for listener setup: %v", ctx.Err())
+		}
+	}
+	_ = client.Close()
+	_ = server.Close()
+	waitDone(t, client)
+	waitDone(t, server)
+	if after := l.budget.Used(); after != 0 {
+		t.Fatalf("listener budget %d after setup and sessions ended, want 0", after)
 	}
 }
