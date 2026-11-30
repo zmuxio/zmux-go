@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/israce"
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
@@ -113,6 +114,9 @@ func BenchmarkNextBatchSealedRecord(b *testing.B) {
 }
 
 func TestSealedReceiveAllocations(t *testing.T) {
+	if israce.On {
+		t.Skip("exact allocation counts are checked without the race detector")
+	}
 	for _, size := range []int{0, 1, 4095, 4096, 4097, MaxRecordSize - 16} {
 		frame := sealedTestFrame(size)
 		source := new(bytes.Reader)
