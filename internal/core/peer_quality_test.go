@@ -2,15 +2,12 @@ package core
 
 import (
 	"encoding/json"
-	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/wire"
-	"github.com/zmuxio/zmux-go/shaping"
-	"github.com/zmuxio/zmux-go/varint"
 )
 
 type peerQualityCase struct {
@@ -211,16 +208,9 @@ type qualityFixtureEntry struct {
 	Sent, Lost      uint64
 }
 
-func (e qualityFixtureEntry) wire() wire.QualityEntry {
-	delay, _ := strconv.ParseUint(string(e.Delay), 10, 64)
-	return wire.QualityEntry{PipeID: e.Pipe, Interval: e.Interval, Delay: delay, Delivered: e.Delivered,
-		Load: e.Load, HasLoss: e.Flags&1 != 0, Sent: e.Sent, Lost: e.Lost}
-}
-
 type senderQualityFixture struct {
 	session    *Session
 	primary    *Pipe
-	backup     *Pipe
 	carrier    carrierstats.CarrierID
 	results    map[string]map[string]any
 	batchCount map[string]int
@@ -237,69 +227,25 @@ func (h *senderQualityFixture) addOutput(id uint64) *Pipe {
 	return p
 }
 
-func (h *senderQualityFixture) output(id uint64) *Pipe {
-	if p := h.session.pipe(id); p != nil {
-		return p
-	}
-	return h.addOutput(id)
-}
-
-func (h *senderQualityFixture) ackDelivery(t *testing.T, id uint64) {
+func (h *senderQualityFixture) writeData(t *testing.T, target string, p *Pipe, payload []byte) {
 	t.Helper()
-	s := h.session
-	p := h.output(id)
-	lane := p.out.lanes[0]
-	lane.pos = max(lane.pos, p.out.snd.so) + 100
-	p.out.snd.so = lane.pos
-	p.out.snd.samples = append(p.out.snd.samples, sample{end: lane.pos, sent: s.now.Add(-50 * Millisecond)})
-	p.out.snd.prevOK, p.out.snd.deliveredAt = true, s.now.Add(-100*Millisecond)
-	before := h.primary.in.lanes[0].pos
-	ack := wire.AppendPipeAckHeader(nil, false, 0, 1)
-	ack = wire.AppendAckEntry(ack, wire.AckEntry{PipeID: id, Position: lane.pos})
-	if got := s.ReceiveMessage(h.primary.id, 0, NewBuf(ack).Span(0, len(ack)), s.now); got != RecordValid ||
-		h.primary.in.lanes[0].pos <= before || p.out.snd.qualityPending == nil {
-		t.Fatalf("ACK-only delivery did not queue a send observation: %v, %v", got, s.Err())
-	}
-}
-
-func (h *senderQualityFixture) offer(t *testing.T, target string, p *Pipe, padding int) {
-	t.Helper()
-	h.write(t, target, p, padding, 0)
-}
-
-// write offers one record the session writes anyway: a PIPE_ACK snapshot,
-// or with data bytes a STREAM record carrying no PIPE_ACK.
-func (h *senderQualityFixture) write(t *testing.T, target string, p *Pipe, padding, data int) {
-	t.Helper()
-	s := h.session
 	if h.primary.in.lanes[0].pos == 0 {
 		h.primary.in.lanes[0].pos = 2
 	}
 	var b Batch
 	var w recWriter
-	budget := DefaultBatch
-	lane := h.primary.in.lanes[0]
-	ackSize := varint.SizeVarint(wire.TypePipeAck) + 1 + wire.AckEntryLen(wire.AckEntry{Position: lane.pos, Delay: uint64(s.now.Sub(lane.posAt) / Microsecond)})
-	if padding >= 0 {
-		budget = ackSize + padding
-		plan := &fixedPlan{plan: shaping.RecordPlan{UnitPlan: shaping.UnitPlan{PadTo: budget}}}
-		s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return plan })
-	}
-	w.init(&b, FramingRecords, wire.MaxRecordSize, budget)
-	w.quality, w.qualityOn = s.ack, p
-	if padding >= 0 {
-		w.sh = s.shapeOf(p)
-	}
-	if data > 0 {
-		payload := make([]byte, data)
-		frame := append(wire.AppendStreamHeader(nil, 4, 0, len(payload), false, true), payload...)
-		if !w.controlFrame(len(frame), true, false, func(b []byte) []byte { return append(b, frame...) }) {
-			t.Fatal("fixture data record did not fit")
-		}
-	} else if !s.ack.writeSnapshot(&w, true) {
-		t.Fatal("fixture ACK did not fit")
+	w.init(&b, FramingRecords, wire.MaxRecordSize, DefaultBatch)
+	w.quality, w.qualityOn = h.session.ack, p
+	frame := append(wire.AppendStreamHeader(nil, 4, 0, len(payload), false, true), payload...)
+	if !w.controlFrame(len(frame), true, false, func(b []byte) []byte { return append(b, frame...) }) {
+		t.Fatal("fixture data record did not fit")
 	}
 	w.end()
+	h.observeBatch(t, target, &b)
+}
+
+func (h *senderQualityFixture) observeBatch(t *testing.T, target string, b *Batch) {
+	t.Helper()
 	values := h.results[target]
 	if values == nil {
 		values = make(map[string]any)
@@ -309,7 +255,7 @@ func (h *senderQualityFixture) write(t *testing.T, target string, p *Pipe, paddi
 		var hasACK, hasData, hasQuality bool
 		for len(msg) > 0 {
 			var f wire.Frame
-			n, err := wire.DecodeFrameWith(wire.Parts{Head: msg}, &f, s.syntax())
+			n, err := wire.DecodeFrameWith(wire.Parts{Head: msg}, &f, h.session.syntax())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -345,11 +291,6 @@ func (h *senderQualityFixture) write(t *testing.T, target string, p *Pipe, paddi
 		}
 	}
 	values["quality_batches"], values["ack_records"] = h.batchCount[target], h.ackCount[target]
-	if padding >= 0 {
-		values["record_growth_bytes"] = b.Len() - budget
-		values["cover_budget_added"] = b.recs[0].own
-		values["ack_on_original_schedule"] = s.ack.at == Never
-	}
 }
 
 func qualityEntryObject(e wire.QualityEntry) map[string]any {
@@ -359,38 +300,4 @@ func qualityEntryObject(e wire.QualityEntry) map[string]any {
 		out["flags"], out["sent"], out["lost"] = 1, e.Sent, e.Lost
 	}
 	return out
-}
-
-func (h *senderQualityFixture) exclusions(t *testing.T) {
-	t.Helper()
-	s, p := h.session, h.primary
-	s.SetNow(Time(Second))
-	p.in.lanes[0].pos = 2
-	at := s.ack.at
-	var b Batch
-	h.offer(t, "baseline", p, 0) // ACK without optional room, keeping the observation
-	p.out.sig = &WriteSignal{}
-	s.TakePollRequests()
-	for _, configure := range []func() func(){
-		func() func() { s.state = StateEstablishing; return func() { s.state = StateActive } },
-		func() func() { p.mp.firstRecord = true; return func() { p.mp.firstRecord = false } },
-		func() func() { s.carrierEarlyIn = true; return func() { s.carrierEarlyIn = false } },
-		func() func() { p.mp.keepaliveLocal = true; return func() { p.mp.keepaliveLocal = false } },
-	} {
-		restore := configure()
-		h.offer(t, "excluded", p, -1)
-		restore()
-	}
-	body, _ := s.firstBatch(wire.MaxPipeQualitySize)
-	if len(body) != 0 {
-		t.Fatal("quality observation generated a Join first batch")
-	}
-	if s.PollTransmit(p.id, 0, &b, DefaultBatch, s.now) {
-		s.WriteDone(&b, b.Len(), nil, s.now)
-	}
-	changes := 0
-	if s.ack.at != at {
-		changes++
-	}
-	h.results["exclusions"] = map[string]any{"ack_schedule_changes": changes, "idle_wakes": len(s.TakePollRequests())}
 }

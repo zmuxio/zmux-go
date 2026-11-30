@@ -573,6 +573,9 @@ func TestGrantAdmitsSplit(t *testing.T) {
 					rp.Effects.Set, rp.Effects.Grants = shaping.EffectGrant, grants
 				}), func() shaping.Budget { return budget })
 				transfer(t, c, s, 20000)
+				// The receiver can read FIN before the sender reports the
+				// carrier prefix that settles the grant.
+				synctest.Wait()
 				st := c.ShapingStats()
 				switch {
 				case !granted && (st.RecordSplits != 0 || st.RecordSplitsRejected == 0 || st.Grants.Granted != 0):

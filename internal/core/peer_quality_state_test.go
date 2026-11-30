@@ -20,7 +20,7 @@ func newQualitySenderMP(t *testing.T) *senderQualityFixture {
 func (h *senderQualityFixture) reported(t *testing.T, name string, on *Pipe) bool {
 	t.Helper()
 	h.session.mp.control.valid = false
-	h.write(t, name, on, -1, 100)
+	h.writeData(t, name, on, make([]byte, 100))
 	return h.batchCount[name] > 0
 }
 
@@ -57,14 +57,14 @@ func TestPeerQualityLossReportedOnce(t *testing.T) {
 	a, b := h.addOutput(2), h.addOutput(3)
 	counts := qualityCounters{carrier: h.carrier, generation: 1, sent: 100, lost: 1}
 	s.queueQuality(a, MeasuredDelivery{Start: 0, End: Time(100 * Millisecond), Bytes: 1200}, counts)
-	h.write(t, "first", p, -1, 100)
+	h.writeData(t, "first", p, make([]byte, 100))
 	if e, _ := h.results["first"]["entry"].(map[string]any); e == nil || e["flags"] != 1 {
 		t.Fatalf("first report = %v, want loss counts", h.results["first"])
 	}
 
 	s.SetNow(Time(4 * Second))
 	s.queueQuality(b, MeasuredDelivery{Start: Time(50 * Millisecond), End: Time(150 * Millisecond), Bytes: 1200}, counts)
-	h.write(t, "second", p, -1, 100)
+	h.writeData(t, "second", p, make([]byte, 100))
 	e, _ := h.results["second"]["entry"].(map[string]any)
 	if e == nil || e["flags"] != 0 || e["delivered"] != uint64(1200) {
 		t.Fatalf("overlapping interval = %v, want delivery without counts", h.results["second"])
@@ -72,7 +72,7 @@ func TestPeerQualityLossReportedOnce(t *testing.T) {
 
 	s.SetNow(Time(6 * Second))
 	s.queueQuality(a, MeasuredDelivery{Start: Time(150 * Millisecond), End: Time(250 * Millisecond), Bytes: 1200}, counts)
-	h.write(t, "third", p, -1, 100)
+	h.writeData(t, "third", p, make([]byte, 100))
 	if e, _ := h.results["third"]["entry"].(map[string]any); e == nil || e["flags"] != 1 {
 		t.Fatalf("later interval = %v, want loss counts", h.results["third"])
 	}

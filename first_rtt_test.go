@@ -123,18 +123,27 @@ func (h firstRTTHost) poll(t *testing.T, id PipeID) []wire.Frame {
 	})
 }
 
-func (h firstRTTHost) join(t *testing.T, dir Direction, complete bool) *Pipe {
+func (h firstRTTHost) join(t *testing.T) *Pipe {
+	t.Helper()
+	return h.joinWithOptions(t, PipeOptions{}, true)
+}
+
+func (h firstRTTHost) joinWithOptions(t *testing.T, opts PipeOptions, complete bool) *Pipe {
 	t.Helper()
 	c := h.conn
 	info := core.CarrierInfo{Framing: core.FramingRecords, LowWater: true, ReceiveCarrier: h.scope}
+	options, err := opts.join(opts.Direction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.In, options.Out, options.Mode = info, info, join.Sealed
 	id, err := lockedResult(c, func() (uint64, error) {
-		wireDir := map[Direction]uint8{DirectionSendOnly: 0, DirectionReceiveOnly: 1, DirectionBidirectional: 2}[dir]
-		id, _, err := c.s.AddPipe(core.JoinOptions{In: info, Out: info, Dir: wireDir, Mode: join.Sealed})
+		id, _, err := c.s.AddPipe(options)
 		if err != nil {
 			return 0, err
 		}
 		pd := c.newPipeDrv(id, PipeIO{})
-		pd.end.opts.Direction = dir
+		pd.end.opts = opts
 		c.pipes[id] = pd
 		if !complete {
 			return id, nil

@@ -9,6 +9,20 @@ import (
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
+func (h firstRTTHost) writeBootstrapPing(t *testing.T) {
+	t.Helper()
+	_, err := lockedResult(h.conn, func() (uint64, error) { return h.conn.s.Ping(nil) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range h.poll(t, 0) {
+		if f.Kind == wire.KindPing && !f.Response {
+			return
+		}
+	}
+	t.Fatal("bootstrap did not write the queued PING")
+}
+
 func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
@@ -20,15 +34,14 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 		h := newFirstRTTHost(t, cfg, server)
 		c := h.conn
 		defer c.locked(func() { c.s.EndInternal("fixture complete") })
-		p := h.join(t, DirectionBidirectional, true)
-		q := h.join(t, DirectionBidirectional, true)
+		p := h.join(t)
+		q := h.join(t)
 		advance := func(d time.Duration) { clk.AdvanceTo(base.Add(d)) }
 		ack := func(pipe PipeID, stamp, pos uint64) []byte {
 			return wire.AppendAckEntry(wire.AppendPipeAckHeader(nil, true, stamp, 1), wire.AckEntry{PipeID: uint64(pipe), Position: pos})
 		}
 		bootstrap, _ := c.Pipe(0)
-		c.locked(func() { _, _ = c.s.Ping(nil) })
-		h.poll(t, 0)
+		h.writeBootstrapPing(t)
 		p0, _ := bootstrap.Stats()
 		advance(100 * time.Millisecond)
 		h.receive(t, 0, ack(0, 50_000, p0.BytesSent))
@@ -116,7 +129,7 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 		if _, ok := c.Pipe(p.ID()); ok {
 			t.Fatal("old attachment still indexed")
 		}
-		newPipe := h.join(t, DirectionBidirectional, true)
+		newPipe := h.join(t)
 		// A new target may not cite the retired attachment; an installed
 		// intent whose member is gone is settled (abandoned) and its
 		// evidence no longer checked.
@@ -146,10 +159,9 @@ func TestPeerReceiveQualityWithoutACKIsProjected(t *testing.T) {
 		h := newFirstRTTHost(t, cfg, server)
 		c := h.conn
 		defer c.locked(func() { c.s.EndInternal("fixture complete") })
-		p := h.join(t, DirectionBidirectional, true)
+		p := h.join(t)
 		bootstrap, _ := c.Pipe(0)
-		c.locked(func() { _, _ = c.s.Ping(nil) })
-		h.poll(t, 0)
+		h.writeBootstrapPing(t)
 		p0, _ := bootstrap.Stats()
 		clk.AdvanceTo(base.Add(100 * time.Millisecond))
 		h.receive(t, 0, wire.AppendAckEntry(wire.AppendPipeAckHeader(nil, true, 50_000, 1),

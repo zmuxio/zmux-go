@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
@@ -18,15 +19,19 @@ import (
 // HS-35.
 func TestListenerCloseEndsBacklog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		l := mustNewListener(&ListenerConfig{Config: atkConfig()})
+		cfg := atkConfig()
+		// The net.Pipe cannot half-close, so session teardown may need the
+		// linger timer. Keep its clock in the same bubble as the deadline.
+		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		l := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = l.Close() }()
 		client, server := net.Pipe()
-		defer func() { _ = client.Close() }()
+		defer func() { _ = client.Close(); _ = server.Close() }()
 		queued := make(chan error, 1)
 		go func() { queued <- l.HandlePipe(ctx, NetPipe(server), PipeHint{}) }()
-		c, err := Start(ctx, NetPipe(client), RoleClient, atkConfig())
+		c, err := Start(ctx, NetPipe(client), RoleClient, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -45,6 +50,7 @@ func TestListenerCloseEndsBacklog(t *testing.T) {
 		if _, err := l.Accept(ctx); !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("Accept after Close: %v", err)
 		}
+		waitDone(t, c)
 	})
 }
 
