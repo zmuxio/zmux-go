@@ -47,6 +47,9 @@ func (s *Session) WantsWrite(pipe, lane uint64) bool {
 	if s.closeFr.pending && !s.closeFr.waitLanes {
 		return lane == 0
 	}
+	if ol.frozen != nil {
+		return ol.frozen.ready() <= s.now
+	}
 	if s.shp != nil && s.shapeDelayed(p) {
 		return false // the planned record waits for its delay
 	}
@@ -291,6 +294,9 @@ func (s *Session) writeWorkOn(p *Pipe, ol *outLane) bool {
 	if s.closeFr.pending && !s.closeFr.waitLanes {
 		return ol.lane == 0
 	}
+	if ol.frozen != nil {
+		return ol.frozen.ready() <= s.now
+	}
 	if s.shp != nil && s.shapeDelayed(p) {
 		return false
 	}
@@ -401,6 +407,12 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	if ol == nil || ol.shut || ol.notWritable || s.holdsFirst(pipe) || s.holdsActive(p) || p.mp != nil && p.mp.hs {
 		return false
 	}
+	if ol.frozen != nil {
+		if !s.closeFr.pending || s.closeFr.waitLanes {
+			return s.submitFrozen(p, ol, b)
+		}
+		s.releaseFrozen(ol, false)
+	}
 	var w recWriter
 	w.init(b, ol.info.Framing, s.recMax(ol), limit)
 	w.quality, w.qualityOn = s.ack, p
@@ -428,6 +440,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 			ps.shapeEventsDue(s.now)
 			ps.resumeRecordWait(ol)
 			w.sh, w.gate = ps, ps
+			w.exact = s.shp.eff.Profile != nil
 			if ps.caps&shaping.CapOutbound != 0 {
 				b.shape = ps
 			}
@@ -479,6 +492,9 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	if w.oversize {
 		// The session fails: what the batch took is not handed to a carrier.
 		s.FailInternal("a frame exceeds the record limit")
+		for i := range b.layouts {
+			b.layouts[i].finish(s, 0)
+		}
 		w.b.Discard()
 		w.b.reset()
 		return false
@@ -495,7 +511,16 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		}
 		return false
 	}
-	s.afterBatch(&w, p, ol)
+	if len(b.writes) > 0 {
+		s.freezeWrites(&w, ol)
+		return s.submitFrozen(p, ol, b)
+	}
+	return s.handOff(&w, p, ol, ps)
+}
+
+func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) bool {
+	lane, now := ol.lane, s.now
+	s.afterBatch(w, p, ol)
 	if !w.closed && !w.delayed && (w.capped || w.controlFull) {
 		s.wakeLaneWriter(p, ol)
 	}
@@ -679,6 +704,9 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 	s.completeShape(b, n, ol)
 	if ol != nil && b.owner == ol {
 		ol.writing = false
+		if ol.frozen != nil && err == nil && ol.frozen.ready() <= now {
+			s.wakeLaneWriter(p, ol)
+		}
 		if err == nil && p.sh != nil {
 			p.sh.resumeRecordWait(ol)
 			if b.Lane == 0 && p.sh.delayActive {

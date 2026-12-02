@@ -19,14 +19,22 @@ func (s *Session) commitShape(w *recWriter) {
 	if s.shp == nil {
 		return
 	}
-	if p := s.pipe(w.b.Pipe); p != nil && p.sh != nil && p.sh.sh != nil && w.b.owner != nil && w.b.EncodedLen() > 0 {
-		w.b.obs = p.sh.obs.dispatch(w.b.EncodedLen())
+	if len(w.b.writes) == 0 {
+		s.observeShape(w.b)
 	}
 	sh := s.shp
 	w.b.shapeProgress = sh.eff.Profile != nil || w.b.shape != nil || w.b.dispatch.extra != 0
+	// Inline cover is in the first physical write, which this poll hands
+	// off immediately. Frozen cover settles with its own write.
 	s.reportCover(w.b.cover)
 	if w.stopShape != nil {
 		w.stopShape.stop(true)
+	}
+}
+
+func (s *Session) observeShape(b *Batch) {
+	if p := s.pipe(b.Pipe); p != nil && p.sh != nil && p.sh.sh != nil && b.owner != nil && b.EncodedLen() > 0 {
+		b.obs = p.sh.obs.dispatch(b.EncodedLen())
 	}
 }
 
@@ -57,6 +65,12 @@ func (s *Session) completeShape(b *Batch, n int, current *outLane) {
 	}
 	s.shapeProgress(b, n, current, reason)
 	b.obs.progress(b.shapePrefix, true)
+	for i := range b.layouts {
+		c := &b.layouts[i]
+		// Every hidden envelope in this submitted batch belongs to its
+		// first physical write. The driver cannot observe it separately.
+		c.finish(s, c.opaque())
+	}
 	s.settleShape(b.dispatch, 0, 0)
 }
 
@@ -152,8 +166,12 @@ func (w *recWriter) markShapeSpans() {
 }
 
 func (b *Batch) acceptedExtra(n int) uint64 {
+	return spanPrefix(b.extraSpans, n)
+}
+
+func spanPrefix(spans [][2]int, n int) uint64 {
 	var extra uint64
-	for _, span := range b.extraSpans {
+	for _, span := range spans {
 		extra += uint64(max(0, min(n, span[1])-span[0]))
 	}
 	return extra
@@ -183,7 +201,16 @@ func (s *Session) shapeProgress(b *Batch, n int, current *outLane, reason shapin
 	if n == b.EncodedLen() {
 		extra = b.dispatch.extra
 	}
-	baseline := uint64(n-b.shapePrefix) - min(extra, uint64(n-b.shapePrefix))
+	total := extra
+	for i := range b.layouts {
+		c := &b.layouts[i]
+		cost := spanPrefix(c.spans, n) - spanPrefix(c.spans, b.shapePrefix)
+		if cost != 0 {
+			s.proveShape(&c.dispatch, 0, cost)
+			total += cost
+		}
+	}
+	baseline := uint64(n-b.shapePrefix) - min(total, uint64(n-b.shapePrefix))
 	if b.provisional && !s.earlyAccepted {
 		if b.owner == current && b.dispatch.second >= s.pruneShape() {
 			bin := s.shapeBin(b.dispatch.second)
@@ -216,7 +243,13 @@ func (s *Session) ShapeWriteUnknown(b *Batch, attemptedEnd int) {
 	if end == b.EncodedLen() {
 		unresolved = b.dispatch.extra
 	}
-	s.unknownShape(&b.dispatch, unresolved)
+	for i := range b.layouts {
+		c := &b.layouts[i]
+		c.finish(s, c.opaque()+spanPrefix(c.spans, end)-spanPrefix(c.spans, b.shapePrefix))
+	}
+	if unresolved != 0 {
+		s.unknownShape(&b.dispatch, unresolved)
+	}
 	s.settleShape(b.dispatch, 0, 0)
 	b.dispatch.extra = 0
 	b.obs.progress(b.shapePrefix, true) // only the proved prefix counts

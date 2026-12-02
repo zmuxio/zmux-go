@@ -27,6 +27,15 @@ func TestAppProtocolsVarintLength(t *testing.T) {
 	}
 }
 
+func TestDuplicateIgnoredAppProtocols(t *testing.T) {
+	block := appendParam(nil, ParamAppProtocols, nil)
+	block = appendParam(block, ParamAppProtocols, []byte{1, 'a'})
+	var p Params
+	if err := DecodeParams(block, &p); err == nil || err.Code != TransportParameterError {
+		t.Fatalf("duplicate parameter: %v", err)
+	}
+}
+
 // TestAppProtocolsMalformedIgnored: a malformed value is ignored like an
 // unknown parameter, not a TRANSPORT_PARAMETER_ERROR.
 func TestAppProtocolsMalformedIgnored(t *testing.T) {

@@ -68,9 +68,9 @@ func (p *Profile) Shaper() shaping.Shaper { return nativeShaper{p} }
 
 type nativeShaper struct{ profile *Profile }
 
-func (nativeShaper) Capabilities() shaping.Caps                        { return shaping.CapDatagramPlan }
-func (nativeShaper) Plan(_ *shaping.RecordView, _ *shaping.RecordPlan) {}
-func (nativeShaper) OnEvent(_ *shaping.Event, _ *shaping.Effects)      {}
+func (nativeShaper) Capabilities() shaping.Caps                   { return shaping.CapDatagramPlan }
+func (nativeShaper) BeginRecords() shaping.RecordCursor           { return nil }
+func (nativeShaper) OnEvent(_ *shaping.Event, _ *shaping.Effects) {}
 func (s nativeShaper) PlanDatagram(v *shaping.DatagramView, out *shaping.DatagramPlan) {
 	out.UnitPlan = s.profile.Plan(v.Len)
 }

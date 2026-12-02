@@ -97,6 +97,9 @@ func (b *Batch) addHandoff(h *Handoff, lo, hi uint64) {
 	if h.report != nil || h.datagram != nil || h.pkt != nil {
 		h.hold()
 		b.handoffs = append(b.handoffs, batchHandoff{ref: h, lo: lo, hi: hi, record: len(b.recs)})
+		if g := b.selecting; g != nil {
+			g.receipts = append(g.receipts, frameRange{frame: len(g.frames), end: int(hi - lo)})
+		}
 	}
 }
 
@@ -114,7 +117,13 @@ func (q *sendQ) markHandoffs(b *Batch, lo, hi uint64) {
 		if h.start >= hi {
 			break
 		}
+		before := len(b.handoffs)
 		b.addHandoff(h.receipt, max64(h.start, lo)-h.start, min64(h.end, hi)-h.start)
+		if g := b.selecting; g != nil && len(b.handoffs) > before {
+			pos := int(max64(h.start, lo) - g.pendingOff)
+			r := &g.receipts[len(g.receipts)-1]
+			r.start, r.end = pos, pos+r.end
+		}
 	}
 }
 

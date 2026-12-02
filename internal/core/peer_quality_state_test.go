@@ -78,6 +78,18 @@ func TestPeerQualityLossReportedOnce(t *testing.T) {
 	}
 }
 
+func TestPeerQualityAfterLaneHeader(t *testing.T) {
+	s, p := newQualityFixtureSession(t, peerQualityCase{})
+	p.in.lanes = append(p.in.lanes, &inLane{lane: 1, expectLane: true})
+	record := wire.AppendPipeLane(nil, make([]byte, 16), p.id, 1)
+	record = wire.AppendPipeQualityHeader(record, 1, 1)
+	record = wire.AppendQualityEntry(record, wire.QualityEntry{PipeID: p.id, Interval: 100000, Delivered: 100})
+	got := s.ReceiveMessage(p.id, 1, NewBuf(record).Span(0, len(record)), s.now)
+	if got != RecordValid || s.Err() != nil || s.stats.QualityDeliveryDiscarded != 1 {
+		t.Fatalf("record = %v, error = %v, discarded = %d", got, s.Err(), s.stats.QualityDeliveryDiscarded)
+	}
+}
+
 // A report the sender should not have sent is ignored, not a violation.
 func TestPeerQualityMisplacedIsIgnored(t *testing.T) {
 	for _, tc := range []struct {

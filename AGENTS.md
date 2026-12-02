@@ -12,13 +12,14 @@
   and every parse, and reject ambiguous framing instead of guessing.
 - Methods on nil connection and stream pointers return an error instead of
   panicking.
-- User callbacks never run under a lock. The exception is a record `Shaper`
-  (`Plan`, `OnEvent`, its factory): it decides each record as the record is
-  assembled, must not block or call the session, and a panic stops the shaping
-  of that pipe. A `HandshakeShaper` is no exception.
+- User callbacks normally run outside the session lock. A record `Shaper`,
+  its factory and its record cursor run under the lock. `BeginRecords` opens
+  a cursor, `Sample` proposes a record, and `Finish` commits only the accepted
+  prefix. Shaping callbacks must not block or call the session. A panic stops
+  shaping on that pipe. The callback restrictions also apply to `HandshakeShaper`.
 - Tests must not leak goroutines, sockets or timers, and must not rely on OS
   socket buffer sizes.
-- `testdata/spec`, `testdata/carrier-cache`, `testdata/pool-shrink`, `testdata/shaping` and
+- `testdata/spec`, `testdata/pool-shrink` and
   `seal/proto/testdata/vectors` are copied from the specification; do not
   edit them by hand.
 - Native fuzz targets (`FuzzXxx`) keep their seeds in the package's

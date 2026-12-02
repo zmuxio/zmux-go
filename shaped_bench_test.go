@@ -34,11 +34,9 @@ func writeCalls() (uint64, bool) {
 func BenchmarkBulkShaped(b *testing.B) {
 	a, s := tcpPair(b)
 	c, srv := pair(b, a, s, nil, nil)
-	var seq int
 	mustSetShaper(b, c, func(ShapedPipe) shaping.Shaper {
-		return &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, p *shaping.RecordPlan) {
-			seq = (seq*1103515245 + 12345) & 0x7fffffff
-			p.MaxLen = 100 + seq%601
+		return &fnShaper{caps: shaping.CapPlan, plan: func(v *shaping.RecordView, p *shaping.RecordPlan) {
+			p.MaxLen = 100 + int((v.Seq*1103515245+12345)&0x7fffffff)%601
 		}}
 	}, nil)
 	done := make(chan struct{})

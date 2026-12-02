@@ -5,6 +5,7 @@ package shaping
 import (
 	"math"
 	"math/bits"
+	"slices"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/join"
@@ -77,19 +78,40 @@ func Ask(h HandshakeShaper, v *HandshakeView, p *UnitPlan) (planned, ok bool) {
 type Shaper interface {
 	// Capabilities is called once, when the instance is installed.
 	Capabilities() Caps
-	// Plan is called before each outgoing record of the pipe; p is zeroed.
-	Plan(v *RecordView, p *RecordPlan)
+	// BeginRecords opens a private cursor for ordinary record layout.
+	// It is called only with CapPlan. The host serializes the cursor with
+	// events and other cursors of this pipe.
+	BeginRecords() RecordCursor
 	// OnEvent receives a notification; r is zeroed. Unknown kinds should
 	// be ignored.
 	OnEvent(e *Event, r *Effects)
 }
+
+// RecordCursor proposes ordered samples from the pipe's current state.
+// Sample advances private state only. The view, including its meter slices,
+// is read-only. The returned effects are valid until the next cursor call.
+// Finish publishes exactly the accepted prefix (none, the first sample, or
+// all samples). Unaccepted draws, notifications and effects are discarded.
+type RecordCursor interface {
+	Sample(RecordView) RecordPlan
+	Finish(accepted int)
+}
+
+// RecordFunc is a cursor for a pure record plan with no state to publish.
+type RecordFunc func(RecordView) RecordPlan
+
+// Sample evaluates the pure plan for this view.
+func (f RecordFunc) Sample(v RecordView) RecordPlan { return f(v) }
+
+// Finish completes a stateless proposal.
+func (RecordFunc) Finish(int) {}
 
 // Caps is a set of capabilities.
 type Caps uint32
 
 // Capabilities a Shaper declares.
 const (
-	CapPlan           Caps = 1 << iota // Plan is called
+	CapPlan           Caps = 1 << iota // record plans are sampled
 	CapStreams                         // EventStreamOpen and EventStreamEnd are delivered
 	CapBudget                          // RecordView.Meters and Event.Meters are filled
 	CapDatagramPlan                    // PlanDatagram is called
@@ -134,8 +156,8 @@ type RecordView struct {
 	Pipe, Lane uint64
 	Seq        uint64 // records of the pipe planned before this one
 	Limit      int    // largest frames length, bytes
-	// WriteStart: the record is the first of a carrier write call (every
-	// record of a message-framed carrier, one message per write).
+	// WriteStart reports the write boundary known before this sample. A
+	// delay in the returned plan can move the record to a new write.
 	WriteStart bool
 	Now        time.Duration // session clock
 	Meters     Meters        // CapBudget
@@ -151,7 +173,7 @@ type RecordPlan struct {
 	MaxLen  int     // largest record length; 0: the limit
 	Flush   bool    // the record ends its carrier write
 	Stop    bool    // shaping of the pipe ends after this record
-	Effects Effects // applied when the plan is made
+	Effects Effects // applied only for selected records
 }
 
 // EventKind identifies an Event.
@@ -241,6 +263,13 @@ type Effects struct {
 	Weight  uint32 // EffectWeight: PickPipe.ShapingWeight; 0 is ignored
 	Set     EffectSet
 	HasWake bool // EffectWake: a wake time is set; false clears it
+}
+
+// Clone owns the variable-length effects across later shaper calls.
+func (e Effects) Clone() Effects {
+	e.Resets = slices.Clone(e.Resets)
+	e.Grants = slices.Clone(e.Grants)
+	return e
 }
 
 // WindowReset moves one owner's observation window: bytes dispatched from

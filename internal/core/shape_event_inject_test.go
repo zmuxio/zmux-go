@@ -17,8 +17,10 @@ type openInject struct {
 	rejectedCost                    int
 }
 
-func (o *openInject) Capabilities() shaping.Caps                        { return shaping.CapStreams }
-func (o *openInject) Plan(_ *shaping.RecordView, _ *shaping.RecordPlan) {}
+func (o *openInject) Capabilities() shaping.Caps { return shaping.CapStreams }
+func (o *openInject) BeginRecords() shaping.RecordCursor {
+	return shaping.RecordFunc(func(shaping.RecordView) shaping.RecordPlan { return shaping.RecordPlan{} })
+}
 func (o *openInject) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	switch e.Kind {
 	case shaping.EventStreamOpen:

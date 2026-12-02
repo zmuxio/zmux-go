@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/recordtest"
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
@@ -28,7 +29,10 @@ func (d *diffShaper) next(m uint64) uint64 {
 
 func (d *diffShaper) Capabilities() shaping.Caps { return shaping.CapPlan }
 
-func (d *diffShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
+func (d *diffShaper) BeginRecords() shaping.RecordCursor {
+	return recordtest.Begin(d, (*diffShaper).sample)
+}
+func (d *diffShaper) sample(v *shaping.RecordView, p *shaping.RecordPlan) {
 	switch d.next(4) {
 	case 0:
 		t := 64 + int(d.next(3000))

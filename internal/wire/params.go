@@ -210,6 +210,9 @@ func DecodeParams(b []byte, p *Params) *Error {
 			return err
 		}
 	}
+	if len(p.AppProtocols) == 0 {
+		p.Has &^= HasAppProtocols
+	}
 	slices.Sort(seenUnknown)
 	for i := 1; i < len(seenUnknown); i++ {
 		if seenUnknown[i] == seenUnknown[i-1] {
@@ -343,9 +346,6 @@ func (p *Params) decodeOne(id uint64, v []byte) *Error {
 			}
 			names = append(names, bytes.Clone(v[n:n+int(l)]))
 			v = v[n+int(l):]
-		}
-		if len(names) == 0 {
-			p.Has &^= HasAppProtocols
 		}
 		p.AppProtocols = names
 	}

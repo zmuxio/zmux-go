@@ -317,11 +317,39 @@ func jitterWith(x uint64, j uint32, u uint64) uint64 {
 	return x - mulhi64(u, m+1)
 }
 
-type cryptoSeeded struct{ *rand.ChaCha8 }
+// Source is a private random stream with copyable state. CopyFrom copies the
+// position of a source created by Clone. Neither operation consumes a draw.
+type Source interface {
+	rand.Source
+	Clone() Source
+	CopyFrom(Source)
+}
+
+type wordSource[T any, P interface {
+	*T
+	rand.Source
+}] struct{ p P }
+
+// ValueSource wraps a generator whose entire mutable state can be copied by
+// value, such as rand.PCG or rand.ChaCha8. A custom generator with mutable
+// backing storage must implement Source with its own deep copy.
+func ValueSource[T any, P interface {
+	*T
+	rand.Source
+}](p P) Source {
+	return wordSource[T, P]{p}
+}
+
+func (s wordSource[T, P]) Uint64() uint64 { return s.p.Uint64() }
+func (s wordSource[T, P]) Clone() Source {
+	state := *s.p
+	return wordSource[T, P]{P(&state)}
+}
+func (s wordSource[T, P]) CopyFrom(other Source) { *s.p = *other.(wordSource[T, P]).p }
 
 // newSource returns a ChaCha8 generator seeded from crypto/rand.
-func newSource() rand.Source {
+func newSource() Source {
 	var seed [32]byte
 	_, _ = crand.Read(seed[:])
-	return cryptoSeeded{rand.NewChaCha8(seed)}
+	return ValueSource(rand.NewChaCha8(seed))
 }

@@ -49,7 +49,7 @@ jobs:
         working-directory: ${{ matrix.module }}
         run: go test -race -count=1 -timeout 20m ./...
 
-  # Test the pinned QUIC and WebTransport combination before probing newer dependencies.
+  # WebTransport uses the HTTP/3 implementation in quic-go.
   h3:
     name: latest dependencies (zmuxh3)
     runs-on: ubuntu-latest
@@ -63,41 +63,40 @@ jobs:
           check-latest: true
           cache: false
 
-      - name: test the pinned QUIC and WebTransport combination
+      - name: test the pinned quic-go version with both adapters
         run: |
           (cd "$RUNNER_TEMP" && go work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/zmuxquic" "$GITHUB_WORKSPACE/zmuxh3")
           export GOWORK="$RUNNER_TEMP/go.work"
-          go list -m github.com/quic-go/quic-go github.com/quic-go/webtransport-go
+          go list -m github.com/quic-go/quic-go
           go vet ./zmuxquic/... ./zmuxh3/...
           go test -race -count=1 -timeout 10m ./zmuxquic/... ./zmuxh3/...
 
-      - name: update dependencies with QUIC and WebTransport held
+      - name: update dependencies with quic-go held
         working-directory: zmuxh3
         env:
           GOWORK: "off"
         run: |
           quic=$(go list -m -f '{{.Version}}' github.com/quic-go/quic-go)
-          wt=$(go list -m -f '{{.Version}}' github.com/quic-go/webtransport-go)
-          go get -u ./... "github.com/quic-go/quic-go@$quic" "github.com/quic-go/webtransport-go@$wt"
+          go get -u ./... "github.com/quic-go/quic-go@$quic"
           go mod tidy
           git diff --stat
           go vet ./...
           go test -race -count=1 -timeout 20m ./...
 
-      - name: probe the newest QUIC and WebTransport releases
+      - name: probe the newest quic-go release
         if: always()
         continue-on-error: true
         working-directory: zmuxh3
         env:
           GOWORK: "off"
         run: |
-          go get -u github.com/quic-go/quic-go github.com/quic-go/webtransport-go
+          go get -u github.com/quic-go/quic-go
           go mod tidy
-          go list -m github.com/quic-go/quic-go github.com/quic-go/webtransport-go
+          go list -m github.com/quic-go/quic-go
           if go vet ./... && go test -race -count=1 -timeout 20m ./...; then
-            echo "::notice::zmuxh3 passes with the newest quic-go and webtransport-go"
+            echo "::notice::zmuxh3 passes with the newest quic-go"
           else
-            echo "::notice::zmuxh3's checks failed with the newest quic-go and webtransport-go"
+            echo "::notice::zmuxh3's checks failed with the newest quic-go"
             exit 1
           fi
 

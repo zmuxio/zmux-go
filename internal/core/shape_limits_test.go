@@ -22,8 +22,10 @@ type injectShaper struct {
 	n        int
 }
 
-func (x *injectShaper) Capabilities() shaping.Caps                        { return 0 }
-func (x *injectShaper) Plan(_ *shaping.RecordView, _ *shaping.RecordPlan) {}
+func (x *injectShaper) Capabilities() shaping.Caps { return 0 }
+func (x *injectShaper) BeginRecords() shaping.RecordCursor {
+	return shaping.RecordFunc(func(shaping.RecordView) shaping.RecordPlan { return shaping.RecordPlan{} })
+}
 func (x *injectShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	switch e.Kind {
 	case shaping.EventStart:

@@ -11,7 +11,7 @@ import (
 // the profile window has passed (shaping-engine.md, Overhead grants).
 type shapeGrant struct {
 	pipe         *Pipe // whose machine asked
-	at           Time
+	expires      Time
 	seq          uint64
 	amount, used uint64
 	expired      bool
@@ -23,28 +23,22 @@ type grantPart struct {
 	n   uint64
 }
 
-// grantSpan is the window after which a grant expires.
-func (s *Session) grantSpan() Duration { return Duration(s.shapeWindow()) * Second }
-
-// expireGrants retires the grants older than the window; their unused bytes
+// expireGrants retires grants at their original deadlines; their unused bytes
 // count as expired, and fully expired, unreferenced grants are dropped.
 func (s *Session) expireGrants() {
 	sh := s.shp
 	if sh == nil {
 		return
 	}
-	span := s.grantSpan()
 	for i := range sh.grants {
 		g := &sh.grants[i]
-		if !g.expired && s.now >= g.at.Add(span) {
+		if !g.expired && s.now >= g.expires {
 			g.expired = true
 			s.grantExpired(g, g.amount-g.used)
 		}
 	}
 	// A grant stays while a reservation may still give bytes back to it.
-	for len(sh.grants) > 0 && sh.grants[0].expired && sh.grants[0].used == 0 {
-		sh.grants = sh.grants[1:]
-	}
+	sh.grants = slices.DeleteFunc(sh.grants, func(g shapeGrant) bool { return g.expired && g.used == 0 })
 }
 
 func (s *Session) grantExpired(g *shapeGrant, n uint64) {
@@ -82,6 +76,11 @@ func (ps *pipeShape) takeGrants(r *shaping.Effects) {
 		return
 	}
 	sh.grantAcct.accrue(usOf(s.now), 0)
+	window := shaping.Lightweight().WindowSeconds
+	if policy := s.cfg.ShapeBudget.Profile; policy != nil {
+		window = policy.WindowSeconds
+	}
+	expires := s.now.Add(Duration(window) * Second)
 	for _, n := range r.Grants {
 		take := min(n, sh.grantAcct.left())
 		if take == 0 {
@@ -90,7 +89,7 @@ func (ps *pipeShape) takeGrants(r *shaping.Effects) {
 		sh.grantAcct.level -= take
 		sh.grantAcct.spend(take)
 		sh.grantSeq++
-		sh.grants = append(sh.grants, shapeGrant{pipe: ps.p, at: s.now, seq: sh.grantSeq, amount: take})
+		sh.grants = append(sh.grants, shapeGrant{pipe: ps.p, expires: expires, seq: sh.grantSeq, amount: take})
 		sh.stats.Grants.Granted = satAdd(sh.stats.Grants.Granted, take)
 		ps.p.grants.Granted = satAdd(ps.p.grants.Granted, take)
 	}
@@ -119,9 +118,9 @@ func (s *Session) grantFor(extra uint64, parts []grantPart) (uint64, []grantPart
 	return got, parts
 }
 
-// useGrants takes up to n proved bytes from reservation d's granted part,
-// oldest grant first, as used, and returns how many it took.
-func (s *Session) useGrants(d *shapeDispatch, n uint64) uint64 {
+// consumeGrants removes up to n bytes from the grants behind reservation d,
+// oldest first. A consumed amount cannot be reserved again.
+func (s *Session) consumeGrants(d *shapeDispatch, n uint64) uint64 {
 	n = min(n, d.granted)
 	if n == 0 || s.shp == nil {
 		return 0
@@ -141,11 +140,6 @@ func (s *Session) useGrants(d *shapeDispatch, n uint64) uint64 {
 		}
 	}
 	d.granted -= n
-	st := &s.shp.stats
-	st.Grants.Used = satAdd(st.Grants.Used, n)
-	if d.pipe != nil {
-		d.pipe.grants.Used = satAdd(d.pipe.grants.Used, n)
-	}
 	return n
 }
 

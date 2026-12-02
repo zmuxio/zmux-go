@@ -13,8 +13,10 @@ type scheduledShaper struct {
 	fired   int
 }
 
-func (*scheduledShaper) Capabilities() shaping.Caps                        { return 0 }
-func (*scheduledShaper) Plan(_ *shaping.RecordView, _ *shaping.RecordPlan) {}
+func (*scheduledShaper) Capabilities() shaping.Caps { return 0 }
+func (*scheduledShaper) BeginRecords() shaping.RecordCursor {
+	return shaping.RecordFunc(func(shaping.RecordView) shaping.RecordPlan { return shaping.RecordPlan{} })
+}
 
 func (s *scheduledShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	if e.Kind == shaping.EventStart {

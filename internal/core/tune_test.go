@@ -95,3 +95,102 @@ func TestTuneStalledLoopGrowsOneStep(t *testing.T) {
 		t.Fatalf("window %d after one update, more than double %d", w, c.win)
 	}
 }
+
+func TestTuneCreditLoopWindowMinimum(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		samples [2]Duration
+		base    Duration
+		want    Duration
+	}{
+		{name: "zero-after-positive", samples: [2]Duration{2 * Millisecond, 0}},
+		{name: "zero-before-positive", samples: [2]Duration{0, 2 * Millisecond}},
+		{name: "base-floor", samples: [2]Duration{2 * Millisecond, 0}, base: 600 * Microsecond, want: 600 * Microsecond},
+		{name: "positive-submicrosecond", samples: [2]Duration{2 * Millisecond, 500}, want: 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Session{now: Time(10 * Millisecond), mp: new(multiPath)}
+			tu := &tuner{}
+			s.tuneScopeData(tu, 0)
+			checkTuneRTT(t, s, tu, 0, false)
+			tu.sent(0, s.now, false)
+			s.tuneScopeData(tu, 1)
+			checkTuneRTT(t, s, tu, 0, false)
+			tu.rttSeen[tu.idx] = tc.base
+			for i, sample := range tc.samples {
+				tu.sent(uint64(i+1), s.now.Add(-sample), true)
+				s.tuneScopeData(tu, uint64(i+2))
+			}
+			checkTuneRTT(t, s, tu, tc.want, true)
+		})
+	}
+}
+
+func TestTuneCreditLoopDiscardsBackwardsSample(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		previous Duration
+	}{
+		{name: "without-sample"},
+		{name: "with-sample", previous: 2 * Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Session{now: Time(10 * Millisecond)}
+			tu := &tuner{}
+			s.tuneScopeData(tu, 0)
+			if tc.previous != 0 {
+				tu.sent(0, s.now.Add(-tc.previous), true)
+				s.tuneScopeData(tu, 1)
+			}
+			before := s.tn.loopMin
+			tu.sent(1, s.now, true)
+			s.now = s.now.Add(-500)
+			s.tuneScopeData(tu, 2)
+			if tu.pn != 0 {
+				t.Fatal("backwards sample left its pending entry")
+			}
+			if s.tn.loopMin != before {
+				t.Fatalf("backwards sample changed single-pipe loop minimum from %+v to %+v", before, s.tn.loopMin)
+			}
+			checkTuneRTT(t, s, tu, tc.previous, tc.previous != 0)
+		})
+	}
+}
+
+func TestTuneCreditLoopExpiresAfterFourWindows(t *testing.T) {
+	const window uint64 = 64 << 10
+	s := &Session{now: Time(10 * Millisecond), mp: new(multiPath)}
+	tu := &tuner{}
+	s.tuneScopeData(tu, 0)
+	tu.sent(0, s.now, true)
+	off := uint64(1)
+	s.tuneScopeData(tu, off)
+	checkTuneRTT(t, s, tu, 0, true)
+	for range len(tu.rates) - 1 {
+		s.now = s.now.Add(Millisecond)
+		off += window / 2
+		s.tuneScopeData(tu, off)
+		checkTuneRTT(t, s, tu, 0, true)
+	}
+	s.now = s.now.Add(Millisecond)
+	off += window / 2
+	s.tuneScopeData(tu, off)
+	checkTuneRTT(t, s, tu, 0, false)
+	if got := s.tuneGrow(tu, window, 0, ^uint64(0)); got != window {
+		t.Fatalf("window grew without an RTT or latency budget: %d", got)
+	}
+
+	tu.sent(off, s.now.Add(-2*Millisecond), true)
+	s.tuneScopeData(tu, off+1)
+	checkTuneRTT(t, s, tu, 2*Millisecond, true)
+	if got := s.tuneGrow(tu, window, 0, ^uint64(0)); got != 2*window {
+		t.Fatalf("window after the new sample = %d, want %d", got, 2*window)
+	}
+}
+
+func checkTuneRTT(t *testing.T, s *Session, tu *tuner, want Duration, present bool) {
+	t.Helper()
+	if got, ok := s.tuneRTT(tu); got != want || ok != present {
+		t.Fatalf("autotune RTT = (%d ns, %t), want (%d ns, %t)", got, ok, want, present)
+	}
+}

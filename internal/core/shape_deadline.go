@@ -17,6 +17,7 @@ const (
 	shapeGateUntil
 	shapeNativeAt
 	shapeFeedbackAt
+	shapeLayoutRelease // timer owned by a lane with an immutable suffix
 	shapeDeadlineCount
 )
 
@@ -143,6 +144,8 @@ func (ps *pipeShape) fireDeadline(reason shapeDeadlineReason, now Time) {
 		}
 	case shapeNativeAt:
 		s.wake(ps.p.chSig)
+	case shapeLayoutRelease:
+		s.wakePipe(ps.p)
 	case shapeDeadlineCount:
 		panic("zmux: invalid shaping deadline")
 	}

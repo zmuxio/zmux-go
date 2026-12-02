@@ -13,6 +13,10 @@ import (
 // The driver writes Bufs and then reports the write with WriteDone, which
 // releases the referenced blocks. A Batch is reused across polls.
 type Batch struct {
+	layouts                      []layoutReservation
+	sharedArena                  bool
+	selecting                    *ordinaryGroup
+	writes                       []carrierWrite
 	shapePrefix, coverOffset     int
 	shapeRecords, shapeRecordEnd int
 	owner                        *outLane
@@ -29,6 +33,7 @@ type Batch struct {
 	msgs                         [][]byte             // Messages' result, reused
 	mbuf                         carrierio.FlatBuffer // message and flat-write storage, reused
 	cover                        coverResult
+	deferredCover                *deferredCover
 	obs                          obsDispatch // the pipe instance's observation of this submission
 	extraSpans                   [][2]int    // encoded byte ranges introduced by shaping
 	dispatch                     shapeDispatch
@@ -57,6 +62,7 @@ type recMark struct {
 	size                 int    // frames bytes
 	own                  uint32 // confirmed own bytes earned by this complete record
 	coverStart, coverLen uint16 // frame-relative padding range
+	flags                recordFlags
 	data, control        bool
 	eliciting            bool
 }
@@ -112,6 +118,12 @@ func (b *Batch) RequireProgress() { b.trackProgress = true }
 
 // reset empties the batch for reuse; it must have been released.
 func (b *Batch) reset() {
+	if b.sharedArena {
+		b.arena = nil
+		b.sharedArena = false
+	}
+	clear(b.layouts)
+	b.layouts = b.layouts[:0]
 	b.arena = b.arena[:0]
 	b.clearTouched()
 	clear(b.pieces)
@@ -119,6 +131,8 @@ func (b *Batch) reset() {
 	b.descs = b.descs[:0]
 	clear(b.segs)
 	b.segs = b.segs[:0]
+	b.selecting = nil
+	b.writes = b.writes[:0]
 	b.shapePrefix, b.coverOffset = 0, 0
 	b.shapeRecords, b.shapeRecordEnd, b.shapeProgress = 0, 0, false
 	b.extraSpans = b.extraSpans[:0]
@@ -126,6 +140,7 @@ func (b *Batch) reset() {
 	b.n = 0
 	b.pos = 0
 	b.owner, b.shape, b.cover, b.provisional, b.obs = nil, nil, coverResult{}, false, obsDispatch{}
+	b.deferredCover = nil
 	b.dispatch = shapeDispatch{}
 	b.trackProgress = false
 	b.Shutdown = false
@@ -209,6 +224,17 @@ func (b *Batch) release() {
 
 // recWriter builds records into a batch.
 type recWriter struct {
+	// Only the next ordinary frame accepted by this poll can turn the
+	// previous ordinary group's terminal Flush into a carrier boundary.
+	pendingFlush  *pipeShape
+	flags         recordFlags
+	pendingHeader frameRange
+	headerSpans   [][2]int
+	// The shaped writer fixes optional boundaries after ordinary selection.
+	group                        *ordinaryGroup
+	exact, rendering, writeStart bool
+	// An already pinned, selected tail uses these segments instead of repinning.
+	tailSegs  []bseg
 	b         *Batch
 	stopShape *pipeShape
 	quality   *ackState // PIPE_QUALITY source for the records of qualityOn
@@ -384,8 +410,15 @@ func (w *recWriter) begin() {
 	if w.open {
 		return
 	}
-	if w.sh != nil {
+	if w.sh != nil && !w.rendering {
 		w.sh.prep(w)
+		if w.pendingFlush != nil && w.sh != nil {
+			w.acceptTerminalFlush()
+		}
+		if w.exact && (w.sh != nil && (w.sh.plan.MaxLen > 0 || w.sh.plan.Flush)) {
+			w.group = &ordinaryGroup{startBytes: w.b.n, budget: w.budget, descStart: len(w.descs), receiptStart: len(w.b.handoffs)}
+			w.b.selecting = w.group
+		}
 	}
 	w.open = true
 	w.recBytes = 0
@@ -462,16 +495,28 @@ func (w *recWriter) controlFrame(n int, elicit, repeated bool, f func([]byte) []
 	if elicit {
 		w.elicit = true
 	}
+	var own int
+	var setup bool
+	var flags recordFlags
+	if w.exact {
+		t, _ := varint.ConsumeVarint(w.b.arena[a0:])
+		flags = controlRecordFlags(t)
+		w.flags |= flags
+	}
 	if !repeated {
 		t, _ := varint.ConsumeVarint(w.b.arena[a0:])
 		switch t {
 		case wire.TypeTransportParams, wire.TypePipeLane, wire.TypeCloseTransport, wire.TypeCloseApp:
-			w.setup = true
+			w.setup, setup = true, true
 		case wire.TypePadding:
 		default:
 			w.recordOwn += uint32(l)
 			w.controlOut = true
+			own = l
 		}
+	}
+	if g := w.group; g != nil {
+		g.frames = append(g.frames, ordinaryFrame{control: w.b.segs[len(w.b.segs)-1], size: l, own: own, setup: setup, elicit: elicit, flags: flags})
 	}
 	return true
 }
@@ -527,6 +572,12 @@ func (w *recWriter) stream(id, off uint64, data []byte, pn pin, fin bool, own in
 }
 
 func (w *recWriter) streamActivity(own int, fin bool) {
+	if g := w.group; g != nil {
+		g.pendingOff = w.pend.off
+		if own > 0 {
+			g.earned = append(g.earned, frameRange{frame: len(g.frames), start: w.pend.n - own, end: w.pend.n})
+		}
+	}
 	if own > 0 {
 		w.recordOwn += uint32(own)
 		w.dataOut = true
@@ -581,6 +632,10 @@ func (w *recWriter) addDatagram(data dgramView, handoff *Handoff, own int) {
 	w.begin()
 	w.flushPend(true)
 	w.pend = pendStream{on: true, data: data.head, dg: true, n: data.len()}
+	if g := w.group; g != nil {
+		g.datagramOwn = own
+		g.pendingOff = 0
+	}
 	w.pendPins = len(w.b.pins)
 	if data.storage != nil {
 		pn := pin{rb: data.storage, raw: true}
@@ -649,6 +704,14 @@ func (w *recWriter) flushPend(withLen bool) {
 		return
 	}
 	p := w.pend
+	firstSeg := len(w.b.segs)
+	if w.exact {
+		w.flags |= flagTraffic
+	}
+	if w.rendering && w.pendingHeader.end > w.pendingHeader.start {
+		w.headerSpans = append(w.headerSpans, [2]int{w.recBytes + w.pendingHeader.start, w.recBytes + w.pendingHeader.end})
+	}
+	w.pendingHeader = frameRange{}
 	w.pend = pendStream{}
 	pieces := w.b.pieces
 	a0 := len(w.b.arena)
@@ -661,7 +724,12 @@ func (w *recWriter) flushPend(withLen bool) {
 	if p.finOnly {
 		w.recordOwn += uint32(hl)
 	}
-	if len(pieces) == 0 && inlinePayload(p.data, p.pin) {
+	switch {
+	case w.rendering:
+		w.b.segs = append(w.b.segs, bseg{a0: a0, a1: a0 + hl})
+		w.b.segs = append(w.b.segs, w.tailSegs...)
+		w.tailSegs = w.tailSegs[:0]
+	case len(pieces) == 0 && inlinePayload(p.data, p.pin):
 		w.b.arena = append(w.b.arena, p.data...)
 		w.b.segs = append(w.b.segs, bseg{a0: a0, a1: len(w.b.arena)})
 		if !p.pin.none() {
@@ -671,7 +739,7 @@ func (w *recWriter) flushPend(withLen bool) {
 			w.b.pins[k] = pin{}
 			w.b.pins = w.b.pins[:k]
 		}
-	} else {
+	default:
 		kept := w.pendPins
 		w.b.segs = append(w.b.segs, bseg{a0: a0, a1: a0 + hl})
 		for i := -1; i < len(pieces); i++ {
@@ -703,6 +771,16 @@ func (w *recWriter) flushPend(withLen bool) {
 			w.b.pins = w.b.pins[:kept]
 		}
 	}
+	if g := w.group; g != nil {
+		f := ordinaryFrame{stream: !p.dg, dg: p.dg, size: p.n, id: p.id, off: p.off, fin: p.fin, finOnly: p.finOnly, noLen: p.dgNoLen, elicit: true, own: g.datagramOwn}
+		if f.stream && f.off == 0 {
+			if st := w.sh.s.streams[f.id]; st != nil {
+				f.minimum = int(st.snd.preLen)
+			}
+		}
+		f.payload = sliceSegments(w.b.segs[firstSeg:], hl, p.n)
+		g.frames = append(g.frames, f)
+	}
 	clear(pieces)
 	w.b.pieces = pieces[:0]
 	l := hl + p.n
@@ -714,6 +792,10 @@ func (w *recWriter) flushPend(withLen bool) {
 // end closes the open record and writes its Size.
 func (w *recWriter) end() {
 	if !w.open {
+		return
+	}
+	if w.group != nil {
+		w.endOrdinaryGroup()
 		return
 	}
 	if a := w.quality; a != nil && a.qualityAdmits(w, w.qualityOn) {
@@ -743,11 +825,13 @@ func (w *recWriter) end() {
 		w.b.n += l
 	}
 	w.markShapeSpans()
-	w.b.recs = append(w.b.recs, recMark{firstSeg: first, endSeg: len(w.b.segs), size: w.recBytes, own: w.recordOwn,
+	w.b.recs = append(w.b.recs, recMark{flags: w.flags, firstSeg: first, endSeg: len(w.b.segs), size: w.recBytes, own: w.recordOwn,
 		data: w.dataOut && !w.setup, control: w.controlOut && !w.setup, eliciting: w.elicit,
 		coverStart: uint16(w.coverStart), coverLen: uint16(w.coverLen)})
 	w.recordOwn, w.coverStart, w.coverLen = 0, 0, 0
 	w.dataOut, w.controlOut, w.setup = false, false, false
+	w.flags = 0
+	w.writeStart = false
 	w.recs++
 	if w.elicit {
 		w.anyElic = true

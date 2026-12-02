@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/recordtest"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
@@ -17,7 +18,10 @@ type delayShaper struct {
 }
 
 func (d *delayShaper) Capabilities() shaping.Caps { return shaping.CapPlan }
-func (d *delayShaper) Plan(_ *shaping.RecordView, p *shaping.RecordPlan) {
+func (d *delayShaper) BeginRecords() shaping.RecordCursor {
+	return recordtest.Begin(d, (*delayShaper).sample)
+}
+func (d *delayShaper) sample(_ *shaping.RecordView, p *shaping.RecordPlan) {
 	d.plans++
 	p.Delay = d.delay
 }
@@ -205,8 +209,11 @@ type stateShaper struct {
 }
 
 func (x *stateShaper) Capabilities() shaping.Caps { return shaping.CapPlan }
-func (x *stateShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
-	x.seqs = append(x.seqs, v.Seq)
+func (x *stateShaper) BeginRecords() shaping.RecordCursor {
+	return recordtest.Begin(x, (*stateShaper).sample)
+}
+func (x *stateShaper) sample(v *shaping.RecordView, p *shaping.RecordPlan) {
+	x.seqs = append(slices.Clip(x.seqs), v.Seq)
 	if x.state == 0 {
 		p.PadTo, p.Delay = 768, 20*time.Millisecond
 		if !x.armed {

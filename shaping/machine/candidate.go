@@ -45,10 +45,10 @@ type Options struct {
 	// one per pool policy and one each for the handshake shaper and session
 	// budget function, which guard their sources with a lock. With nil, sources
 	// are seeded from crypto/rand and handshakes use the runtime generator.
-	NewSource func() rand.Source
+	NewSource func() Source
 }
 
-func (o *Options) source() rand.Source {
+func (o *Options) source() Source {
 	if o.NewSource != nil {
 		return o.NewSource()
 	}

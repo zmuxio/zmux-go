@@ -26,9 +26,8 @@ updates:
       - dependency-name: github.com/zmuxio/zmux-go
       - dependency-name: github.com/zmuxio/zmux-go/*
       - dependency-name: github.com/quic-go/quic-go
-      - dependency-name: github.com/quic-go/webtransport-go
 
-  # Upgrade the QUIC and WebTransport pins together after their weekly checks.
+  # Upgrade the shared quic-go pin after its weekly checks.
   - package-ecosystem: gomod
     directories:
       - /zmuxquic
@@ -43,4 +42,3 @@ updates:
       - dependency-name: github.com/zmuxio/zmux-go
       - dependency-name: github.com/zmuxio/zmux-go/*
       - dependency-name: github.com/quic-go/quic-go
-      - dependency-name: github.com/quic-go/webtransport-go

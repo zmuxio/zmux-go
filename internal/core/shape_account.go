@@ -29,6 +29,7 @@ type wireAccount struct {
 	p                         shaping.Account
 	initialized               bool
 	level, rem, lastUS, spent uint64
+	reserved                  uint64
 }
 
 func (a *wireAccount) accrue(us, own uint64) {
@@ -55,7 +56,7 @@ func (a *wireAccount) left() uint64 {
 	if a.p.Ceiling == 0 {
 		return 0
 	}
-	return a.level
+	return a.level - min(a.level, a.reserved)
 }
 
 func satAdd(a, b uint64) uint64 { return a + min(b, math.MaxUint64-a) }

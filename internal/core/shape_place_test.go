@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/recordtest"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -12,13 +13,19 @@ import (
 // placeShaper publishes req at Start and records feedback and meters.
 type placeShaper struct {
 	req      shaping.Injection
+	maxLen   int
+	padTo    int
 	events   []shaping.Event
 	lastMeta shaping.Meters
 }
 
 func (p *placeShaper) Capabilities() shaping.Caps { return shaping.CapPlan | shaping.CapBudget }
-func (p *placeShaper) Plan(v *shaping.RecordView, _ *shaping.RecordPlan) {
+func (p *placeShaper) BeginRecords() shaping.RecordCursor {
+	return recordtest.Begin(p, (*placeShaper).sample)
+}
+func (p *placeShaper) sample(v *shaping.RecordView, plan *shaping.RecordPlan) {
 	p.lastMeta = v.Meters
+	plan.MaxLen, plan.PadTo = p.maxLen, p.padTo
 }
 func (p *placeShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	p.lastMeta = e.Meters
@@ -110,6 +117,48 @@ func TestCoverPlacement(t *testing.T) {
 		if tc.left >= 0 && (s.shp.acct.left() != uint64(tc.left) || len(sh.events) != 0 || p.sh.req.ID != 1) {
 			t.Errorf("%v: left %d events %v pending %+v", tc.place, s.shp.acct.left(), sh.events, p.sh.req)
 		}
+	}
+}
+
+func TestMergeCoverRespectsMaxLen(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		padTo  int
+		length int
+		target bool
+	}{
+		{name: "cover fills remaining space", length: 128},
+		{name: "ordinary padding already exceeds MaxLen", padTo: 160, length: 160},
+		{name: "target has no merge room and no credit", padTo: 160, length: 160, target: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := shaping.Injection{ID: 1, PadBytes: 64, Place: shaping.PlaceMergeNext}
+			if tc.target {
+				req.PadBytes, req.Target, req.To = 0, true, 256
+			}
+			s, p, sh, st := placeSession(t, req)
+			if tc.target && !s.SetShapeLimits(shaping.Limits{Wire: &shaping.Account{}}) {
+				t.Fatal("disable cover credit")
+			}
+			sh.maxLen, sh.padTo = 128, tc.padTo
+			if _, err := s.Write(st, make([]byte, 100), false); err != nil {
+				t.Fatal(err)
+			}
+			recs, bytes := sendAll(t, s, p)
+			alone, merged := paddingRecords(recs)
+			if len(recs) != 1 || bytes != tc.length || alone != 0 || merged != 1 {
+				t.Fatalf("sent %d bytes in %v, want one %d-byte record", bytes, recs, tc.length)
+			}
+			stats := s.ShapingStats()
+			if tc.padTo > 0 {
+				if stats.Injections.Accepted != 0 || stats.Injections.Rejected != 1 || len(sh.events) != 1 ||
+					sh.events[0].Kind != shaping.EventInjectionRejected || sh.events[0].Reason != shaping.ReasonClippedRoom {
+					t.Fatalf("want one clipped_room refusal: %+v, events %+v", stats.Injections, sh.events)
+				}
+			} else if stats.Injections.Accepted != 1 || stats.InjectionAcceptedBytes == 0 || stats.InjectionAcceptedBytes >= 64 {
+				t.Fatalf("cover did not take the available space: %+v", stats)
+			}
+		})
 	}
 }
 

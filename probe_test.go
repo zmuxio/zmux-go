@@ -193,12 +193,11 @@ type delayCounter struct {
 	delay time.Duration
 }
 
-func (d delayCounter) Capabilities() shaping.Caps { return shaping.CapPlan }
-func (d delayCounter) Plan(_ *shaping.RecordView, p *shaping.RecordPlan) {
-	d.plans.Add(1)
-	p.Delay = d.delay
-}
-func (d delayCounter) OnEvent(_ *shaping.Event, _ *shaping.Effects) {}
+func (d delayCounter) Capabilities() shaping.Caps                       { return shaping.CapPlan }
+func (d delayCounter) BeginRecords() shaping.RecordCursor               { return d }
+func (d delayCounter) Sample(shaping.RecordView) (p shaping.RecordPlan) { p.Delay = d.delay; return p }
+func (d delayCounter) Finish(n int)                                     { d.plans.Add(int64(n)) }
+func (d delayCounter) OnEvent(_ *shaping.Event, _ *shaping.Effects)     {}
 
 // Probe records go through the shaper; a shaping delay well above
 // T_suspect counts from the record's hand-over to the carrier, so it never

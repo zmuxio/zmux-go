@@ -16,16 +16,17 @@ type tuner struct {
 	rates   [4]float64  // arrival-rate samples, bytes/s
 	rttSeen [4]Duration // multipath: largest pipe_min_rtt per rate interval
 	// loopSeen is the smallest blocked credit-loop sample per rate
-	// interval (0 = none): a round trip with none of this scope's data
-	// queued at the sender, so a queue cannot raise it.
-	loopSeen [4]Duration
-	idx      int
-	n        int // samples taken (up to 4 counted)
-	t0       Time
-	off0     uint64
-	started  bool
-	pend     [tunePendMax]tunePending
-	ph, pn   int // FIFO head and length
+	// interval: a round trip with none of this scope's data queued at
+	// the sender, so a queue cannot raise it.
+	loopSeen     [4]Duration
+	idx          int
+	n            int // samples taken (up to 4 counted)
+	t0           Time
+	off0         uint64
+	started      bool
+	loopSeenMask uint8 // one presence bit per slot; zero is a valid sample
+	pend         [tunePendMax]tunePending
+	ph, pn       int // FIFO head and length
 }
 
 type tunePending struct {
@@ -106,12 +107,13 @@ func (s *Session) pipeMinRTT(p *Pipe) (Duration, bool) {
 func (s *Session) tuneRTT(t *tuner) (Duration, bool) {
 	d, ok := s.tuneBaseRTT(t)
 	var loop Duration
-	for _, v := range t.loopSeen {
-		if v > 0 && (loop == 0 || v < loop) {
-			loop = v
+	hasLoop := false
+	for i, v := range t.loopSeen {
+		if t.loopSeenMask&(1<<i) != 0 && (!hasLoop || v < loop) {
+			loop, hasLoop = v, true
 		}
 	}
-	if loop > d {
+	if hasLoop && (!ok || loop > d) {
 		return loop, true
 	}
 	return d, ok
@@ -152,13 +154,15 @@ func (s *Session) tuneScopeData(t *tuner, off uint64) {
 			p.blocked = true
 			break
 		}
-		if p.blocked {
+		if p.blocked && now >= p.sentAt {
 			d := now.Sub(p.sentAt)
 			if s.mp == nil {
 				s.tn.loopMin.update(d, now)
 			}
-			if v := t.loopSeen[t.idx]; d > 0 && (v == 0 || d < v) {
+			mask := uint8(1) << t.idx
+			if t.loopSeenMask&mask == 0 || d < t.loopSeen[t.idx] {
 				t.loopSeen[t.idx] = d
+				t.loopSeenMask |= mask
 			}
 		}
 		t.ph = (t.ph + 1) % tunePendMax
@@ -176,7 +180,7 @@ func (s *Session) tuneScopeData(t *tuner, off uint64) {
 		t.idx = (t.idx + 1) % len(t.rates)
 		t.rates[t.idx] = float64(off-t.off0) * 1e9 / float64(el)
 		t.rttSeen[t.idx] = 0
-		t.loopSeen[t.idx] = 0
+		t.loopSeenMask &^= 1 << t.idx
 		t.n++
 		t.t0, t.off0 = now, off
 	}

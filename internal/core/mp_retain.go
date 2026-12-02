@@ -79,6 +79,13 @@ func (w *recWriter) logFrame(d frameDesc) {
 		return
 	}
 	w.descs = append(w.descs, recDesc{rec: w.recs, d: d})
+	if g := w.group; g != nil {
+		frame := len(g.frames)
+		if !w.pend.on {
+			frame--
+		}
+		g.descFrames = append(g.descFrames, frame)
+	}
 }
 
 type recDesc struct {

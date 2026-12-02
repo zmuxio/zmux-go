@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/recordtest"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -18,7 +19,10 @@ type lenShaper struct {
 }
 
 func (l *lenShaper) Capabilities() shaping.Caps { return shaping.CapPlan }
-func (l *lenShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
+func (l *lenShaper) BeginRecords() shaping.RecordCursor {
+	return recordtest.Begin(l, (*lenShaper).sample)
+}
+func (l *lenShaper) sample(v *shaping.RecordView, p *shaping.RecordPlan) {
 	l.plans++
 	p.MaxLen = l.maxLen
 	if l.delay > 0 && v.Seq >= l.delayAt {

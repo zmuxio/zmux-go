@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/recordtest"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
@@ -25,7 +26,10 @@ type gateSpec struct {
 }
 
 func (g *gateAtShaper) Capabilities() shaping.Caps { return shaping.CapPlan }
-func (g *gateAtShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
+func (g *gateAtShaper) BeginRecords() shaping.RecordCursor {
+	return recordtest.Begin(g, (*gateAtShaper).sample)
+}
+func (g *gateAtShaper) sample(v *shaping.RecordView, p *shaping.RecordPlan) {
 	p.MaxLen = shaping.MinMaxLen
 	if v.Seq >= g.at {
 		p.MaxLen = g.maxLen

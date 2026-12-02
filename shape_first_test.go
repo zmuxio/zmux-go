@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/recordtest"
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
@@ -19,7 +20,10 @@ type firstDelay struct {
 }
 
 func (d *firstDelay) Capabilities() shaping.Caps { return shaping.CapPlan }
-func (d *firstDelay) Plan(_ *shaping.RecordView, p *shaping.RecordPlan) {
+func (d *firstDelay) BeginRecords() shaping.RecordCursor {
+	return recordtest.Begin(d, (*firstDelay).sample)
+}
+func (d *firstDelay) sample(_ *shaping.RecordView, p *shaping.RecordPlan) {
 	if d.n == 0 || d.all {
 		p.Delay = d.delay
 	}

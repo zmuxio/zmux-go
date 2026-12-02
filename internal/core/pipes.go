@@ -192,6 +192,7 @@ type outDir struct {
 }
 
 type outLane struct {
+	frozen           *frozenWrites
 	confirmTimer     Deadline[*Pipe]
 	lane             uint64
 	pos              uint64 // bytes produced for the carrier (sender's position)

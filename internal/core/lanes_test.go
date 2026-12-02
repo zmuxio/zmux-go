@@ -1,9 +1,11 @@
 package core
 
 import (
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/recordtest"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
@@ -111,8 +113,11 @@ type planShaper struct {
 }
 
 func (d *planShaper) Capabilities() shaping.Caps { return shaping.CapPlan }
-func (d *planShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
-	d.lanes = append(d.lanes, v.Lane)
+func (d *planShaper) BeginRecords() shaping.RecordCursor {
+	return recordtest.Begin(d, (*planShaper).sample)
+}
+func (d *planShaper) sample(v *shaping.RecordView, p *shaping.RecordPlan) {
+	d.lanes = append(slices.Clip(d.lanes), v.Lane)
 	p.Delay, p.PadTo = d.delay, d.padTo
 }
 func (d *planShaper) OnEvent(_ *shaping.Event, _ *shaping.Effects) {}

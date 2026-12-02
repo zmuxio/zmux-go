@@ -111,6 +111,14 @@ func (s *Session) shapeRoomExcluding(own uint64) uint64 {
 	if s.shapePrecision() == shaping.CostUnavailable {
 		return 0
 	}
+	room := s.shapeWindowRoomExcluding(own)
+	if room == math.MaxUint64 {
+		return room
+	}
+	return satAdd(room, s.grantRoom()) // granted bytes admit first, then the window
+}
+
+func (s *Session) shapeWindowRoomExcluding(own uint64) uint64 {
 	room := uint64(math.MaxUint64)
 	p, l := s.shapeProfiles()
 	for _, profile := range [...]*shaping.ProfileLimits{p, l} {
@@ -123,10 +131,7 @@ func (s *Session) shapeRoomExcluding(own uint64) uint64 {
 		}
 		room = min(room, m.AllowanceBytes-min(m.AllowanceBytes, satAdd(m.ConsumedBytes, m.ReservedBytes)))
 	}
-	if room == math.MaxUint64 {
-		return room
-	}
-	return satAdd(room, s.grantRoom()) // granted bytes admit first, then the window
+	return room
 }
 
 // reserveShape reserves an ongoing increment of p's output: granted bytes
@@ -160,15 +165,18 @@ func (s *Session) settleShape(d shapeDispatch, baseline, extra uint64) {
 // first; the window ledger charges the rest in d's dispatch bin.
 func (s *Session) proveShape(d *shapeDispatch, baseline, extra uint64) {
 	l := &s.shapeLedger
-	granted := s.useGrants(d, extra)
+	granted := s.consumeGrants(d, extra)
 	window := extra - granted
 	// A proved amount above the reservation charges the window as well.
 	l.reserved -= min(window, d.extra-granted-d.granted)
 	d.extra -= min(extra, d.extra)
 	l.measured = satAdd(l.measured, extra)
-	if window != 0 && s.shp != nil {
-		s.shp.stats.Grants.OngoingUsed = satAdd(s.shp.stats.Grants.OngoingUsed, window)
+	if extra != 0 && s.shp != nil {
+		grants := &s.shp.stats.Grants
+		grants.Used = satAdd(grants.Used, granted)
+		grants.OngoingUsed = satAdd(grants.OngoingUsed, window)
 		if d.pipe != nil {
+			d.pipe.grants.Used = satAdd(d.pipe.grants.Used, granted)
 			d.pipe.grants.OngoingUsed = satAdd(d.pipe.grants.OngoingUsed, window)
 		}
 	}
@@ -186,10 +194,10 @@ func (s *Session) proveShape(d *shapeDispatch, baseline, extra uint64) {
 }
 
 // unknownShape ends a reservation whose terminal result cannot be identified:
-// its granted part stays used, and the rest of unresolved is retained in its
-// dispatch bin (retainUnknown).
+// the uncertain granted bytes remain unavailable, and the rest is retained
+// in the dispatch bin. None counts as proved consumption.
 func (s *Session) unknownShape(d *shapeDispatch, unresolved uint64) {
-	kept := s.useGrants(d, min(d.granted, unresolved))
+	kept := s.consumeGrants(d, unresolved)
 	d.extra -= kept
 	s.retainUnknown(d.second, unresolved-kept)
 }

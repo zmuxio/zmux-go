@@ -145,7 +145,8 @@ type due struct {
 
 // shaper is the Shaper of one pipe.
 type shaper struct {
-	src                       rand.Source
+	src                       Source
+	records                   *recordCursor
 	c                         *compiledMachines
 	ms                        []mstate
 	q                         []item
@@ -211,7 +212,7 @@ func (s *shaper) val(v *value) uint64 {
 }
 
 // Plan draws the record's fields and advances its planning entrance.
-func (s *shaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
+func (s *shaper) drawRecord(v *shaping.RecordView, p *shaping.RecordPlan) {
 	s.begin(int64(v.Now/time.Microsecond), &v.Meters, nil)
 	for i := range s.ms {
 		r := s.c.ms[i].states[s.ms[i].cur].rec

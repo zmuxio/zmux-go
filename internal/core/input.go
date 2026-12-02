@@ -235,7 +235,8 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 			idx++
 			continue
 		}
-		if il.expectLane && f.Kind != wire.KindPadding {
+		// A misplaced quality report still goes through its negotiation and discard rules.
+		if il.expectLane && f.Kind != wire.KindPadding && f.Kind != wire.KindPipeQuality {
 			s.failLocal(wire.ErrProto("a lane's first record holds a frame other than PIPE_LANE"))
 			return RecordProtocolInvalid
 		}

@@ -68,6 +68,7 @@ type pipeShape struct {
 	heldLane       *outLane
 	req            shaping.Injection // the published cover intent; ID 0: none
 	injReservation shapeDispatch
+	deferredCover  *deferredCover
 	obs            coverObs
 	feedbackQueued int // its entries in the session's feedback queue
 	windowBuf      []uint64
@@ -137,6 +138,7 @@ func (s *Session) setShapeLimits(l shaping.Limits, b shaping.Budget, compile boo
 		if ps == nil || ps.sh == nil {
 			continue
 		}
+		ps.checkCoverLimits()
 		if sh.eff.NoPause {
 			ps.settleHeld(s.now)
 			ps.hold, ps.rateAsked, ps.bucket = 0, 0, tokenBucket{}
@@ -378,6 +380,7 @@ func (s *Session) SetPipeKind(pipe uint64, carrier uint8) bool {
 	}
 	if p.carrier != carrier && p.sh != nil && s.shp != nil && p.sh.gen == s.shp.gen {
 		p.sh.cancelNative(shaping.ReasonStaleGeneration)
+		p.sh.deferredCover.finish(shaping.ReasonStaleGeneration)
 		p.sh.clearInjection()
 		p.sh.gen-- // reinstalled from the factory on the new carrier
 	}
@@ -444,6 +447,7 @@ func (s *Session) shapeInstall(p *Pipe, x shaping.Shaper) *pipeShape {
 	var history recordWait
 	if old := p.sh; old != nil && old.sh != nil {
 		old.cancelNative(shaping.ReasonStaleGeneration)
+		old.deferredCover.finish(shaping.ReasonStaleGeneration)
 		old.finishRecordDelay()
 		old.settleHeld(s.now)
 		history = old.waitHistory
@@ -489,6 +493,7 @@ func (ps *pipeShape) stop(notify bool) {
 		return
 	}
 	ps.cancelNative(shaping.ReasonCancelled)
+	ps.deferredCover.finish(shaping.ReasonCancelled)
 	ps.finishRecordDelay()
 	ps.settleHeld(ps.s.now)
 	if notify {
@@ -496,7 +501,7 @@ func (ps *pipeShape) stop(notify bool) {
 	}
 	ps.clearInjection()
 	ps.cancelDeadlines()
-	*ps = pipeShape{s: ps.s, p: ps.p, gen: ps.gen, heldSince: Never}
+	*ps = pipeShape{s: ps.s, p: ps.p, gen: ps.gen, heldSince: Never, feedbackQueued: ps.feedbackQueued}
 }
 
 // event delivers a notification and applies the reply.
@@ -520,12 +525,16 @@ func (ps *pipeShape) eventOn(e shaping.Event) {
 
 // apply executes the items an answer changes.
 func (ps *pipeShape) apply(r *shaping.Effects, origin shaping.EventKind) {
+	ps.applyEffects(r, origin, true)
+}
+
+func (ps *pipeShape) applyEffects(r *shaping.Effects, origin shaping.EventKind, reserveCover bool) {
 	if r.Set == 0 {
 		return
 	}
 	s := ps.s
 	if r.Set&(shaping.EffectInject|shaping.EffectReset) != 0 {
-		ps.installCover(r)
+		ps.installCover(r, reserveCover)
 		if ps.sh == nil {
 			return
 		}
@@ -899,7 +908,12 @@ func (ps *pipeShape) prep(w *recWriter) {
 				ps.v.Meters = ps.meters()
 			}
 			x := ps.sh
-			if !ps.call(func() { x.Plan(&ps.v, &ps.plan) }) {
+			if !ps.call(func() {
+				cursor := x.BeginRecords()
+				ps.plan = cursor.Sample(ps.v)
+				ps.plan.Effects = ps.plan.Effects.Clone()
+				cursor.Finish(1)
+			}) {
 				w.sh = nil
 				return
 			}
@@ -908,14 +922,8 @@ func (ps *pipeShape) prep(w *recWriter) {
 		pl := &ps.plan
 		ps.wireMaxLen, ps.wirePadTo = pl.MaxLen, pl.PadTo
 		ps.fit(w, true)
-		for _, f := range [...]*int{&pl.PadMultiple, &pl.Pad} {
-			if *f > w.recMax {
-				*f = w.recMax
-				s.shp.clip(shaping.ReasonClippedRoom)
-			}
-		}
 		if pl.Effects.Set != 0 {
-			ps.apply(&pl.Effects, 0)
+			ps.applyEffects(&pl.Effects, 0, !w.exact)
 			if ps.sh == nil {
 				w.sh = nil
 				return
@@ -945,7 +953,7 @@ func (ps *pipeShape) prep(w *recWriter) {
 		ps.fit(w, false)
 	}
 	w.cut, ps.refusedCut = 0, 0
-	if m := ps.plan.MaxLen; m > 0 && m < w.recMax {
+	if m := ps.plan.MaxLen; !w.exact && m > 0 && m < w.recMax {
 		w.cut = max(m, shaping.MinMaxLen)
 		// Under a budget profile the boundary is an ongoing increment,
 		// admitted when the layout is fixed, before cover sees the record.
@@ -982,7 +990,7 @@ func (ps *pipeShape) splitOutcome(admitted bool) {
 
 // overHere is the write overhead a record opened now by w carries.
 func (ps *pipeShape) overHere(w *recWriter) int {
-	if w.recs == 0 || w.framing == FramingRecords {
+	if w.recs == 0 || w.framing == FramingRecords || w.writeStart {
 		return writeOverhead(ps.p)
 	}
 	return 0
@@ -995,6 +1003,12 @@ func (ps *pipeShape) fit(w *recWriter, count bool) {
 	clamped := func() {
 		if count {
 			s.shp.clip(shaping.ReasonClippedRoom)
+		}
+	}
+	for _, f := range [...]*int{&pl.PadMultiple, &pl.Pad} {
+		if *f > w.recMax {
+			*f = w.recMax
+			clamped()
 		}
 	}
 	ps.sizeField, ps.over = w.framing != FramingRecords, ps.overHere(w)
@@ -1037,7 +1051,7 @@ func (w *recWriter) endShaped() {
 	w.baseFrames = base
 	profile := ps.s.shp.eff.Profile != nil
 	switch {
-	case w.cut > 0 && w.recBytes+with >= w.cut:
+	case !w.exact && w.cut > 0 && w.recBytes+with >= w.cut:
 		w.added += ps.cutFraming(w.cut)
 		if profile {
 			ps.splitOutcome(true)
@@ -1046,7 +1060,7 @@ func (w *recWriter) endShaped() {
 		ps.splitOutcome(false) // the record would have split; it stays whole
 	}
 	ps.refusedCut = 0
-	flush := ps.plan.Flush
+	flush := ps.plan.Flush && !w.exact
 	if flush && profile {
 		// The forced boundary is priced like a split, before padding and
 		// cover; refused, the record coalesces with what follows.
@@ -1163,6 +1177,7 @@ func (w *recWriter) pad(n int) {
 
 func (s *Session) cancelShaping() {
 	for _, p := range s.pipes {
+		s.dropFrozen(p, false)
 		if ps := p.sh; ps != nil && ps.sh != nil {
 			ps.stop(false)
 		}
@@ -1171,6 +1186,7 @@ func (s *Session) cancelShaping() {
 
 // shapePipeDown ends shaping of a pipe whose outbound direction failed.
 func (s *Session) shapePipeDown(p *Pipe) {
+	s.dropFrozen(p, p.mp != nil)
 	if ps := p.sh; ps != nil && ps.sh != nil {
 		ps.event(shaping.EventPipeFailed)
 		ps.stop(false)

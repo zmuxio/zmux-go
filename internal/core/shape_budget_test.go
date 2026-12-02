@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/recordtest"
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
@@ -19,7 +20,10 @@ type fixedPlan struct {
 }
 
 func (f *fixedPlan) Capabilities() shaping.Caps { return shaping.CapPlan | f.caps }
-func (f *fixedPlan) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
+func (f *fixedPlan) BeginRecords() shaping.RecordCursor {
+	return recordtest.Begin(f, (*fixedPlan).sample)
+}
+func (f *fixedPlan) sample(v *shaping.RecordView, p *shaping.RecordPlan) {
 	*p = f.plan
 	f.meters = v.Meters
 }
@@ -143,8 +147,10 @@ func TestInjectionCharged(t *testing.T) {
 // A shaper that keeps a refused injection is not asked again at once.
 type keepInject struct{ events int }
 
-func (k *keepInject) Capabilities() shaping.Caps                        { return 0 }
-func (k *keepInject) Plan(_ *shaping.RecordView, _ *shaping.RecordPlan) {}
+func (k *keepInject) Capabilities() shaping.Caps { return 0 }
+func (k *keepInject) BeginRecords() shaping.RecordCursor {
+	return shaping.RecordFunc(func(shaping.RecordView) shaping.RecordPlan { return shaping.RecordPlan{} })
+}
 func (k *keepInject) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	switch e.Kind {
 	case shaping.EventStart:

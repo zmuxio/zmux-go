@@ -103,11 +103,13 @@ type fnShaper struct {
 	caps  shaping.Caps
 }
 
-func (f *fnShaper) Capabilities() shaping.Caps { return f.caps }
-func (f *fnShaper) Plan(v *shaping.RecordView, p *shaping.RecordPlan) {
+func (f *fnShaper) Capabilities() shaping.Caps         { return f.caps }
+func (f *fnShaper) BeginRecords() shaping.RecordCursor { return shaping.RecordFunc(f.sample) }
+func (f *fnShaper) sample(v shaping.RecordView) (p shaping.RecordPlan) {
 	if f.plan != nil {
-		f.plan(v, p)
+		f.plan(&v, &p)
 	}
+	return p
 }
 func (f *fnShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	if f.event != nil {
