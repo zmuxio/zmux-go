@@ -591,7 +591,7 @@ func TestQUICHandshakeFailureCounted(t *testing.T) {
 	dialDone := make(chan struct{})
 	go func() {
 		defer close(dialDone)
-		if qc, err := quic.DialAddr(ctx, ln.Addr().String(), cli, testQUIC(nil)); err == nil {
+		if qc, _, err := dialAddr(ctx, ln.Addr().String(), cli, testQUIC(nil), false); err == nil {
 			select {
 			case <-qc.Context().Done():
 			case <-ctx.Done():
@@ -626,7 +626,7 @@ func TestQUICLanesHonourMaxRecord(t *testing.T) {
 	e := newEnv(t, mpConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	qc, err := quic.DialAddr(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
+	qc, _, err := dialAddr(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}
