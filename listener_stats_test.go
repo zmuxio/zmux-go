@@ -106,7 +106,7 @@ func TestListenerStats(t *testing.T) {
 		t.Fatal("a closed listener took a carrier")
 	}
 	got := lst.Stats()
-	want := ListenerStats{Sessions: 1, Joins: 1, SetupFailures: 1, Rejected: 1, Refused: 1, TimedOut: 1}
+	want := ListenerStats{Sessions: 1, Joins: 1, SetupFailures: 1, Rejected: 1, Refused: 1, TimedOut: 1, PeakPending: 1}
 	if got != want {
 		t.Fatalf("stats %+v, want %+v", got, want)
 	}

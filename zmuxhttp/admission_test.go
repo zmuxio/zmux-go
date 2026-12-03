@@ -525,7 +525,7 @@ func TestListenerStatsIdentity(t *testing.T) {
 	_ = lst.HandlePipe(dctx, zmux.NetPipe(r1), zmux.PipeHint{})
 
 	got := lst.Stats()
-	want := zmux.ListenerStats{Sessions: 2, Joins: 1, Rejected: 1, Refused: 1, TimedOut: 2, SetupFailures: 1}
+	want := zmux.ListenerStats{Sessions: 2, Joins: 1, Rejected: 1, Refused: 1, TimedOut: 2, SetupFailures: 1, PeakPending: 2}
 	if got != want {
 		t.Fatalf("stats %+v, want %+v", got, want)
 	}

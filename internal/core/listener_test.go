@@ -115,8 +115,12 @@ func TestPendingCarriersStall(t *testing.T) {
 		t.Fatalf("evicted %v, x holds %d, total %d", evicted, p.Held(key("x")), p.Total())
 	}
 	p.Leave(x1) // evicted already: no effect
-	if p.Total() != 6 {
-		t.Fatalf("Leave of an evicted slot changed the total to %d", p.Total())
+	if p.Total() != 6 || p.Peak() != 6 {
+		t.Fatalf("after eviction: total %d, peak %d, want both 6", p.Total(), p.Peak())
+	}
+	p.Leave(sl)
+	if p.Total() != 5 || p.Peak() != 6 {
+		t.Fatalf("after release: total %d, peak %d, want 5 and 6", p.Total(), p.Peak())
 	}
 	one := PendingCarriers{MaxPerSource: 1}
 	s1, _, _ := one.Enter(key("x"))

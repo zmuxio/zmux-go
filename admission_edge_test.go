@@ -147,6 +147,9 @@ func TestTakePendingLimitRejects(t *testing.T) {
 	if h.closed.Load() != 1 {
 		t.Fatal("the refused carrier was not closed")
 	}
+	if peak := lst.Stats().PeakPending; peak != 2 {
+		t.Fatalf("peak pending %d after refusal, want 2", peak)
+	}
 }
 
 // emptyMsgHalf is a message-framed half whose first message is empty.

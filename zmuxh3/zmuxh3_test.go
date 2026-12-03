@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"reflect"
 	"testing"
 	"time"
 
@@ -252,7 +251,9 @@ func TestUpgradeFailureCounted(t *testing.T) {
 	if fallbacks != 1 {
 		t.Fatalf("HTTP fallbacks: %d, want 1", fallbacks)
 	}
-	if st := lst.Stats(); !reflect.DeepEqual(st, zmux.ListenerStats{SetupFailures: 1}) {
+	st := lst.Stats()
+	if st.SetupFailures != 1 || st.Sessions != 0 || st.Joins != 0 ||
+		st.Rejected != 0 || st.Refused != 0 || st.TimedOut != 0 || st.Admission != (zmux.AdmissionStats{}) {
 		t.Fatalf("stats %+v", st)
 	}
 }

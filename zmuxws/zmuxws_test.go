@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -508,7 +507,9 @@ func TestUpgradeFailureCounted(t *testing.T) {
 	r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 	r.Header.Set("Sec-WebSocket-Protocol", zmux.DefaultALPN)
 	h.ServeHTTP(httptest.NewRecorder(), r)
-	if st := lst.Stats(); !reflect.DeepEqual(st, zmux.ListenerStats{SetupFailures: 1}) {
+	st := lst.Stats()
+	if st.SetupFailures != 1 || st.Sessions != 0 || st.Joins != 0 ||
+		st.Rejected != 0 || st.Refused != 0 || st.TimedOut != 0 || st.Admission != (zmux.AdmissionStats{}) {
 		t.Fatalf("stats %+v", st)
 	}
 }

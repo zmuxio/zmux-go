@@ -3,6 +3,7 @@ package core
 import (
 	"container/list"
 	"net/netip"
+	"sync/atomic"
 
 	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/internal/wire"
@@ -121,7 +122,7 @@ const (
 // a fallback, a stall included. A new carrier that finds MaxTotal taken
 // evicts the oldest stalled carrier, or is refused when none is stalled.
 // Stalled carriers hold at most MaxPerSource - 1 slots of their source and
-// half of MaxTotal. Callers serialise access.
+// half of MaxTotal. Callers serialise access except for Peak.
 type PendingCarriers struct {
 	bySource     map[netip.Prefix]int
 	stalledBy    map[netip.Prefix]int
@@ -129,6 +130,7 @@ type PendingCarriers struct {
 	MaxTotal     int       // 0: DefaultMaxPending; negative: unlimited
 	MaxPerSource int       // 0: DefaultMaxPendingPerSource
 	total        int
+	peak         atomic.Uint64
 }
 
 // PendingSlot is the source slot and the slot of the total that one
@@ -193,6 +195,9 @@ func (p *PendingCarriers) Enter(source netip.Prefix) (s *PendingSlot, evicted fu
 	}
 	p.bySource[source]++
 	p.total++
+	if total := uint64(p.total); total > p.peak.Load() {
+		p.peak.Store(total)
+	}
 	return &PendingSlot{source: source, held: true}, evicted, EnterOK
 }
 
@@ -201,6 +206,10 @@ func (p *PendingCarriers) Held(source netip.Prefix) int { return p.bySource[sour
 
 // Total is the number of slots of the total taken.
 func (p *PendingCarriers) Total() int { return p.total }
+
+// Peak is the highest concurrent slot occupancy since the pool was made.
+// It can be read concurrently with slot changes.
+func (p *PendingCarriers) Peak() uint64 { return p.peak.Load() }
 
 // Leave gives back the slots of s, ending its stall. Leaving a slot again,
 // or one that was evicted, does nothing.

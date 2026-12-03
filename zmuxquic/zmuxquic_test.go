@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"io"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -613,7 +612,9 @@ func TestQUICHandshakeFailureCounted(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if st := lst.Stats(); !reflect.DeepEqual(st, zmux.ListenerStats{SetupFailures: 1}) {
+	st := lst.Stats()
+	if st.SetupFailures != 1 || st.Sessions != 0 || st.Joins != 0 ||
+		st.Rejected != 0 || st.Refused != 0 || st.TimedOut != 0 || st.Admission != (zmux.AdmissionStats{}) {
 		t.Fatalf("stats %+v", st)
 	}
 }

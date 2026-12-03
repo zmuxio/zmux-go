@@ -431,6 +431,10 @@ type ListenerStats struct {
 	// accepted is counted nowhere. Adapters with
 	// their own accept loops report theirs with CountSetupFailure.
 	SetupFailures uint64
+	// PeakPending is the largest number of MaxPending slots held at once
+	// since the listener was made. It includes stalled carriers that still
+	// hold slots. Carriers that never obtained a slot are excluded.
+	PeakPending uint64
 	// Admission are the outcomes of ListenerConfig.Admission.
 	Admission AdmissionStats
 }
@@ -443,14 +447,16 @@ type listenerCounters struct {
 	pendingJoins                                                atomic.Int64 // joins waiting for a presented Locator
 }
 
-// Stats returns the listener's counts. A nil l returns zero counts.
+// Stats returns the listener's outcome counts and pending slot peak.
+// A nil l returns zero counts.
 func (l *Listener) Stats() ListenerStats {
 	if l == nil {
 		return ListenerStats{}
 	}
 	c := &l.st
 	return ListenerStats{Sessions: c.sessions.Load(), Joins: c.joins.Load(), SetupFailures: c.setupFailures.Load(),
-		Rejected: c.rejected.Load(), Refused: c.refused.Load(), TimedOut: c.timedOut.Load(), Admission: c.adm.snapshot()}
+		Rejected: c.rejected.Load(), Refused: c.refused.Load(), TimedOut: c.timedOut.Load(),
+		PeakPending: l.pending.Peak(), Admission: c.adm.snapshot()}
 }
 
 // VariantStats returns the admission outcomes by Decision.Variant, a copy
