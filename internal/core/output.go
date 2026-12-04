@@ -455,7 +455,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		s.writeParams(&w, ol)
 	}
 	switch {
-	case pipe == 0 && s.bootHeld:
+	case pipe == 0 && s.bootHeld && !s.closeNow():
 		// Only the parameters before BeforeActive releases the pipe.
 	case ol.laneFirst:
 		if s.state < StateClosing {
@@ -1590,5 +1590,5 @@ func (s *Session) canCarryClose(p *Pipe) bool {
 	if l := p.out.lane(0); l == nil || l.shut {
 		return false
 	}
-	return p.liveOut() && !p.retired() && (p.mp == nil || !p.mp.gated()) && (p.id != 0 || !s.bootHeld)
+	return p.liveOut() && !p.retired() && (p.mp == nil || !p.mp.gated())
 }

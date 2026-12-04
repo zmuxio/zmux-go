@@ -17,12 +17,17 @@ func (s *Session) holdsActive(p *Pipe) bool {
 	if p.mp != nil && p.mp.activeHeld {
 		return true
 	}
-	if p.id != 0 || !s.bootHeld || p.out == nil {
+	// CONNECTION_CLOSE is never held: a pending close lets the bootstrap
+	// pipe write it after the parameters.
+	if p.id != 0 || !s.bootHeld || p.out == nil || s.closeNow() {
 		return false
 	}
 	l := p.out.lane(0)
 	return l == nil || l.tpSent
 }
+
+// closeNow reports a CONNECTION_CLOSE that goes before any further output.
+func (s *Session) closeNow() bool { return s.closeFr.pending && !s.closeFr.waitLanes }
 
 // HoldBootstrap makes pipe 0 write only its transport parameters until
 // ReleaseActive. Call it before the pipe's first poll.
