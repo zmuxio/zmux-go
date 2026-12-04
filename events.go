@@ -359,7 +359,7 @@ type eventQueue struct {
 	dirs           map[uint64]uint8 // per pipe: dirInEnded, dirOutEnded
 	head, tail     *eventNode
 	waiters        []*core.Signal
-	fresh          []Event // occurrences in this drain, for the tracer and the waiters
+	fresh          []Event // every occurrence for the tracer, nil when tracing is disabled
 	frozen         bool    // the session is CLOSED: nothing more enters
 	controllerNext uint8
 	pollAdvice     bool // NextEvent enabled advice; StopEvents releases it
@@ -443,8 +443,7 @@ func (e *eventQueue) pop() (Event, bool) {
 
 // push records an occurrence of ev: it is appended at the tail, or, when
 // its key has an unread event, merged into it as the event key table says
-// and moved to the tail. The tracer and the waiters see every occurrence
-// (fresh).
+// and moved to the tail. A configured tracer sees every occurrence.
 func (e *eventQueue) push(ev Event) {
 	if e.frozen {
 		return
@@ -452,7 +451,9 @@ func (e *eventQueue) push(ev Event) {
 	if ev.Kind == EventJoinAuthFailed && ev.Count == 0 {
 		ev.Count = 1
 	}
-	e.fresh = append(e.fresh, ev)
+	if e.fresh != nil {
+		e.fresh = append(e.fresh, ev)
+	}
 	if terminal(ev.Kind) {
 		bit := dirOutEnded
 		if ev.Direction == DirectionReceiveOnly {
@@ -513,13 +514,15 @@ func (e *eventQueue) retire(id uint64, failed bool) {
 	if e.frozen {
 		return
 	}
-	one := Event{Kind: EventPipesRetired, Retired: 1, Last: []PipeID{PipeID(id)}}
-	if failed {
-		one.Failed = 1
-	} else {
-		one.Closed = 1
+	if e.fresh != nil {
+		one := Event{Kind: EventPipesRetired, Retired: 1, Last: []PipeID{PipeID(id)}}
+		if failed {
+			one.Failed = 1
+		} else {
+			one.Closed = 1
+		}
+		e.fresh = append(e.fresh, one)
 	}
-	e.fresh = append(e.fresh, one)
 	if h := e.held[id]; h != nil {
 		h.retired, h.failed = true, failed
 		return
@@ -594,10 +597,9 @@ func (c *Conn) endPipeLocked(id uint64, failed bool, cause error) {
 	e.drv.Load().gs.finishThen(e.end)
 }
 
-// drainEventsLocked turns core events into pipe events and wakes waiters.
 // drainEventsLocked moves the core's events into the queue and reports
 // whether NextEvent's waiters are due a wake (wakeEventWaitersLocked).
-func (c *Conn) drainEventsLocked() (wakeWaiters bool) {
+func (c *Conn) drainEventsLocked() bool {
 	for _, id := range c.retiredDone {
 		if pd := c.pipes[id]; pd != nil {
 			delete(c.pipes, id)
@@ -731,18 +733,13 @@ func (c *Conn) drainEventsLocked() (wakeWaiters bool) {
 		c.control.observeQualityLocked()
 		c.control.observeMembersLocked(c.s.TakeMemberChanges())
 	}
-	if c.hk != nil {
-		for _, ev := range q.fresh {
-			c.hk.trace(traceItem{ev: ev})
-		}
+	for _, ev := range q.fresh {
+		c.hk.trace(traceItem{ev: ev})
 	}
-	// New events and registration of an exclusive consumer wake NextEvent.
-	wakeWaiters = len(q.fresh) > 0 || (c.handlers != nil && c.handlers.eventsRegistered)
-	// Pushed since the last drain, inside it or by another critical
-	// section (reportCarrier): each traced and woken for once, here.
 	clear(q.fresh)
 	q.fresh = q.fresh[:0]
-	return wakeWaiters
+	// NextEvent can now read the queue or report an exclusive consumer.
+	return len(q.waiters) > 0 && (q.head != nil || (c.handlers != nil && c.handlers.eventsRegistered))
 }
 
 // wakeEventWaitersLocked appends NextEvent's waiters to wakes, which the

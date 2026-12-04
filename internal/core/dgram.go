@@ -160,6 +160,7 @@ func (p receivedDgram) relinquish() []byte {
 // and, for a stream datagram, its stream, whose opening frame it must not
 // overtake.
 type outDgram struct {
+	egress    PacketEgressSelection
 	reserved  *pipeShape
 	st        *Stream
 	handoff   *Handoff
@@ -679,6 +680,7 @@ type DatagramDropReason string
 const (
 	DatagramDropDeadline          DatagramDropReason = "deadline"
 	DatagramDropNoNativePath      DatagramDropReason = "no_native_path"
+	DatagramDropNoEligiblePath    DatagramDropReason = "no_eligible_path"
 	DatagramDropLimiter           DatagramDropReason = "limiter"
 	DatagramDropQueueOverflow     DatagramDropReason = "queue_overflow"
 	DatagramDropSequenceExhausted DatagramDropReason = "sequence_exhausted"
@@ -697,7 +699,7 @@ func (s *Session) rejectDatagram(reason DatagramDropReason) error {
 		s.stats.DatagramNativeDropped++
 	case DatagramDropLimiter:
 		s.stats.DatagramsDroppedLimit++
-	case DatagramDropSequenceExhausted, DatagramDropQueueOverflow, DatagramDropFlowClosed:
+	case DatagramDropSequenceExhausted, DatagramDropQueueOverflow, DatagramDropFlowClosed, DatagramDropNoEligiblePath:
 	}
 	return DatagramDroppedError{Reason: reason}
 }
@@ -705,11 +707,10 @@ func (s *Session) rejectDatagram(reason DatagramDropReason) error {
 // rejectCapsule is rejectDatagram for a packet already in capsule form:
 // it counts in CapsulesDroppedSend, never in DatagramsDroppedSend.
 func (s *Session) rejectCapsule(st *Stream, reason DatagramDropReason) error {
-	if reason == DatagramDropDeadline {
+	if st != nil && st.pkt != nil {
+		s.countCapsuleDrop(st.pkt, reason)
+	} else if reason == DatagramDropDeadline {
 		s.stats.CapsulesDroppedSend.Deadline++
-		if st != nil && st.pkt != nil {
-			st.pkt.stats.DroppedDeadline++
-		}
 	}
 	return DatagramDroppedError{Reason: reason}
 }
@@ -723,6 +724,8 @@ type DatagramRequest struct {
 	Options        DatagramOptions
 	At             Time
 	Representation DatagramRepresentation
+	PacketMax      int                    // positive for packet egress policy users
+	Egress         *PacketEgressSelection // optional output of the admission plan
 	Limited, Owned bool
 	Report         func(sent, unsent int)
 	FirstDatagram  func(native bool)
@@ -735,6 +738,9 @@ type DatagramRequest struct {
 // AdmitDatagram decides representation and queues an original in the same owner commit.
 func (s *Session) AdmitDatagram(r DatagramRequest) (DatagramAdmission, error) {
 	plan, result, err := s.planDatagram(r, len(r.Payload))
+	if r.Egress != nil {
+		*r.Egress = plan.egress
+	}
 	if result != DatagramQueued {
 		return result, err
 	}
@@ -756,6 +762,7 @@ func (s *Session) AdmitDatagram(r DatagramRequest) (DatagramAdmission, error) {
 }
 
 type datagramPlan struct {
+	egress    PacketEgressSelection
 	options   DatagramOptions
 	deadline  Time
 	prefix    [24]byte
@@ -792,27 +799,11 @@ func (s *Session) planDatagram(r DatagramRequest, largest int) (datagramPlan, Da
 	if r.Representation == CapsuleOnly {
 		return plan, DatagramCapsule, nil
 	}
-	if s.datagramExhausted() {
-		return plan, DatagramRefused, s.rejectDatagram(DatagramDropSequenceExhausted)
-	}
-	if r.Representation == DatagramOrCapsule && s.canUseCapsule(st, context, largest, strict, deadline, s.now) {
-		return plan, DatagramCapsule, nil
-	}
-	if !s.peerSeen || s.peerMaxDgram == 0 || st != nil && (!s.feat.DatagramFamily || !st.bidi) {
-		return plan, DatagramRefused, ErrNotNegotiated
-	}
-	if strict && !s.feat.CarrierDatagrams {
-		return plan, DatagramRefused, s.rejectDatagram(DatagramDropNoNativePath)
-	}
-	if r.Wait != nil && s.DatagramQueueFull() {
-		r.Wait.Drain()
-		s.CancelDatagramSendWait(r.Wait)
-		s.WaitDatagramSend(r.Wait)
-		*r.WaitDeadline = deadline
-		return plan, DatagramWaiting, nil
-	}
-	if r.Limited {
-		return plan, DatagramRefused, s.rejectDatagram(DatagramDropLimiter)
+	guarded := r.PacketMax > 0 && st != nil && st.packetEgress != nil
+	if !guarded {
+		if result, err := s.planOrdinaryDatagram(r, largest, o, deadline); result != DatagramQueued {
+			return plan, result, err
+		}
 	}
 	prefix := plan.prefix[:0]
 	if s.feat.DatagramFamily {
@@ -831,12 +822,43 @@ func (s *Session) planDatagram(r DatagramRequest, largest int) (datagramPlan, Da
 	} else if s.feat.DatagramFamily {
 		prefix = append(prefix, 0)
 	}
+	plan.options, plan.deadline, plan.prefixLen = o, deadline, len(prefix)
+	if guarded {
+		return s.planPacketEgress(r, plan, largest)
+	}
 	flowLen := max(0, len(prefix)-8)
 	if m := s.MaxDatagramPayload(flowLen); largest > m {
 		return plan, DatagramRefused, &DatagramTooLargeError{Max: m}
 	}
-	plan.options, plan.deadline, plan.prefixLen = o, deadline, len(prefix)
 	return plan, DatagramQueued, nil
+}
+
+func (s *Session) planOrdinaryDatagram(r DatagramRequest, largest int, o DatagramOptions, deadline Time) (DatagramAdmission, error) {
+	st := r.Stream
+	strict := o.Carrier == DatagramRequireNative
+	if s.datagramExhausted() {
+		return DatagramRefused, s.rejectDatagram(DatagramDropSequenceExhausted)
+	}
+	if r.Representation == DatagramOrCapsule && s.canUseCapsule(st, r.Context, largest, strict, deadline, s.now) {
+		return DatagramCapsule, nil
+	}
+	if !s.peerSeen || s.peerMaxDgram == 0 || st != nil && (!s.feat.DatagramFamily || !st.bidi) {
+		return DatagramRefused, ErrNotNegotiated
+	}
+	if strict && !s.feat.CarrierDatagrams {
+		return DatagramRefused, s.rejectDatagram(DatagramDropNoNativePath)
+	}
+	if r.Wait != nil && s.DatagramQueueFull() {
+		r.Wait.Drain()
+		s.CancelDatagramSendWait(r.Wait)
+		s.WaitDatagramSend(r.Wait)
+		*r.WaitDeadline = deadline
+		return DatagramWaiting, nil
+	}
+	if r.Limited {
+		return DatagramRefused, s.rejectDatagram(DatagramDropLimiter)
+	}
+	return DatagramQueued, nil
 }
 
 func (s *Session) pinDatagramStream(st *Stream) error {
@@ -903,7 +925,7 @@ func (s *Session) commitDatagramAdmission(r DatagramRequest, plan datagramPlan, 
 
 func (s *Session) datagramEntry(r DatagramRequest, plan datagramPlan, data dgramView, d *dgramState) outDgram {
 	d.nextAdmission++
-	entry := outDgram{data: data, st: r.Stream, n: len(r.Payload), at: s.now, deadline: plan.deadline, opts: plan.options, admission: d.nextAdmission}
+	entry := outDgram{egress: plan.egress, data: data, st: r.Stream, n: len(r.Payload), at: s.now, deadline: plan.deadline, opts: plan.options, admission: d.nextAdmission}
 	data.ref()
 	return entry
 }
@@ -940,6 +962,16 @@ func (s *Session) writeDatagram(w *recWriter, p *Pipe, urgency uint8) (sent, ful
 			continue
 		}
 		o := &f.queue[0]
+		// Keep a guarded frame in this turn's first carrier handoff. An
+		// ordinary shaped layout can park a suffix across owner turns.
+		guardedRecord := o.egress.Guarded() && w.exact
+		if guardedRecord {
+			w.end()
+			if len(w.b.writes) != 0 || w.pendingFlush != nil {
+				w.capped = true
+				return false, true
+			}
+		}
 		if o.reserved != nil {
 			o.reserved.clearNative()
 		}
@@ -959,6 +991,10 @@ func (s *Session) writeDatagram(w *recWriter, p *Pipe, urgency uint8) (sent, ful
 		s.countSent(o.st, o.n)
 		s.commitDatagram(p, o, data, false)
 		s.removeDatagram(f, true)
+		if guardedRecord {
+			// The DATAGRAM is indivisible, so this group has no suffix.
+			w.end()
+		}
 		return true, false
 	}
 	if c := s.useDatagramCopy(p, false); c != nil && (c.st == nil || c.st.urgency <= urgency) {

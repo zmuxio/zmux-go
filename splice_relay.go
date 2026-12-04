@@ -772,6 +772,7 @@ func (d *spliceRelay) releaseCurrent(end *SpliceEnd) {
 }
 
 func (d *spliceRelay) end(ctx context.Context, e SpliceEnd) {
+	d.stopGuardedCapsules()
 	if d.finished {
 		d.stopped = true
 		return
@@ -870,6 +871,7 @@ func (d *spliceRelay) readEnd(ctx context.Context, err error) {
 }
 
 func (d *spliceRelay) resetAfterPrefix(ctx context.Context, e SpliceEnd) {
+	d.stopGuardedCapsules()
 	d.target.c.locked(func() {
 		s := d.target.c.s
 		if s.SpliceResetAt() {
@@ -1003,9 +1005,9 @@ func (d *spliceRelay) reliableStep(ctx context.Context) bool {
 		}
 	}
 	if d.current != nil {
-		if d.current.expiry <= now {
+		if d.current.expiry <= now && d.current.converted == nil {
 			if d.current.downgraded {
-				d.expireFallback()
+				d.dropFallback(SpliceDropExpired)
 				return true
 			}
 			d.end(ctx, SpliceEnd{Kind: SpliceWaitTimeout})
@@ -1014,7 +1016,7 @@ func (d *spliceRelay) reliableStep(ctx context.Context) bool {
 		if !d.currentReady && (d.pause == nil || d.source.End) {
 			return d.readCapsule(ctx, d.source.Ready, d.source.End)
 		}
-		if d.currentReady && (d.pause == nil || d.writer.started && d.current.reliableCapsule()) {
+		if d.currentReady && (d.pause == nil || d.current.converted != nil || d.writer.started && d.current.reliableCapsule()) {
 			if d.current.runnable(now) {
 				d.finishWait(d.current)
 				if !d.current.downgraded {
@@ -1158,9 +1160,15 @@ func (d *spliceRelay) write(ctx context.Context, ch spliceChunk, n int) (int, er
 			return
 		}
 		c.s.SetNow(now)
-		if g := d.current; g.downgraded && g.disposition.Bytes == 0 && (now >= g.hopDeadline || d.clock.now() >= g.expiry) {
-			err = errSpliceExpired
-			return
+		if g := d.current; g.downgraded && g.disposition.Bytes == 0 {
+			switch {
+			case now >= g.hopDeadline || d.clock.now() >= g.expiry:
+				err = errSpliceExpired
+				return
+			case c.s.HasPacketEgressPolicy(h.st):
+				err = errSpliceEgressChanged
+				return
+			}
 		}
 		var report func(sent, unsent int)
 		if d.limit != nil || d.current.measured {

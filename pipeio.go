@@ -518,18 +518,27 @@ func (e stateExporter) ExportKeyingMaterial(label string, context []byte, length
 // as well when an intermediary reaches this process over TLS of its own;
 // exporters come from Exporter.
 func TerminatedTLS(p PipeIO) (tls.ConnectionState, bool) {
-	for _, x := range []any{p.W, p.R} {
-		if st, ok := terminatedTLS(x); ok {
-			return st, true
-		}
-	}
-	return tls.ConnectionState{}, false
+	return p.protocols().tlsState()
 }
 
-// terminatedTLS is TerminatedTLS for one half of a pipe.
-func terminatedTLS(x any) (tls.ConnectionState, bool) {
-	if s, ok := x.(ConnectionStater); ok {
-		if st := s.ConnectionState(); st.HandshakeComplete {
+type carrierProtocols struct {
+	writeTLS, readTLS ConnectionStater
+	protocol          string
+	kind              CarrierKind
+}
+
+func (p PipeIO) protocols() carrierProtocols {
+	writeTLS, _ := p.W.(ConnectionStater)
+	readTLS, _ := p.R.(ConnectionStater)
+	return carrierProtocols{writeTLS: writeTLS, readTLS: readTLS, protocol: p.Protocol, kind: p.Carrier}
+}
+
+func (p carrierProtocols) tlsState() (tls.ConnectionState, bool) {
+	for _, source := range [...]ConnectionStater{p.writeTLS, p.readTLS} {
+		if source == nil {
+			continue
+		}
+		if st := source.ConnectionState(); st.HandshakeComplete {
 			return st, true
 		}
 	}

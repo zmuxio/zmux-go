@@ -309,6 +309,10 @@ func TestExporterSources(t *testing.T) {
 	if fw := (&stateForward{Conn: cc, below: cc}); func() bool { _, ok := Exporter(PipeIO{R: fw, W: fw}); return ok }() {
 		t.Fatal("exporter on a forwarded state before the handshake")
 	}
+	sources := (PipeIO{R: &capHalf{}, W: cc}).protocols()
+	if st, ok := sources.tlsState(); !ok || st.ServerName != "cap" {
+		t.Fatal("incomplete writer handshake hid the reader's TLS state")
+	}
 	done := make(chan error, 1)
 	go func() { done <- sc.Handshake() }()
 	if err := cc.Handshake(); err != nil {
@@ -318,6 +322,9 @@ func TestExporterSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := cc.ConnectionState()
+	if got, ok := sources.tlsState(); !ok || got.Version != st.Version {
+		t.Fatal("completed writer handshake did not take precedence")
+	}
 	want, _ := st.ExportKeyingMaterial("l", nil, 32)
 	fw := &stateForward{Conn: cc, below: cc}
 	e, ok := Exporter(PipeIO{R: fw, W: fw})

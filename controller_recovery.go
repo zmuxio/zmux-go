@@ -57,6 +57,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 				}
 			}
 			capacity = sc.c.capacityLocked()
+			p.eligibility = sc.eligibility.stamp
 			batchDone = tx != nil && tx.done
 			if tx == nil || batchDone {
 				p.need = capacity.Required &^ capacity.Covered
@@ -104,6 +105,9 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 		var blocked error
 		if !sc.c.clk.source().Now().Before(stagger) {
 			candidate, work, wake, err := sc.choose(p, round)
+			if errors.Is(err, errEligibilityChanged) {
+				continue
+			}
 			if err != nil {
 				next, blocked = wake, err
 			} else {
@@ -112,6 +116,9 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 					work.releaseKey()
 					work.releaseWork()
 					work.releaseCleanup()
+					if errors.Is(err, errEligibilityChanged) {
+						continue
+					}
 					retry := sc.recoveryWake(candidate)
 					sc.suppressCurrentStart(revision, candidate, retry, err)
 					if errors.Is(err, errRecoveryNoLongerNeeded) {
@@ -217,7 +224,7 @@ func (sc *SessionControl) parkRecoveryRound(tx *CapacityChange, p reconcilePlan,
 		if tx != nil {
 			tx.cancelLocked()
 		}
-		if changed || sc.c.control != sc || sc.target.Revision != p.revision {
+		if changed || sc.c.control != sc || sc.target.Revision != p.revision || sc.eligibility.stamp != p.eligibility {
 			return
 		}
 		covered, _ := sc.c.s.Coverage(nil)

@@ -25,7 +25,7 @@ const (
 )
 
 // QualityReference identifies the binding, direction, generation and validity
-// of an observation. Copy it into ReplaceIntent.Observations.
+// of an observation. It can support a ReplaceIntent or CandidateQualification.
 type QualityReference struct {
 	version                                                    uint64
 	carrier                                                    CarrierID
@@ -108,19 +108,8 @@ func (c *Conn) attachmentQualityLocked(member MemberID, pipe PipeID, physical *d
 	if !ok {
 		return out
 	}
-	policy := c.s.SessionPolicy()
-	ref := QualityReference{member: member, pipe: pipe, policy: policy.Revision, authorization: c.s.AuthGeneration()}
-	if sc := c.control; sc != nil {
-		ref.bindingID = sc.identity
-		ref.binding, ref.target = sc.view.BindingGeneration, sc.target.Revision
-	}
-	// Now is the session clock; capacityLocked advances it to the present so
-	// the expiry projections below are judged at the current instant.
-	now := c.s.Now()
-	window := time.Minute
-	if c.control != nil {
-		window = c.control.ctl.cache.config().performanceWindow
-	}
+	ref := c.qualityReferenceLocked(member, pipe)
+	now, window := c.s.Now(), c.qualityWindowLocked()
 	if h.Receive.State != core.HealthAbsent {
 		receive := ref
 		receive.direction, receive.health = Receive, h.Receive.Generation
@@ -132,26 +121,7 @@ func (c *Conn) attachmentQualityLocked(member MemberID, pipe PipeID, physical *d
 	m := c.s.DirectionQuality(uint64(pipe))
 	ref.direction, ref.generation, ref.health = Send, m.Generation, h.Send.Generation
 	d := &DirectionQuality{Health: c.directionHealth(h.Send), Generation: m.Generation, Reference: ref, Advisory: PipePathQualityReason(m.Advisory)}
-	expiry := func(at, end core.Time) core.Time {
-		if end == 0 {
-			return at.Add(core.Duration(window))
-		}
-		return end
-	}
-	m.RTTExpiry = expiry(m.RTTAt, m.RTTExpiry)
-	m.MinimumExpiry = expiry(m.MinimumAt, m.MinimumExpiry)
-	m.DeliveryExpiry = expiry(m.Delivery.End, m.DeliveryExpiry)
-	if m.RTT > 0 && now < m.RTTExpiry {
-		d.RTT = qualityMeasurement(ref.withField(core.CurrentRTTEvidence, m.RTTVersion), time.Duration(m.RTT), c.clk.wall(m.RTTAt), c.clk.wall(m.RTTExpiry), 0)
-	}
-	if m.Minimum > 0 && now < m.MinimumExpiry {
-		d.MinimumRTT = qualityMeasurement(ref.withField(core.MinimumRTTEvidence, m.MinimumVersion), time.Duration(m.Minimum), c.clk.wall(m.MinimumAt), c.clk.wall(m.MinimumExpiry), 0)
-	}
-	if m.Delivery.End > m.Delivery.Start && now < m.DeliveryExpiry {
-		d.Load, d.DeliveredBytes = m.Delivery.Load, m.Delivery.Bytes
-		d.Delivery = qualityMeasurement(ref.withField(core.DeliveryEvidence, m.DeliveryVersion), m.Delivery.BytesPerSecond, c.clk.wall(m.Delivery.End), c.clk.wall(m.DeliveryExpiry), time.Duration(m.Delivery.End.Sub(m.Delivery.Start)))
-		d.LoadMeasurement = qualityMeasurement(ref.withField(core.DeliveryEvidence, m.DeliveryVersion), d.Load, d.Delivery.At, d.Delivery.ValidUntil, d.Delivery.Interval)
-	}
+	c.projectSendQuality(d, ref, m, now, window, core.DirectionEvidence)
 	if pd := c.pipes[uint64(pipe)]; pd != nil && pd.sampler != nil {
 		obs := carrierstats.Cached(pd.sampler)
 		loss, seen := physical.local[obs.ID]
@@ -161,11 +131,7 @@ func (c *Conn) attachmentQualityLocked(member MemberID, pipe PipeID, physical *d
 		}
 		d.PhysicalLoss = loss
 		if loss != nil {
-			d.LossReference = ref
-			d.LossReference.carrier, d.LossReference.counterGeneration = loss.CarrierID, loss.Generation
-			d.LossReference.version = loss.version
-			d.LossReference.observed = loss.SampledAt
-			d.LossReference.until = loss.ValidUntil
+			d.LossReference = localLossReference(ref, loss)
 		}
 	}
 	out.Send = d
@@ -174,42 +140,108 @@ func (c *Conn) attachmentQualityLocked(member MemberID, pipe PipeID, physical *d
 
 func (c *Conn) receiveQualityLocked(ref QualityReference, health core.DirectionHealth, now core.Time, window time.Duration, physical *directionLossView) *DirectionQuality {
 	d := &DirectionQuality{Health: c.directionHealth(health), Generation: health.Generation, Reference: ref}
-	id := uint64(ref.pipe)
-	q := c.s.ReceiveDirectionQuality(id)
-	if expiry := q.RTTAt.Add(c.s.Config().RTTEvidenceValidity); q.HasRTT && now < expiry {
-		d.RTT = qualityMeasurement(ref.withField(core.CurrentRTTEvidence, 0), time.Duration(q.RTT), c.clk.wall(q.RTTAt), c.clk.wall(expiry), 0)
-	}
-	if q.HasQueue {
-		timing := ref.withField(core.QueueDelayEvidence, q.QueueVersion)
-		timing.lane = q.QueueLane
-		d.QueueDelay = qualityMeasurement(timing, time.Duration(q.QueueDelay), c.clk.wall(q.QueueAt), c.clk.wall(q.QueueExpiry), 0)
-	}
-	peer := ref
-	peer.source = QualityPeer
-	if sample := q.Delivery; q.HasDelivery && now < sample.End.Add(core.Duration(window)) {
-		at, until := c.clk.wall(sample.End), c.clk.wall(sample.End.Add(core.Duration(window)))
-		interval := time.Duration(sample.End.Sub(sample.Start))
-		d.Load, d.DeliveredBytes = sample.Load, sample.Bytes
-		d.Delivery = qualityMeasurement(peer.withField(core.DeliveryEvidence, q.Sequence), sample.BytesPerSecond, at, until, interval)
-		d.LoadMeasurement = qualityMeasurement(peer.withField(core.LoadEvidenceField, q.Sequence), sample.Load, at, until, interval)
-	}
+	q := c.s.ReceiveDirectionQuality(uint64(ref.pipe))
+	c.projectReceiveQuality(d, ref, q, now, window, core.DirectionEvidence)
 	if loss := physical.peer[q.Carrier]; loss.Sequence != 0 && now < loss.End.Add(core.Duration(window)) {
 		if physical.shared == nil {
 			physical.shared = make(map[CarrierID]*CarrierLoss)
 		}
 		d.PhysicalLoss = physical.shared[q.Carrier]
 		if d.PhysicalLoss == nil {
-			d.PhysicalLoss = &CarrierLoss{CarrierID: loss.Carrier,
-				Source: CarrierSourceUnknown, EvidenceSource: QualityPeer,
-				SampledAt: c.clk.wall(loss.End), ValidUntil: c.clk.wall(loss.End.Add(core.Duration(window))),
-				Interval: time.Duration(loss.End.Sub(loss.Start)), Sent: loss.Sent, Lost: loss.Lost}
+			d.PhysicalLoss = c.peerCarrierLoss(loss, window)
 			physical.shared[q.Carrier] = d.PhysicalLoss
 		}
-		d.LossReference = peer.withField(core.PhysicalLossEvidence, loss.Sequence)
-		d.LossReference.observed, d.LossReference.until = d.PhysicalLoss.SampledAt, d.PhysicalLoss.ValidUntil
-		d.LossReference.lossPipe = loss.Pipe
+		d.LossReference = peerLossReference(ref, loss, d.PhysicalLoss)
 	}
 	return d
+}
+
+func (c *Conn) qualityReferenceLocked(member MemberID, pipe PipeID) QualityReference {
+	policy := c.s.SessionPolicy()
+	ref := QualityReference{member: member, pipe: pipe, policy: policy.Revision, authorization: c.s.AuthGeneration()}
+	if sc := c.control; sc != nil {
+		ref.bindingID = sc.identity
+		ref.binding, ref.target = sc.view.BindingGeneration, sc.target.Revision
+	}
+	return ref
+}
+
+func (c *Conn) qualityWindowLocked() time.Duration {
+	if c.control != nil {
+		return c.control.ctl.cache.config().performanceWindow
+	}
+	return time.Minute
+}
+
+// DirectionEvidence selects the full snapshot. Other fields select the
+// measurement that was published, so unrelated evidence stays in the snapshot.
+func projectsField(selected, field core.MeasurementField) bool {
+	return selected == core.DirectionEvidence || selected == field
+}
+
+func (c *Conn) projectSendQuality(d *DirectionQuality, ref QualityReference, m core.MeasuredQuality, now core.Time, window time.Duration, field core.MeasurementField) {
+	expiry := func(at, end core.Time) core.Time {
+		if end == 0 {
+			return at.Add(core.Duration(window))
+		}
+		return end
+	}
+	m.RTTExpiry = expiry(m.RTTAt, m.RTTExpiry)
+	m.MinimumExpiry = expiry(m.MinimumAt, m.MinimumExpiry)
+	m.DeliveryExpiry = expiry(m.Delivery.End, m.DeliveryExpiry)
+	if projectsField(field, core.CurrentRTTEvidence) && m.RTT > 0 && now < m.RTTExpiry {
+		d.RTT = qualityMeasurement(ref.withField(core.CurrentRTTEvidence, m.RTTVersion), time.Duration(m.RTT), c.clk.wall(m.RTTAt), c.clk.wall(m.RTTExpiry), 0)
+	}
+	if projectsField(field, core.MinimumRTTEvidence) && m.Minimum > 0 && now < m.MinimumExpiry {
+		d.MinimumRTT = qualityMeasurement(ref.withField(core.MinimumRTTEvidence, m.MinimumVersion), time.Duration(m.Minimum), c.clk.wall(m.MinimumAt), c.clk.wall(m.MinimumExpiry), 0)
+	}
+	if projectsField(field, core.DeliveryEvidence) && m.Delivery.End > m.Delivery.Start && now < m.DeliveryExpiry {
+		d.Load, d.DeliveredBytes = m.Delivery.Load, m.Delivery.Bytes
+		d.Delivery = qualityMeasurement(ref.withField(core.DeliveryEvidence, m.DeliveryVersion), m.Delivery.BytesPerSecond, c.clk.wall(m.Delivery.End), c.clk.wall(m.DeliveryExpiry), time.Duration(m.Delivery.End.Sub(m.Delivery.Start)))
+		d.LoadMeasurement = qualityMeasurement(ref.withField(core.DeliveryEvidence, m.DeliveryVersion), d.Load, d.Delivery.At, d.Delivery.ValidUntil, d.Delivery.Interval)
+	}
+}
+
+func (c *Conn) projectReceiveQuality(d *DirectionQuality, ref QualityReference, q core.ReceiveQuality, now core.Time, window time.Duration, field core.MeasurementField) {
+	if expiry := q.RTTAt.Add(c.s.Config().RTTEvidenceValidity); projectsField(field, core.CurrentRTTEvidence) && q.HasRTT && now < expiry {
+		d.RTT = qualityMeasurement(ref.withField(core.CurrentRTTEvidence, 0), time.Duration(q.RTT), c.clk.wall(q.RTTAt), c.clk.wall(expiry), 0)
+	}
+	if projectsField(field, core.QueueDelayEvidence) && q.HasQueue {
+		timing := ref.withField(core.QueueDelayEvidence, q.QueueVersion)
+		timing.lane = q.QueueLane
+		d.QueueDelay = qualityMeasurement(timing, time.Duration(q.QueueDelay), c.clk.wall(q.QueueAt), c.clk.wall(q.QueueExpiry), 0)
+	}
+	peer := ref
+	peer.source = QualityPeer
+	if sample := q.Delivery; projectsField(field, core.DeliveryEvidence) && q.HasDelivery && now < sample.End.Add(core.Duration(window)) {
+		at, until := c.clk.wall(sample.End), c.clk.wall(sample.End.Add(core.Duration(window)))
+		interval := time.Duration(sample.End.Sub(sample.Start))
+		d.Load, d.DeliveredBytes = sample.Load, sample.Bytes
+		d.Delivery = qualityMeasurement(peer.withField(core.DeliveryEvidence, q.Sequence), sample.BytesPerSecond, at, until, interval)
+		d.LoadMeasurement = qualityMeasurement(peer.withField(core.LoadEvidenceField, q.Sequence), sample.Load, at, until, interval)
+	}
+}
+
+func localLossReference(ref QualityReference, loss *CarrierLoss) QualityReference {
+	ref.carrier, ref.counterGeneration = loss.CarrierID, loss.Generation
+	ref.version = loss.version
+	ref.observed, ref.until = loss.SampledAt, loss.ValidUntil
+	return ref
+}
+
+func (c *Conn) peerCarrierLoss(loss core.PeerPhysicalLoss, window time.Duration) *CarrierLoss {
+	return &CarrierLoss{CarrierID: loss.Carrier,
+		Source: CarrierSourceUnknown, EvidenceSource: QualityPeer,
+		SampledAt: c.clk.wall(loss.End), ValidUntil: c.clk.wall(loss.End.Add(core.Duration(window))),
+		Interval: time.Duration(loss.End.Sub(loss.Start)), Sent: loss.Sent, Lost: loss.Lost}
+}
+
+func peerLossReference(ref QualityReference, loss core.PeerPhysicalLoss, observation *CarrierLoss) QualityReference {
+	ref.source = QualityPeer
+	ref = ref.withField(core.PhysicalLossEvidence, loss.Sequence)
+	ref.observed, ref.until = observation.SampledAt, observation.ValidUntil
+	ref.lossPipe = loss.Pipe
+	return ref
 }
 
 func (sc *SessionControl) checkQualityLocked(t SessionTarget, accept bool) error {
@@ -224,54 +256,56 @@ func (sc *SessionControl) checkQualityLocked(t SessionTarget, accept bool) error
 			continue // its outcome is settled: its evidence no longer matters
 		}
 		for _, ref := range intent.Observations {
-			if ref.bindingID != sc.identity || ref.binding != sc.view.BindingGeneration || accept && ref.target != sc.target.Revision || !slices.Contains(intent.Members, ref.member) || c.s.MemberOf(uint64(ref.pipe)) != ref.member || !ref.until.IsZero() && !now.Before(ref.until) {
-				return ErrStaleDecision
-			}
-			p := c.s.SessionPolicy()
-			if p.Revision != ref.policy || c.s.AuthGeneration() != ref.authorization {
-				return ErrStaleDecision
-			}
-			h, ok := c.s.PipeHealth(uint64(ref.pipe))
-			if !ok {
-				return ErrStaleDecision
-			}
-			if ref.carrier != (CarrierID{}) {
-				pd := c.pipes[uint64(ref.pipe)]
-				if pd == nil || pd.sampler == nil {
-					return ErrStaleDecision
-				}
-				obs := carrierstats.Cached(pd.sampler)
-				if !ref.matchesLoss(obs) {
-					return ErrStaleDecision
-				}
-			}
-			switch ref.direction {
-			case Send:
-				m := c.s.DirectionQuality(uint64(ref.pipe))
-				if h.Send.Generation != ref.health || m.Generation != ref.generation || !ref.available(m) {
-					return ErrStaleDecision
-				}
-			case Receive:
-				if h.Receive.Generation != ref.health {
-					return ErrStaleDecision
-				}
-				if ref.field == core.PhysicalLossEvidence {
-					if _, ok := c.s.PipeHealth(ref.lossPipe); !ok {
-						return ErrStaleDecision
-					}
-				}
-				if ref.field == core.QueueDelayEvidence {
-					generation, ok := c.s.ReceiveTimingGeneration(uint64(ref.pipe), ref.lane)
-					if !ok || generation != ref.version {
-						return ErrStaleDecision
-					}
-				}
-			default:
+			if accept && ref.target != sc.target.Revision || !slices.Contains(intent.Members, ref.member) ||
+				!sc.validQualityReferenceLocked(ref, now) {
 				return ErrStaleDecision
 			}
 		}
 	}
 	return nil
+}
+
+// validQualityReferenceLocked is shared by retirement and candidate qualification.
+func (sc *SessionControl) validQualityReferenceLocked(ref QualityReference, now time.Time) bool {
+	c := sc.c
+	if ref.bindingID != sc.identity || ref.binding != sc.view.BindingGeneration ||
+		c.s.MemberOf(uint64(ref.pipe)) != ref.member || !ref.until.IsZero() && !now.Before(ref.until) {
+		return false
+	}
+	if c.s.SessionPolicy().Revision != ref.policy || c.s.AuthGeneration() != ref.authorization {
+		return false
+	}
+	h, ok := c.s.PipeHealth(uint64(ref.pipe))
+	if !ok {
+		return false
+	}
+	if ref.carrier != (CarrierID{}) {
+		pd := c.pipes[uint64(ref.pipe)]
+		if pd == nil || pd.sampler == nil || !ref.matchesLoss(carrierstats.Cached(pd.sampler)) {
+			return false
+		}
+	}
+	switch ref.direction {
+	case Send:
+		m := c.s.DirectionQuality(uint64(ref.pipe))
+		return h.Send.Generation == ref.health && m.Generation == ref.generation && ref.available(m)
+	case Receive:
+		if h.Receive.Generation != ref.health {
+			return false
+		}
+		switch ref.field {
+		case core.PhysicalLossEvidence:
+			_, ok := c.s.PipeHealth(ref.lossPipe)
+			return ok
+		case core.QueueDelayEvidence:
+			generation, ok := c.s.ReceiveTimingGeneration(uint64(ref.pipe), ref.lane)
+			return ok && generation == ref.version
+		default:
+			return true
+		}
+	default:
+		return false
+	}
 }
 
 func (r QualityReference) matchesLoss(obs carrierstats.Observation) bool {

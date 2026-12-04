@@ -73,6 +73,7 @@ type Conn struct {
 	bindingGeneration  uint64
 	nextCapacityBatch  uint64
 	control            *SessionControl
+	directionLog       *directionObservationLog
 	pipes              map[uint64]*pipeDrv
 	done               chan struct{}
 	cancel             context.CancelCauseFunc
@@ -119,9 +120,9 @@ type Conn struct {
 	// that, and the last goroutine to end closes Done's channel.
 	side pipeGoroutines
 	chIn chIn // received channel datagrams for the session
-	// bootIO is the bootstrap carrier, for ConnectionState's TLS state and
-	// application protocol; set before the session is shared.
-	bootIO        PipeIO
+	// The bootstrap carrier's protocol and live TLS sources stay available
+	// to ConnectionState after pipe zero retires.
+	bootProtocols carrierProtocols
 	nextAttempt   AttemptID // session owner
 	coreTimerAt   core.Time // deadline computed by the core at the last session mutation
 	timerAt       core.Time
@@ -323,6 +324,9 @@ func (c *Conn) finishDrive(held *bool) {
 // joins before the driver releases the lock.
 func (c *Conn) recordEndLocked() [2]timeshim.Timer {
 	c.err = sessionErr(c.s.Err())
+	if log := c.directionLog; log != nil {
+		log.notify()
+	}
 	c.s.NotifyCapacity()
 	if c.handlers != nil {
 		c.handlers.bidi.call = nil
@@ -780,7 +784,7 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 			c.holdBootstrapLocked(c.admitted)
 		}
 		if prep != nil {
-			c.bootIO.R = p.R
+			// The replay reader forwards the original carrier's TLS state.
 			c.adoptBootLocked(boot.pd, p.R, prep, &flight)
 			if c.bootHold == nil {
 				c.s.ReleaseActive(0)
@@ -865,7 +869,7 @@ func newBootConn(cfg *Config, cc core.Config) (*Conn, error) {
 // bindBoot samples the properties of the bootstrap carrier p. On an error
 // the caller, which owns c, aborts it (bootAbortReason).
 func (c *Conn) bindBoot(p PipeIO) (preparedPipe, error) {
-	c.bootIO = PipeIO{R: p.R, W: p.W, Carrier: p.Carrier, Protocol: p.Protocol}
+	c.bootProtocols = p.protocols()
 	a, err := c.preparePipe(0, p, p, singleLowWater)
 	if err != nil {
 		return a, err
@@ -1030,6 +1034,9 @@ func newConn(cfg *Config, cc core.Config, clk clock) *Conn {
 	}
 	c.chInMax = c.s.Config().DgramRecvQ
 	c.hk = newHooks(c, nil)
+	if cfg.Tracer != nil {
+		c.events.fresh = []Event{}
+	}
 	return c
 }
 
@@ -1506,15 +1513,15 @@ func (c *Conn) ConnectionState() ConnectionState {
 	var st ConnectionState
 	st.QMuxVersion = QMuxVersion
 	// The carrier's state is read outside the session lock.
-	if ts, ok := TerminatedTLS(c.bootIO); ok {
+	if ts, ok := c.bootProtocols.tlsState(); ok {
 		st.TLS = &ts
-		if k := c.bootIO.Carrier; k == 0 || k == CarrierRaw || k == CarrierQUIC {
+		if k := c.bootProtocols.kind; k == 0 || k == CarrierRaw || k == CarrierQUIC {
 			// Over HTTP the ALPN names the HTTP version.
 			st.ApplicationProtocol = ts.NegotiatedProtocol
 		}
 	}
-	if c.bootIO.Protocol != "" {
-		st.ApplicationProtocol = c.bootIO.Protocol
+	if c.bootProtocols.protocol != "" {
+		st.ApplicationProtocol = c.bootProtocols.protocol
 	}
 	return lockedValue(c, func() ConnectionState {
 		role, _ := c.s.Role()
@@ -1873,7 +1880,7 @@ func (c *Conn) admitDatagramBatch(ctx context.Context, req core.DatagramRequest,
 func (c *Conn) admitPacket(ctx context.Context, req core.DatagramRequest, wait bool) (PacketForm, *core.CapsuleWait, error) {
 	lim := guardedLimiter{c.cfg.DatagramLimiter.Send}
 	var grant int64
-	if lim.l != nil && req.Representation != core.CapsuleOnly {
+	if lim.l != nil && req.Representation != core.CapsuleOnly && len(req.Payload) <= req.PacketMax {
 		var ok bool
 		grant, ok = lim.police(len(req.Payload))
 		req.Limited = !ok
@@ -1886,6 +1893,10 @@ func (c *Conn) admitPacket(ctx context.Context, req core.DatagramRequest, wait b
 			return
 		}
 		c.s.SetNow(c.clk.now())
+		if len(req.Payload) > req.PacketMax && (req.Representation == core.CapsuleOnly || !c.s.HasPacketEgressPolicy(req.Stream)) {
+			err = ErrPacketTooLarge
+			return
+		}
 		form, w, err = c.s.WritePacket(req, wait)
 		if form == core.PacketDatagram {
 			grant = 0

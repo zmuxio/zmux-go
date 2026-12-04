@@ -16,6 +16,7 @@ type targetSlot struct {
 }
 
 type reconcilePlan struct {
+	eligibility eligibilityStamp
 	next        time.Time
 	group       *GroupTarget
 	quota       *MemberQuota
@@ -263,9 +264,21 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candida
 	var wake time.Time
 	reason := ErrNoEligibleCandidate
 	intent := AttemptGrowth
+	stamp := p.eligibility
 	if p.need != 0 {
 		intent = AttemptRecovery
 		candidates = sc.ctl.recoveryOrder(candidates, p.anchors)
+		if stamp != (eligibilityStamp{}) {
+			sc.c.peek(func() {
+				if stamp == sc.eligibility.stamp && len(sc.eligibility.degraded) != 0 {
+					sc.orderRecoveryEligibilityLocked(candidates, p.need)
+				}
+			})
+		}
+	}
+	var directions Directions
+	if intent != AttemptRecovery && p.quota != nil {
+		directions = p.quota.Directions
 	}
 
 	for _, c := range candidates {
@@ -282,21 +295,29 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candida
 		var next time.Time
 		var err error
 		sc.c.peek(func() {
-			switch after := sc.dialAfter[c.ID]; {
+			now := sc.c.clk.source().Now()
+			after := sc.dialAfter[c.ID]
+			degraded := sc.degradationUntilLocked(c.ID, directions, now)
+			switch {
 			case sc.ctx != nil && !sc.currentLocked(p.revision):
 				err = ErrStaleBinding
 				return
-			case intent == AttemptRecovery && sc.c.clk.source().Now().Before(sc.recoveryWakeAt(c, sc.recoveryCutoffLocked())):
+			case stamp != sc.eligibility.stamp:
+				err = errEligibilityChanged
+				return
+			case intent == AttemptRecovery && now.Before(sc.recoveryWakeAt(c, sc.recoveryCutoffLocked())):
 				err, next = ErrRecoveryWait, sc.recoveryWakeAt(c, sc.recoveryCutoffLocked())
 				if after.After(next) {
 					next = after
 				}
 			case !sc.c.s.CandidateAllowed(string(c.ID), dirs):
 				err = ErrTopologyExcluded
-			case avoidedNow(&p, c.ID, sc.c.clk.source().Now(), &next):
+			case avoidedNow(&p, c.ID, now, &next):
 				err = ErrCandidateAvoided
-			case sc.c.clk.source().Now().Before(after):
+			case now.Before(after):
 				err, next = ErrControllerDialAfter, after
+			case !degraded.IsZero():
+				err, next = ErrCandidateDegraded, degraded
 			case round == nil && len(p.drain) != 0 && sc.c.s.ReplacementJoinRoom() < len(c.Attachments):
 				err = ErrNoJoinCapacity
 			default:
@@ -306,7 +327,8 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candida
 				}
 				work, next, err = sc.ctl.acquire(c, intent, &sc.demand, len(c.Attachments), cutoff)
 				if work != nil {
-					work.round = round
+					work.round, work.affinity = round, p.affinity
+					work.eligibility, work.quotaDirections = stamp, directions
 				}
 				sc.reservation = work
 				return
@@ -319,13 +341,17 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candida
 		if err == nil {
 			return c, work, time.Time{}, nil
 		}
+		if errors.Is(err, errEligibilityChanged) {
+			return Candidate{}, nil, time.Time{}, err
+		}
 		wake = earliest(wake, next)
 		reason = err
 		if sharedControllerBlock(err) || errors.Is(err, ErrControllerQueueFull) {
 			break
 		}
 	}
-	if p.affinity != nil && p.affinity.candidate == "" && !sharedControllerBlock(reason) && !errors.Is(reason, ErrControllerQueueFull) {
+	if p.affinity != nil && p.affinity.candidate == "" && !sharedControllerBlock(reason) &&
+		!errors.Is(reason, ErrControllerQueueFull) && !errors.Is(reason, ErrCandidateDegraded) {
 		// No candidate of the affinity quota is available: wait for the earliest retry.
 		reason = ErrNoEligibleCandidate
 	}
@@ -411,8 +437,15 @@ func (sc *SessionControl) run() {
 		cache := sc.ctl.cache.watch()
 		var capacity CapacitySnapshot
 		var target SessionTarget
-		sc.c.peek(func() {
+		var stamp eligibilityStamp
+		var expiry time.Time
+		capture := func() {
 			capacity, target = sc.c.capacityLocked(), sc.target
+			stamp = sc.eligibility.stamp
+			expiry = sc.eligibilityExpiryLocked(sc.c.clk.source().Now())
+		}
+		sc.c.peek(func() {
+			capture()
 			if sc.c.control == sc {
 				sc.updateRecoveryLocked()
 			}
@@ -420,11 +453,12 @@ func (sc *SessionControl) run() {
 		var views map[quotaKey]affinityView
 		if targetHasAffinity(target) {
 			sc.c.locked(func() {
-				capacity, target = sc.c.capacityLocked(), sc.target
+				capture()
 				views = sc.syncAffinityLocked(target, capacity)
 			})
 		}
 		plan := sc.plan(target, capacity, views)
+		plan.eligibility, plan.next = stamp, earliest(plan.next, expiry)
 		sc.applyPreferences(target.Revision, plan.preferences)
 		if plan.quota == nil && plan.need == 0 && len(plan.drain) == 0 {
 			sc.demand.starts.prepare(plan)
@@ -441,6 +475,10 @@ func (sc *SessionControl) run() {
 			next, err = sc.reconcile(target.Revision, capacity, plan)
 		}
 		if err != nil {
+			if errors.Is(err, errEligibilityChanged) {
+				continue
+			}
+			next = earliest(next, expiry)
 			// After a failed attempt the next group may try at once. When the
 			// plan comes back to the same group (no other one is short), the
 			// pass waits for the attempt's retry time like any other.
@@ -461,8 +499,12 @@ func (sc *SessionControl) run() {
 			sc.setProgress(target.Revision, plan.deficit, next, err)
 			var after CapacitySnapshot
 			var current uint64
-			sc.c.peek(func() { after, current = sc.c.capacityLocked(), sc.target.Revision })
-			if errors.Is(err, ErrUnknownMember) && after.Observed != capacity.Observed ||
+			var latest eligibilityStamp
+			sc.c.peek(func() {
+				after, current = sc.c.capacityLocked(), sc.target.Revision
+				latest = sc.eligibility.stamp
+			})
+			if latest != stamp || errors.Is(err, ErrUnknownMember) && after.Observed != capacity.Observed ||
 				current != target.Revision || after.PolicyRevision != capacity.PolicyRevision ||
 				after.Covered != capacity.Covered || after.Stable != capacity.Stable ||
 				after.OwnAttachments < capacity.OwnAttachments || after.LocalCarriers < capacity.LocalCarriers {
@@ -579,7 +621,6 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		for range size {
 			req.Add = append(req.Add, applyPreference(candidate, p.quota))
 		}
-		sc.notePending(revision, p.affinity, candidate.ID)
 		if p.group != nil {
 			sc.lastGroup = p.group.ID
 		}
@@ -758,13 +799,21 @@ func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate,
 	if !sc.c.s.CandidateAllowed(string(candidate.ID), candidateDirections(candidate)) {
 		return ErrTopologyExcluded
 	}
-	if sc.c.clk.source().Now().Before(sc.dialAfter[candidate.ID]) {
+	now := sc.c.clk.source().Now()
+	if now.Before(sc.dialAfter[candidate.ID]) {
 		return ErrControllerDialAfter
+	}
+	if work.eligibility != sc.eligibility.stamp {
+		return errEligibilityChanged
+	}
+	if !sc.degradationUntilLocked(candidate.ID, work.quotaDirections, now).IsZero() {
+		return ErrCandidateDegraded
 	}
 	if err := work.key.start(); err != nil {
 		return err
 	}
 	sc.demand.starts.started(candKey(candidate.CacheKey, candidate))
+	sc.noteAffinityStartLocked(work.affinity, candidate.ID)
 	sc.reservation = nil
 	return nil
 }
@@ -841,7 +890,16 @@ func (sc *SessionControl) upgradeCandidate(current CandidateID, quota *MemberQuo
 		}
 		score := sc.ctl.cache.Score(candidate.CacheKey, candidate.Kind, candidate.Variant)
 		if score.Attempts >= 3 && score.retryAt().IsZero() && score.UpgradeScore >= floor {
-			return candidate.ID
+			if sc.c == nil {
+				return candidate.ID
+			}
+			var degraded bool
+			sc.c.peek(func() {
+				degraded = !sc.degradationUntilLocked(candidate.ID, quota.Directions, sc.c.clk.source().Now()).IsZero()
+			})
+			if !degraded {
+				return candidate.ID
+			}
 		}
 	}
 	return ""

@@ -149,6 +149,44 @@ const (
 	QueueDelayEvidence
 )
 
+// SetDirectionObserver installs the host driver's internal publication hook.
+// It runs synchronously under the session owner and does no I/O.
+func (s *Session) SetDirectionObserver(observe func(pipe uint64, dir Directions, field MeasurementField, lane uint64, measured *MeasuredQuality)) {
+	s.directionObserver = observe
+	clear(s.observedPeerLoss)
+	if observe != nil {
+		for _, p := range s.pipes {
+			if p.in != nil && p.in.quality != nil {
+				s.rememberPeerLoss(p.in.quality.loss)
+			}
+		}
+	}
+}
+
+func (s *Session) publishDirection(p *Pipe, dir Directions, field MeasurementField, lane uint64) {
+	if s.canPublishDirection() {
+		s.directionObserver(p.id, dir, field, lane, nil)
+	}
+}
+
+func (s *Session) canPublishDirection() bool {
+	return s.directionObserver != nil && !s.carrierEarlyIn && s.state >= StateActive && s.state < StateClosing
+}
+
+// Plain sessions and single-pipe sessions without path advice still have an
+// ACK estimator. Project its samples without enabling placement estimation.
+func (s *Session) publishUntrackedRTT(p *Pipe, r *rttEst, now Time, newMinimum bool) {
+	if !s.canPublishDirection() {
+		return
+	}
+	m := MeasuredQuality{RTT: r.smoothed, RTTAt: now, RTTExpiry: now.Add(s.cfg.RTTEvidenceValidity),
+		Minimum: r.min, MinimumAt: r.minAt, MinimumExpiry: r.minAt.Add(s.cfg.MinRTTEvidenceValidity)}
+	s.directionObserver(p.id, DirectionSend, CurrentRTTEvidence, 0, &m)
+	if newMinimum {
+		s.directionObserver(p.id, DirectionSend, MinimumRTTEvidence, 0, &m)
+	}
+}
+
 // WithdrawMeasurement invalidates all outstanding observations of the field.
 // A skipped or empty sample does not withdraw earlier observations.
 func (s *Session) WithdrawMeasurement(id uint64, field MeasurementField) {
@@ -193,6 +231,7 @@ func (s *Session) RecordProtocolRTT(id uint64, rtt Duration, at, expires Time) {
 		return
 	}
 	m.RTT, m.RTTAt, m.RTTExpiry = rtt, at, expires
+	s.publishDirection(p, DirectionSend, CurrentRTTEvidence, 0)
 	var valid Duration
 	if expires != 0 {
 		valid = expires.Sub(at)
@@ -209,7 +248,11 @@ func (s *Session) RecordMinimumRTT(id uint64, rtt Duration, at, expires Time) {
 	if rtt <= 0 {
 		return
 	}
+	changed := m.Minimum != rtt || m.MinimumAt != at
 	m.Minimum, m.MinimumAt, m.MinimumExpiry = rtt, at, expires
+	if changed {
+		s.publishDirection(p, DirectionSend, MinimumRTTEvidence, 0)
+	}
 	s.NotifyCapacity()
 }
 
@@ -229,10 +272,14 @@ func (s *Session) RecordDelivery(id uint64, start, end Time, bytes uint64, expir
 	s.rememberBacklog(p)
 	q := p.pathQuality()
 	if q == nil {
+		if s.canPublishDirection() {
+			s.directionObserver(p.id, DirectionSend, DeliveryEvidence, 0, &MeasuredQuality{Delivery: observation, DeliveryExpiry: expires})
+		}
 		return
 	}
 	q.measured.Delivery = observation
 	q.measured.DeliveryExpiry = expires
+	s.publishDirection(p, DirectionSend, DeliveryEvidence, 0)
 	capacity := 0.0
 	if load == LoadBacklogged {
 		capacity = rate

@@ -37,7 +37,7 @@ func (s *Session) commitDatagram(p *Pipe, o *outDgram, data dgramView, channel b
 		return
 	}
 	s.replicaBytes(uint64(o.n), false)
-	if _, unacked := s.datagramOpening(o.st); unacked {
+	if _, unacked := s.datagramOpening(o.st); unacked || o.egress.Guarded() {
 		return
 	}
 	extras := 0

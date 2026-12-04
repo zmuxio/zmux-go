@@ -480,6 +480,9 @@ func (ctl *SessionController) acquire(c Candidate, intent AttemptCause, demand *
 }
 
 type controllerWork struct {
+	affinity           *affinityChoice
+	eligibility        eligibilityStamp
+	quotaDirections    Directions
 	reservedAt         time.Time
 	ctl                *SessionController
 	round              *recoveryRound
@@ -601,6 +604,7 @@ func hasSessionTarget(t SessionTarget) bool {
 
 // SessionControl binds a session's versioned target to its controller.
 type SessionControl struct {
+	eligibility   candidateEligibilityState // guarded by the connection owner
 	identity      *byte
 	reservation   *controllerWork
 	ctx           context.Context
@@ -819,6 +823,7 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 				previous.demand.starts.transfer(&sc.demand.starts, target.Revision)
 			}
 			previous.observeQualityLocked()
+			previous.eligibility = candidateEligibilityState{}
 			previous.cancel()
 			previous.cancelBatchesLocked(nil)
 			previous.observeMembersLocked(c.s.TakeMemberChanges())
@@ -1050,6 +1055,7 @@ func (sc *SessionControl) Release() error {
 func (sc *SessionControl) detachLocked() {
 	sc.cancel()
 	sc.c.control = nil
+	sc.eligibility = candidateEligibilityState{}
 	sc.cancelBatchesLocked(nil)
 	sc.observeQualityLocked()
 	sc.observeMembersLocked(sc.c.s.TakeMemberChanges())

@@ -56,6 +56,7 @@ type pipeDrv struct {
 	gs                        pipeGoroutines // the attachment's goroutines (Pipe.Done waits for them)
 	writer                    laneWriter     // lane zero
 	sendCarrier, recvCarrier  CarrierID
+	lossCursor                *time.Time // shared by this session's pipes on one sampler
 	id                        uint64
 	// The socket's low-water mark: lowFloor its floor (0: none set),
 	// lowSet the value in force, lowAt when it was last set.
@@ -532,6 +533,9 @@ func (c *Conn) bindCarrierLocked(pd *pipeDrv) {
 		return
 	}
 	pd.hasCarrierSlot = true
+	if c.directionLog != nil {
+		c.seedCarrierLossLocked(pd)
+	}
 	if !pd.hasOwner {
 		pd.hasOwner = true
 		pd.gs.add() // retained until physical close returns
@@ -682,6 +686,8 @@ func (c *Conn) holdBootstrapLocked(admitted any) {
 	go func() {
 		select {
 		case <-c.bootHold.due:
+		case <-c.bootHold.release:
+			return // the listener refused the bootstrap
 		case <-c.ctx.Done():
 			return
 		}
@@ -698,9 +704,10 @@ func (c *Conn) holdBootstrapLocked(admitted any) {
 	}()
 }
 
-// bootDueLocked reports the bootstrap activation point once.
+// bootDueLocked reports the bootstrap activation point once the listener
+// has decided to keep the session.
 func (c *Conn) bootDueLocked() {
-	if c.bootHold != nil && c.s.BootstrapActiveDue() {
+	if c.bootHold != nil && !c.provisional && c.s.BootstrapActiveDue() {
 		close(c.bootHold.due)
 	}
 }

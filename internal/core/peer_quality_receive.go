@@ -116,8 +116,64 @@ func (s *Session) acceptQualityEntry(p *Pipe, seq uint64, e wire.QualityEntry, d
 		BytesPerSecond: float64(e.Delivered) * 1e6 / float64(e.Interval), Load: load,
 	}
 	q.known = true
+	s.publishDirection(p, DirectionReceive, DeliveryEvidence, 0)
 	if carrier := p.in.lanes[0].info.ReceiveCarrier; e.HasLoss && carrier != (carrierstats.CarrierID{}) {
 		q.loss = PeerPhysicalLoss{Carrier: carrier, Start: start, End: end, Sent: e.Sent, Lost: e.Lost, Sequence: seq, Pipe: p.id}
+		if s.directionObserver != nil && s.rememberPeerLoss(q.loss) {
+			s.publishDirection(p, DirectionReceive, PhysicalLossEvidence, 0)
+		}
+	}
+}
+
+// A loss pair belongs to a physical connection, even if the peer reports it
+// through another pipe. The report sequence orders pairs within that scope.
+func (s *Session) rememberPeerLoss(loss PeerPhysicalLoss) bool {
+	if loss.Sequence <= s.observedPeerLoss[loss.Carrier] {
+		return false
+	}
+	if s.observedPeerLoss == nil {
+		s.observedPeerLoss = make(map[carrierstats.CarrierID]uint64)
+	}
+	s.observedPeerLoss[loss.Carrier] = loss.Sequence
+	return true
+}
+
+// Keep the sequence while any attachment still uses the carrier.
+func (s *Session) forgetObservedPeerLoss(retired *Pipe) {
+	if len(s.observedPeerLoss) == 0 || retired.in == nil {
+		return
+	}
+	id := retired.in.lanes[0].info.ReceiveCarrier
+	for _, p := range s.pipes {
+		if p.in != nil && p.in.lanes[0].info.ReceiveCarrier == id {
+			return
+		}
+	}
+	delete(s.observedPeerLoss, id)
+}
+
+func (s *Session) ReportedCarrierLoss(id uint64) (loss PeerPhysicalLoss) {
+	if p := s.pipe(id); p != nil && p.in != nil && p.in.quality != nil {
+		return p.in.quality.loss
+	}
+	return loss
+}
+
+// ReceiveQueueQuality projects the specific lane that accepted a timing sample.
+func (s *Session) ReceiveQueueQuality(id, lane uint64) (q ReceiveQuality) {
+	if p := s.pipe(id); p != nil && p.in != nil {
+		if il := p.in.lane(lane); il != nil {
+			q.Carrier = il.info.ReceiveCarrier
+			s.projectQueue(il, &q)
+		}
+	}
+	return q
+}
+
+func (s *Session) projectQueue(il *inLane, q *ReceiveQuality) {
+	if obs := s.queueOnLane(il); obs.valid && (!q.HasQueue || obs.at >= q.QueueAt) {
+		q.QueueDelay, q.QueueAt, q.QueueExpiry = obs.delay, obs.at, obs.until
+		q.QueueLane, q.QueueVersion, q.HasQueue = il.lane, il.timing.generation, true
 	}
 }
 
@@ -146,10 +202,7 @@ func (s *Session) ReceiveDirectionQuality(id uint64) (q ReceiveQuality) {
 		q.Delivery, q.Sequence, q.HasDelivery = m.delivery, m.sequence, true
 	}
 	for _, il := range p.in.lanes {
-		if obs := s.queueOnLane(il); obs.valid && (!q.HasQueue || obs.at >= q.QueueAt) {
-			q.QueueDelay, q.QueueAt, q.QueueExpiry = obs.delay, obs.at, obs.until
-			q.QueueLane, q.QueueVersion, q.HasQueue = il.lane, il.timing.generation, true
-		}
+		s.projectQueue(il, &q)
 	}
 	return q
 }

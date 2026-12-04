@@ -64,7 +64,11 @@ func (ps *pipeShape) validateNative(ch ChannelUse) {
 	if f := ps.native.flow; f != nil {
 		o := &f.queue[0]
 		opening, constrained, class, usable := s.datagramClass(o.st)
-		if ready, _ := o.ready(); !ready || !s.datagramUsable(p, opening, constrained, class, usable) ||
+		usable = s.datagramUsable(p, opening, constrained, class, usable)
+		if o.egress.Guarded() {
+			usable = s.guardedDatagramPath(o, p, false).pipe == p
+		}
+		if ready, _ := o.ready(); !ready || !usable ||
 			(!ch.supports(s.datagramDataLen(o)) || s.now >= ps.native.ready && !ch.takes(s.datagramDataLen(o))) || o.deadline <= s.now ||
 			uint64(1+s.datagramDataLen(o)) > s.peerMaxDgram {
 			r := shaping.ReasonClippedRoom

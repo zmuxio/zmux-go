@@ -72,6 +72,9 @@ func (d *spliceRelay) reserve(ctx context.Context, n int64, exact bool) bool {
 
 func (d *spliceRelay) writeGroup(ctx context.Context) bool {
 	g, w := d.current, &d.writer
+	if g.downgraded && g.egress.Guarded() {
+		return d.writeGuardedCapsules(ctx, g)
+	}
 	capsule := g.reliableCapsule()
 	if capsule && !g.streaming && !g.encoded {
 		if err := d.prepareCapsules(g); err != nil {
@@ -165,7 +168,11 @@ func (d *spliceRelay) writeGroup(ctx context.Context) bool {
 		}
 	}
 	if errors.Is(err, errSpliceExpired) {
-		d.expireFallback()
+		d.dropFallback(SpliceDropExpired)
+		return true
+	}
+	if errors.Is(err, errSpliceEgressChanged) {
+		d.dropFallback(SpliceDropNoPath)
 		return true
 	}
 	if err != nil {
@@ -349,6 +356,9 @@ func (d *spliceRelay) sendDatagramGroup(ctx context.Context, g *spliceGroup) {
 	if d.packet && !d.fin {
 		req.Representation = core.DatagramOrCapsule
 	}
+	if d.packet {
+		req.PacketMax, req.Egress = d.sizes.packet, &g.egress
+	}
 	var grant int64
 	if d.limit != nil {
 		var class core.DatagramAdmission
@@ -461,7 +471,7 @@ func (d *spliceRelay) queueDatagramCapsules(ctx context.Context, g *spliceGroup)
 		d.directDG = spliceGroup{}
 		g = &retained
 	}
-	if err := d.prepareCapsules(g); err != nil {
+	if err := d.prepareDatagramCapsules(g); err != nil {
 		if errors.Is(err, errSpliceQueueFull) {
 			d.dropGroup(g, SpliceDropQueueFull)
 		} else {
@@ -487,11 +497,12 @@ func (d *spliceRelay) failDatagram(ctx context.Context, g *spliceGroup, err erro
 }
 
 var errSpliceExpired = errors.New("splice fallback expired before first byte")
+var errSpliceEgressChanged = errors.New("splice packet egress policy changed before first byte")
 var errSpliceQueueFull = errors.New("splice queue is full")
 
-func (d *spliceRelay) expireFallback() {
+func (d *spliceRelay) dropFallback(reason SpliceDropReason) {
 	d.clearWriter()
-	d.dropGroup(d.current, SpliceDropExpired)
+	d.dropGroup(d.current, reason)
 	d.current, d.currentReady = nil, false
 }
 

@@ -56,6 +56,9 @@ func TestInboundJoinWithdrawalBeforeClaim(t *testing.T) {
 				if err := <-handled; err == nil {
 					t.Error("withdrawn join succeeded")
 				}
+				if wait.boot != nil {
+					t.Error("classified carrier retained its provisional bootstrap")
+				}
 				if err := <-added; err == nil {
 					t.Error("joiner received a successful reply")
 				}

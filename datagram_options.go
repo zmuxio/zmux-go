@@ -177,8 +177,10 @@ type DatagramDropReason = core.DatagramDropReason
 
 // Reasons a datagram can be dropped before carrier handoff.
 const (
-	DatagramDropDeadline          = core.DatagramDropDeadline
-	DatagramDropNoNativePath      = core.DatagramDropNoNativePath
+	DatagramDropDeadline     = core.DatagramDropDeadline
+	DatagramDropNoNativePath = core.DatagramDropNoNativePath
+	// DatagramDropNoEligiblePath indicates that a packet egress policy has no usable candidate.
+	DatagramDropNoEligiblePath    = core.DatagramDropNoEligiblePath
 	DatagramDropLimiter           = core.DatagramDropLimiter
 	DatagramDropQueueOverflow     = core.DatagramDropQueueOverflow
 	DatagramDropSequenceExhausted = core.DatagramDropSequenceExhausted

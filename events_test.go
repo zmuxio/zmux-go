@@ -54,6 +54,9 @@ func TestEventQueueRetirement(t *testing.T) {
 	q.push(Event{Kind: EventPipeClosed, PipeID: 4})
 	q.retire(2, true)  // its failure unread
 	q.retire(4, false) // its end unread
+	if q.fresh != nil {
+		t.Fatal("untraced queue retained a batch of event occurrences")
+	}
 	evs := q.snapshot()
 	if len(evs) != 2 || evs[0].Kind != EventSessionResumed || evs[1].Kind != EventPipesRetired {
 		t.Fatalf("queue %+v", evs)
@@ -158,7 +161,7 @@ func TestEventQueueRetireCountsUnreadEnd(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var q eventQueue
 			c.setup(&q)
-			q.fresh = nil
+			q.fresh = []Event{}
 			q.retire(2, c.failed)
 			sum := q.snapshot()
 			if len(sum) != 1 || sum[0].Retired != 1 || sum[0].Failed != c.failedN || sum[0].Closed != c.clsdN {
@@ -178,7 +181,7 @@ func TestEventQueueTracerRetirement(t *testing.T) {
 	var q eventQueue
 	q.push(Event{Kind: EventPipeFailed, PipeID: 2})
 	drainEvents(&q) // read: the queue counts neither
-	q.fresh = nil
+	q.fresh = []Event{}
 	q.retire(2, true)
 	q.retire(4, false)
 	want := []Event{
@@ -316,7 +319,7 @@ func TestEventQueueOrder(t *testing.T) {
 
 // A SessionResumed removes the unread ResumeUnattended; a read one stays read.
 func TestEventQueueResumeRemovesUnattended(t *testing.T) {
-	var q eventQueue
+	q := eventQueue{fresh: []Event{}}
 	q.push(Event{Kind: EventSessionSuspended})
 	q.push(Event{Kind: EventResumeUnattended})
 	q.push(Event{Kind: EventSessionResumed})
@@ -344,7 +347,7 @@ func TestEventQueueResumeRemovesUnattended(t *testing.T) {
 // Once frozen (the session is CLOSED) nothing enters the queue or the
 // tracer's view, retirements included; what is queued is still read.
 func TestEventQueueFrozen(t *testing.T) {
-	var q eventQueue
+	q := eventQueue{fresh: []Event{}}
 	q.push(Event{Kind: EventPipeClosed, PipeID: 2, Direction: DirectionSendOnly})
 	q.push(Event{Kind: EventCapacityBelow})
 	q.fresh = q.fresh[:0]

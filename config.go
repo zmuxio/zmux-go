@@ -117,7 +117,8 @@ type Config struct {
 	// writes that carrier (CONNECTION_CLOSE included), so the host can write
 	// its own bytes below the PipeIO. For a Join, attachment is the verified
 	// Confirm; for the bootstrap pipe, the written local parameters and the
-	// processed parameters of the peer. A nil return releases the pipe. An
+	// processed parameters of the peer. A listener's refused bootstrap
+	// skips this callback. A nil return releases the pipe. An
 	// error retires a Join pipe, whose JoinReport carries ErrJoinRefused
 	// wrapping it, or ends a bootstrap session; no record is written on the
 	// pipe. ctx ends when the session ends or BeforeActiveTimeout passes,

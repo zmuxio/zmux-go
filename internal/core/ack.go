@@ -545,7 +545,7 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			late := ad > a.peerDelay && ps.rttAt != 0 && now.Sub(ps.rttAt) < Second
 			if !late && (p.sampleOK(last.sent) || last.probe && ps.paced(i, now)) {
 				quiet := p.mp != nil && s.quiet()
-				minBefore, hadRTT := r.min, r.has
+				minBefore, minAtBefore, hadRTT := r.min, r.minAt, r.has
 				ev.rtt = r.update(rtt, minD(ad, a.peerDelay), a.peerDelay, now, quiet)
 				if !hadRTT {
 					s.emit(Event{Kind: EvFirstRTT, Pipe: p.id})
@@ -561,6 +561,8 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 					quality.sampleRTT(rtt, minD(ad, a.peerDelay), now, quiet)
 					s.RecordProtocolRTT(p.id, quality.rtt, now, now.Add(s.cfg.RTTEvidenceValidity))
 					s.RecordMinimumRTT(p.id, r.min, r.minAt, r.minAt.Add(s.cfg.MinRTTEvidenceValidity))
+				} else if s.directionObserver != nil {
+					s.publishUntrackedRTT(p, r, now, !hadRTT || r.min != minBefore || r.minAt != minAtBefore)
 				}
 				ev.rttSentAt = last.sent
 				// The one-way delay of the sampled byte in the peer's clock
@@ -572,6 +574,9 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 					ev.hasFwd = true
 				}
 				ps.rttAt = now
+				if p.in != nil {
+					s.publishDirection(p, DirectionReceive, CurrentRTTEvidence, 0)
+				}
 				s.tuneAckSample(r.min)
 			}
 			// Delivery rate sample. A queue-proven range (its corrected RTT
@@ -590,7 +595,7 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 				rate := float64(ps.delivered-last.delivered) * 1e9 / float64(iv)
 				ev.rate = ps.re.sample(rate, last.bubble, proven, last.epoch, now, quality)
 			}
-			if quality != nil || s.feat.PeerQuality {
+			if quality != nil || s.feat.PeerQuality || s.directionObserver != nil {
 				if ps.prevOK {
 					s.RecordDelivery(p.id, ps.deliveredAt, now, newly, now.Add(rateWindow), last.bubble)
 				} else {

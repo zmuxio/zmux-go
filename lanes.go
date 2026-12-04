@@ -192,7 +192,10 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 				return err
 			}
 		}
-		info := core.CarrierInfo{Framing: core.Framing(p.Framing), Lanes: true}
+		info := core.CarrierInfo{Framing: core.Framing(p.Framing), Lanes: true, ReceiveCarrier: source.CarrierID}
+		if pd != nil && info.ReceiveCarrier == (CarrierID{}) && pd.hc.io.LanesShareSource {
+			info.ReceiveCarrier = pd.recvCarrier
+		}
 		if pd == nil || pd.retiring || c.closing || c.s.Err() != nil || !wait.commitCarrier(ctx, func() bool { return c.s.AcceptLane(conn, pipe, lane, info) }) {
 			if err := ctx.Err(); err != nil {
 				return err

@@ -121,9 +121,14 @@ func (s *Session) handleDue(now Time) {
 		s.timers.linger = now.Add(s.lingerTimeout())
 	}
 	if now >= s.timers.writeLost {
-		s.timers.writeLost = Never
+		err := s.writeLostErr
+		s.timers.writeLost, s.writeLostErr = Never, nil
 		if s.state < StateClosing {
-			s.closeWith(&SessionError{Kind: ClosePipesLost, Cause: s.writeLostErr}, nil)
+			if s.feat.Multipath {
+				s.mpOutboundFailed(0, err, nil)
+			} else {
+				s.closeWith(&SessionError{Kind: ClosePipesLost, Cause: err}, nil)
+			}
 			return
 		}
 	}

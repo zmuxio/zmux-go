@@ -3,8 +3,10 @@ package zmux
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -80,6 +82,57 @@ func TestListenerRefusesWithConnectionRefused(t *testing.T) {
 			if n := l.Stats().Refused; n != 1 {
 				t.Fatalf("refused: %d", n)
 			}
+		})
+	}
+}
+
+func TestDrainRefusalDuringMultipathBootstrap(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hook bool
+	}{
+		{name: "no hook"},
+		{name: "BeforeActive", hook: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				called := make(chan struct{}, 1)
+				cfg := mpConfig()
+				if tc.hook {
+					cfg.BeforeActive = func(ctx context.Context, _ ActivePoint) error {
+						called <- struct{}{}
+						<-ctx.Done()
+						return ctx.Err()
+					}
+				}
+				l := mustNewListener(&ListenerConfig{Config: cfg})
+				defer func() { _ = l.Close() }()
+				l.Drain("DRAIN")
+
+				a, b := net.Pipe()
+				handled := make(chan error, 1)
+				go func() { handled <- l.HandlePipe(t.Context(), NetPipe(b), PipeHint{}) }()
+				c, err := Start(t.Context(), NetPipe(a), RoleClient, mpConfig())
+				if err == nil {
+					err = c.Wait()
+				}
+				if herr := <-handled; !errors.Is(herr, errRefused) {
+					t.Fatalf("HandlePipe: %v", herr)
+				}
+				var te *TransportError
+				if !errors.Is(err, ErrConnectionRefused) || !errors.As(err, &te) || !te.Remote || te.ErrorMessage != "DRAIN" {
+					t.Fatalf("session ended with %v, want a remote CONNECTION_REFUSED (DRAIN)", err)
+				}
+				synctest.Wait()
+				select {
+				case <-called:
+					t.Fatal("a refused bootstrap ran BeforeActive")
+				default:
+				}
+				if s := l.Stats(); s.Refused != 1 || s.Sessions != 0 {
+					t.Fatalf("listener stats: %+v", s)
+				}
+			})
 		})
 	}
 }

@@ -631,6 +631,12 @@ func (s *Session) PipeEnded(pipe, lane uint64, graceful, partial bool, cause err
 	}
 	failed := (!graceful || partial) && !early
 	if s.feat.Multipath && s.transportLive() {
+		if pipe == 0 && lane == 0 && s.timers.writeLost != Never {
+			if cause == nil || graceful {
+				cause = s.writeLostErr
+			}
+			s.timers.writeLost, s.writeLostErr = Never, nil
+		}
 		// While a close waits for coverage the pipe's loss reinjects
 		// what it carried, as before CLOSING.
 		if failed || allEnded {
@@ -668,12 +674,13 @@ func (s *Session) PipeEnded(pipe, lane uint64, graceful, partial bool, cause err
 // it has no outstanding batch.
 func (s *Session) PipeWriteFailed(pipe, lane uint64, err error, fault *PhysicalFault, now Time) {
 	s.SetNow(now)
-	if p := s.pipe(pipe); s.shp != nil && lane == 0 && p != nil {
+	p := s.pipe(pipe)
+	if s.shp != nil && lane == 0 && p != nil {
 		s.shapePipeDown(p)
 	}
 	if s.state >= StateClosing && (!s.feat.Multipath || !s.transportLive()) {
 		if s.state == StateClosing {
-			if p := s.pipe(pipe); p != nil && p.out != nil {
+			if p != nil && p.out != nil {
 				p.out.failed = true
 			}
 			s.checkLingerDone()
@@ -681,28 +688,40 @@ func (s *Session) PipeWriteFailed(pipe, lane uint64, err error, fault *PhysicalF
 		return
 	}
 	if lane > 0 {
-		if p := s.pipe(pipe); p != nil && p.out != nil {
+		if p != nil && p.out != nil {
 			if ol := p.out.lane(lane); ol != nil && !ol.confirmed {
 				s.laneRefused(p, ol)
 				return
 			}
 		}
 	}
-	if s.feat.Multipath {
-		s.mpOutboundFailed(pipe, err, fault)
-		return
-	}
-	if p := s.pipe(pipe); lane == 0 && p != nil && p.out != nil && p.in != nil && !p.in.ended {
-		// Lane 0's carrier may still hold, on its inbound side, records the peer sent
-		// before it went away (its CONNECTION_CLOSE): the end waits for
-		// that side, bounded by the linger timeout.
+	if lane == 0 && s.canReadAfterWriteFailure(p, fault) {
 		if !p.out.failed {
 			p.out.failed = true
-			s.emit(Event{Kind: EvFirstRTT, Pipe: p.id, Cause: pipeEndCause(err)})
+			if !s.feat.Multipath {
+				s.emit(Event{Kind: EvFirstRTT, Pipe: p.id, Cause: pipeEndCause(err)})
+			}
 			s.writeLostErr = err
 			s.timers.writeLost = s.now.Add(s.lingerTimeout())
 		}
 		return
 	}
+	if s.feat.Multipath {
+		s.mpOutboundFailed(pipe, err, fault)
+		return
+	}
 	s.closeWith(&SessionError{Kind: ClosePipesLost, Cause: err}, nil)
+}
+
+// The only bootstrap carrier's reader may already have the peer's
+// CONNECTION_CLOSE when its writer fails. Give it the same bounded wait
+// as on a plain pipe unless a carrier-wide fault was reported.
+func (s *Session) canReadAfterWriteFailure(p *Pipe, fault *PhysicalFault) bool {
+	if p == nil || p.out == nil || p.in == nil || p.in.ended {
+		return false
+	}
+	if !s.feat.Multipath {
+		return true
+	}
+	return fault == nil && p.id == 0 && len(s.pipes) == 1
 }

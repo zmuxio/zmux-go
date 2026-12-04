@@ -34,9 +34,10 @@ const (
 // Stream is the core state of one stream. All fields are guarded by the
 // session lock; handles in the public package wrap it.
 type Stream struct {
-	dgOptions *DatagramOptions
-	pkt       *packetQueue // packet stream capsule queue (EnablePacketStream)
-	sess      *Session
+	packetEgress *PacketEgressPolicy
+	dgOptions    *DatagramOptions
+	pkt          *packetQueue // packet stream capsule queue (EnablePacketStream)
+	sess         *Session
 	// Local preamble settings (before the first frame; nil: empty).
 	pre *wire.PreambleSpec
 	// Peer preamble (copied out of the read buffer).

@@ -454,6 +454,9 @@ func (s spliceUnitSizes) largest(packetMode bool) int {
 }
 
 type spliceGroup struct {
+	egress                            core.PacketEgressSelection
+	converted                         []core.SpliceCapsuleMember
+	conversionDrop                    SpliceDropReason
 	permit                            *splicePermit
 	hopDeadline                       core.Time
 	receipt                           chan SpliceDisposition

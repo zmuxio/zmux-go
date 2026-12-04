@@ -27,7 +27,7 @@ func spliceDropFor(err error) SpliceDropReason {
 		switch e.Reason {
 		case DatagramDropDeadline:
 			return SpliceDropExpired
-		case DatagramDropNoNativePath:
+		case DatagramDropNoNativePath, DatagramDropNoEligiblePath:
 			return SpliceDropNoPath
 		case DatagramDropLimiter:
 			return SpliceDropLimiter

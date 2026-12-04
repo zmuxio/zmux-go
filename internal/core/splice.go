@@ -91,7 +91,10 @@ func (s *Session) SpliceFlushPrefix(st *Stream, boundary uint64) (uint64, error)
 // SpliceDatagramClass prices the group in the target's current state before
 // the direction asks its limiter. Admission rechecks the choice under lock.
 func (s *Session) SpliceDatagramClass(r DatagramRequest, members []DatagramGroupMember) (DatagramAdmission, error) {
-	_, class, err := s.planDatagramGroup(r, members)
+	plan, class, err := s.planDatagramGroup(r, members)
+	if r.Egress != nil {
+		*r.Egress = plan.egress
+	}
 	return class, err
 }
 
@@ -108,7 +111,7 @@ func (s *Session) planDatagramGroup(r DatagramRequest, members []DatagramGroupMe
 		largest = max(largest, len(member.Payload))
 	}
 	plan, result, err := s.planDatagram(r, largest)
-	if err == nil && s.feat.DatagramFamily && s.dg != nil &&
+	if err == nil && (!plan.egress.Guarded() || result == DatagramQueued) && s.feat.DatagramFamily && s.dg != nil &&
 		uint64(len(members)) > datagramSequenceSpace-s.dg.nextSequence {
 		return plan, DatagramRefused, s.rejectDatagram(DatagramDropSequenceExhausted)
 	}
@@ -122,6 +125,9 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 		members[i].Queued = false
 	}
 	plan, result, err := s.planDatagramGroup(r, members)
+	if r.Egress != nil {
+		*r.Egress = plan.egress
+	}
 	if result != DatagramQueued {
 		return result, err
 	}
@@ -162,7 +168,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	for i, view := range views {
 		member := members[i]
 		//goland:noinspection GoDfaErrorMayBeNotNil // DatagramQueued carries a nil error
-		candidate := outDgram{data: view, st: r.Stream, n: len(member.Payload), opts: plan.options, deadline: plan.deadline, at: s.now}
+		candidate := outDgram{egress: plan.egress, data: view, st: r.Stream, n: len(member.Payload), opts: plan.options, deadline: plan.deadline, at: s.now}
 		if ready, _ := candidate.ready(); ready && s.datagramPathFor(&candidate, true).late {
 			return DatagramRefused, s.rejectDatagram(DatagramDropDeadline)
 		}

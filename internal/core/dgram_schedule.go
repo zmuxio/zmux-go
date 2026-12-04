@@ -40,6 +40,9 @@ func (s *Session) recordDatagramFits(p *Pipe, n int) bool {
 }
 
 func (s *Session) datagramPathFor(o *outDgram, shaped bool) datagramPath {
+	if o.egress.Guarded() {
+		return s.guardedDatagramPath(o, nil, shaped)
+	}
 	n := s.datagramDataLen(o)
 	opening, constrained, class, usable := s.datagramClass(o.st)
 	if ps := o.reserved; shaped && ps != nil && ps.p.sh == ps && s.datagramUsable(ps.p, opening, constrained, class, usable) &&
@@ -132,8 +135,12 @@ func (s *Session) datagramPlacement(p, writer *Pipe, n int, carrier uint8, deadl
 	if !ch && (carrier == DatagramRequireNative || !s.recordDatagramFits(p, n)) {
 		return datagramPath{}, false
 	}
+	return s.datagramPlacementFor(p, writer, n, ch, deadline, shaped)
+}
+
+func (s *Session) datagramPlacementFor(p, writer *Pipe, n int, ch bool, deadline Time, shaped bool) (datagramPath, bool) {
 	path := datagramPath{pipe: p, channel: ch}
-	if ch && !use.takes(n) {
+	if ch && !s.channelOf(p).takes(n) {
 		return path, false
 	}
 	if p.mp != nil {
@@ -359,7 +366,15 @@ func (s *Session) streamSendCharge(st *Stream) int {
 }
 
 func (s *Session) dropDatagram(f *datagramFlow) {
-	s.removeDatagram(f, false)
+	s.dropDatagramAt(f, 0)
+}
+
+func (s *Session) dropDatagramAt(f *datagramFlow, i int) {
+	if i == 0 {
+		s.removeDatagram(f, false)
+	} else {
+		s.removeDatagramAt(f, i)
+	}
 	s.stats.DatagramsDroppedSend++
 }
 
@@ -408,6 +423,9 @@ func (s *Session) nextDatagram(p *Pipe, channel bool, urgency uint8) *datagramFl
 		}
 		path := f.route
 		o := &f.queue[0]
+		if o.egress.Guarded() && path.pipe == p && path.channel == channel {
+			path = s.guardedDatagramPath(o, p, true)
+		}
 		if path.pipe != nil && (p == nil || path.pipe == p) && path.channel == channel &&
 			(o.reserved == nil || path.pipe != o.reserved.p || !channel) {
 			best = f
@@ -427,6 +445,10 @@ func (s *Session) pruneDatagramHeads() {
 		_, dead := o.ready()
 		if o.deadline <= s.now || f.route.late {
 			s.stats.DatagramDeadlineDropped++
+			s.dropDatagram(f)
+			continue
+		}
+		if g := o.egress; g.Guarded() && g.pathMax(s, o.st, s.datagramDataLen(o)-o.n) < o.n {
 			s.dropDatagram(f)
 			continue
 		}
@@ -510,12 +532,7 @@ func (s *Session) expireDatagramSends(now Time) {
 			for j, datagram := range slices.Backward(f.queue) {
 				if datagram.deadline <= now {
 					s.stats.DatagramDeadlineDropped++
-					if j == 0 && len(f.queue) == 1 {
-						s.dropDatagram(f)
-					} else {
-						s.removeDatagramAt(f, j)
-						s.stats.DatagramsDroppedSend++
-					}
+					s.dropDatagramAt(f, j)
 				}
 			}
 			s.refreshDatagramFlowExpiry(f)

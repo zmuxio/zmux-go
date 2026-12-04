@@ -71,9 +71,11 @@ const (
 	AffinityBlockerExcluded
 	// AffinityBlockerCoverage is a layout that does not cover the quota's directions.
 	AffinityBlockerCoverage
+	// AffinityBlockerDegraded is fresh host evidence for a quota direction.
+	AffinityBlockerDegraded
 )
 
-var affinityBlockerNames = [...]string{"", "ordinary_cooling", "retry_after", "excluded", "coverage"}
+var affinityBlockerNames = [...]string{"", "ordinary_cooling", "retry_after", "excluded", "coverage", "degraded"}
 
 // String returns the name the API specification uses ("ordinary_cooling", ...).
 func (b AffinityBlocker) String() string {
@@ -93,6 +95,8 @@ func affinityBlocker(err error) AffinityBlocker {
 		return AffinityBlockerNone
 	case errors.Is(err, ErrNoDirectionCoverage):
 		return AffinityBlockerCoverage
+	case errors.Is(err, ErrCandidateDegraded):
+		return AffinityBlockerDegraded
 	case errors.Is(err, ErrPeerRetry):
 		return AffinityBlockerRetryAfter
 	case errors.Is(err, ErrCarrierCooling):
@@ -346,6 +350,9 @@ func (sc *SessionControl) syncAffinityLocked(target SessionTarget, v CapacitySna
 				blocks: make(map[CandidateID]error, len(q.Candidates)), retry: make(map[CandidateID]time.Time, len(q.Candidates))}
 			for _, c := range q.Candidates {
 				view.blocks[c.ID] = sc.unavailableLocked(q, c.ID, now)
+				if view.blocks[c.ID] == nil && !sc.degradationUntilLocked(c.ID, q.Directions, now).IsZero() {
+					view.blocks[c.ID] = ErrCandidateDegraded
+				}
 				cand := sc.ctl.candidate(c.ID)
 				view.retry[c.ID] = sc.ctl.cache.faultRetryAt(candKey(cand.CacheKey, cand))
 			}
@@ -389,15 +396,13 @@ func (sc *SessionControl) changeAnchorLocked(k quotaKey, st *quotaAnchor, to Can
 
 // notePending records the candidate started for a failover, a return
 // or the first anchor, so that its confirmation names the right cause.
-func (sc *SessionControl) notePending(revision uint64, choice *affinityChoice, started CandidateID) {
+func (sc *SessionControl) noteAffinityStartLocked(choice *affinityChoice, started CandidateID) {
 	if choice == nil || choice.cause == 0 {
 		return
 	}
-	sc.c.peek(func() {
-		if st := sc.anchors[choice.key]; st != nil && sc.currentLocked(revision) && st.anchor != started {
-			st.pending, st.cause, st.blocker = started, choice.cause, choice.blocker
-		}
-	})
+	if st := sc.anchors[choice.key]; st != nil && st.anchor != started {
+		st.pending, st.cause, st.blocker = started, choice.cause, choice.blocker
+	}
 }
 
 // growthChoice selects the one candidate every start of the quota uses in

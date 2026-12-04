@@ -69,6 +69,7 @@ func (s *Session) observeAckTiming(p *Pipe, il *inLane, timestamp uint64) {
 		q.pushMinimum(x, s.queueWindow())
 	}
 	q.last, q.timestamp = x, timestamp
+	s.publishDirection(p, DirectionReceive, QueueDelayEvidence, il.lane)
 	s.NotifyCapacity()
 }
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierio"
+	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
@@ -63,6 +64,9 @@ type workProbe struct {
 
 // Session is the sans-IO state of one zmux session.
 type Session struct {
+	directionObserver func(uint64, Directions, MeasurementField, uint64, *MeasuredQuality)
+	observedPeerLoss  map[carrierstats.CarrierID]uint64
+
 	writeLostErr     error // the write failure that armed timers.writeLost
 	carriers         map[any]int
 	capacityWatch    chan struct{}

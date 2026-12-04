@@ -353,6 +353,7 @@ func (s *Session) retire(p *Pipe, keepBackoff bool) {
 			break
 		}
 	}
+	s.forgetObservedPeerLoss(p)
 	if !s.memberFeedback && !s.cfg.PathAdvice && len(s.pipes) == 1 {
 		s.pipes[0].mp.quality = nil
 	}

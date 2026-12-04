@@ -71,7 +71,8 @@ const (
 	PacketFormCapsule
 	// PacketFormCapsuleQueued is a queued capsule. It is committed when
 	// the stream drains, or dropped later (queue_overflow, deadline,
-	// flow_closed), which only the counters report.
+	// flow_closed, or no_eligible_path for guarded packets), which only
+	// the counters report.
 	PacketFormCapsuleQueued
 )
 
@@ -212,6 +213,9 @@ func NewPacketStream(st *Stream, opts *PacketOptions) (*PacketStream, error) {
 	if o.MaxPacket == 0 {
 		o.MaxPacket = DefaultMaxPacket
 	}
+	if st == nil || st.h == nil {
+		return nil, net.ErrClosed
+	}
 	h := st.h
 	h.c.locked(func() { h.c.s.EnablePacketStream(h.st, o.MaxPacket) })
 	return &PacketStream{st: st, max: o.MaxPacket, policy: o.Policy}, nil
@@ -230,10 +234,10 @@ func (p *PacketStream) WritePacket(ctx context.Context, contextID uint64, b []by
 
 // WritePacketWith applies the datagram options for one hop.
 func (p *PacketStream) WritePacketWith(ctx context.Context, contextID uint64, b []byte, o DatagramSendOptions) error {
+	if p == nil || p.st == nil {
+		return net.ErrClosed
+	}
 	if err := ctx.Err(); err != nil {
-		if p == nil || p.st == nil {
-			return net.ErrClosed
-		}
 		return err // ended before any byte: nothing is sent later
 	}
 	p.wmu.Lock()
@@ -280,9 +284,6 @@ func (p *PacketStream) send(ctx context.Context, contextID uint64, b []byte, o D
 		return 0, nil, err
 	}
 	defer runtime.KeepAlive(p.st)
-	if len(b) > p.max {
-		return 0, nil, ErrPacketTooLarge
-	}
 	if contextID > varint.MaxVarint {
 		return 0, nil, fmt.Errorf("%w: Context ID above 2^62-1", ErrInvalidConfig)
 	}
@@ -297,7 +298,7 @@ func (p *PacketStream) send(ctx context.Context, contextID uint64, b []byte, o D
 	}
 	return h.c.admitPacket(ctx, core.DatagramRequest{
 		Stream: h.st, Context: contextID, Payload: b, Options: h.c.clk.datagramOptions(o), At: h.c.clk.now(),
-		Representation: representation,
+		Representation: representation, PacketMax: p.max,
 	}, wait)
 }
 

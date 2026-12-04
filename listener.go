@@ -1090,7 +1090,12 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 			l.present(ctx, p, bp)
 		}
 		wait.boot = bp
-		defer bp.release()
+		defer func() {
+			// The carrier can keep the attachment until close. Classification
+			// is its last use of the provisional session and its configuration.
+			wait.boot = nil
+			bp.release()
+		}()
 	} else {
 		early.release()
 	}
@@ -1790,6 +1795,12 @@ func (l *Listener) publishBootstrap(ctx context.Context, c *Conn, wait *attachme
 		}
 		if refuse {
 			c.s.SetNow(c.clk.now())
+			if c.bootHold != nil {
+				// The callback has not started. Release the hold and queue
+				// the refusal before any writer can poll the bootstrap.
+				c.s.ReleaseActive(0)
+				close(c.bootHold.release)
+			}
 			c.s.Refuse(reason)
 		} else {
 			if !l.registry.publish(c) {
