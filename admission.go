@@ -21,7 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/djylb/netx/forwarded"
+	"github.com/djylb/netx/addrclass"
 	"github.com/djylb/timeshim"
 
 	"github.com/zmuxio/zmux-go/internal/carrierio"
@@ -559,7 +559,7 @@ func (l *Listener) sourceKey(src netip.AddrPort) netip.Prefix {
 	if !src.IsValid() {
 		return netip.Prefix{}
 	}
-	a := forwarded.NormalizeAddr(src.Addr())
+	a := addrclass.CanonicalAddr(src.Addr())
 	bits := l.cfg.SourcePrefixV6
 	if a.Is4() {
 		bits = l.cfg.SourcePrefixV4
@@ -589,7 +589,7 @@ func unmapped(ap netip.AddrPort) netip.AddrPort {
 	if !ap.IsValid() {
 		return ap
 	}
-	return netip.AddrPortFrom(forwarded.NormalizeAddr(ap.Addr()), ap.Port())
+	return netip.AddrPortFrom(addrclass.CanonicalAddr(ap.Addr()), ap.Port())
 }
 
 // peerOf is the remote address of p's halves, where one has one.

@@ -3,7 +3,7 @@ module github.com/zmuxio/zmux-go
 go 1.27
 
 require (
-	github.com/djylb/netx v0.0.0-20261129135958-56ad94a089e3
+	github.com/djylb/netx v0.0.0-20261204113322-32ac90e15fc2
 	github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208
 )
 
