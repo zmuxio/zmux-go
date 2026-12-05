@@ -76,6 +76,11 @@ type CarrierCacheOptions struct {
 	// always kept. 0 disables either rule; negative is invalid.
 	MaxAge    time.Duration
 	MinWeight float64
+	// QuantizeRTT, if set, maps a carrier's RTT before it enters the score,
+	// e.g. into buckets so jitter does not flip the preferred carrier.
+	// Stored and exported evidence stays as measured. It must be pure and
+	// return a positive duration for a positive input.
+	QuantizeRTT func(time.Duration) time.Duration
 }
 
 // CarrierCache owns scoring and cooling for each (key, kind, variant).
@@ -255,8 +260,9 @@ type cacheParams struct {
 	// maxEntries, maxImportBytes and maxImportEntries are 0 when unlimited.
 	maxEntries, maxImportBytes, maxImportEntries int
 	// maxAge and minWeight are 0 when the retention rule is disabled.
-	maxAge    time.Duration
-	minWeight float64
+	maxAge      time.Duration
+	minWeight   float64
+	quantizeRTT func(time.Duration) time.Duration
 }
 
 var defaultCacheParams = func() cacheParams {
@@ -306,7 +312,7 @@ func (o CarrierCacheOptions) compile() (cacheParams, error) {
 		}
 		return value
 	}
-	return cacheParams{ordinarySamples: o.OrdinarySamples, recoverySamples: o.RecoverySamples,
+	return cacheParams{quantizeRTT: o.QuantizeRTT, ordinarySamples: o.OrdinarySamples, recoverySamples: o.RecoverySamples,
 		halfLife: duration(o.HalfLife, 6*time.Hour), dropWindow: duration(o.DropWindow, time.Minute),
 		performanceWindow: duration(o.PerformanceWindow, time.Minute), healthReset: duration(o.HealthReset, 10*time.Minute),
 		backoff: bo, kindPriors: priors, shortDropResilient: o.CooldownProfile == CooldownShortDropResilient,
@@ -562,6 +568,18 @@ func (p keyReservation) release() {
 	}
 }
 
+// scoreRTT is the RTT in seconds that the score uses: the measured value,
+// mapped by QuantizeRTT when set. A non-positive mapping keeps the measure.
+func (p *cacheParams) scoreRTT(seconds float64) float64 {
+	if p.quantizeRTT == nil {
+		return seconds
+	}
+	if q := p.quantizeRTT(time.Duration(seconds * float64(time.Second))); q > 0 {
+		return q.Seconds()
+	}
+	return seconds
+}
+
 func cacheScore(e *cacheEntry, p *cacheParams, now time.Time) CarrierScore {
 	if e == nil {
 		return CarrierScore{Score: .125, UpgradeScore: .125, HandshakeProbability: .5, Stability: .5, KindPrior: 1}
@@ -573,7 +591,7 @@ func cacheScore(e *cacheEntry, p *cacheParams, now time.Time) CarrierScore {
 	stab := pLive / (1 + frequency*p.dropWindow.Seconds())
 	rtt, rate := 1.0, 1.0
 	if e.rtt.fresh(now, p.performanceWindow) {
-		rtt = max(.5, min(2, .1/e.rtt.Value))
+		rtt = max(.5, min(2, .1/p.scoreRTT(e.rtt.Value)))
 	}
 	if e.rate.fresh(now, p.performanceWindow) {
 		rate = max(.5, min(2, e.rate.Value/1250000))

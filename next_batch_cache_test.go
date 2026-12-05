@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"reflect"
 
 	"testing"
 	"time"
@@ -217,7 +218,7 @@ func TestCarrierCacheIgnoresSnapshotVersion(t *testing.T) {
 
 func TestCarrierCacheDefaultParams(t *testing.T) {
 	got, err := (CarrierCacheOptions{}).compile()
-	if err != nil || got != defaultCacheParams {
+	if err != nil || !reflect.DeepEqual(got, defaultCacheParams) {
 		t.Fatalf("compile default options: %+v, %v", got, err)
 	}
 	if got.halfLife != 6*time.Hour || got.dropWindow != time.Minute ||
@@ -226,5 +227,30 @@ func TestCarrierCacheDefaultParams(t *testing.T) {
 		got.maxEntries != DefaultCarrierCacheEntries || got.maxImportBytes != DefaultCarrierCacheImportBytes ||
 		got.maxImportEntries != DefaultCarrierCacheImportEntries {
 		t.Fatalf("unexpected default parameters: %+v", got)
+	}
+}
+
+func TestCarrierCacheQuantizesScoreRTT(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1800000000, 0))
+	bucket := func(d time.Duration) time.Duration { return d.Round(10 * time.Millisecond) }
+	score := func(q func(time.Duration) time.Duration, rtt time.Duration) CarrierScore {
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clock), QuantizeRTT: q})
+		source, err := cache.RegisterReportSource("key", CarrierRaw, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := source.Report(1, CachePerformance, CarrierObservation{RTT: rtt, ValidFor: time.Minute}); !ok || err != nil {
+			t.Fatalf("report = %v, %v", ok, err)
+		}
+		return cache.Score("key", CarrierRaw, "")
+	}
+	if a, b := score(bucket, 61*time.Millisecond), score(bucket, 59*time.Millisecond); a.Score != b.Score {
+		t.Fatalf("quantized scores differ: %g vs %g", a.Score, b.Score)
+	}
+	if a, b := score(nil, 61*time.Millisecond), score(nil, 59*time.Millisecond); a.Score == b.Score {
+		t.Fatal("unquantized scores should differ")
+	}
+	if s := score(bucket, 61*time.Millisecond); s.RTT.Value != (61 * time.Millisecond).Seconds() {
+		t.Fatalf("evidence was quantized: %g", s.RTT.Value)
 	}
 }
