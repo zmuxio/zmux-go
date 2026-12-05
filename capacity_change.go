@@ -451,10 +451,8 @@ func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.Chan
 	var a *Attempt
 	var err error
 	driveErr := tx.c.drive(func() bool {
-		a, err = tx.startLocked(index, len(plan.Attachments), alt, reservedAt)
-		if a != nil {
-			a.work = work
-		} else if work != nil && work.round != nil && work.round.refusalWatch == nil && !errors.Is(err, errRecoveryNoLongerNeeded) {
+		a, err = tx.startLocked(index, len(plan.Attachments), alt, reservedAt, work)
+		if a == nil && work != nil && work.round != nil && work.round.refusalWatch == nil && !errors.Is(err, errRecoveryNoLongerNeeded) {
 			// Observe capacity at the refusal, before the controller refunds
 			// its reservations and parks the recovery round.
 			_, work.round.refusalWatch = tx.c.s.WatchCapacity()
@@ -483,7 +481,7 @@ func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.Chan
 	return a, nil
 }
 
-func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMember, reservedAt time.Time) (attempt *Attempt, err error) {
+func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMember, reservedAt time.Time, work *controllerWork) (attempt *Attempt, err error) {
 	c := tx.c
 	c.s.SetNow(c.clk.now())
 	if !tx.currentLocked() {
@@ -513,11 +511,15 @@ func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMem
 	}
 	if tx.owner != nil && m.Candidate != "" {
 		if candidate := tx.owner.ctl.candidate(CandidateID(m.Candidate)); candidate.ID != "" {
+			// The member belongs to the key its attempt was admitted under.
+			if work != nil {
+				candidate.CacheKey = work.key.cacheKey().Key
+			}
 			candidate.recordAttribution(m)
 		}
 	}
 	life, endLife := context.WithCancel(c.ctx)
-	a := &Attempt{tx: tx, member: m, reserve: r, ctx: newAttemptDeadline(tx.ctx, deadline), life: life, endLife: endLife,
+	a := &Attempt{tx: tx, member: m, reserve: r, work: work, ctx: newAttemptDeadline(tx.ctx, deadline), life: life, endLife: endLife,
 		ready: make(chan struct{}), doneCh: make(chan struct{}), closedWork: make(chan struct{}), live: 1}
 	a.view = AttemptSnapshot{BindingGeneration: tx.generation, Cause: tx.cause, Need: needed, Candidate: CandidateID(m.Candidate), Member: m.ID,
 		Attachments: make([]AttemptAttachment, attachments)}
@@ -828,11 +830,11 @@ func (a *Attempt) finishLocked(reason AttemptReason, err error, peerRetry time.D
 	a.view.Finished, a.view.Result = c.clk.source().Now(), r
 	if r.ID != 0 {
 		c.events.push(Event{Kind: EventRedialFinished, BindingGeneration: a.tx.generation, Batch: a.tx.id, Attempt: r.ID, Member: r.Member, Outcome: r.Reason})
-		if current && a.observer != nil && a.view.Candidate != "" {
+		if key, ok := attributionKey(a.member); ok && current && a.observer != nil && a.view.Candidate != "" {
 			if reason == ReasonConfirmed {
 				a.observeHandshakeLocked()
 			}
-			a.observer.observeAttemptLocked(a.view, peerRetry)
+			a.observer.observeAttemptLocked(a.view, key, peerRetry)
 		}
 	}
 	if a.work != nil {
@@ -966,6 +968,8 @@ func failureAttribution(outcome, stage AttemptReason, err error) Attribution {
 	return AttributionNone
 }
 
+// observeHandshakeLocked reports a usable carrier on the member's
+// attribution, the key the attempt was admitted under.
 func (a *Attempt) observeHandshakeLocked() {
 	if a.view.HandshakeSucceeded || a.observer == nil {
 		return
@@ -977,8 +981,7 @@ func (a *Attempt) observeHandshakeLocked() {
 	}
 	a.view.HandshakeSucceeded = true
 	ctl := a.observer.ctl
-	if i, ok := ctl.index[a.view.Candidate]; ok {
-		c := ctl.opts.Candidates[i]
-		_ = ctl.cache.update(candKey(c.CacheKey, c), CacheUsable, CarrierObservation{At: a.tx.c.clk.source().Now()})
+	if key, ok := attributionKey(a.member); ok && ctl.candidates().registered(a.view.Candidate) {
+		_ = ctl.cache.update(key, CacheUsable, CarrierObservation{At: a.tx.c.clk.source().Now()})
 	}
 }

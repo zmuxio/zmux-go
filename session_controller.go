@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -158,23 +159,62 @@ var controllerDomains = struct {
 
 // SessionController reconciles one or more sessions in the same domain.
 type SessionController struct {
-	ctx                context.Context
-	index              map[CandidateID]int
-	recoveryDirections map[CarrierCacheKey]Directions
-	cache              *CarrierCache
-	cancel             context.CancelFunc
-	done               chan struct{}
-	changed            chan struct{}
-	changeSequence     uint64
-	opts               ControllerOptions
-	preparing          int
-	controls           int
-	work               int
-	cleanup            int
-	pending            []*controllerDemand
-	mu                 sync.Mutex
-	closed             bool
+	ctx context.Context
+	// registry is the current candidate table. RekeyCandidates replaces it
+	// whole; a decision loads it once.
+	registry       atomic.Pointer[candidateRegistry]
+	cache          *CarrierCache
+	cancel         context.CancelFunc
+	done           chan struct{}
+	changed        chan struct{}
+	changeSequence uint64
+	// opts keeps the validated options; its Candidates live in registry.
+	opts      ControllerOptions
+	preparing int
+	controls  int
+	work      int
+	cleanup   int
+	pending   []*controllerDemand
+	bound     map[*SessionControl]struct{} // bindings counted by controls
+	mu        sync.Mutex
+	closed    bool
 }
+
+// candidateRegistry is an immutable candidate table: the registration
+// order and each candidate's current cache key.
+type candidateRegistry struct {
+	list  []Candidate
+	index map[CandidateID]int
+	// recovery merges the directions of the candidates sharing a key; a
+	// session's recovery demand is registered on these keys.
+	recovery map[CarrierCacheKey]Directions
+}
+
+func newCandidateRegistry(list []Candidate, index map[CandidateID]int) *candidateRegistry {
+	r := &candidateRegistry{list: list, index: index, recovery: make(map[CarrierCacheKey]Directions, len(list))}
+	for _, c := range list {
+		r.recovery[candKey(c.CacheKey, c)] |= candidateDirections(c)
+	}
+	return r
+}
+
+func (r *candidateRegistry) candidate(id CandidateID) Candidate {
+	if i, ok := r.index[id]; ok {
+		return r.list[i]
+	}
+	return Candidate{}
+}
+
+func (r *candidateRegistry) registered(id CandidateID) bool {
+	_, ok := r.index[id]
+	return ok
+}
+
+// position is the registration index: an order unaffected by rekeying.
+func (r *candidateRegistry) position(id CandidateID) int { return r.index[id] }
+
+// candidates is the current candidate table.
+func (ctl *SessionController) candidates() *candidateRegistry { return ctl.registry.Load() }
 
 // NewSessionController registers candidates and binds the single domain owner.
 func NewSessionController(opts ControllerOptions) (*SessionController, error) {
@@ -201,11 +241,9 @@ func NewSessionController(opts ControllerOptions) (*SessionController, error) {
 	if opts.Limits.AttemptTimeout == 0 {
 		opts.Limits.AttemptTimeout = defaultControllerAttemptTimeout
 	}
-	opts.Candidates = slices.Clone(opts.Candidates)
-	index := make(map[CandidateID]int, len(opts.Candidates))
-	directions := make(map[CarrierCacheKey]Directions, len(opts.Candidates))
-	for i, c := range opts.Candidates {
-		key := candKey(c.CacheKey, c)
+	list := slices.Clone(opts.Candidates)
+	index := make(map[CandidateID]int, len(list))
+	for i, c := range list {
 		_, duplicate := index[c.ID]
 		if c.ID == "" || c.CacheKey == "" || c.Open == nil || c.Kind == 0 || int(c.Kind) >= len(carrierKindNames) || duplicate ||
 			len(c.Attachments) > opts.Limits.CleanupAttachments {
@@ -217,9 +255,9 @@ func NewSessionController(opts ControllerOptions) (*SessionController, error) {
 			}
 		}
 		c.Attachments = slices.Clone(c.Attachments)
-		opts.Candidates[i], index[c.ID] = c, i
-		directions[key] |= candidateDirections(c)
+		list[i], index[c.ID] = c, i
 	}
+	opts.Candidates = nil
 	opts.DialAfter = maps.Clone(opts.DialAfter)
 	for id := range opts.DialAfter {
 		if _, ok := index[id]; !ok {
@@ -244,7 +282,8 @@ func NewSessionController(opts ControllerOptions) (*SessionController, error) {
 		return nil, ErrControllerBound
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	ctl := &SessionController{opts: opts, cache: opts.Cache, index: index, recoveryDirections: directions, ctx: ctx, cancel: cancel, done: make(chan struct{}), changed: make(chan struct{})}
+	ctl := &SessionController{opts: opts, cache: opts.Cache, ctx: ctx, cancel: cancel, done: make(chan struct{}), changed: make(chan struct{})}
+	ctl.registry.Store(newCandidateRegistry(list, index))
 	controllerDomains.active[opts.Domain] = ctl
 	return ctl, nil
 }
@@ -406,6 +445,62 @@ func (ctl *SessionController) Close() error {
 	return nil
 }
 
+// RekeyCandidates moves registered candidates to new cache keys. A key
+// names the experience namespace (score, cooldown, retry cadence,
+// history) used for future decisions of every session this controller
+// serves; it is not the candidate's identity. Members and attempts keep
+// the key they were started or bound with, and their feedback is charged
+// to it. The update is atomic: an unknown ID returns
+// ErrNoEligibleCandidate, an empty key ErrInvalidConfig, and nothing
+// changes.
+func (ctl *SessionController) RekeyCandidates(keys map[CandidateID]string) error {
+	if ctl == nil {
+		return net.ErrClosed
+	}
+	ctl.mu.Lock()
+	if ctl.closed {
+		ctl.mu.Unlock()
+		return net.ErrClosed
+	}
+	old := ctl.candidates()
+	for id := range keys {
+		if !old.registered(id) {
+			ctl.mu.Unlock()
+			return fmt.Errorf("%w: candidate %q is not registered", ErrNoEligibleCandidate, id)
+		}
+	}
+	list := slices.Clone(old.list)
+	changed := false
+	for id, key := range keys {
+		if key == "" {
+			ctl.mu.Unlock()
+			return fmt.Errorf("%w: empty cache key for candidate %q", ErrInvalidConfig, id)
+		}
+		if c := &list[old.position(id)]; c.CacheKey != key {
+			c.CacheKey, changed = key, true
+		}
+	}
+	if !changed {
+		ctl.mu.Unlock()
+		return nil
+	}
+	next := newCandidateRegistry(list, old.index)
+	ctl.registry.Store(next)
+	bound := slices.Collect(maps.Keys(ctl.bound))
+	ctl.signalLocked()
+	ctl.mu.Unlock()
+	// Each binding moves its recovery demand under its own session lock,
+	// as its planning pass would, then plans again.
+	for _, sc := range bound {
+		sc.c.locked(func() {
+			if sc.c.control == sc {
+				sc.rekeyedLocked(old, next)
+			}
+		})
+	}
+	return nil
+}
+
 // Done closes after all controller work has returned.
 func (ctl *SessionController) Done() <-chan struct{} {
 	if ctl == nil {
@@ -414,16 +509,19 @@ func (ctl *SessionController) Done() <-chan struct{} {
 	return ctl.done
 }
 
+// candidate looks one candidate up in the current table. A decision that
+// reads several candidates loads the table once instead.
 func (ctl *SessionController) candidate(id CandidateID) Candidate {
-	if i, ok := ctl.index[id]; ok {
-		return ctl.opts.Candidates[i]
-	}
-	return Candidate{}
+	return ctl.candidates().candidate(id)
 }
 
 func (ctl *SessionController) order(allowed []CandidateID, boot bool) []Candidate {
-	list := make([]Candidate, 0, len(ctl.opts.Candidates))
-	for _, c := range ctl.opts.Candidates {
+	return ctl.orderIn(ctl.candidates(), allowed, boot)
+}
+
+func (ctl *SessionController) orderIn(reg *candidateRegistry, allowed []CandidateID, boot bool) []Candidate {
+	list := make([]Candidate, 0, len(reg.list))
+	for _, c := range reg.list {
 		if boot && (!c.CanStart || !c.bootstrapLayout(Both)) || !boot && len(c.Attachments) == 0 ||
 			len(allowed) != 0 && !slices.Contains(allowed, c.ID) {
 			continue
@@ -539,6 +637,7 @@ func (ctl *SessionController) releaseCleanup(attachments int, round *recoveryRou
 }
 
 func (ctl *SessionController) validateTarget(t SessionTarget) (SessionTarget, error) {
+	reg := ctl.candidates()
 	t.Groups = slices.Clone(t.Groups)
 	t.Replace = slices.Clone(t.Replace)
 	for i, g := range t.Groups {
@@ -552,7 +651,7 @@ func (ctl *SessionController) validateTarget(t SessionTarget) (SessionTarget, er
 			}
 			q.Candidates = slices.Clone(q.Candidates)
 			for k, candidate := range q.Candidates {
-				if _, ok := ctl.index[candidate.ID]; !ok {
+				if !reg.registered(candidate.ID) {
 					return t, ErrNoEligibleCandidate
 				}
 				if candidate.Send != nil {
@@ -587,7 +686,7 @@ func (ctl *SessionController) validateTarget(t SessionTarget) (SessionTarget, er
 		r.Members = slices.Clone(r.Members)
 		r.Avoid = slices.Clone(r.Avoid)
 		for _, a := range r.Avoid {
-			if _, ok := ctl.index[a.Candidate]; !ok {
+			if !reg.registered(a.Candidate) {
 				return t, ErrNoEligibleCandidate
 			}
 		}
@@ -626,13 +725,16 @@ type SessionControl struct {
 	onset *outageJournal
 	batch *CapacityChange
 	// The connection owner guards the target and current batch.
-	target       SessionTarget
-	view         ControllerSnapshot
-	dialAfter    map[CandidateID]time.Time
-	demand       controllerDemand
-	lastGroup    GroupID // written by run after a grant
-	inOutage     bool
-	recoveryNeed Directions
+	target    SessionTarget
+	view      ControllerSnapshot
+	dialAfter map[CandidateID]time.Time
+	demand    controllerDemand
+	lastGroup GroupID // written by run after a grant
+	// recoveryTable is the candidate table whose keys hold the recovery
+	// demand for recoveryNeed.
+	recoveryTable *candidateRegistry
+	inOutage      bool
+	recoveryNeed  Directions
 }
 
 // BindingCause identifies the commit which installed the target.
@@ -809,6 +911,10 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 		sc.demand.session = c
 		sc.stopEnd = context.AfterFunc(c.ctx, cancel)
 		ctl.controls++
+		if ctl.bound == nil {
+			ctl.bound = make(map[*SessionControl]struct{})
+		}
+		ctl.bound[sc] = struct{}{}
 		c.control = sc
 		ctl.mu.Unlock()
 		c.bindingGeneration++
@@ -836,9 +942,12 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 			previous.withdrawRecoveryLocked(sc)
 		}
 		c.s.EnableMemberFeedback()
+		reg := ctl.candidates()
 		for _, m := range c.s.Members(nil) {
-			if candidate := ctl.candidate(CandidateID(m.Candidate)); candidate.ID != "" {
-				if member := c.s.CandidateIdentity(m.ID); member != nil {
+			// An attributed member keeps the key it was started or first
+			// bound with, also across a takeover by another controller.
+			if candidate := reg.candidate(CandidateID(m.Candidate)); candidate.ID != "" {
+				if member := c.s.CandidateIdentity(m.ID); member != nil && member.AttributionLayout == "" {
 					candidate.recordAttribution(member)
 				}
 			}
@@ -856,8 +965,8 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 // bindBootstrapLocked validates the host's attribution before using the same
 // member update as a controller-opened bootstrap.
 func (ctl *SessionController) bindBootstrapLocked(c *Conn, id CandidateID) error {
-	index, ok := ctl.index[id]
-	if !ok {
+	candidate := ctl.candidate(id)
+	if candidate.ID == "" {
 		return fmt.Errorf("%w: bootstrap candidate %q is not registered", ErrNoEligibleCandidate, id)
 	}
 	member := c.s.MemberOf(0)
@@ -865,7 +974,6 @@ func (ctl *SessionController) bindBootstrapLocked(c *Conn, id CandidateID) error
 	if member == 0 || carrier == nil {
 		return fmt.Errorf("%w: no bootstrap member for candidate %q", ErrUnknownMember, id)
 	}
-	candidate := ctl.opts.Candidates[index]
 	actual := &carrier.hc.io
 	if actual.Carrier != candidate.Kind || actual.Variant != candidate.Variant {
 		return fmt.Errorf("%w: bootstrap candidate %q uses %v variant %q, pipe 0 uses %v variant %q",
@@ -882,7 +990,7 @@ func (ctl *SessionController) bindBootstrapLocked(c *Conn, id CandidateID) error
 			return ErrInvalidConfig
 		}
 		if m.Candidate == string(id) {
-			if actual := c.s.CandidateIdentity(m.ID); actual != nil && actual.AttributionLayout != "" && !ctl.indexedMember(c.s, m.ID) {
+			if actual := c.s.CandidateIdentity(m.ID); actual != nil && actual.AttributionLayout != "" && !ctl.candidates().indexedMember(c.s, m.ID) {
 				return ErrStaleDecision
 			}
 
@@ -990,7 +1098,7 @@ func (sc *SessionControl) SetDialAfter(candidate CandidateID, after time.Time) e
 	if sc == nil {
 		return net.ErrClosed
 	}
-	if _, ok := sc.ctl.index[candidate]; !ok {
+	if !sc.ctl.candidates().registered(candidate) {
 		return ErrNoEligibleCandidate
 	}
 	return lockedError(sc.c, func() error {
@@ -1117,12 +1225,13 @@ func (sc *SessionControl) cancelBatchesLocked(keep *CapacityChange) {
 }
 
 func (ctl *SessionController) validateBindingLocked(c *Conn, t SessionTarget) error {
+	reg := ctl.candidates()
 	remaining := c.s.SessionPolicy().Limits.Envelope()
 	for _, g := range t.Groups {
 		for _, q := range g.Quotas {
 			least := math.MaxInt
 			for _, choice := range q.Candidates {
-				candidate := ctl.candidate(choice.ID)
+				candidate := reg.candidate(choice.ID)
 				dirs, n := candidateDirections(candidate), len(candidate.Attachments)
 				if n == 0 && candidate.CanStart {
 					dirs, n = Both, 1
@@ -1141,15 +1250,14 @@ func (ctl *SessionController) validateBindingLocked(c *Conn, t SessionTarget) er
 		}
 	}
 	for _, m := range c.s.Members(nil) {
-		id := CandidateID(m.Candidate)
-		if _, ok := ctl.index[id]; !ok {
+		if !reg.registered(CandidateID(m.Candidate)) {
 			continue
 		}
 		actual := c.s.CandidateIdentity(m.ID)
 		if actual == nil || actual.AttributionLayout == "" {
 			continue
 		}
-		if !ctl.indexedMember(c.s, m.ID) {
+		if !reg.indexedMember(c.s, m.ID) {
 			return ErrInvalidConfig
 		}
 	}
@@ -1172,15 +1280,29 @@ func (c Candidate) registeredLayout() string {
 	return string(layout)
 }
 
+// recordAttribution binds m to c under the candidate's cache key. The
+// attribution is the member's feedback key from then on.
 func (c Candidate) recordAttribution(m *core.Member) {
 	m.AttributionKey, m.AttributionKind, m.AttributionVariant, m.AttributionLayout = c.CacheKey, uint32(c.Kind), c.Variant, c.registeredLayout()
 }
 
-func (ctl *SessionController) indexedMember(s *core.Session, id MemberID) bool {
+// attributionKey is the cache key m's feedback is charged to; ok is false
+// for a member never attributed to a candidate.
+func attributionKey(m *core.Member) (key CarrierCacheKey, ok bool) {
+	if m == nil || m.AttributionLayout == "" {
+		return CarrierCacheKey{}, false
+	}
+	return CarrierCacheKey{Key: m.AttributionKey, Kind: CarrierKind(m.AttributionKind), Variant: m.AttributionVariant}, true
+}
+
+// indexedMember reports whether the member's attribution still describes
+// its registered candidate. The key is not compared: a rekeyed candidate
+// or another controller's key leaves the member's own key in place.
+func (r *candidateRegistry) indexedMember(s *core.Session, id MemberID) bool {
 	m := s.CandidateIdentity(id)
 	if m == nil {
 		return false
 	}
-	c := ctl.candidate(CandidateID(m.Candidate))
-	return c.ID != "" && m.AttributionKey == c.CacheKey && m.AttributionKind == uint32(c.Kind) && m.AttributionVariant == c.Variant && m.AttributionLayout == c.registeredLayout()
+	c := r.candidate(CandidateID(m.Candidate))
+	return c.ID != "" && m.AttributionKind == uint32(c.Kind) && m.AttributionVariant == c.Variant && m.AttributionLayout == c.registeredLayout()
 }

@@ -138,31 +138,72 @@ func (cc *CarrierCache) confirmRecovery(key CarrierCacheKey) {
 	}
 }
 
+// updateRecoveryLocked keeps the session's recovery demand on the keys
+// that the current candidate table assigns to its missing directions. It
+// withdraws the demand (and waiter) of every key that no longer applies
+// before it registers the new ones.
 func (sc *SessionControl) updateRecoveryLocked() {
 	covered, _ := sc.c.s.Coverage(nil)
 	need := sc.c.s.RequiredDirections() &^ covered
-	if need == sc.recoveryNeed {
+	reg := sc.ctl.candidates()
+	if need == sc.recoveryNeed && reg == sc.recoveryTable {
 		return
 	}
-	previous := sc.recoveryNeed
-	sc.recoveryNeed = need
-	for key, dirs := range sc.ctl.recoveryDirections {
-		live := dirs&need != 0
-		if live != (dirs&previous != 0) {
-			sc.ctl.cache.setRecoveryDemand(sc.c, key, live)
+	previous := sc.recoveryKeysLocked()
+	sc.recoveryNeed, sc.recoveryTable = need, reg
+	current := sc.recoveryKeysLocked()
+	for key := range previous {
+		if !current[key] {
+			sc.ctl.cache.setRecoveryDemand(sc.c, key, false)
+		}
+	}
+	for key := range current {
+		if !previous[key] {
+			sc.ctl.cache.setRecoveryDemand(sc.c, key, true)
 		}
 	}
 }
 
+// recoveryKeysLocked is the set of keys holding the session's demand.
+func (sc *SessionControl) recoveryKeysLocked() map[CarrierCacheKey]bool {
+	keys := make(map[CarrierCacheKey]bool)
+	if sc.recoveryTable == nil || sc.recoveryNeed == 0 {
+		return keys
+	}
+	for key, dirs := range sc.recoveryTable.recovery {
+		if dirs&sc.recoveryNeed != 0 {
+			keys[key] = true
+		}
+	}
+	return keys
+}
+
+// rekeyedLocked moves the binding to the candidate table next, which
+// replaced old: the recovery demand follows the new keys, start
+// suppressions of keys no candidate uses any longer are dropped, and the
+// session plans again.
+func (sc *SessionControl) rekeyedLocked(old, next *candidateRegistry) {
+	sc.updateRecoveryLocked()
+	for _, c := range old.list {
+		key := candKey(c.CacheKey, c)
+		if _, used := next.recovery[key]; !used {
+			sc.demand.starts.started(key) // drops the key's suppression
+		}
+	}
+	sc.c.s.NotifyCapacity()
+}
+
+// withdrawRecoveryLocked ends the binding's recovery demand, except on the
+// keys where its successor next, sharing the cache, keeps the demand.
 func (sc *SessionControl) withdrawRecoveryLocked(next *SessionControl) {
-	for key, dirs := range sc.ctl.recoveryDirections {
-		if dirs&sc.recoveryNeed == 0 {
-			continue
+	var kept map[CarrierCacheKey]bool
+	if next != nil && sc.ctl.cache == next.ctl.cache {
+		kept = next.recoveryKeysLocked()
+	}
+	for key := range sc.recoveryKeysLocked() {
+		if !kept[key] {
+			sc.ctl.cache.setRecoveryDemand(sc.c, key, false)
 		}
-		if next != nil && sc.ctl.cache == next.ctl.cache && next.ctl.recoveryDirections[key]&next.recoveryNeed != 0 {
-			continue
-		}
-		sc.ctl.cache.setRecoveryDemand(sc.c, key, false)
 	}
 }
 

@@ -529,6 +529,9 @@ type keyReservation struct {
 	cutoff  time.Time
 }
 
+// cacheKey is the key the reservation was admitted under.
+func (p keyReservation) cacheKey() CarrierCacheKey { return p.entry.key }
+
 func (p keyReservation) start() error {
 	p.cache.mu.Lock()
 	defer p.cache.mu.Unlock()
@@ -986,14 +989,14 @@ func (cc *CarrierCache) admitChecked(key CarrierCacheKey, intent AttemptCause, s
 	defer cc.evictLocked(e)
 	cc.resetCooldownIfDueLocked(key, e, now)
 	wake, err := e.admission(now, intent, 0, cutoff)
-	if intent == AttemptRecovery && session != nil {
-		if e.inFlight || len(e.waiters) > 0 {
-			if !slices.Contains(e.waiters, session) {
-				cc.addWaiterLocked(e, session)
-			}
-			if err == nil && e.waiters[0] != session {
-				err = ErrCarrierInFlight
-			}
+	if intent == AttemptRecovery && session != nil && (e.inFlight || len(e.waiters) > 0) {
+		// Only a session with demand on the key queues: withdrawing the
+		// demand, as a rekey does, also ends its place in the queue.
+		if _, live := e.demands[session]; live && !slices.Contains(e.waiters, session) {
+			cc.addWaiterLocked(e, session)
+		}
+		if err == nil && (len(e.waiters) == 0 || e.waiters[0] != session) {
+			err = ErrCarrierInFlight
 		}
 	}
 	if err == nil && e.token == math.MaxUint64 {

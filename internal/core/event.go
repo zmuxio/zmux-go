@@ -57,6 +57,9 @@ const (
 	// is the effective value, Code the HoldSource bits.
 	EvPipeHold
 	EvFirstRTT
+	// EvPipeHoldSettled reports that the local hold of an attachment
+	// settled (Session.HoldSettled); Code is the HoldSource bits.
+	EvPipeHoldSettled
 )
 
 func pipeEndCause(err error) error {

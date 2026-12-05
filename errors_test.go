@@ -96,6 +96,15 @@ func TestSessionErrorSentinels(t *testing.T) {
 	}
 }
 
+// ErrPipeNotHeld is the engine's sentinel, passed through apiErr, and
+// distinct from ErrPipeGone.
+func TestPipeNotHeldSentinel(t *testing.T) {
+	err := apiErr(core.ErrPipeNotHeld)
+	if !errors.Is(err, ErrPipeNotHeld) || errors.Is(err, ErrPipeGone) || errors.Is(ErrPipeGone, ErrPipeNotHeld) {
+		t.Fatalf("ErrPipeNotHeld maps to %v", err)
+	}
+}
+
 func TestErrorDataMapping(t *testing.T) {
 	for _, tc := range []struct {
 		kind core.StreamErrKind

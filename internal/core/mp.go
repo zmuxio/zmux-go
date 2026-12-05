@@ -278,7 +278,16 @@ type attach struct {
 	// local host, and by the peer's latest PIPE_STATUS or Hello Status.
 	keepaliveLocal bool
 	keepalivePeer  bool
-	ownFail        bool // the carrier reports its own failure (CarrierInfo.OwnFailure)
+	// The settling of the local hold (hold.go): keepaliveGen counts the
+	// times this end entered it, keepaliveStatusSeq is the PIPE_STATUS
+	// sequence number that carries it (0: the Hello), keepalivePeerApplied
+	// and keepaliveSettled its progress; keepaliveWaiters wait for it.
+	keepaliveGen         uint64
+	keepaliveStatusSeq   uint64
+	keepaliveWaiters     []*Signal
+	keepalivePeerApplied bool
+	keepaliveSettled     bool
+	ownFail              bool // the carrier reports its own failure (CarrierInfo.OwnFailure)
 }
 
 // keepaliveOnly reports a held attachment: held in both directions while

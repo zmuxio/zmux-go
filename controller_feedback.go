@@ -17,13 +17,12 @@ type memberFeedback struct {
 	failedRound bool
 }
 
-func (sc *SessionControl) observeAttemptLocked(a AttemptSnapshot, peerRetry time.Duration) {
-	i, ok := sc.ctl.index[a.Candidate]
-	if !ok {
+// observeAttemptLocked charges a finished attempt to key, the key it was
+// admitted under, whatever the candidate's current key is.
+func (sc *SessionControl) observeAttemptLocked(a AttemptSnapshot, key CarrierCacheKey, peerRetry time.Duration) {
+	if !sc.ctl.candidates().registered(a.Candidate) {
 		return
 	}
-	candidate := sc.ctl.opts.Candidates[i]
-	key := candKey(candidate.CacheKey, candidate)
 	journal := sc.provisionalLocked()
 	if a.Result.Attribution == AttributionCarrier {
 		_ = sc.ctl.cache.applyFeedback(key, CacheFailed, CarrierObservation{}, cacheFeedback{retry: peerRetry, settledHandshake: a.HandshakeSucceeded, journal: journal})
@@ -68,21 +67,30 @@ func recoveryFailed(r AttemptReason) bool {
 	return true
 }
 
+// trackMemberLocked starts the feedback of a confirmed member. Its key is
+// the member's attribution, recorded now from the candidate's current key
+// if the member has none.
 func (sc *SessionControl) trackMemberLocked(id MemberID, candidate CandidateID, expected, covered, stable Directions) {
-	i, ok := sc.ctl.index[candidate]
-	if !ok {
+	c := sc.ctl.candidate(candidate)
+	if c.ID == "" {
 		return
+	}
+	key := candKey(c.CacheKey, c)
+	if m := sc.c.s.CandidateIdentity(id); m != nil {
+		if m.AttributionLayout == "" {
+			c.recordAttribution(m)
+		}
+		key, _ = attributionKey(m)
 	}
 	params := sc.ctl.cache.config()
 	if sc.feedback == nil {
 		sc.feedback = make(map[MemberID]*memberFeedback)
 	}
 	now := sc.c.clk.source().Now()
-	c := sc.ctl.opts.Candidates[i]
 	if old := sc.feedback[id]; old != nil && old.stable {
 		sc.ctl.cache.observeHealthyMember(old, now, false)
 	}
-	f := &memberFeedback{key: candKey(c.CacheKey, c), expected: expected,
+	f := &memberFeedback{key: key, expected: expected,
 		window: now.Add(params.dropWindow), stable: stable == expected && covered == expected}
 	sc.feedback[id] = f
 	if f.stable {
@@ -224,17 +232,17 @@ func (sc *SessionControl) transferFeedbackLocked(next *SessionControl) {
 			continue
 		}
 		sc.advanceFeedback(f, now)
-		candidate := next.ctl.candidate(CandidateID(m.Candidate))
-		key := candKey(candidate.CacheKey, candidate)
-		if sc.ctl.cache != next.ctl.cache || candidate.ID == "" || key != f.key {
+		// The feedback keeps its key, the member's attribution; only a
+		// different cache or an unregistered candidate ends it here.
+		registered := next.ctl.candidates().registered(CandidateID(m.Candidate))
+		if sc.ctl.cache != next.ctl.cache || !registered {
 			sc.closeRisk(f, now)
 			if f.stable {
 				sc.ctl.cache.observeHealthyMember(f, now, false)
 			}
-			if candidate.ID == "" {
+			if !registered {
 				continue
 			}
-			f.key = key
 			if f.window.IsZero() && f.stable {
 				f.risk = now
 			}

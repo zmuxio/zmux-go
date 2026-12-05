@@ -39,6 +39,9 @@ type PipeInfo struct {
 	MinRTT          Duration
 	RTTVar          Duration
 	LatestRTT       Duration
+	// SinceLastRTT is the age of LatestRTT on the session clock, from
+	// the source that gave it; 0 when LatestRTT is.
+	SinceLastRTT    Duration
 	OWD             Duration
 	DeliveryRate    float64 // bytes/s
 	QueuedBytes     uint64
@@ -72,6 +75,7 @@ type PipeInfo struct {
 	KeyGroup         uint64 // the key exchange group of the pipe's Join; 0 for the bootstrap pipe
 	HeldBy           HoldSource
 	Held             bool
+	HoldSettled      bool // the local hold settled (Session.HoldSettled)
 	EpochKnown       bool
 	Carrier          uint8 // SetPipeKind
 	OutState         OutState
@@ -148,12 +152,16 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 			r := p.rtt()
 			pi.SmoothedRTT, pi.MinRTT, pi.RTTVar, pi.LatestRTT, pi.HasRTT = r.smoothed, r.min, r.rttvar, r.latest, r.has
 			pi.RTTSource = "ack"
+			if r.latest > 0 {
+				pi.SinceLastRTT = s.now.Sub(r.latestAt)
+			}
 		}
 		if s.tn.carrierMin > 0 && p.mp == nil {
 			pi.MinRTT, pi.RTTSource = s.tn.carrierMin, "kernel"
 		}
 		if !pi.HasRTT && p.mp == nil && s.ping.lastRTT > 0 {
 			pi.SmoothedRTT, pi.MinRTT, pi.LatestRTT, pi.HasRTT, pi.RTTSource = s.ping.lastRTT, s.ping.lastRTT, s.ping.lastRTT, true, "ping"
+			pi.SinceLastRTT = s.now.Sub(s.ping.lastRTTAt)
 		}
 	}
 	if p.in != nil {
@@ -185,7 +193,7 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 	pi.SendPriority, pi.Standby = a.effPrio()
 	pi.PrioritySource = a.prioSource()
 	pi.StandbySource = a.standbySource()
-	pi.Held, pi.HeldBy = a.keepaliveOnly(), a.heldBy()
+	pi.Held, pi.HeldBy, pi.HoldSettled = a.keepaliveOnly(), a.heldBy(), a.keepaliveSettled
 	pi.ReceivePriority, pi.ReceiveStandby, pi.StatusSeq = a.recvPrio, a.recvStandby, a.statusSeq
 	pi.PeerRequest, pi.PeerStandby, pi.PeerPriority = a.peerSeq > 0, a.peerStandby, a.peerPrio
 	pi.Weight = a.weight

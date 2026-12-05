@@ -66,7 +66,7 @@ func (r *outageRig) disconnect() {
 
 func (r *outageRig) observe(c Candidate, reason AttemptReason, attribution Attribution) {
 	a := AttemptSnapshot{Candidate: c.ID, Cause: AttemptRecovery, Started: time.Unix(1, 0), Result: AttemptResult{Reason: reason, Attribution: attribution}}
-	r.env.client.locked(func() { r.sc.observeAttemptLocked(a, 0) })
+	r.env.client.locked(func() { r.sc.observeAttemptLocked(a, candKey(c.CacheKey, c), 0) })
 }
 
 func (r *outageRig) fail(c Candidate) { r.observe(c, ReasonDialFailed, AttributionCarrier) }

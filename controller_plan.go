@@ -101,8 +101,9 @@ func matchMembers(slots []targetSlot, members []MemberSnapshot, excluded map[Mem
 
 func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views map[quotaKey]affinityView) reconcilePlan {
 	members := v.Members
+	reg := sc.ctl.candidates()
 	slices.SortStableFunc(members, func(a, b MemberSnapshot) int {
-		return cmp.Or(cmp.Compare(sc.ctl.index[a.Candidate], sc.ctl.index[b.Candidate]), cmp.Compare(a.ID, b.ID))
+		return cmp.Or(cmp.Compare(reg.position(a.Candidate), reg.position(b.Candidate)), cmp.Compare(a.ID, b.ID))
 	})
 	p := reconcilePlan{need: v.Required &^ v.Covered, revision: target.Revision}
 	excluded := make(map[MemberID]bool)
@@ -164,7 +165,7 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views m
 			}
 			slot := slots[owners[i]]
 			if p.quota == nil && m.Stable == m.Expected && !slot.quota.Affinity.Enabled {
-				if candidate := sc.upgradeCandidate(m.Candidate, slot.quota); candidate != "" {
+				if candidate := sc.upgradeCandidate(reg, m.Candidate, slot.quota); candidate != "" {
 					p.group, p.quota = slot.group, slot.quota
 					p.drain, p.upgrade = []MemberID{m.ID}, candidate
 					p.replacement = true
@@ -260,14 +261,17 @@ func candidateDirections(c Candidate) Directions {
 // the wake time may identify the next opportunity to retry arbitration.
 func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candidate, *controllerWork, time.Time, error) {
 	sc.demand.starts.prepare(p)
-	candidates := sc.ctl.order(p.layouts(), false)
+	// The decision reads one candidate table: keys checked, admitted and
+	// suppressed below all come from it.
+	reg := sc.ctl.candidates()
+	candidates := sc.ctl.orderIn(reg, p.layouts(), false)
 	var wake time.Time
 	reason := ErrNoEligibleCandidate
 	intent := AttemptGrowth
 	stamp := p.eligibility
 	if p.need != 0 {
 		intent = AttemptRecovery
-		candidates = sc.ctl.recoveryOrder(candidates, p.anchors)
+		candidates = sc.ctl.recoveryOrder(reg, candidates, p.anchors)
 		if stamp != (eligibilityStamp{}) {
 			sc.c.peek(func() {
 				if stamp == sc.eligibility.stamp && len(sc.eligibility.degraded) != 0 {
@@ -318,7 +322,7 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candida
 				err, next = ErrControllerDialAfter, after
 			case !degraded.IsZero():
 				err, next = ErrCandidateDegraded, degraded
-			case round == nil && len(p.drain) != 0 && sc.c.s.ReplacementJoinRoom() < len(c.Attachments):
+			case round == nil && len(p.drain) != 0 && sc.c.s.ReplacementJoinRoom(p.drain[:1]) < len(c.Attachments):
 				err = ErrNoJoinCapacity
 			default:
 				var cutoff time.Time
@@ -359,7 +363,7 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound) (Candida
 }
 
 // Within one stage and tier an affinity anchor ranks before score.
-func (ctl *SessionController) recoveryOrder(order []Candidate, anchors map[CandidateID]bool) []Candidate {
+func (ctl *SessionController) recoveryOrder(reg *candidateRegistry, order []Candidate, anchors map[CandidateID]bool) []Candidate {
 	scores := make(map[CandidateID]CarrierScore, len(order))
 	for _, c := range order {
 		scores[c.ID] = ctl.cache.Score(c.CacheKey, c.Kind, c.Variant)
@@ -391,7 +395,7 @@ func (ctl *SessionController) recoveryOrder(order []Candidate, anchors map[Candi
 		}
 		return cmp.Or(
 			cmp.Compare(carrierScoreOrder(sb.Score), carrierScoreOrder(sa.Score)),
-			cmp.Compare(ctl.index[a.ID], ctl.index[b.ID]),
+			cmp.Compare(reg.position(a.ID), reg.position(b.ID)),
 		)
 	})
 	return order
@@ -554,6 +558,7 @@ func (sc *SessionControl) finish() {
 	defer sc.ctl.mu.Unlock()
 	sc.ctl.dropDemandLocked(&sc.demand)
 	sc.ctl.controls--
+	delete(sc.ctl.bound, sc)
 	sc.ctl.finishLocked()
 }
 
@@ -595,15 +600,6 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		}
 		size := 1
 		if cause == AttemptReplace {
-			var room int
-			sc.c.peek(func() { room = sc.c.s.ReplacementJoinRoom() })
-			if room < len(candidate.Attachments) {
-				work.releaseKey()
-				work.releaseWork()
-				work.releaseCleanup()
-				sc.suppressCurrentStart(revision, candidate, time.Time{}, ErrNoJoinCapacity)
-				return time.Time{}, ErrNoJoinCapacity
-			}
 			var count int
 			for _, quota := range p.group.Quotas {
 				count += quota.Count
@@ -614,8 +610,21 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 					missing--
 				}
 			}
-			size = min(max(1, p.group.MaxReplaceBatch), max(1, count/2+count%2),
-				max(1, missing), len(req.Drain), room/len(candidate.Attachments))
+			size = min(max(1, p.group.MaxReplaceBatch), max(1, count/2+count%2), max(1, missing), len(req.Drain))
+			// The room depends on the drained prefix: only local
+			// attachments of drained members return a steady slot.
+			sc.c.peek(func() {
+				for size > 0 && sc.c.s.ReplacementJoinRoom(req.Drain[:size]) < size*len(candidate.Attachments) {
+					size--
+				}
+			})
+			if size == 0 {
+				work.releaseKey()
+				work.releaseWork()
+				work.releaseCleanup()
+				sc.suppressCurrentStart(revision, candidate, time.Time{}, ErrNoJoinCapacity)
+				return time.Time{}, ErrNoJoinCapacity
+			}
 			req.Drain = req.Drain[:size]
 		}
 		for range size {
@@ -812,7 +821,7 @@ func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate,
 	if err := work.key.start(); err != nil {
 		return err
 	}
-	sc.demand.starts.started(candKey(candidate.CacheKey, candidate))
+	sc.demand.starts.started(work.key.cacheKey())
 	sc.noteAffinityStartLocked(work.affinity, candidate.ID)
 	sc.reservation = nil
 	return nil
@@ -873,17 +882,17 @@ func (sc *SessionControl) applyPreferences(revision uint64, preferences []matche
 	})
 }
 
-func (sc *SessionControl) upgradeCandidate(current CandidateID, quota *MemberQuota) CandidateID {
+func (sc *SessionControl) upgradeCandidate(reg *candidateRegistry, current CandidateID, quota *MemberQuota) CandidateID {
 	if sc.ctl.opts.Choice != ChoiceD160 {
 		return ""
 	}
-	c := sc.ctl.candidate(current)
+	c := reg.candidate(current)
 	floor := sc.ctl.cache.Score(c.CacheKey, c.Kind, c.Variant).UpgradeScore * sc.ctl.opts.UpgradeRatio.v
 	ids := make([]CandidateID, 0, len(quota.Candidates))
 	for _, x := range quota.Candidates {
 		ids = append(ids, x.ID)
 	}
-	for _, candidate := range sc.ctl.order(ids, false) {
+	for _, candidate := range sc.ctl.orderIn(reg, ids, false) {
 		if candidate.ID == current || candidate.Standby || candidate.Tier > c.Tier ||
 			candidateDirections(candidate)&quota.Directions != quota.Directions {
 			continue

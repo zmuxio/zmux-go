@@ -136,6 +136,9 @@ var (
 	// ErrJoinSecretSet reports that the deferred PSK was already supplied.
 	ErrJoinSecretSet = errors.New("zmux: join secret already set")
 	ErrPipeGone      = errors.New("zmux: pipe gone")
+	// ErrPipeNotHeld reports a wait for a local hold that is not in force,
+	// or that was released while waiting.
+	ErrPipeNotHeld = errors.New("zmux: pipe not held")
 	// ErrPipeAborted is the cause of a pipe this endpoint removed abruptly
 	// (RemovePipe, not graceful), also one it removed to make room.
 	ErrPipeAborted error = pipeAbortedError{}

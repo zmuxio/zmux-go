@@ -160,6 +160,7 @@ type quotaAnchor struct {
 
 // affinityView is the plan's read-only copy of one quota's state.
 type affinityView struct {
+	reg       *candidateRegistry // the table the view was built from
 	group     *GroupTarget
 	quota     *MemberQuota
 	blocks    map[CandidateID]error // nil entry: available
@@ -187,11 +188,11 @@ func targetHasAffinity(t SessionTarget) bool {
 // unavailable classifies a candidate of q by the carrier admission blockers
 // only. Waits (an attempt in flight, permits, DialAfter, holds) are not
 // unavailability.
-func (sc *SessionControl) unavailableLocked(q *MemberQuota, id CandidateID, now time.Time) error {
+func (sc *SessionControl) unavailableLocked(reg *candidateRegistry, q *MemberQuota, id CandidateID, now time.Time) error {
 	if !hasCandidate(q, id) {
 		return ErrNoEligibleCandidate
 	}
-	c := sc.ctl.candidate(id)
+	c := reg.candidate(id)
 	dirs := candidateDirections(c)
 	if dirs&q.Directions != q.Directions {
 		return ErrNoDirectionCoverage
@@ -252,8 +253,9 @@ func (ctl *SessionController) deriveAnchor(members []MemberSnapshot) CandidateID
 	if len(all) == 0 {
 		return ""
 	}
+	reg := ctl.candidates()
 	slices.SortStableFunc(all, func(a, b tally) int {
-		return cmp.Or(cmp.Compare(b.n, a.n), a.first.Compare(b.first), cmp.Compare(ctl.index[a.id], ctl.index[b.id]))
+		return cmp.Or(cmp.Compare(b.n, a.n), a.first.Compare(b.first), cmp.Compare(reg.position(a.id), reg.position(b.id)))
 	})
 	return all[0].id
 }
@@ -265,6 +267,7 @@ func (sc *SessionControl) syncAffinityLocked(target SessionTarget, v CapacitySna
 		return nil
 	}
 	now := sc.c.clk.source().Now()
+	reg := sc.ctl.candidates()
 	matched := matchedByQuota(target, v.Members)
 	live := make(map[quotaKey]bool)
 	views := make(map[quotaKey]affinityView)
@@ -329,7 +332,7 @@ func (sc *SessionControl) syncAffinityLocked(target SessionTarget, v CapacitySna
 					sc.changeAnchorLocked(k, st, m.Candidate, AffinityFailover, st.blocker)
 				default:
 					// A recovery member confirms while the anchor is unavailable.
-					if err := sc.unavailableLocked(q, st.anchor, now); err != nil {
+					if err := sc.unavailableLocked(reg, q, st.anchor, now); err != nil {
 						sc.changeAnchorLocked(k, st, m.Candidate, AffinityFailover, err)
 					}
 				}
@@ -346,14 +349,14 @@ func (sc *SessionControl) syncAffinityLocked(target SessionTarget, v CapacitySna
 					sc.changeAnchorLocked(k, st, derived, AffinityAdopted, nil)
 				}
 			}
-			view := affinityView{group: g, quota: q, members: members, anchor: st.anchor, pending: st.pending, pendCause: st.cause,
+			view := affinityView{reg: reg, group: g, quota: q, members: members, anchor: st.anchor, pending: st.pending, pendCause: st.cause,
 				blocks: make(map[CandidateID]error, len(q.Candidates)), retry: make(map[CandidateID]time.Time, len(q.Candidates))}
 			for _, c := range q.Candidates {
-				view.blocks[c.ID] = sc.unavailableLocked(q, c.ID, now)
+				view.blocks[c.ID] = sc.unavailableLocked(reg, q, c.ID, now)
 				if view.blocks[c.ID] == nil && !sc.degradationUntilLocked(c.ID, q.Directions, now).IsZero() {
 					view.blocks[c.ID] = ErrCandidateDegraded
 				}
-				cand := sc.ctl.candidate(c.ID)
+				cand := reg.candidate(c.ID)
 				view.retry[c.ID] = sc.ctl.cache.faultRetryAt(candKey(cand.CacheKey, cand))
 			}
 			views[k] = view
@@ -416,7 +419,7 @@ func (ctl *SessionController) growthChoice(k quotaKey, v affinityView) *affinity
 	if v.pending != "" && v.pending != v.anchor && v.blocks[v.pending] == nil && v.pendCause != AffinityReturn {
 		ch.candidate, ch.cause = v.pending, v.pendCause
 	} else {
-		for _, c := range ctl.order(quotaIDs(v.quota), false) {
+		for _, c := range ctl.orderIn(v.reg, quotaIDs(v.quota), false) {
 			if c.ID != v.anchor && v.blocks[c.ID] == nil {
 				ch.candidate, ch.cause = c.ID, AffinityInitial
 				break
@@ -445,9 +448,9 @@ func (ctl *SessionController) returnTarget(v affinityView, now time.Time) (Candi
 	if hold < 0 || v.anchor == "" {
 		return "", time.Time{}, false
 	}
-	a := ctl.candidate(v.anchor)
+	a := v.reg.candidate(v.anchor)
 	anchorScore := ctl.cache.Score(a.CacheKey, a.Kind, a.Variant)
-	for _, h := range ctl.order(quotaIDs(v.quota), false) {
+	for _, h := range ctl.orderIn(v.reg, quotaIDs(v.quota), false) {
 		if h.ID == v.anchor {
 			break
 		}

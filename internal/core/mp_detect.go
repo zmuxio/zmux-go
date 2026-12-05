@@ -425,6 +425,7 @@ func (s *Session) checkResumed() {
 	s.timers.grace = Never
 	s.noteActivity(s.now)
 	s.emit(Event{Kind: EvResumed})
+	s.keepaliveResumed()
 	s.epochResumed()
 	s.wakeAllWriters()
 }

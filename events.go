@@ -128,6 +128,10 @@ const (
 	// quota's anchor candidate (Group, Quota, FromCandidate, ToCandidate,
 	// AffinityCause and, for a failover, Blocker).
 	EventQuotaCarrierChanged
+	// EventPipeHoldSettled reports that this endpoint's hold of a pipe
+	// settled (Pipe.WaitHeld, PipeStats.HoldSettled). A release is
+	// EventPipeHold.
+	EventPipeHoldSettled
 )
 
 var pipeEventNames = [...]string{"", "PipeAdded", "PipeJoined", "PipeSuspect", "PipeRecovered", "PipeFailed",
@@ -135,7 +139,8 @@ var pipeEventNames = [...]string{"", "PipeAdded", "PipeJoined", "PipeSuspect", "
 	"SessionResumed", "GoAwayReceived", "ResumeUnattended", "PipeQualityChanged", "CapacityBelow",
 	"CapacityRestored", "CarrierCandidate", "CarrierChosen", "PipesRetired", "EpochCommitted", "EpochDeleted",
 	"DatagramPathChanged", "StreamPlaced", "StreamGapStarted", "StreamGapFilled", "PipePathQuality", "PipeHealthChanged", "Shaping",
-	"TargetChanged", "BatchReserved", "DrainCommitted", "BatchRolledBack", "RedialCalled", "RedialFinished", "PipeHold", "QuotaCarrierChanged"}
+	"TargetChanged", "BatchReserved", "DrainCommitted", "BatchRolledBack", "RedialCalled", "RedialFinished", "PipeHold", "QuotaCarrierChanged",
+	"PipeHoldSettled"}
 
 func (k EventKind) String() string {
 	if int(k) < len(pipeEventNames) {
@@ -243,7 +248,7 @@ type Event struct {
 	// (EventTierSaturation).
 	Standby   bool
 	Saturated bool
-	// Held and HeldBy of EventPipeHold.
+	// Held and HeldBy of EventPipeHold and EventPipeHoldSettled.
 	Held   bool
 	HeldBy HoldSource
 	// NativeDatagramAvailable reports whether the event's path has a carrier datagram channel.
@@ -290,6 +295,7 @@ var pipeKeys = [...]struct {
 	{EventPipeAdded, false}, {EventPipeJoined, false}, {EventPipePriorityChanged, false},
 	{EventPipeQualityChanged, false}, {EventPipePathQuality, false}, {EventPipeSuspect, true}, {EventPipeRecovered, true},
 	{EventPipeFailed, true}, {EventPipeClosed, true}, {EventPipeHealthChanged, true}, {EventPipeHold, false},
+	{EventPipeHoldSettled, false},
 }
 
 // pipeEvent reports whether events of kind k belong to a pipe (Pipe set).
@@ -327,7 +333,7 @@ func keyOf(ev *Event) eventKey {
 		EventPipesRetired, EventEpochCommitted, EventEpochDeleted, EventDatagramPathChanged,
 		EventStreamPlaced, EventStreamGapStarted, EventStreamGapFilled, EventPipePathQuality, EventPipeHealthChanged, EventShaping,
 		EventTargetChanged, EventBatchReserved, EventDrainCommitted, EventBatchRolledBack, EventRedialCalled, EventRedialFinished, EventPipeHold,
-		EventQuotaCarrierChanged:
+		EventQuotaCarrierChanged, EventPipeHoldSettled:
 		// Keyed by the kind alone (the pipe events above by their entry in pipeKeys).
 	}
 	return k
@@ -697,6 +703,9 @@ func (c *Conn) drainEventsLocked() bool {
 				Weight: e.Count, Source: e.Source, Carrier: CarrierKind(c.s.PipeKind(e.Pipe))})
 		case core.EvPipeHold:
 			q.push(Event{Kind: EventPipeHold, PipeID: PipeID(e.Pipe), Held: e.Saturated, HeldBy: HoldSource(e.Code),
+				Carrier: CarrierKind(c.s.PipeKind(e.Pipe))})
+		case core.EvPipeHoldSettled:
+			q.push(Event{Kind: EventPipeHoldSettled, PipeID: PipeID(e.Pipe), Held: true, HeldBy: HoldSource(e.Code),
 				Carrier: CarrierKind(c.s.PipeKind(e.Pipe))})
 		case core.EvPipeAttached:
 			if pd := c.pipes[e.Pipe]; pd != nil {

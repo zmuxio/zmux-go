@@ -196,7 +196,7 @@ func (s *Session) ReceiveDirectionQuality(id uint64) (q ReceiveQuality) {
 	}
 	q.Carrier = p.in.lanes[0].info.ReceiveCarrier
 	if p.out != nil && p.rtt().has {
-		q.RTT, q.RTTAt, q.HasRTT = p.rtt().smoothed, p.out.snd.rttAt, true
+		q.RTT, q.RTTAt, q.HasRTT = p.rtt().smoothed, p.rtt().latestAt, true
 	}
 	if m := p.in.quality; m != nil && m.known {
 		q.Delivery, q.Sequence, q.HasDelivery = m.delivery, m.sequence, true

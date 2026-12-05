@@ -442,7 +442,7 @@ func TestPipeStatsAbsentDirection(t *testing.T) {
 			t.Fatalf("the peer never saw pipe %d open: %v", p.ID(), err)
 		}
 	}
-	want := PipeStats{Health: peer.Health, Epoch: peer.Epoch, EpochKnown: peer.EpochKnown, ReplaceBy: peer.ReplaceBy, RecordMode: peer.RecordMode, PipeID: peer.PipeID, Local: peer.Local, PeerAttached: peer.PeerAttached, FateGroup: peer.FateGroup, Label: peer.Label,
+	want := PipeStats{Health: peer.Health, Epoch: peer.Epoch, EpochKnown: peer.EpochKnown, ReplaceBy: peer.ReplaceBy, RecordMode: peer.RecordMode, PipeID: peer.PipeID, MemberID: peer.MemberID, Local: peer.Local, PeerAttached: peer.PeerAttached, FateGroup: peer.FateGroup, Label: peer.Label,
 		Carrier: peer.Carrier, Inbound: peer.Inbound, AttachedFor: peer.AttachedFor,
 		FailureCount: peer.FailureCount, Failure: peer.Failure, ReceivePriority: peer.ReceivePriority,
 		ReceiveStandby: peer.ReceiveStandby, RequestSeq: peer.RequestSeq, BytesReceived: peer.BytesReceived,

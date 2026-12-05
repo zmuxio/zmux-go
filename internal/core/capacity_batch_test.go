@@ -1,0 +1,67 @@
+package core
+
+import (
+	"slices"
+	"testing"
+)
+
+func replacementSession(steady, headroom int) *Session {
+	cfg := DefaultConfig()
+	cfg.SessionPolicy.Limits.SteadyAttachments, cfg.SessionPolicy.Limits.JoinHeadroom = steady, headroom
+	s := New(cfg, 0)
+	s.state = StateActive
+	s.mp = &multiPath{ownCap: 16}
+	return s
+}
+
+func replacementMember(s *Session, local bool) MemberID {
+	m := s.NewMember("c", DirectionBoth, 1)
+	p := &Pipe{id: uint64(len(s.pipes) + 1), mp: &attach{joinerLocal: local, out: OutActive, in: InOpen}}
+	s.pipes = append(s.pipes, p)
+	m.pipes, p.member = append(m.pipes, p), m
+	return m.ID
+}
+
+// The controller's room and the batch admission are one rule: a
+// replacement first takes free steady slots, then the slots its drained
+// local attachments return, and coexists beyond the quota only within
+// JoinHeadroom.
+func TestReplacementRoomMatchesAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		steady, headroom  int
+		local, peer       int
+		drainLocal, drain int // drained local members, then drained peer members
+		want              int
+	}{
+		{name: "free_slot_no_headroom", steady: 3, local: 2, drainLocal: 1, want: 1},
+		{name: "full_one_headroom", steady: 2, headroom: 1, local: 2, drainLocal: 2, want: 1},
+		{name: "full_no_headroom", steady: 2, local: 2, drainLocal: 1, want: 0},
+		{name: "peer_member_no_headroom", steady: 2, local: 2, peer: 1, drain: 1, want: 0},
+		// A peer-joined member returns no local slot: headroom alone does
+		// not admit its replacement.
+		{name: "peer_member_headroom", steady: 2, headroom: 1, local: 2, peer: 1, drain: 1, want: 0},
+		{name: "peer_member_free_slot", steady: 3, local: 2, peer: 1, drain: 1, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := replacementSession(tc.steady, tc.headroom)
+			var locals, peers []MemberID
+			for range tc.local {
+				locals = append(locals, replacementMember(s, true))
+			}
+			for range tc.peer {
+				peers = append(peers, replacementMember(s, false))
+			}
+			drain := slices.Concat(locals[:tc.drainLocal], peers[:tc.drain])
+			if got := s.ReplacementJoinRoom(drain); got != tc.want {
+				t.Fatalf("ReplacementJoinRoom = %d, want %d", got, tc.want)
+			}
+			for n := 1; n <= tc.want+1; n++ {
+				err := s.allowCapacityBatch(n, DirectionBoth, s.drainedJoins(drain), 0)
+				if fits := n <= tc.want; fits != (err == nil) {
+					t.Fatalf("batch of %d: %v, room %d", n, err, tc.want)
+				}
+			}
+		})
+	}
+}

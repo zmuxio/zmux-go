@@ -127,7 +127,7 @@ func (sc *SessionControl) SetCandidateEligibility(update EligibilityUpdate) erro
 		case update.Generation < stamp.generation ||
 			update.Generation == stamp.generation && update.Sequence <= stamp.sequence:
 			return ErrEligibilityOrder
-		case len(update.Qualifications) > 2*len(sc.ctl.index):
+		case len(update.Qualifications) > 2*len(sc.ctl.candidates().list):
 			return ErrInvalidConfig
 		}
 		now := sc.c.clk.source().Now()

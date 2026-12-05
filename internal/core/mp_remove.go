@@ -59,6 +59,7 @@ func (s *Session) failPipeWithEvidence(p *Pipe, code uint64, cause error, fault 
 		s.mp.abandonQ.add(p)
 		a.abandonCode = code
 	}
+	s.keepaliveEnded(p)
 	s.emitPipeState(p)
 	s.checkTakeover()
 	if !wasDraining && code != wire.PipeResourceLimit && a.fate != 0 {
@@ -195,6 +196,7 @@ func (s *Session) startDrain(p *Pipe) {
 		s.mp.abandonQ.add(p)
 		a.abandonCode = wire.NoError
 	}
+	s.keepaliveEnded(p)
 	s.emitPipeState(p)
 	s.checkDrain(p)
 	s.checkLastPipe(nil)
@@ -319,6 +321,7 @@ func (s *Session) retire(p *Pipe, keepBackoff bool) {
 	s.clearDatagramPairs(p, false)
 	s.clearDatagramPairs(p, true)
 	a.retired = true
+	s.keepaliveEnded(p)
 	s.forgetMemberPipe(p)
 	s.cancelDatagramReports(p)
 	if ps := p.sh; ps != nil {
@@ -446,6 +449,7 @@ func (s *Session) mpInboundEnded(p *Pipe, graceful bool, cause error, fault *Phy
 	if expected {
 		a.in = InEnded
 		s.ack.immediate = true
+		s.checkKeepaliveSettled(p) // the peer's outbound ended
 		s.emitPipeState(p)
 		s.maybeRetire(p)
 		s.checkLastPipe(nil)

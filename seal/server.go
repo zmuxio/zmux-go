@@ -22,16 +22,32 @@ import (
 
 // Gate is the server's host: it decides who may establish.
 type Gate interface {
-	// Resolve returns the pre-shared key of a Handle. It runs before any
-	// authentication and has no side effect; an unknown Handle is an error (the
-	// local reason unknown_handle). A host negatively caches what it looks up.
-	Resolve(ctx context.Context, handle []byte, src netip.AddrPort) ([]byte, error)
+	// Resolve returns what the host knows of a Handle: its pre-shared key and
+	// the static key its clients pin. It runs before any authentication, for
+	// whoever sends a Handle, and has no side effect; an unknown Handle is an
+	// error (the local reason unknown_handle). A host negatively caches what it
+	// looks up, unknown Handles included.
+	Resolve(ctx context.Context, handle []byte, src netip.AddrPort) (Resolution, error)
 	// Credential returns the node's credential for message 2, nil: none.
 	Credential(ctx context.Context, r CredentialRequest) (*Credential, error)
 	// Commit accepts a client after message 3 passed. It is where any state that
 	// takes effect only with a successful handshake is stored. Its value is
 	// Peer.Value; an error closes the carrier.
 	Commit(ctx context.Context, r CommitRequest) (any, error)
+}
+
+// Resolution is what a Gate knows of a Handle before any authentication.
+type Resolution struct {
+	PSK []byte
+	// StaticKey is the X25519 server key this Handle's clients pin; nil
+	// uses ServerConfig.StaticKey.
+	//
+	// It is chosen before message 1 is authenticated, yet first used in
+	// message 2, which follows only a message 1 that proves the pre-shared
+	// key. Several deployments can share one listener this way, each with
+	// its own key; a Profile without a pre-shared key has no Handle to
+	// choose by and always uses ServerConfig.StaticKey.
+	StaticKey *ecdh.PrivateKey
 }
 
 // CredentialRequest is what Gate.Credential knows of a handshake: the gate
@@ -41,6 +57,9 @@ type CredentialRequest struct {
 	Source       netip.AddrPort // may be the zero value
 	Handle       []byte         // nil on a profile without a pre-shared key
 	Profile      proto.Profile
+	// StaticKeyID is the KeyId of the server's static public key of the
+	// handshake, which the credential is to name.
+	StaticKeyID proto.KeyID
 }
 
 // CommitRequest is what Gate.Commit receives of a client that passed message 3.
@@ -51,6 +70,9 @@ type CommitRequest struct {
 	Peer   *Peer
 	Source netip.AddrPort // may be the zero value
 	Handle []byte         // nil on a profile without a pre-shared key
+	// StaticKeyID is the KeyId of the server's static public key of the
+	// handshake (Peer.StaticKeyID).
+	StaticKeyID proto.KeyID
 }
 
 // ServerConfig is the server's side of Establish. A *ServerConfig is a
@@ -68,7 +90,9 @@ type ServerConfig struct {
 	Signer Signer
 	// LocalContext is passed to Gate.Credential, AppData and the ClientAnchor.
 	LocalContext any
-	// StaticKey is the node's static key; required.
+	// StaticKey is the node's default static key: that of a Handle whose
+	// Resolution names none, and of the Profiles without a pre-shared key
+	// (4, 5), which require it. nil: every Handle's Resolution names its key.
 	// crypto/ecdh keeps the private key unexported, so it cannot be
 	// zeroed when no longer used; it lives as long as the key value.
 	StaticKey *ecdh.PrivateKey
@@ -210,12 +234,26 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	}
 	src := hint.Source
 	var psk []byte
+	key := c.StaticKey
 	if withPSK {
-		var err error
-		if psk, err = c.Gate.Resolve(ctx, h.Handle, src); err != nil {
+		r, err := c.Gate.Resolve(ctx, h.Handle, src)
+		if err != nil {
 			return reject(fmt.Errorf("%w: %w", errHandle, err))
 		}
+		psk = r.PSK
+		if r.StaticKey != nil {
+			if r.StaticKey.Curve() != ecdh.X25519() {
+				return reject(fmt.Errorf("%w: Resolve's static key is not X25519", errGate))
+			}
+			key = r.StaticKey
+		}
 	}
+	if key == nil {
+		// Only a Handle can lack a key: accepted() requires the default
+		// for the Profiles without one.
+		return reject(errNoStaticKey)
+	}
+	keyID := StaticKeyID(key.PublicKey().Bytes())
 	var binding []byte
 	if mode == zmux.RecordBound {
 		var err error
@@ -226,7 +264,7 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 			return reject(fmt.Errorf("%w: %w", errBinding, err))
 		}
 	}
-	hs, err := proto.NewResponder(proto.Config{Profile: h.Profile, Mode: h.Mode, Handle: h.Handle, PSK: psk, Binding: binding, Static: c.StaticKey,
+	hs, err := proto.NewResponder(proto.Config{Profile: h.Profile, Mode: h.Mode, Handle: h.Handle, PSK: psk, Binding: binding, Static: key,
 		MaxAppData: c.MaxAppData})
 	if err != nil {
 		return reject(err)
@@ -243,7 +281,7 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	if !first.AcceptsFirstBytes {
 		fb = nil // the client would drop them: the session's first record goes after the handshake
 	}
-	msg, writes, carried, err := c.buildReply(ctx, hs, p, h, src, early, fb)
+	msg, writes, carried, err := c.buildReply(ctx, hs, p, h, src, keyID, early, fb)
 	if err != nil {
 		return reject(err)
 	}
@@ -275,7 +313,7 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	}
 	peer := &Peer{Static: append([]byte(nil), hs.PeerStatic()...), Handle: bytes.Clone(h.Handle), Credential: third.Credential,
 		AppData: append(early, appData(3, third.AppData)...), Profile: h.Profile, RecordMode: mode,
-		PQConfidential: h.Profile.PQConfidential()}
+		PQConfidential: h.Profile.PQConfidential(), StaticKeyID: keyID}
 	if c.ClientAnchor != nil {
 		in := VerifyInput{Role: zmux.RoleClient, Profile: h.Profile, PeerStatic: peer.Static, PSKIdentity: h.Handle,
 			Credential: third.Credential, PeerAppData: slices.Clone(peer.AppData), LocalContext: c.LocalContext}
@@ -294,7 +332,7 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	if c.AllowRecordMode != nil && !c.AllowRecordMode(carrierInfo(p), mode, peer) {
 		return reject(errMode)
 	}
-	if peer.Value, err = c.Gate.Commit(ctx, CommitRequest{Handle: h.Handle, Source: src, Peer: peer}); err != nil {
+	if peer.Value, err = c.Gate.Commit(ctx, CommitRequest{Handle: h.Handle, Source: src, Peer: peer, StaticKeyID: keyID}); err != nil {
 		if carried > 0 {
 			// The client holds the session's parameters from message 2
 			// and may already run it: the refusal goes to it as the
@@ -357,7 +395,7 @@ func refuseSession(hs *proto.Handshake, p zmux.PipeIO, u *unitReader, peer *Peer
 // first bytes in it when they all fit; carried is their length, 0 when they
 // follow at completion.
 func (c *ServerConfig) buildReply(ctx context.Context, hs *proto.Handshake, p zmux.PipeIO, h proto.Hello,
-	src netip.AddrPort, early []AppData, fb *zmux.FirstBytes) (msg []byte, writes shaping.HandshakeWrites, carried int, err error) {
+	src netip.AddrPort, keyID proto.KeyID, early []AppData, fb *zmux.FirstBytes) (msg []byte, writes shaping.HandshakeWrites, carried int, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, writes, 0, err
 	}
@@ -367,7 +405,8 @@ func (c *ServerConfig) buildReply(ctx context.Context, hs *proto.Handshake, p zm
 		return nil, writes, 0, errHandshakeCapacity
 	}
 	defer limits.release(anon)
-	cred, err := c.Gate.Credential(ctx, CredentialRequest{Handle: h.Handle, Profile: h.Profile, Source: src, LocalContext: c.LocalContext})
+	cred, err := c.Gate.Credential(ctx, CredentialRequest{Handle: h.Handle, Profile: h.Profile, Source: src,
+		LocalContext: c.LocalContext, StaticKeyID: keyID})
 	if err != nil {
 		return nil, writes, 0, fmt.Errorf("%w: %w", errGate, err)
 	}
@@ -382,7 +421,7 @@ func (c *ServerConfig) buildReply(ctx context.Context, hs *proto.Handshake, p zm
 		// What the configuration may depend on is known after message 1:
 		// the PSK identity, the Profile and the record mode.
 		second.FirstBytes = fb.Bytes(zmux.RecordMode(h.Mode), &Peer{Handle: bytes.Clone(h.Handle), Profile: h.Profile,
-			RecordMode: zmux.RecordMode(h.Mode), PQConfidential: h.Profile.PQConfidential()})
+			RecordMode: zmux.RecordMode(h.Mode), PQConfidential: h.Profile.PQConfidential(), StaticKeyID: keyID})
 	}
 	if err := shape(ctx, c.Shaper, c.ShapingLimits, c.ShapingProfile, p, msgReply, hs, proto.FrameHeaderLen(f), &second, &writes, 0); err != nil {
 		return nil, writes, 0, err
@@ -412,13 +451,14 @@ var (
 	errGate              = errors.New("gate_error")
 	errCommit            = errors.New("commit")
 	errHandshakeCapacity = errors.New("handshake_capacity")
+	errNoStaticKey       = errors.New("no_static_key")
 )
 
 func supported(p proto.Profile) bool { return p.Supported() }
 
 // Validate reports a configuration that cannot serve (proto.ErrInvalidConfig): a
-// missing StaticKey or Gate, or an unknown or reserved Profile among
-// AcceptedProfiles. zmux.NewListener calls it for a ServerConfig in
+// missing Gate, a missing StaticKey with a Profile without a pre-shared key
+// accepted, or an unknown or reserved Profile among AcceptedProfiles. zmux.NewListener calls it for a ServerConfig in
 // ListenerConfig.WrapPipe.
 func (c *ServerConfig) Validate() error {
 	_, err := c.accepted()
@@ -428,8 +468,6 @@ func (c *ServerConfig) Validate() error {
 // accepted is the accepted set, or the configuration error.
 func (c *ServerConfig) accepted() ([]proto.Profile, error) {
 	switch {
-	case c.StaticKey == nil:
-		return nil, fmt.Errorf("%w: ServerConfig without a StaticKey", proto.ErrInvalidConfig)
 	case c.Gate == nil:
 		return nil, fmt.Errorf("%w: ServerConfig without a Gate", proto.ErrInvalidConfig)
 	case c.HandshakeLimits != nil && c.HandshakeLimits.totalLimit == 0:
@@ -440,15 +478,19 @@ func (c *ServerConfig) accepted() ([]proto.Profile, error) {
 	if err := checkPQAuth(c.RequirePQAuth, c.ClientAnchor); err != nil {
 		return nil, err
 	}
-	if len(c.AcceptedProfiles) == 0 {
-		return serverProfiles, nil
+	accepted := c.AcceptedProfiles
+	if len(accepted) == 0 {
+		accepted = serverProfiles
 	}
-	for _, p := range c.AcceptedProfiles {
+	for _, p := range accepted {
 		if !supported(p) {
 			return nil, fmt.Errorf("%w: ServerConfig.AcceptedProfiles holds %d, not a supported Establish Profile", proto.ErrInvalidConfig, p)
 		}
+		if c.StaticKey == nil && !p.HasPSK() {
+			return nil, fmt.Errorf("%w: ServerConfig without a StaticKey accepts Profile %d, which has no Handle to resolve a key by", proto.ErrInvalidConfig, p)
+		}
 	}
-	return c.AcceptedProfiles, nil
+	return accepted, nil
 }
 
 func carrierInfo(p zmux.PipeIO) zmux.RecordPolicyInput {
@@ -472,6 +514,7 @@ func reasonOf(err error) string {
 		{errProfile, "profile_disabled"}, {errMode, "record_mode"},
 		{errBinding, "binding_unavailable"}, {errHandle, "unknown_handle"},
 		{errGate, "gate_error"}, {errCommit, "commit"}, {errHandshakeCapacity, "handshake_capacity"},
+		{errNoStaticKey, "no_static_key"},
 	} {
 		if errors.Is(err, c.err) {
 			return c.name

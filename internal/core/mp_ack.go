@@ -101,6 +101,7 @@ func (s *Session) mpLaneAdvanced(p *Pipe, _ *outLane) {
 	if p.mp.out == OutDraining {
 		s.checkDrain(p)
 	}
+	s.checkKeepaliveSettled(p)
 	s.wakeAllWriters()
 }
 
@@ -118,6 +119,7 @@ func (s *Session) joinConfirmed(p *Pipe) {
 	s.checkTakeover()
 	s.emitPipeState(p)
 	s.checkResumed()
+	s.keepaliveJoined(p)
 }
 
 // onPipeFrame processes PIPE_PING, PIPE_ABANDON and PIPE_STATUS.

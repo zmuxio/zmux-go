@@ -25,6 +25,10 @@ func TestPublicNamesMirrorTheEngine(t *testing.T) {
 		PipeHealthJoinTimeout, PipeHealthProgress, PipeHealthPlannedDrain, PipeHealthSessionClosing, PipeHealthCanceled,
 		PipeHealthTopologyExcluded}
 	proofs := []PipeHealthProof{PipeHealthProofNone, PipeHealthProofProbe, PipeHealthProofRecord}
+	if !errors.Is(ErrPipeNotHeld, core.ErrPipeNotHeld) || EventPipeHoldSettled.String() != "PipeHoldSettled" ||
+		EventPipeHold.String() != "PipeHold" {
+		t.Fatal("hold settling names")
+	}
 	distinct(t, "load", loads)
 	distinct(t, "health state", states)
 	distinct(t, "health reason", reasons)

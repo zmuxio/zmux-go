@@ -17,7 +17,7 @@ func TestTakeOverCompetingPreparedHandles(t *testing.T) {
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		old := installTestController(t, "initial", env, nil)
-		candidate := old.ctl.opts.Candidates[0]
+		candidate := old.ctl.candidates().list[0]
 		newCtl := func(name string) *SessionController {
 			ctl, err := NewSessionController(ControllerOptions{ClockDomain: client.ClockDomain, Domain: name, Candidates: []Candidate{candidate}})
 			if err != nil {
@@ -84,14 +84,13 @@ func TestTakeOverFailureLeavesBindingUntouched(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, bad := range []string{"key", "kind", "layout", "clock", "unregistered", "closed", "queue-full"} {
-			candidate := old.ctl.opts.Candidates[0]
+		// A different cache key is no conflict: see TestTakeOverAcrossCacheKeys.
+		for _, bad := range []string{"kind", "layout", "clock", "unregistered", "closed", "queue-full"} {
+			candidate := old.ctl.candidates().list[0]
 			domain := client.ClockDomain
 			var options []ManageOptions
 			want := ErrInvalidConfig
 			switch bad {
-			case "key":
-				candidate.CacheKey = "different"
 			case "kind":
 				candidate.Kind = CarrierQUIC
 			case "layout":

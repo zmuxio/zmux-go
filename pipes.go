@@ -320,6 +320,43 @@ func (p *Pipe) WaitAttached(ctx context.Context) error {
 	}
 }
 
+// WaitHeld waits until this end's hold on the pipe has settled: the peer
+// has applied the hold (it acknowledged the PIPE_STATUS, confirmed a held
+// join, or has no outbound direction left on the attachment) and every
+// record already sent on the pipe was acknowledged or reinjected. After
+// that the peer sends no new traffic on it; frames it had in flight may
+// still arrive. It returns ErrPipeNotHeld if this end's hold is not set,
+// or is released (even if set again) while waiting; ErrPipeGone if the
+// pipe fails or retires; ctx.Err() on cancellation, leaving the hold as
+// it is.
+func (p *Pipe) WaitHeld(ctx context.Context) error {
+	c := p.c
+	sig := core.NewSignal()
+	defer c.locked(func() { c.s.CancelHoldWait(p.id, sig) })
+	var gen uint64
+	for {
+		var settled bool
+		var err error
+		c.locked(func() {
+			sig.Drain()
+			gen, settled, err = c.s.HoldSettled(p.id, gen, sig)
+		})
+		if err != nil {
+			return apiErr(err)
+		}
+		if settled {
+			return nil
+		}
+		select {
+		case <-sig.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.done:
+			return ErrPipeGone
+		}
+	}
+}
+
 func (c *Conn) addPipe(p PipeIO, o PipeOptions, j core.JoinOptions, out *joinOutcome) (*Pipe, *pipeDrv, error) {
 	a, err := c.preparePipe(0, p, p, multiLowWater)
 	if err != nil {
@@ -972,6 +1009,7 @@ type PipeStats struct {
 	// Epoch is the epoch the pipe joined in, when EpochKnown is true.
 	Epoch        uint64
 	PipeID       PipeID
+	MemberID     MemberID // the member owning the pipe; zero: none
 	FateGroup    uint64
 	AttachedFor  time.Duration // gauge: time since attachment
 	SuspectCount uint64        // times the outbound pipe became suspect
@@ -988,6 +1026,8 @@ type PipeStats struct {
 	Weight          uint64        // gauge: outbound weight
 	SmoothedRTT     time.Duration // estimate
 	MinRTT          time.Duration // estimate
+	LatestRTT       time.Duration // most recent RTT sample of this pipe; 0: none yet
+	SinceLastRTT    time.Duration // age of that sample on the session clock; 0 when LatestRTT is 0
 	RTTVar          time.Duration // estimate
 	OneWayDelay     time.Duration // estimate; needs acknowledgements
 	DeliveryRate    uint64        // R_p in bytes per second, estimate; needs acknowledgements
@@ -1049,8 +1089,11 @@ type PipeStats struct {
 	ReceiveStandby bool
 	// Held reports a held attachment (PipeUpdate.Hold), HeldBy which ends
 	// hold it.
-	Held         bool
-	HeldBy       HoldSource
+	Held   bool
+	HeldBy HoldSource
+	// HoldSettled reports that this endpoint's hold has settled
+	// (Pipe.WaitHeld); false without a local hold.
+	HoldSettled  bool
 	InProbation  bool
 	Revalidating bool // awaiting revalidation
 	Eligible     bool // eligible under tier gating now
@@ -1220,11 +1263,13 @@ func (c *Conn) pipeStats(pi core.PipeInfo) PipeStats {
 		Carrier: CarrierKind(pi.Carrier), Variant: c.variantLocked(pi.ID), Outbound: OutboundState(pi.OutState), Inbound: InboundState(pi.InState),
 		AttachedFor: time.Duration(pi.AttachedFor), SuspectCount: pi.SuspectCount, FailureCount: pi.FailureCount,
 		Failure: pi.Failure, SendPriority: pi.SendPriority, SendPrioritySource: pi.PrioritySource,
-		Standby: pi.Standby, StandbySource: pi.StandbySource, Held: pi.Held, HeldBy: HoldSource(pi.HeldBy), ReceivePriority: pi.ReceivePriority,
+		Standby: pi.Standby, StandbySource: pi.StandbySource, Held: pi.Held, HeldBy: HoldSource(pi.HeldBy), HoldSettled: pi.HoldSettled,
+		MemberID: c.s.MemberOf(pi.ID), ReceivePriority: pi.ReceivePriority,
 		ReceiveStandby: pi.ReceiveStandby, RequestSeq: pi.StatusSeq, Weight: pi.Weight,
 		InProbation: pi.InProbation, Revalidating: pi.Revalidating, Eligible: pi.Eligible,
 		Writable: pi.Writable, Saturated: pi.Saturated, RTTSource: pi.RTTSource,
 		SmoothedRTT: time.Duration(pi.SmoothedRTT), MinRTT: time.Duration(pi.MinRTT),
+		LatestRTT: time.Duration(pi.LatestRTT), SinceLastRTT: time.Duration(pi.SinceLastRTT),
 		RTTVar: time.Duration(pi.RTTVar), OneWayDelay: time.Duration(pi.OWD),
 		DeliveryRate: rateBytes(pi.DeliveryRate), QueuedBytes: pi.QueuedBytes, BytesInFlight: pi.BytesInFlight,
 		BytesSent: pi.BytesSent, BytesReceived: pi.BytesReceived, BytesAcked: pi.BytesAcked,
@@ -1285,6 +1330,7 @@ func (st *PipeStats) clearOutbound() {
 	st.ProbationUntil, st.InProbation, st.Revalidating = time.Time{}, false, false
 	st.Eligible, st.Writable, st.Saturated = false, false, false
 	st.RTTSource, st.SmoothedRTT, st.MinRTT, st.RTTVar, st.OneWayDelay, st.DeliveryRate = "", 0, 0, 0, 0, 0
+	st.LatestRTT, st.SinceLastRTT = 0, 0
 	st.QueuedBytes, st.QueueDelay, st.BytesInFlight = 0, 0, 0
 	st.BytesSent, st.BytesAcked, st.RecordsSent = 0, 0, 0
 	st.BytesReinjected, st.BytesOpportunistic, st.BytesRedundant = 0, 0, 0

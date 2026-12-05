@@ -14,8 +14,8 @@ import (
 
 type oneToken struct{ handle, psk []byte }
 
-func (g oneToken) Resolve(_ context.Context, _ []byte, _ netip.AddrPort) ([]byte, error) {
-	return g.psk, nil
+func (g oneToken) Resolve(_ context.Context, _ []byte, _ netip.AddrPort) (seal.Resolution, error) {
+	return seal.Resolution{PSK: g.psk}, nil
 }
 
 func (g oneToken) Credential(_ context.Context, _ seal.CredentialRequest) (*seal.Credential, error) {

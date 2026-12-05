@@ -407,8 +407,9 @@ func TestCacheEvictionAllocationsConstant(t *testing.T) {
 func TestCacheDemandWithdrawalUnpins(t *testing.T) {
 	cc := evictionCache(t, CarrierCacheOptions{MaxEntries: 4})
 	c := new(Conn)
-	ctl := &SessionController{cache: cc, recoveryDirections: map[CarrierCacheKey]Directions{ek("A"): Send, ek("B"): Receive}}
-	sc := &SessionControl{c: c, ctl: ctl, recoveryNeed: Send | Receive}
+	ctl := &SessionController{cache: cc}
+	table := &candidateRegistry{recovery: map[CarrierCacheKey]Directions{ek("A"): Send, ek("B"): Receive}}
+	sc := &SessionControl{c: c, ctl: ctl, recoveryNeed: Send | Receive, recoveryTable: table}
 	cc.setRecoveryDemand(c, ek("A"), true)
 	cc.setRecoveryDemand(c, ek("B"), true)
 	if s := cc.Stats(); s.Pinned != 2 {
@@ -416,7 +417,7 @@ func TestCacheDemandWithdrawalUnpins(t *testing.T) {
 	}
 	// A failed takeover withdraws nothing; a committed one keeps what the
 	// next binding still needs.
-	next := &SessionControl{c: c, ctl: ctl, recoveryNeed: Send}
+	next := &SessionControl{c: c, ctl: ctl, recoveryNeed: Send, recoveryTable: table}
 	sc.withdrawRecoveryLocked(next)
 	if s := cc.Stats(); s.Pinned != 1 {
 		t.Fatalf("after takeover %+v", s)

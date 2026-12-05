@@ -30,6 +30,10 @@ type Peer struct {
 	// Handle is the PSK identity of the handshake (server side), nil
 	// without a PSK.
 	Handle []byte
+	// StaticKeyID is the KeyId of the static public key this server used in
+	// the handshake, the one Gate.Resolve chose or ServerConfig.StaticKey
+	// (server side); zero on a client.
+	StaticKeyID proto.KeyID
 	// AppData is the application data the peer sent, in message order (from a
 	// client messages 1 and 3, from a server message 2).
 	AppData []AppData

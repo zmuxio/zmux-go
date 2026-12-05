@@ -167,6 +167,9 @@ func (s *Session) AddPipe(o JoinOptions) (uint64, AddPipeResult, error) {
 	a.sendPrio, a.sendStandby = o.SendPriority, o.SendStandby
 	a.recvPrio, a.recvStandby = o.RecvPriority, o.RecvStandby
 	a.keepaliveLocal = o.Hold
+	if o.Hold {
+		a.enterKeepalive() // carried by the Hello
+	}
 	p.mp = a
 	if o.Dir != 1 { // up or bidi: we write
 		p.out = &outDir{lanes: []*outLane{{info: o.Out, confirmed: true}}, sig: o.OutSig}

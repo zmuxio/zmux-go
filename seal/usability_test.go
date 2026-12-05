@@ -22,7 +22,10 @@ func TestServerConfigValidate(t *testing.T) {
 		ok   bool
 	}{
 		{name: "default", mod: func(*seal.ServerConfig) {}, ok: true},
-		{name: "no Key", mod: func(s *seal.ServerConfig) { s.StaticKey = nil }, ok: false},
+		{name: "no Key, Profiles with a pre-shared key", mod: func(s *seal.ServerConfig) { s.StaticKey = nil }, ok: true},
+		{name: "no Key, Profile without a pre-shared key", mod: func(s *seal.ServerConfig) {
+			s.StaticKey, s.AcceptedProfiles = nil, []proto.Profile{3, 4}
+		}, ok: false},
 		{name: "no Gate", mod: func(s *seal.ServerConfig) { s.Gate = nil }, ok: false},
 		{name: "Join among the Profiles", mod: func(s *seal.ServerConfig) { s.AcceptedProfiles = []proto.Profile{1, 2} }, ok: false},
 		{name: "unknown Profile, not first", mod: func(s *seal.ServerConfig) { s.AcceptedProfiles = []proto.Profile{1, 3, 77} }, ok: false},

@@ -58,6 +58,7 @@ func TestReplacementBatchHeadroom(t *testing.T) {
 		{"clamped", 2, 1, 1},
 		{"no_headroom", 2, 0, 0},
 		{"half_group", 3, 3, 2},
+		{"full_steady_one_headroom", 3, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -99,6 +100,37 @@ func TestReplacementBatchHeadroom(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A free steady slot admits a replacement without JoinHeadroom: the
+// controller asks the same room function as the batch admission.
+func TestReplacementUsesFreeSteadySlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, client, server := fakeConfigs(func(cfg *Config) {
+			cfg.MaxIdleTimeout = -1
+			cfg.SessionPolicy.Limits.SteadyAttachments = 3
+			cfg.SessionPolicy.Limits.JoinHeadroom = new(0)
+		})
+		env := newMemMPEnv(t, client, server)
+		cleanupFakeMPEnv(t, env, clk)
+		old := testMember(t, env, "repair", Both).Member
+		sc := installTestController(t, "replacement-free-slot", env, nil)
+		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{
+			ID:     "pool",
+			Quotas: []MemberQuota{{ID: "service", Count: 2, Directions: Both, Candidates: []TargetCandidate{{ID: "repair"}}}},
+		}}, Replace: []ReplaceIntent{{ID: "migrate", Members: []MemberID{old}}}}
+		if err := sc.SetTarget(target); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		view, err := sc.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := view.Capacity.OwnAttachments; got != 3 || errors.Is(view.Block, ErrNoJoinCapacity) {
+			t.Fatalf("attachments = %d, want 3 (block %v)", got, view.Block)
+		}
+	})
 }
 
 func TestSessionPolicyUpdatesStabilityHold(t *testing.T) {

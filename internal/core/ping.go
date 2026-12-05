@@ -19,6 +19,7 @@ type pingState struct {
 	maxSent      uint64 // largest request seq + 1 sent
 	completed    uint64 // responses received (tickets)
 	lastRTT      Duration
+	lastRTTAt    Time   // when lastRTT was measured
 	fence        uint64 // seq+1 that completes the GOAWAY fence
 	pipe         uint64 // pipe that carried the outstanding request
 	nextTry      Time   // blocked by the plain QMux sliding window, or zero
@@ -143,7 +144,7 @@ func (s *Session) onPing(f *wire.Frame) *wire.Error {
 	p.respSeen = f.Value + 1
 	if p.outstanding != 0 && f.Value+1 >= p.outstanding {
 		rtt := s.now.Sub(p.sentAt)
-		p.lastRTT = rtt
+		p.lastRTT, p.lastRTTAt = rtt, s.now
 		p.outstanding = 0
 		p.completed++
 		s.tunePingSample(rtt)

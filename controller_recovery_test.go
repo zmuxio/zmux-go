@@ -58,7 +58,7 @@ func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 			t.Fatal(err)
 		}
 		failure := AttemptSnapshot{Candidate: out.ID, Cause: AttemptRecovery, Started: clk.Now(), Result: AttemptResult{Reason: ReasonDialFailed, Attribution: AttributionCarrier}}
-		env.client.locked(func() { old.observeAttemptLocked(failure, 0) })
+		env.client.locked(func() { old.observeAttemptLocked(failure, key, 0) })
 		score := func() RecoveryCadence { return cache.Score(key.Key, key.Kind, key.Variant).Recovery }
 		initial := score()
 		if initial.Advances != 1 || initial.Sampled != time.Second/2 {
@@ -72,14 +72,14 @@ func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 			t.Fatalf("handoff changed the shared sequence: %+v -> %+v", initial, got)
 		}
 		// The observation retains its issuing owner across the handoff.
-		env.client.locked(func() { old.observeAttemptLocked(failure, 0) })
+		env.client.locked(func() { old.observeAttemptLocked(failure, key, 0) })
 		if got := score(); got.Advances != 2 || got.Nominal != 2*time.Second || got.Sampled != time.Second/2 {
 			t.Fatalf("late failure: %+v", got)
 		}
 		if err := next.Release(); err != nil {
 			t.Fatal(err)
 		}
-		env.client.locked(func() { old.observeAttemptLocked(failure, 0) })
+		env.client.locked(func() { old.observeAttemptLocked(failure, key, 0) })
 		if got := score(); got != (RecoveryCadence{}) {
 			t.Fatalf("advanced without demand: %+v", got)
 		}
@@ -87,14 +87,17 @@ func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 		// sharer of the key still consumes late carrier evidence.
 		cache.setRecoveryDemand(env.server, key, true)
 		defer cache.setRecoveryDemand(env.server, key, false)
-		env.client.locked(func() { old.observeAttemptLocked(failure, 0) })
+		env.client.locked(func() { old.observeAttemptLocked(failure, key, 0) })
 		if got := score(); got.Advances != 1 || got.Sampled != time.Second {
 			t.Fatalf("late failure with a different live session: %+v", got)
 		}
 	})
 }
 
-func TestFeedbackTransferSplitsRiskAtKeyChange(t *testing.T) {
+// A takeover by a controller registering the candidate under another key
+// keeps the member's feedback on the member's own key: its risk interval
+// is not split.
+func TestFeedbackTransferKeepsMemberKey(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
 			cfg.MaxIdleTimeout = -1
@@ -110,25 +113,25 @@ func TestFeedbackTransferSplitsRiskAtKeyChange(t *testing.T) {
 		}
 		dst := newRecoveryTestController(t, ControllerOptions{Domain: "destination", ClockDomain: cc.ClockDomain, Cache: cache, Candidates: []Candidate{recoveryTestCandidate("repair", "destination", Both)}})
 		next := &SessionControl{ctl: dst, c: env.client}
+		start := clk.Now().Add(-2 * time.Second)
 		env.client.locked(func() {
 			f := old.feedback[id]
 			f.window = time.Time{}
-			f.risk = clk.Now().Add(-2 * time.Second)
+			f.risk = start
 			f.stable = true
 			cache.observeHealthyMember(f, clk.Now(), true)
 			old.transferFeedbackLocked(next)
-			if next.feedback[id] != f || f.key.Key != "destination" || !f.risk.Equal(clk.Now()) {
+			if next.feedback[id] != f || f.key.Key != "repair" || !f.risk.Equal(start) {
 				t.Fatalf("transferred feedback: %+v", f)
 			}
 		})
-		before := cache.Score("repair", CarrierRaw, "").ExposureSeconds
-		if before <= 1.99 || cache.Score("destination", CarrierRaw, "").ExposureSeconds != 0 {
-			t.Fatal("pre-cut risk charged to wrong key")
-		}
 		advanceClock(clk, time.Second)
 		env.client.locked(next.stopFeedbackLocked)
-		if got := cache.Score("destination", CarrierRaw, "").ExposureSeconds; got < 0.99 || got > 1 {
-			t.Fatalf("post-cut exposure %v", got)
+		if got := cache.Score("repair", CarrierRaw, "").ExposureSeconds; got < 2.99 || got > 3 {
+			t.Fatalf("member key exposure %v", got)
+		}
+		if got := cache.Score("destination", CarrierRaw, "").ExposureSeconds; got != 0 {
+			t.Fatalf("successor key exposure %v", got)
 		}
 	})
 }
@@ -143,7 +146,7 @@ func TestRecoveryOrderScoresAndRegistrationTies(t *testing.T) {
 			if err := cache.update(candKey("c", c), CacheUsable, CarrierObservation{}); err != nil {
 				t.Fatal(err)
 			}
-			got := ctl.recoveryOrder([]Candidate{b, c, a}, nil)
+			got := ctl.recoveryOrder(ctl.candidates(), []Candidate{b, c, a}, nil)
 			if got[0].ID != "c" || got[1].ID != "a" || got[2].ID != "b" {
 				t.Fatalf("recovery order: %v %v %v", got[0].ID, got[1].ID, got[2].ID)
 			}

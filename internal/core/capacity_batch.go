@@ -49,7 +49,6 @@ func (s *Session) beginCapacityBatch(revision, minEpoch uint64, deadline Time, a
 	if s.now >= deadline || deadline == Never && !recovery {
 		return nil, ErrJoinTimeout
 	}
-	removing := 0
 	for i, id := range drain {
 		m := s.member(id)
 		if m == nil {
@@ -57,11 +56,6 @@ func (s *Session) beginCapacityBatch(revision, minEpoch uint64, deadline Time, a
 		}
 		if m.batch != nil || slices.Contains(drain[:i], id) {
 			return nil, ErrCapacityBlocked
-		}
-		for _, p := range m.pipes {
-			if p.mp.joinerLocal {
-				removing++
-			}
 		}
 	}
 	count := 0
@@ -78,7 +72,7 @@ func (s *Session) beginCapacityBatch(revision, minEpoch uint64, deadline Time, a
 	}
 	if count != 0 {
 		covered, _ := s.Coverage(nil)
-		if err := s.allowCapacityBatch(count, directions, removing, s.RequiredDirections()&^covered); err != nil {
+		if err := s.allowCapacityBatch(count, directions, s.drainedJoins(drain), s.RequiredDirections()&^covered); err != nil {
 			return nil, err
 		}
 	}
@@ -94,12 +88,40 @@ func (s *Session) beginCapacityBatch(revision, minEpoch uint64, deadline Time, a
 	return b, nil
 }
 
-// ReplacementJoinRoom is the temporary attachment space available to local replacements.
-func (s *Session) ReplacementJoinRoom() int {
+// ReplacementJoinRoom is the number of local attachments a replacement
+// batch draining drain may add now: the rule BeginCapacityBatch applies.
+func (s *Session) ReplacementJoinRoom(drain []MemberID) int {
 	if s.mp == nil {
 		return 0
 	}
-	return max(0, min(s.policy.Limits.JoinHeadroom, s.joinCap(true)-s.ownGoing()-s.mp.reservedJoins))
+	return s.replacementRoom(s.drainedJoins(drain))
+}
+
+// drainedJoins counts the local attachments of the drained members: only
+// those return a steady slot when the members retire. Unknown members
+// count nothing.
+func (s *Session) drainedJoins(drain []MemberID) int {
+	n := 0
+	for _, id := range drain {
+		if m := s.member(id); m != nil {
+			for _, p := range m.pipes {
+				if p.mp != nil && p.mp.joinerLocal {
+					n++
+				}
+			}
+		}
+	}
+	return n
+}
+
+// replacementRoom is the single rule for replacement capacity. A
+// replacement first takes free steady slots, then the slots its drained
+// local attachments will return; JoinHeadroom bounds only what coexists
+// beyond the steady quota, through the join cap.
+func (s *Session) replacementRoom(removing int) int {
+	m := s.mp
+	steadyRoom := s.maintenanceJoinRoom() - m.reservedJoins
+	return max(0, min(max(steadyRoom, 0)+removing, s.joinCap(true)-s.ownGoing()-m.reservedJoins))
 }
 
 func (s *Session) allowCapacityBatch(n int, directions Directions, removing int, need Directions) error {
@@ -110,16 +132,17 @@ func (s *Session) allowCapacityBatch(n int, directions Directions, removing int,
 	if s.now < m.backoffUntil {
 		return ErrCapacityBlocked
 	}
-	recovery := directions&need != 0
-	steadyRoom := s.maintenanceJoinRoom() - m.reservedJoins
-	if n > steadyRoom && !recovery && (removing == 0 || n-removing > max(steadyRoom, 0)) {
-		return ErrCapacityBlocked
+	if directions&need == 0 {
+		if n > s.replacementRoom(removing) {
+			return ErrCapacityBlocked
+		}
+		return nil
 	}
 	room := s.joinCap(true) - s.ownGoing() - m.reservedJoins
 	if n > room {
 		// A suspended session may reclaim one failed or redundant path
 		// for a Join supplying missing coverage.
-		if n != room+1 || s.state != StateSuspended || !recovery ||
+		if n != room+1 || s.state != StateSuspended ||
 			!s.makeRoom(true, directions&DirectionReceive != 0, directions&DirectionSend != 0) {
 			return ErrCapacityBlocked
 		}

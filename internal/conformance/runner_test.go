@@ -1379,7 +1379,7 @@ func eventObj(e core.Event) (string, map[string]any) {
 	case core.EvTierSaturation, core.EvPipePriority, core.EvPipeQuality,
 		core.EvCapacityBelow, core.EvCapacityRestored, core.EvJoinKeys, core.EvPipeAttached,
 		core.EvEpochCommitted, core.EvEpochDeleted, core.EvLocatorAdded, core.EvLocatorRemoved, core.EvDatagramPath,
-		core.EvStreamPlaced, core.EvStreamGapStarted, core.EvStreamGapFilled, core.EvPipePathQuality, core.EvPipeHealth, core.EvShaping, core.EvPipeHold, core.EvFirstRTT:
+		core.EvStreamPlaced, core.EvStreamGapStarted, core.EvStreamGapFilled, core.EvPipePathQuality, core.EvPipeHealth, core.EvShaping, core.EvPipeHold, core.EvPipeHoldSettled, core.EvFirstRTT:
 		// Not in the trace vocabulary.
 	}
 	return "other", nil

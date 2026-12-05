@@ -1,7 +1,10 @@
 package zmux
 
 import (
+	"context"
+	"errors"
 	"io"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -93,6 +96,172 @@ func TestHeldJoinEndToEnd(t *testing.T) {
 		waitHoldEvent(t, e.server, p.ID(), false)
 		if p.Options().Hold {
 			t.Fatal("options still say held")
+		}
+	})
+}
+
+func waitEvent(t *testing.T, c *Conn, kind EventKind, id PipeID) Event {
+	t.Helper()
+	for {
+		ev, err := c.NextEvent(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind == kind && ev.PipeID == id {
+			return ev
+		}
+	}
+}
+
+// WaitHeld end to end: a hold set at run time and a join held from its
+// Hello both settle, reported by PipeStats.HoldSettled and one
+// EventPipeHoldSettled; a pipe this end does not hold is ErrPipeNotHeld,
+// and the release clears the settled state.
+func TestWaitHeldEndToEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newMemMPEnv(t, mpConfig(), mpConfig())
+		p := e.addPipe(t, PipeOptions{})
+		if err := p.WaitHeld(t.Context()); !errors.Is(err, ErrPipeNotHeld) {
+			t.Fatalf("not held: %v", err)
+		}
+		if err := p.Update(PipeUpdate{Hold: Set(true)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.WaitHeld(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if st := pipeStatsOf(t, e.client, p.ID()); !st.Held || !st.HoldSettled {
+			t.Fatalf("stats held %v, settled %v", st.Held, st.HoldSettled)
+		}
+		if ev := waitEvent(t, e.client, EventPipeHoldSettled, p.ID()); !ev.Held || ev.HeldBy != HoldLocal {
+			t.Fatalf("settled event held %v by %v", ev.Held, ev.HeldBy)
+		}
+		// The peer's view: held by the peer, nothing settled locally.
+		if st := pipeStatsOf(t, e.server, p.ID()); !st.Held || st.HoldSettled {
+			t.Fatalf("server stats held %v, settled %v", st.Held, st.HoldSettled)
+		}
+		if err := p.WaitHeld(t.Context()); err != nil {
+			t.Fatalf("a settled hold: %v", err)
+		}
+		if err := p.Update(PipeUpdate{Hold: Set(false)}); err != nil {
+			t.Fatal(err)
+		}
+		if st := pipeStatsOf(t, e.client, p.ID()); st.Held || st.HoldSettled {
+			t.Fatalf("released: held %v, settled %v", st.Held, st.HoldSettled)
+		}
+
+		q := e.addPipe(t, PipeOptions{Hold: true})
+		if err := q.WaitHeld(t.Context()); err != nil {
+			t.Fatalf("held join: %v", err)
+		}
+		if st := pipeStatsOf(t, e.client, q.ID()); !st.HoldSettled {
+			t.Fatal("held join not settled")
+		}
+	})
+}
+
+// A wait the peer cannot complete (the PIPE_STATUS stays unsent) ends with
+// the context, leaving the hold; with the release (followed by a new hold)
+// with ErrPipeNotHeld, and with the pipe's failure with ErrPipeGone.
+func TestWaitHeldEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newMemMPEnv(t, mpConfig(), mpConfig())
+		p := e.addPipe(t, PipeOptions{})
+		e.client.locked(func() {
+			for _, id := range []uint64{0, uint64(p.ID())} {
+				e.client.s.SetWritable(id, 0, false, e.client.clk.now())
+			}
+		})
+		if err := p.Update(PipeUpdate{Hold: Set(true)}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if err := p.WaitHeld(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("canceled: %v", err)
+		}
+		if st := pipeStatsOf(t, e.client, p.ID()); !st.Held || st.HoldSettled {
+			t.Fatalf("after cancellation: held %v, settled %v", st.Held, st.HoldSettled)
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- p.WaitHeld(t.Context()) }()
+		synctest.Wait()
+		if err := p.Update(PipeUpdate{Hold: Set(false)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Update(PipeUpdate{Hold: Set(true)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrPipeNotHeld) {
+			t.Fatalf("released and held again: %v", err)
+		}
+
+		go func() { done <- p.WaitHeld(t.Context()) }()
+		synctest.Wait()
+		if err := p.Abort(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrPipeGone) {
+			t.Fatalf("aborted: %v", err)
+		}
+	})
+}
+
+// checkRTTAge checks a pipe's latest RTT sample, then that its age grows
+// with the session clock while no new sample arrives.
+func checkRTTAge(t *testing.T, c *Conn, id PipeID, floor time.Duration) {
+	t.Helper()
+	time.Sleep(time.Second) // the exchanges that followed the sample end
+	synctest.Wait()
+	st := pipeStatsOf(t, c, id)
+	if st.LatestRTT < floor || st.SinceLastRTT <= 0 {
+		t.Fatalf("pipe %d: latest RTT %v (source %q), age %v", id, st.LatestRTT, st.RTTSource, st.SinceLastRTT)
+	}
+	time.Sleep(100 * time.Millisecond)
+	later := pipeStatsOf(t, c, id)
+	if later.LatestRTT != st.LatestRTT || later.SinceLastRTT != st.SinceLastRTT+100*time.Millisecond {
+		t.Fatalf("pipe %d: sample %v aged %v, then %v aged %v 100 ms later", id, st.LatestRTT, st.SinceLastRTT, later.LatestRTT, later.SinceLastRTT)
+	}
+	if later.SinceLastRTT > later.AttachedFor && later.AttachedFor > 0 {
+		t.Fatalf("pipe %d: sample older than the pipe", id)
+	}
+}
+
+// PipeStats reports each pipe's latest RTT sample, its age on the session
+// clock and the member owning the pipe (Conn.MemberOf), on a single pipe
+// and under multipath, before and after another pipe joined.
+func TestPipeStatsLatestRTT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		c, _ := pair(t, newDelayConn(a, 10*time.Millisecond, 1e9, 1<<20), b, nil, nil)
+		if _, err := c.Ping(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		checkRTTAge(t, c, 0, 10*time.Millisecond)
+	})
+	synctest.Test(t, func(t *testing.T) {
+		e := newMemMPEnv(t, mpConfig(), mpConfig())
+		if st := pipeStatsOf(t, e.client, 0); st.LatestRTT == 0 && st.SinceLastRTT != 0 {
+			t.Fatalf("no sample, age %v", st.SinceLastRTT)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		nc, err := e.dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := e.client.AddPipe(ctx, NetPipe(newDelayConn(nc, 20*time.Millisecond, 1e9, 1<<20)), PipeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.WaitFirstRTT(ctx); err != nil {
+			t.Fatal(err)
+		}
+		checkRTTAge(t, e.client, p.ID(), 20*time.Millisecond)
+		st := pipeStatsOf(t, e.client, p.ID())
+		if m, err := e.client.MemberOf(p.ID()); err == nil && st.MemberID != m || err != nil && st.MemberID != 0 {
+			t.Fatalf("MemberID %v, MemberOf %v, %v", st.MemberID, m, err)
 		}
 	})
 }

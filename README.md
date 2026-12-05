@@ -442,6 +442,10 @@ connection. Each controller owns one isolation domain. Register each
 candidate with a stable `CandidateID`, opaque cache key and exact Join
 layout. A `SessionTarget` describes the complete members to maintain,
 per-direction preferences and any explicit replacements.
+`RekeyCandidates` moves candidates to new cache keys, for example after a
+network change: later starts are ranked and admitted under the new keys,
+while existing members and attempts keep reporting to the key they
+started with.
 
 With `ResumeTimeout` configured, coverage loss suspends a session until a
 new Join arrives or the grace period ends. The controller repairs missing

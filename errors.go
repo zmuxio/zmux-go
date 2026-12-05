@@ -411,6 +411,9 @@ var (
 	// ErrPipeGone is returned by Pipe methods once the session no longer
 	// knows the attachment.
 	ErrPipeGone = core.ErrPipeGone
+	// ErrPipeNotHeld is returned by Pipe.WaitHeld when this endpoint does
+	// not hold the pipe, or released its hold while waiting.
+	ErrPipeNotHeld = core.ErrPipeNotHeld
 	// ErrPipeDirection means the attachment has no send direction.
 	ErrPipeDirection = errors.New("zmux: pipe has no send direction")
 	// ErrPipeAborted is what Pipe.Wait returns for a pipe this endpoint

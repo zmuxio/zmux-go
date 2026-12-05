@@ -200,6 +200,7 @@ func (s *Session) reinjectPipe(p *Pipe) {
 	if episode {
 		s.stats.Reinjections++
 	}
+	s.checkKeepaliveSettled(p)
 	s.wakeAllWriters()
 }
 
@@ -261,8 +262,14 @@ func (s *Session) acked(d *frameDesc) {
 			s.maybeRetire(p)
 			s.refreshPathTopology()
 		}
+	case dStatus:
+		// The peer applied the request, a local hold included; the
+		// acknowledgement may come on another pipe's lane.
+		if p := s.pipe(d.id); p != nil && p.mp != nil && !p.mp.retired {
+			s.keepaliveStatusAcked(p, d.val)
+		}
 	case dStop, dMaxData, dMaxStreamData, dMaxStreams, dDataBlocked, dStreamDataBlocked,
-		dStreamsBlocked, dGoAway, dStatus, dAbandonID:
+		dStreamsBlocked, dGoAway, dAbandonID:
 		// Delivered; nothing waits on the acknowledgement.
 	}
 }

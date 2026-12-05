@@ -18,7 +18,7 @@ func TestControllerManualBatchCannotSettleAcrossBindingCut(t *testing.T) {
 				env := newMemMPEnv(t, client, server)
 				cleanupFakeMPEnv(t, env, clk)
 				old := installTestController(t, "manual-predecessor", env, nil)
-				candidate := old.ctl.opts.Candidates[0]
+				candidate := old.ctl.candidates().list[0]
 				capacity, err := env.client.Capacity()
 				if err != nil {
 					t.Fatal(err)

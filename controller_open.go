@@ -153,10 +153,14 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 		var next time.Time
 		var blocked error
 		if !now.Before(startAfter) {
+			// The order stays fixed for the open; each start takes the
+			// candidate's current key.
+			reg := ctl.candidates()
 			for _, c := range candidates {
 				if used[c.ID] {
 					continue
 				}
+				c = reg.candidate(c.ID)
 				after := ctl.opts.DialAfter[c.ID]
 				if now.Before(after) {
 					ctl.suppressStart(&demand, candKey(c.CacheKey, c), after, ErrControllerDialAfter)
@@ -223,6 +227,10 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 				result.c.locked(func() {
 					result.c.nextAttempt = starts.finish()
 					result.c.s.SetBootstrapCandidate(string(result.resource.candidate.ID))
+					// The bootstrap member belongs to its admission key.
+					if m := result.c.s.CandidateIdentity(result.c.s.MemberOf(0)); m != nil {
+						result.resource.candidate.recordAttribution(m)
+					}
 				})
 				return result.c, nil
 			}
@@ -248,7 +256,7 @@ func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Confi
 		if err != nil {
 			return nil, err
 		}
-		work.demand.starts.started(candKey(candidate.CacheKey, candidate))
+		work.demand.starts.started(work.key.cacheKey())
 		r.Attempt, started = id, true
 		return openCandidate(ctx, r, candidate)
 	}, req)
@@ -264,7 +272,7 @@ func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Confi
 	if err == nil {
 		ready.pipe = ps[0]
 	} else {
-		key := candKey(candidate.CacheKey, candidate)
+		key := work.key.cacheKey()
 		if !started {
 			ctl.suppressStart(work.demand, key, time.Time{}, err)
 		} else if !panicked && attempt.Err() == nil && !errors.Is(err, ErrInvalidConfig) {
@@ -290,7 +298,7 @@ func (ctl *SessionController) bootstrap(ctx context.Context, cfg *Config, resour
 		c.Abort(0, "bootstrap deadline")
 		err = context.DeadlineExceeded
 	}
-	key := candKey(resource.candidate.CacheKey, resource.candidate)
+	key := resource.work.key.cacheKey()
 	if err == nil {
 		_ = ctl.cache.update(key, CacheUsable, CarrierObservation{})
 		ctl.cache.confirmRecovery(key)

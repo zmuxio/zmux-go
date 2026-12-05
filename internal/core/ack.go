@@ -69,7 +69,6 @@ type pipeSend struct {
 	delivered           uint64
 	deliveredAt         Time
 	firstSentAt         Time
-	rttAt               Time   // last RTT sample
 	elicitEnd           uint64 // send order after the last ack-eliciting byte
 	prevOK              bool
 	// gated: the carrier, which reports a backlog but has no low-water
@@ -108,13 +107,14 @@ type rttEst struct {
 	min      Duration
 	minAt    Time
 	latest   Duration
+	latestAt Time // when latest was taken; 0 before the first sample
 }
 
 // update takes one sample and returns the adjusted value. A quiet sample
 // (taken while the session is quiet, its answer returning on the probed
 // pipe pair) does not enter the minimum once there is one.
 func (r *rttEst) update(sample, ackDelay, maxAckDelay Duration, now Time, quiet bool) Duration {
-	r.latest = sample
+	r.latest, r.latestAt = sample, now
 	if !r.has {
 		r.has = true
 		r.min, r.minAt = sample, now
@@ -541,8 +541,9 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			}
 			// A late entry (ACK Delay above the peer's maximum, typically
 			// the redundant copy) gives no RTT sample, unless the pipe has
-			// had none for 1 s or has never had one.
-			late := ad > a.peerDelay && ps.rttAt != 0 && now.Sub(ps.rttAt) < Second
+			// had none for 1 s or has never had one. Under multipath the
+			// attachment's estimator counts: pipe 0 starts it afresh.
+			late := ad > a.peerDelay && r.latestAt != 0 && now.Sub(r.latestAt) < Second
 			if !late && (p.sampleOK(last.sent) || last.probe && ps.paced(i, now)) {
 				quiet := p.mp != nil && s.quiet()
 				minBefore, minAtBefore, hadRTT := r.min, r.minAt, r.has
@@ -573,7 +574,6 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 					ev.fwd = int64(a.ackTime) - int64(e.Delay) - last.sent.Sub(s.start)/Microsecond
 					ev.hasFwd = true
 				}
-				ps.rttAt = now
 				if p.in != nil {
 					s.publishDirection(p, DirectionReceive, CurrentRTTEvidence, 0)
 				}

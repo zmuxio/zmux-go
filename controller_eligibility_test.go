@@ -179,7 +179,7 @@ func TestCandidateEligibilityDirectionalSelectionAndFence(t *testing.T) {
 		upgrade := func(want CandidateID) {
 			t.Helper()
 			q := &MemberQuota{Directions: Send, Candidates: []TargetCandidate{{ID: a.ID}, {ID: b.ID}}}
-			if got := sc.upgradeCandidate(b.ID, q); got != want {
+			if got := sc.upgradeCandidate(sc.ctl.candidates(), b.ID, q); got != want {
 				t.Fatalf("upgrade candidate = %q, want %q", got, want)
 			}
 		}
