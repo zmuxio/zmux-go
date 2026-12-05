@@ -92,7 +92,7 @@ func (s *Session) SpliceFlushPrefix(st *Stream, boundary uint64) (uint64, error)
 // the direction asks its limiter. Admission rechecks the choice under lock.
 func (s *Session) SpliceDatagramClass(r DatagramRequest, members []DatagramGroupMember) (DatagramAdmission, error) {
 	plan, class, err := s.planDatagramGroup(r, members)
-	if r.Egress != nil {
+	if r.Egress != nil && err == nil {
 		*r.Egress = plan.egress
 	}
 	return class, err
@@ -125,7 +125,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 		members[i].Queued = false
 	}
 	plan, result, err := s.planDatagramGroup(r, members)
-	if r.Egress != nil {
+	if r.Egress != nil && err == nil {
 		*r.Egress = plan.egress
 	}
 	if result != DatagramQueued {

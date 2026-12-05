@@ -738,7 +738,7 @@ type DatagramRequest struct {
 // AdmitDatagram decides representation and queues an original in the same owner commit.
 func (s *Session) AdmitDatagram(r DatagramRequest) (DatagramAdmission, error) {
 	plan, result, err := s.planDatagram(r, len(r.Payload))
-	if r.Egress != nil {
+	if r.Egress != nil && err == nil {
 		*r.Egress = plan.egress
 	}
 	if result != DatagramQueued {

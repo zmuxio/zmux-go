@@ -89,7 +89,7 @@ func (s *Session) packetPathMax(p *Pipe, form uint8) int {
 		return datagramDataMax(min(s.peerMaxDgram, uint64(s.recMax(p.out.lane(0)))), false)
 	case PacketEgressCapsule:
 		if l := p.out.lane(0); l != nil && l.confirmed && !l.shut {
-			return int(min(uint64(math.MaxInt)-24, varint.MaxVarint-8))
+			return min(math.MaxInt-24, varint.MaxVarint-8)
 		}
 	}
 	return -1

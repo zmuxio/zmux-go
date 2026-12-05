@@ -695,7 +695,7 @@ func (s *Session) PipeWriteFailed(pipe, lane uint64, err error, fault *PhysicalF
 			}
 		}
 	}
-	if lane == 0 && s.canReadAfterWriteFailure(p, fault) {
+	if lane == 0 && p != nil && s.canReadAfterWriteFailure(p, fault) {
 		if !p.out.failed {
 			p.out.failed = true
 			if !s.feat.Multipath {

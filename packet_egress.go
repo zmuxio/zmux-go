@@ -13,9 +13,9 @@ type PacketEgressForms uint8
 
 // Packet egress representation flags.
 const (
-	PacketEgressNative  PacketEgressForms = PacketEgressForms(core.PacketEgressNative)  // carrier channel DATAGRAM
-	PacketEgressRecord  PacketEgressForms = PacketEgressForms(core.PacketEgressRecord)  // DATAGRAM frame in a record
-	PacketEgressCapsule PacketEgressForms = PacketEgressForms(core.PacketEgressCapsule) // reliable DATAGRAM capsule
+	PacketEgressNative  = PacketEgressForms(core.PacketEgressNative)  // carrier channel DATAGRAM
+	PacketEgressRecord  = PacketEgressForms(core.PacketEgressRecord)  // DATAGRAM frame in a record
+	PacketEgressCapsule = PacketEgressForms(core.PacketEgressCapsule) // reliable DATAGRAM capsule
 )
 
 // PacketEgressCandidate identifies an existing outgoing pipe. A capsule

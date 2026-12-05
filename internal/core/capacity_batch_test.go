@@ -16,6 +16,9 @@ func replacementSession(steady, headroom int) *Session {
 
 func replacementMember(s *Session, local bool) MemberID {
 	m := s.NewMember("c", DirectionBoth, 1)
+	if m == nil {
+		panic("member IDs exhausted")
+	}
 	p := &Pipe{id: uint64(len(s.pipes) + 1), mp: &attach{joinerLocal: local, out: OutActive, in: InOpen}}
 	s.pipes = append(s.pipes, p)
 	m.pipes, p.member = append(m.pipes, p), m
