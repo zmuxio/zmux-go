@@ -99,7 +99,12 @@ func (a *Attempt) armDeadlineLocked() {
 				a.armDeadlineLocked()
 				return
 			}
-			a.finishLocked(ReasonDeadline, context.DeadlineExceeded, 0)
+			// A confirmation already received is applied first.
+			c.timerVerdictLocked(func() {
+				if !a.done && a.deadlineAt().Equal(deadline) {
+					a.finishLocked(ReasonDeadline, context.DeadlineExceeded, 0)
+				}
+			})
 		})
 	})
 }

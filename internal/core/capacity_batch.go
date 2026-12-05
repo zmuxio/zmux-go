@@ -27,7 +27,6 @@ type CapacityBatch struct {
 	drain    []MemberID
 	revision uint64
 	minEpoch uint64
-	deadline Time
 	finished bool
 	recovery bool
 }
@@ -77,7 +76,7 @@ func (s *Session) beginCapacityBatch(revision, minEpoch uint64, deadline Time, a
 		}
 	}
 	b := &CapacityBatch{s: s, plans: slices.Clone(add), drain: slices.Clone(drain), added: make([]*Member, len(add)),
-		reserved: make([]*JoinReservation, len(add)), revision: revision, minEpoch: minEpoch, deadline: deadline, recovery: recovery}
+		reserved: make([]*JoinReservation, len(add)), revision: revision, minEpoch: minEpoch, recovery: recovery}
 	for i, plan := range add {
 		b.reserved[i] = s.reserveJoins(plan.Attachments)
 	}
@@ -97,15 +96,15 @@ func (s *Session) ReplacementJoinRoom(drain []MemberID) int {
 	return s.replacementRoom(s.drainedJoins(drain))
 }
 
-// drainedJoins counts the local attachments of the drained members: only
-// those return a steady slot when the members retire. Unknown members
-// count nothing.
+// drainedJoins counts the drained members' attachments that still hold a
+// steady slot: only those return one when the members retire. Unknown
+// members count nothing.
 func (s *Session) drainedJoins(drain []MemberID) int {
 	n := 0
 	for _, id := range drain {
 		if m := s.member(id); m != nil {
 			for _, p := range m.pipes {
-				if p.mp != nil && p.mp.joinerLocal {
+				if p.mp.holdsSteadySlot() {
 					n++
 				}
 			}
@@ -150,14 +149,16 @@ func (s *Session) allowCapacityBatch(n int, directions Directions, removing int,
 	return nil
 }
 
+// Valid does not read the clock: the batch deadline is the host's
+// deadline verdict, which commits a batch committable when it runs and
+// otherwise cancels it. A commit before that verdict succeeds whenever
+// the batch is committable.
 func (b *CapacityBatch) Valid() error {
 	switch {
 	case b.finished:
 		return ErrTooLate
 	case b.s.isClosing():
 		return b.s.err
-	case b.s.now >= b.deadline:
-		return ErrJoinTimeout
 	case b.revision != b.s.policy.Revision:
 		return ErrPolicyConflict
 	}
@@ -280,12 +281,16 @@ func (b *CapacityBatch) CommitWithRetirement(admit func([]uint64) error) ([]Memb
 	if b.recovery {
 		return nil, ErrChangePending
 	}
+	// A drained member that left the session meanwhile (its attachments
+	// failed or were aborted) is already retired: the batch's goal for it
+	// is met. Failing the batch would roll back the replacement that
+	// covers its slot, a make-before-break inversion.
 	var pipes []uint64
+	draining := make([]MemberID, 0, len(b.drain))
 	for _, id := range b.drain {
 		var ok bool
-		pipes, ok = b.s.MemberPipes(id, pipes)
-		if !ok {
-			return nil, ErrUnknownMember
+		if pipes, ok = b.s.MemberPipes(id, pipes); ok {
+			draining = append(draining, id)
 		}
 	}
 	if b.s.Epoch() < b.minEpoch {
@@ -296,7 +301,8 @@ func (b *CapacityBatch) CommitWithRetirement(admit func([]uint64) error) ([]Memb
 		if b.s.memberLost(m) {
 			return nil, ErrUnknownMember
 		}
-		if !b.s.memberReady(m, len(b.drain) != 0) {
+		// Only a batch that still drains needs settled replacements.
+		if !b.s.memberReady(m, len(draining) != 0) {
 			pending = true
 		}
 	}
@@ -309,7 +315,7 @@ func (b *CapacityBatch) CommitWithRetirement(admit func([]uint64) error) ([]Memb
 		}
 	}
 	b.finish()
-	return slices.Clone(b.drain), nil
+	return draining, nil
 }
 
 // memberLost reports that a member can never become ready: it was

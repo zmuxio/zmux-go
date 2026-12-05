@@ -453,6 +453,8 @@ directions before growing quotas. Use `Conn.BeginChange` for explicit
 capacity changes. `StartMember` invokes a carrier opener and returns an
 `Attempt`. `Wait` observes confirmation and `Cancel` withdraws unconfirmed
 work. After replacements settle, `Commit` rechecks the complete drain set.
+At the batch deadline, after input already received is applied, a batch
+`Commit` would accept is committed; any other is rolled back.
 Each direction settles once it has current-episode proof and has served
 continuously for `Config.StabilityPolicy.HoldFor` since attachment or recovery.
 The hold defaults to five seconds. Proof can arrive at any point in that interval

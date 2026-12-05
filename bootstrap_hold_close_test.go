@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 // A session closed while its bootstrap pipe is held for BeforeActive still
@@ -15,7 +17,10 @@ import (
 func TestBootstrapHoldDeliversClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		entered := make(chan struct{})
+		// The bubble's clock: Windows sessions otherwise read QueryPerformanceCounter.
+		domain := NewClockDomain(timeshim.Real)
 		scfg := mpConfig()
+		scfg.ClockDomain = domain
 		scfg.BeforeActive = func(ctx context.Context, _ ActivePoint) error {
 			close(entered)
 			<-ctx.Done()
@@ -27,7 +32,9 @@ func TestBootstrapHoldDeliversClose(t *testing.T) {
 		go func() { _ = lst.HandlePipe(t.Context(), NetPipe(b), PipeHint{}) }()
 		peer := make(chan error, 1)
 		go func() {
-			c, err := Client(t.Context(), a, mpConfig())
+			ccfg := mpConfig()
+			ccfg.ClockDomain = domain
+			c, err := Client(t.Context(), a, ccfg)
 			if err == nil {
 				err = c.Wait()
 			}

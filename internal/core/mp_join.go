@@ -1154,11 +1154,17 @@ func (s *Session) JoinSlots() int {
 	return max(0, min(s.joinCap(true)-s.ownAttachments(), s.maintenanceJoinRoom())-m.reservedJoins)
 }
 
+// holdsSteadySlot reports whether a is a live local attachment counted
+// against SteadyAttachments: failed and retired ones no longer are, even
+// while the peer still counts them toward the join cap.
+func (a *attach) holdsSteadySlot() bool {
+	return a != nil && a.joinerLocal && !a.retired && a.out != OutFailed && (a.out != OutNone || a.in != InEnded)
+}
+
 func (s *Session) maintenanceJoinRoom() int {
 	n := 0
 	for _, p := range s.pipes {
-		a := p.mp
-		if a != nil && a.joinerLocal && !a.retired && a.out != OutFailed && (a.out != OutNone || a.in != InEnded) {
+		if p.mp.holdsSteadySlot() {
 			n++
 		}
 	}

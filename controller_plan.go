@@ -710,7 +710,11 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		sc.setProgress(current, p.deficit, tx.deadline, err)
 		select {
 		case <-tx.ctx.Done():
-			return time.Time{}, tx.ctx.Err()
+			// The deadline verdict may have committed the batch.
+			if _, err := tx.commit(sc.reserveRetirementLocked); err == nil {
+				return time.Time{}, nil
+			}
+			return time.Time{}, context.Cause(tx.ctx)
 		case <-result.Capacity.Changed:
 		case <-domain:
 		}

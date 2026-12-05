@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 func pipeStatsOf(t *testing.T, c *Conn, id PipeID) PipeStats {
@@ -234,14 +236,18 @@ func checkRTTAge(t *testing.T, c *Conn, id PipeID, floor time.Duration) {
 func TestPipeStatsLatestRTT(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		c, _ := pair(t, newDelayConn(a, 10*time.Millisecond, 1e9, 1<<20), b, nil, nil)
+		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		c, _ := pair(t, newDelayConn(a, 10*time.Millisecond, 1e9, 1<<20), b, cfg, cfg)
 		if _, err := c.Ping(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		checkRTTAge(t, c, 0, 10*time.Millisecond)
 	})
 	synctest.Test(t, func(t *testing.T) {
-		e := newMemMPEnv(t, mpConfig(), mpConfig())
+		cc, sc := mpConfig(), mpConfig()
+		cc.ClockDomain = NewClockDomain(timeshim.Real)
+		sc.ClockDomain = cc.ClockDomain
+		e := newMemMPEnv(t, cc, sc)
 		if st := pipeStatsOf(t, e.client, 0); st.LatestRTT == 0 && st.SinceLastRTT != 0 {
 			t.Fatalf("no sample, age %v", st.SinceLastRTT)
 		}

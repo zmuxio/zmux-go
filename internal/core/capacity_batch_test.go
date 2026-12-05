@@ -68,3 +68,19 @@ func TestReplacementRoomMatchesAdmission(t *testing.T) {
 		})
 	}
 }
+
+// A drained member's failed local attachment already left the steady
+// count, so retiring it returns no further slot.
+func TestReplacementRoomSkipsFailedDrained(t *testing.T) {
+	s := replacementSession(2, 2)
+	failed := replacementMember(s, true)
+	replacementMember(s, true)
+	s.member(failed).pipes[0].mp.out = OutFailed
+	drain := []MemberID{failed}
+	if got := s.ReplacementJoinRoom(drain); got != 1 {
+		t.Fatalf("ReplacementJoinRoom = %d, want 1", got)
+	}
+	if err := s.allowCapacityBatch(2, DirectionBoth, s.drainedJoins(drain), 0); err == nil {
+		t.Fatal("batch of 2 admitted beyond the steady quota")
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 )
 
@@ -93,8 +94,17 @@ func (o *joinOutcome) deadlineAt() time.Time {
 	return o.deadline
 }
 
+// reasonLocked settles a join whose awaited event (attach, reply) the
+// caller has already observed when err is nil: the core judged its join
+// deadline when it applied that input, so the clock is not read again; a
+// late checker must not turn it into a timeout. A failure is still
+// attributed to the deadline when it ends past it.
 func (o *joinOutcome) reasonLocked(err error) error {
-	return o.reasonAtLocked(err, o.c.clk.source().Now())
+	var now time.Time
+	if err != nil {
+		now = o.c.clk.source().Now()
+	}
+	return o.reasonAtLocked(err, now)
 }
 
 func (o *joinOutcome) reasonAtLocked(err error, now time.Time) error {
@@ -113,14 +123,22 @@ func (o *joinOutcome) reasonAtLocked(err error, now time.Time) error {
 	switch {
 	case o.parent != nil && o.parent.Err() != nil:
 		err = o.parent.Err()
-	case errors.Is(err, ErrJoinTimeout) || !now.Before(o.deadlineAt()):
+	case errors.Is(err, ErrJoinTimeout) || !now.IsZero() && !now.Before(o.deadlineAt()):
 		err = fmt.Errorf("%w: %w", ErrJoinTimeout, context.DeadlineExceeded)
 	}
 
 	return err
 }
+
+// testHookJoinSucceeded, when set, runs under the session lock when a
+// join is settled by its success event, before the verdict (tests).
+var testHookJoinSucceeded atomic.Pointer[func(*joinOutcome)]
+
 func (o *joinOutcome) settleLocked(err error) error {
 	if !o.settled {
+		if h := testHookJoinSucceeded.Load(); h != nil && err == nil {
+			(*h)(o)
+		}
 		err = o.reasonLocked(err)
 		o.finishLocked(err)
 	}

@@ -631,7 +631,10 @@ func (s *Session) PipeEnded(pipe, lane uint64, graceful, partial bool, cause err
 	}
 	failed := (!graceful || partial) && !early
 	if s.feat.Multipath && s.transportLive() {
-		if pipe == 0 && lane == 0 && s.timers.writeLost != Never {
+		// The bounded wait after the only carrier's write failure ends
+		// only with the pipe's inbound side: a lane ending while others
+		// still read keeps it armed.
+		if pipe == 0 && (failed || allEnded) && s.timers.writeLost != Never {
 			if cause == nil || graceful {
 				cause = s.writeLostErr
 			}

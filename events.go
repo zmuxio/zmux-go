@@ -662,6 +662,7 @@ func (c *Conn) drainEventsLocked() bool {
 		case core.EvJoinAuthFailed:
 			q.push(Event{Kind: EventJoinAuthFailed, Reason: JoinAuthReason(e.Reason), Count: 1})
 		case core.EvEstablished:
+			c.establishedAt = c.clk.wall(c.s.Now())
 			c.hk.trace(traceItem{est: true})
 		case core.EvSuspended:
 			c.tightenAttemptDeadlinesLocked(e.At.Add(e.Wait))

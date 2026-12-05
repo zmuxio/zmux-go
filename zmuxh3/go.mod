@@ -13,7 +13,7 @@ require (
 
 require (
 	github.com/djylb/netx v0.0.0-20261129135958-56ad94a089e3 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )

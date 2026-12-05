@@ -870,12 +870,24 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 		// handshake run by the first Read) ends no session but its own.
 		hsFailed := err != nil && pd.id == 0 && lane == 0 && carrierHandshakeIncomplete(pd.hc.io)
 		consumed, dead := 0, false
+		slot := c.announceInput()
+		if h := testHookInputAnnounced.Load(); h != nil {
+			(*h)(c, pd.id, input.Len())
+		}
 		c.locked(func() {
+			applied := false
+			defer func() {
+				if !applied {
+					c.inputDroppedLocked(slot)
+				}
+			}()
 			if pd.dead { // replaced: its ID may already belong to another attachment
 				dead = true
 				if account != nil {
 					account.add(tally, true)
 				}
+				applied = true
+				c.inputAppliedLocked(slot)
 				return
 			}
 			now := c.clk.now()
@@ -924,6 +936,8 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 			if hold && c.s.Established() {
 				hold, holding = false, true
 			}
+			applied = true
+			c.inputAppliedLocked(slot)
 		})
 		if holding {
 			// The peer's parameters are processed: no further read until

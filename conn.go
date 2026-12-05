@@ -129,9 +129,18 @@ type Conn struct {
 	timerVersion  atomic.Uint64 // invalidates an early precise callback
 	timerArm      core.Time     // when the timer was armed to fire
 	timerLate     time.Duration // smoothed lateness of the host timer
-	firstTimeouts uint64
-	id            SessionID
-	handles       int
+	// Readers announce input they have read before taking the session
+	// lock (announceInput): in inputAnnounced[inputEpoch&1]. A timer
+	// firing while input is announced advances the epoch and leaves its
+	// protocol verdicts (timerOwed) to the readers announced in the old
+	// one, so input already received is applied before any timeout is
+	// judged. Later announcements count in the new epoch and do not extend
+	// the wait: each reader it waits for passes the lock once.
+	inputEpoch     atomic.Uint64
+	inputAnnounced [2]atomic.Int32
+	firstTimeouts  uint64
+	id             SessionID
+	handles        int
 	// shapeFaults are the shaper panics already logged (session lock).
 	shapeFaults    uint64
 	sweepAt        core.Time
@@ -159,10 +168,26 @@ type Conn struct {
 	// earlyIn: the bootstrap carrier delivered early data, whose streams
 	// are replayable (set before the session is shared).
 	earlyIn bool
+	// establishedAt is when the input establishing the session was
+	// applied (session lock).
+	establishedAt time.Time
 	// A shaping deadline is met in place: the timer is armed lead before
 	// it, by the host timer's observed lateness, and the callback waits
 	// for the deadline itself.
 	timerPrecise bool
+	// timerOwed: a timer firing deferred its verdicts to the readers
+	// announced in epoch slot owedSlot: the core's (owedCore) and the
+	// host deadline verdicts (owedHost, see timerVerdictLocked). A firing
+	// while that deferral is outstanding waits for the following epoch
+	// (nextCore, nextHost). Released host verdicts (dueHost) run once the
+	// drive that released them has drained its events.
+	timerOwed bool
+	owedSlot  uint8
+	owedCore  bool
+	nextCore  bool
+	owedHost  []func()
+	nextHost  []func()
+	dueHost   []func()
 }
 
 var sigPool = sync.Pool{New: func() any { s := make([]*core.Signal, 0, 16); return &s }}
@@ -247,6 +272,16 @@ func (c *Conn) finishDrive(held *bool) {
 		}
 	}
 	wakeEvents := c.drainEventsLocked()
+	for len(c.dueHost) != 0 {
+		// Deadline verdicts released by input applied in this drive see
+		// the events that input produced (a confirmed join) first.
+		due := c.dueHost
+		c.dueHost = nil
+		for _, f := range due {
+			f()
+		}
+		wakeEvents = c.drainEventsLocked() || wakeEvents
+	}
 	if f := c.s.ShapeFaults(); f > c.shapeFaults {
 		c.shapeFaults = f
 		c.hk.warn("zmux: a Shaper, its factory or the HandshakeShaper panicked; the panic was contained (ShapingStats.Faults)")
@@ -458,6 +493,11 @@ func (c *Conn) rearmLocked(idleAt core.Time) {
 }
 
 func (c *Conn) rearmDriverLocked(idleAt core.Time) {
+	if c.owedCore || c.nextCore {
+		// The last reader the deferred firing waits for runs the due
+		// verdicts and rearms after them.
+		return
+	}
 	t := min(c.coreTimerAt, idleAt)
 	switch {
 	case c.handles == 0:
@@ -518,6 +558,91 @@ var timerFires atomic.Int64
 // (SetShaper).
 const maxTimerLead = 2 * time.Millisecond
 
+// announceInput records, before the session lock is taken, that a reader
+// holds input; it returns the epoch slot that inputAppliedLocked or
+// inputDroppedLocked ends.
+func (c *Conn) announceInput() uint8 {
+	slot := uint8(c.inputEpoch.Load() & 1)
+	c.inputAnnounced[slot].Add(1)
+	return slot
+}
+
+// inputAppliedLocked ends an announcement after its input was applied;
+// the last reader a timer firing waits for runs its verdicts.
+func (c *Conn) inputAppliedLocked(slot uint8) {
+	if c.inputAnnounced[slot].Add(-1) == 0 && c.timerOwed && c.owedSlot == slot {
+		c.releaseOwedLocked(true)
+	}
+}
+
+// inputDroppedLocked ends an announcement whose apply panicked: the
+// session is ending, no verdict runs.
+func (c *Conn) inputDroppedLocked(slot uint8) {
+	if c.inputAnnounced[slot].Add(-1) == 0 && c.timerOwed && c.owedSlot == slot {
+		c.releaseOwedLocked(false)
+	}
+}
+
+// releaseOwedLocked runs the verdicts the drained slot owed: the core's
+// at once (unless the session is ending), the host's after the drive's
+// events. Firings that came while the slot was owed now wait for the
+// readers of the following epoch, if any.
+func (c *Conn) releaseOwedLocked(apply bool) {
+	c.timerOwed = false
+	verdict := func(core bool, host []func()) {
+		if core && apply && !c.closing {
+			c.s.HandleTimeout(c.clk.now())
+		}
+		c.dueHost = append(c.dueHost, host...)
+	}
+	verdict(c.owedCore, c.owedHost)
+	c.owedCore, c.owedHost = false, nil
+	if next, host := c.nextCore, c.nextHost; next || len(host) != 0 {
+		c.nextCore, c.nextHost = false, nil
+		if c.deferVerdictsLocked() {
+			c.owedCore, c.owedHost = next, host
+		} else {
+			verdict(next, host)
+		}
+	}
+}
+
+// deferVerdictsLocked reports whether a due timer firing leaves its
+// verdicts to readers with announced input (Conn.inputEpoch).
+func (c *Conn) deferVerdictsLocked() bool {
+	if c.timerOwed {
+		panic("zmux: verdicts deferred twice")
+	}
+	if c.inputAnnounced[0].Load() == 0 && c.inputAnnounced[1].Load() == 0 {
+		return false
+	}
+	slot := uint8((c.inputEpoch.Add(1) - 1) & 1)
+	if c.inputAnnounced[slot].Load() == 0 {
+		return false // only announcements made after the firing
+	}
+	c.timerOwed, c.owedSlot = true, slot
+	return true
+}
+
+// timerVerdictLocked runs a host deadline verdict (an attempt or batch
+// deadline timer) under the same rule as the core's: input readers
+// announced before the firing apply it first, so a confirmation already
+// received is not lost to the timer. f re-checks its own state.
+func (c *Conn) timerVerdictLocked(f func()) {
+	switch {
+	case c.timerOwed:
+		c.nextHost = append(c.nextHost, f)
+	case c.deferVerdictsLocked():
+		c.owedHost = append(c.owedHost, f)
+	default:
+		f()
+	}
+}
+
+// testHookInputAnnounced, when set, runs in a reader between announcing
+// its input and taking the session lock (tests).
+var testHookInputAnnounced atomic.Pointer[func(*Conn, uint64, int)]
+
 func (c *Conn) waitPreciseTimer() {
 	var now core.Time
 	var at core.Time
@@ -571,7 +696,15 @@ func (c *Conn) onTimer() {
 			return false
 		}
 		if now >= c.coreTimerAt {
-			c.s.HandleTimeout(now)
+			// Input already read is applied before any verdict.
+			switch {
+			case c.timerOwed:
+				c.nextCore = true
+			case c.deferVerdictsLocked():
+				c.owedCore = true
+			default:
+				c.s.HandleTimeout(now)
+			}
 		}
 		return true
 	})

@@ -3,6 +3,7 @@ package zmux
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -103,6 +104,46 @@ func TestAttemptIDExhaustionDoesNotCallOpener(t *testing.T) {
 		})
 		if attempt != nil || !errors.Is(err, ErrAttemptIDExhausted) {
 			t.Fatalf("attempt %v, error %v", attempt, err)
+		}
+	})
+}
+
+// A replacement batch whose drained member leaves the session on its own
+// (its attachment aborts) before the commit still commits: the old member
+// is already retired, and failing the batch would roll back and drain the
+// confirmed replacement that fills its slot.
+func TestReplacementCommitsWhenDrainedMemberAlreadyLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const hold = 5 * time.Second
+		clk, cc, sc := fakeConfigs(func(c *Config) {
+			c.SessionPolicy.StabilityPolicy.HoldFor = Set(hold)
+			c.JoinTimeout = time.Minute
+			c.MaxIdleTimeout = -1
+		})
+		e := newMemMPEnv(t, cc, sc)
+		cleanupFakeMPEnv(t, e, clk)
+		old := testMember(t, e, "old", Both)
+		tx := testChange(t, e.client, []MemberSpec{testMemberSpec("replacement", Both)}, old.Member)
+		replacement := startTestMember(t, tx, testMemberOpener(e))
+		dead, _ := e.client.Pipe(old.Pipes[0])
+		if err := dead.Abort(); err != nil {
+			t.Fatal(err)
+		}
+		advanceClock(clk, hold)
+		if _, err := e.client.MemberOf(old.Pipes[0]); !errors.Is(err, ErrUnknownMember) {
+			t.Fatalf("aborted member still indexed: %v", err)
+		}
+		result, err := tx.Commit()
+		if err != nil || len(result.Draining) != 0 {
+			t.Fatalf("commit after the drained member left: %+v, %v", result, err)
+		}
+		for _, m := range result.Capacity.Members {
+			if m.ID == replacement.Member && (m.Draining || !m.Complete) {
+				t.Fatalf("replacement not kept: %+v", m)
+			}
+		}
+		if !slices.ContainsFunc(result.Capacity.Members, func(m MemberSnapshot) bool { return m.ID == replacement.Member }) {
+			t.Fatalf("replacement gone: %+v", result.Capacity.Members)
 		}
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -133,7 +134,9 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 	defer starts.finish()
 	candidates := ctl.order(nil, true)
 	prepared := make(chan bootstrapResource)
-	handshake := make(chan bootstrapResult)
+	// One handshake runs at a time; its result is always delivered, so
+	// an open that ends meanwhile still decides the session's fate.
+	handshake := make(chan bootstrapResult, 1)
 	used := make(map[CandidateID]bool, len(candidates))
 	var queue []bootstrapResource
 	defer func() {
@@ -147,6 +150,14 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 		booting    bool
 		outcome    error
 	)
+	defer func() {
+		if booting { // an early return: the running handshake is not taken
+			cancel()
+			if result := <-handshake; result.err == nil {
+				result.c.Abort(0, "bootstrap canceled")
+			}
+		}
+	}()
 	for setup.Err() == nil {
 		domain := ctl.watch()
 		now := clk.Now()
@@ -196,7 +207,7 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 			resource := queue[0]
 			queue = queue[1:]
 			booting = true
-			go ctl.bootstrap(setup, cfg, resource, handshake)
+			go ctl.bootstrap(cfg, resource, handshake)
 		}
 		if tails == 0 && !booting && len(queue) == 0 && len(used) == len(candidates) {
 			return nil, errors.Join(ErrNoEligibleCandidate, outcome)
@@ -224,15 +235,7 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 				if timer != nil {
 					timer.Stop()
 				}
-				result.c.locked(func() {
-					result.c.nextAttempt = starts.finish()
-					result.c.s.SetBootstrapCandidate(string(result.resource.candidate.ID))
-					// The bootstrap member belongs to its admission key.
-					if m := result.c.s.CandidateIdentity(result.c.s.MemberOf(0)); m != nil {
-						result.resource.candidate.recordAttribution(m)
-					}
-				})
-				return result.c, nil
+				return ctl.takeBootstrap(result, &starts), nil
 			}
 			outcome, startAfter = result.err, time.Time{}
 		}
@@ -240,7 +243,44 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 			timer.Stop()
 		}
 	}
+	if booting {
+		// The open ended while a handshake ran: setup's end stops it, and
+		// a session established before setup's deadline is still taken.
+		booting = false
+		result := <-handshake
+		if result.err == nil {
+			if establishedBefore(setup, result.c) {
+				return ctl.takeBootstrap(result, &starts), nil
+			}
+			result.c.Abort(0, "bootstrap canceled")
+		}
+	}
 	return nil, setup.Err()
+}
+
+func (ctl *SessionController) takeBootstrap(result bootstrapResult, starts *bootstrapStarts) *Conn {
+	result.c.locked(func() {
+		result.c.nextAttempt = starts.finish()
+		result.c.s.SetBootstrapCandidate(string(result.resource.candidate.ID))
+		// The bootstrap member belongs to its admission key.
+		if m := result.c.s.CandidateIdentity(result.c.s.MemberOf(0)); m != nil {
+			result.resource.candidate.recordAttribution(m)
+		}
+	})
+	return result.c
+}
+
+// establishedBefore reports whether c was established before setup's
+// deadline, setup having ended by that deadline: the session is judged
+// by when its establishing input was applied, not by when the open saw
+// it. A canceled setup takes no session.
+func establishedBefore(setup context.Context, c *Conn) bool {
+	deadline, ok := setup.Deadline()
+	if !ok || !errors.Is(setup.Err(), context.DeadlineExceeded) {
+		return false
+	}
+	at := lockedValue(c, func() time.Time { return c.establishedAt })
+	return !at.IsZero() && at.Before(deadline)
 }
 
 func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Config, candidate Candidate, work *controllerWork, starts *bootstrapStarts, results chan<- bootstrapResource) {
@@ -292,11 +332,18 @@ func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Confi
 	}
 }
 
-func (ctl *SessionController) bootstrap(ctx context.Context, cfg *Config, resource bootstrapResource, results chan<- bootstrapResult) {
+// testHookBootstrapStarted, when set, runs after Start returns a
+// bootstrap session and before the controller takes it (tests).
+var testHookBootstrapStarted atomic.Pointer[func(CandidateID)]
+
+func (ctl *SessionController) bootstrap(cfg *Config, resource bootstrapResource, results chan<- bootstrapResult) {
+	// Start bounds establishment by the attempt deadline: a session it
+	// returns was established (or handed over early) before the deadline
+	// fired. The clock is not read again here, since this goroutine may
+	// run late.
 	c, err := Start(resource.attempt, resource.pipe, RoleClient, cfg)
-	if deadline, ok := resource.attempt.Deadline(); err == nil && ok && !cfg.ClockDomain.clockSource().Now().Before(deadline) {
-		c.Abort(0, "bootstrap deadline")
-		err = context.DeadlineExceeded
+	if h := testHookBootstrapStarted.Load(); h != nil {
+		(*h)(resource.candidate.ID)
 	}
 	key := resource.work.key.cacheKey()
 	if err == nil {
@@ -317,12 +364,5 @@ func (ctl *SessionController) bootstrap(ctx context.Context, cfg *Config, resour
 	}
 	resource.releaseAttempt()
 	resource.work.releaseCleanup()
-	result := bootstrapResult{resource: resource, c: c, err: err}
-	select {
-	case results <- result:
-	case <-ctx.Done():
-		if c != nil {
-			c.Abort(0, "bootstrap canceled")
-		}
-	}
+	results <- bootstrapResult{resource: resource, c: c, err: err}
 }

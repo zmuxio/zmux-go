@@ -79,8 +79,12 @@ type ChangeRequest struct {
 	Drain          []MemberID
 	PolicyRevision uint64
 	Observed       uint64
-	Timeout        time.Duration
-	MinEpoch       uint64
+	// Timeout bounds the batch (zero: the join timeout). At its deadline,
+	// once input already received is applied, a batch Commit would accept
+	// is committed and any other is rolled back with
+	// context.DeadlineExceeded.
+	Timeout  time.Duration
+	MinEpoch uint64
 }
 
 // ChangeResult is the committed capacity and the members entering drain.
@@ -111,7 +115,9 @@ type CapacityChange struct {
 	ctx            context.Context
 	c              *Conn
 	batch          *core.CapacityBatch
-	cancel         context.CancelFunc
+	cancel         context.CancelCauseFunc
+	deadlineTimer  timeshim.Timer
+	result         *ChangeResult // set by a successful commit
 	stopEnd        func() bool
 	stop           func() bool
 	cause          AttemptCause
@@ -211,14 +217,14 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 			return nil, apiErr(err)
 		}
 		var deadline time.Time
-		var setup context.Context
-		var cancel context.CancelFunc
-		if cause == AttemptRecovery {
-			setup, cancel = context.WithCancel(ctx)
-		} else {
+		if cause != AttemptRecovery {
 			deadline = c.clk.wall(end)
-			setup, cancel = timeshim.WithDeadline(ctx, c.clk.source(), deadline)
 		}
+		// The batch deadline is not a context deadline: it is judged by
+		// the deadline verdict (armDeadlineLocked), after input already
+		// received, and context.Cause reports DeadlineExceeded once it
+		// rolled the batch back.
+		setup, cancel := context.WithCancelCause(ctx)
 		tx := &CapacityChange{c: c, batch: b, plans: plans, attempts: make([]*Attempt, len(plans)),
 			ctx: setup, cancel: cancel, deadline: deadline, trialTimeout: timeout, cause: cause}
 		if owner != nil {
@@ -232,8 +238,11 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 			tx.targetRevision = tx.owner.target.Revision
 		}
 		c.changes = append(c.changes, tx)
-		tx.stopEnd = context.AfterFunc(c.ctx, cancel)
+		tx.stopEnd = context.AfterFunc(c.ctx, func() { cancel(context.Canceled) })
 		tx.stop = context.AfterFunc(setup, func() { _ = tx.Cancel() })
+		if !deadline.IsZero() {
+			tx.armDeadlineLocked()
+		}
 		c.events.push(Event{Kind: EventBatchReserved, BindingGeneration: tx.generation, Batch: tx.id, Revision: tx.targetRevision})
 		return tx, nil
 	})
@@ -244,7 +253,9 @@ func (tx *CapacityChange) currentLocked() bool {
 }
 
 // Commit revalidates stability, current policy and coverage and starts the
-// whole drain set under the session owner.
+// whole drain set under the session owner. It does not read the clock: a
+// batch is committable until its deadline verdict, and a batch that
+// verdict committed returns the same result.
 func (tx *CapacityChange) Commit() (ChangeResult, error) {
 	return tx.commit(nil)
 }
@@ -256,29 +267,85 @@ func (tx *CapacityChange) commit(admitRetirement func([]uint64) error) (ChangeRe
 	c := tx.c
 	return lockedResult(c, func() (ChangeResult, error) {
 		c.s.SetNow(c.clk.now())
+		if tx.result != nil {
+			// The deadline verdict committed it (or an earlier Commit).
+			return *tx.result, nil
+		}
 		if !tx.currentLocked() {
 			return ChangeResult{}, ErrStaleBinding
 		}
 		if tx.ctx.Err() != nil && !tx.done {
 			tx.cancelLocked()
-			return ChangeResult{}, tx.ctx.Err()
 		}
-		ids, err := tx.batch.CommitWithRetirement(admitRetirement)
-		if err != nil {
-			return ChangeResult{Capacity: c.capacityLocked()}, apiErr(err)
+		if tx.ctx.Err() != nil {
+			return ChangeResult{}, context.Cause(tx.ctx)
 		}
-		for _, id := range ids {
-			c.events.push(Event{Kind: EventDrainCommitted, BindingGeneration: tx.generation, Batch: tx.id, Member: id})
-			if sc := tx.owner; sc != nil && intentsName(sc.target.Replace, id) {
-				if sc.replaced == nil {
-					sc.replaced = make(map[MemberID]bool)
-				}
-				sc.replaced[id] = true
-			}
-		}
-		tx.finishLocked()
-		return ChangeResult{Capacity: c.capacityLocked(), Draining: ids}, nil
+		return tx.commitLocked(admitRetirement)
 	})
+}
+
+// commitLocked commits a committable batch: the single commit path of
+// Commit, the controller and the deadline verdict.
+func (tx *CapacityChange) commitLocked(admitRetirement func([]uint64) error) (ChangeResult, error) {
+	c := tx.c
+	ids, err := tx.batch.CommitWithRetirement(admitRetirement)
+	if err != nil {
+		return ChangeResult{Capacity: c.capacityLocked()}, apiErr(err)
+	}
+	for _, id := range ids {
+		c.events.push(Event{Kind: EventDrainCommitted, BindingGeneration: tx.generation, Batch: tx.id, Member: id})
+		if sc := tx.owner; sc != nil && intentsName(sc.target.Replace, id) {
+			if sc.replaced == nil {
+				sc.replaced = make(map[MemberID]bool)
+			}
+			sc.replaced[id] = true
+		}
+	}
+	r := ChangeResult{Capacity: c.capacityLocked(), Draining: ids}
+	tx.result = &r
+	tx.finishLocked()
+	return r, nil
+}
+
+// armDeadlineLocked schedules the batch's deadline verdict. The verdict
+// runs after input already received (Conn.timerVerdictLocked): a batch
+// committable then is committed, as its owner's Commit would; any other
+// is rolled back with context.DeadlineExceeded. Nothing else expires a
+// batch by reading the clock.
+func (tx *CapacityChange) armDeadlineLocked() {
+	c := tx.c
+	deadline := tx.deadline
+	tx.deadlineTimer = timeshim.AfterFuncAt(c.clk.source(), deadline, func() {
+		c.locked(func() {
+			if tx.done {
+				return
+			}
+			if c.clk.source().Now().Before(deadline) {
+				tx.armDeadlineLocked()
+				return
+			}
+			c.timerVerdictLocked(tx.deadlineVerdictLocked)
+		})
+	})
+}
+
+func (tx *CapacityChange) deadlineVerdictLocked() {
+	if tx.done {
+		return
+	}
+	c := tx.c
+	c.s.SetNow(c.clk.now())
+	if tx.currentLocked() {
+		var admit func([]uint64) error
+		if sc := tx.owner; sc != nil {
+			admit = sc.reserveRetirementLocked
+		}
+		if _, err := tx.commitLocked(admit); err == nil {
+			return
+		}
+	}
+	tx.cancel(context.DeadlineExceeded)
+	tx.cancelLocked()
 }
 
 // Cancel withdraws uncommitted work. New members supplying unique coverage
@@ -305,7 +372,7 @@ func (tx *CapacityChange) cancelWithCauseLocked(cause error) {
 			if cause != nil {
 				a.finishLocked(ReasonCancelled, cause, 0)
 			} else {
-				a.finishLocked(a.cancellation(), tx.ctx.Err(), 0)
+				a.finishLocked(a.cancellation(), context.Cause(tx.ctx), 0)
 			}
 		}
 	}
@@ -323,7 +390,10 @@ func (tx *CapacityChange) finishLocked() {
 	}
 	tx.stop()
 	tx.stopEnd()
-	tx.cancel()
+	if tx.deadlineTimer != nil {
+		tx.deadlineTimer.Stop()
+	}
+	tx.cancel(context.Canceled)
 }
 
 // AttemptDisposition states whether the complete member entered service.
@@ -487,8 +557,8 @@ func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMem
 	if !tx.currentLocked() {
 		return nil, ErrStaleBinding
 	}
-	if err := tx.ctx.Err(); err != nil {
-		return nil, err
+	if tx.ctx.Err() != nil {
+		return nil, context.Cause(tx.ctx)
 	}
 	deadline, err := c.attemptDeadlineLocked(tx, reservedAt)
 	if err != nil {
@@ -571,7 +641,7 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func() er
 		switch {
 		case !a.tx.currentLocked() || a.tx.ctx.Err() != nil || !c.clk.source().Now().Before(a.deadlineAt()):
 			c.s.ReleaseOpener()
-			a.finishLocked(a.cancellation(), a.tx.ctx.Err(), 0)
+			a.finishLocked(a.cancellation(), context.Cause(a.tx.ctx), 0)
 		case need == 0:
 			c.s.ReleaseOpener()
 			a.finishLocked(ReasonNoLongerNeeded, nil, 0)
@@ -723,7 +793,9 @@ func (a *Attempt) attachedLocked(i int, err error) {
 }
 
 func (tx *CapacityChange) confirmAlternativeLocked(winner *Attempt) {
-	if !tx.currentLocked() || winner.ctx.Err() != nil || tx.ctx.Err() != nil || tx.c.closing || !tx.c.clk.source().Now().Before(winner.deadlineAt()) {
+	// The confirmation is the event: only the attempt's deadline timer
+	// (winner.ctx) expires it, not a clock read by a late owner.
+	if !tx.currentLocked() || winner.ctx.Err() != nil || tx.ctx.Err() != nil || tx.c.closing {
 		winner.finishLocked(winner.cancellation(), nil, 0)
 		return
 	}
@@ -763,7 +835,7 @@ func (a *Attempt) stillNeededLocked() bool {
 func (a *Attempt) cancellation() AttemptReason {
 	c := a.tx.c
 	switch {
-	case errors.Is(a.tx.ctx.Err(), context.DeadlineExceeded) || !c.clk.source().Now().Before(a.deadlineAt()):
+	case errors.Is(context.Cause(a.tx.ctx), context.DeadlineExceeded) || !c.clk.source().Now().Before(a.deadlineAt()):
 		return ReasonDeadline
 	case c.closing || c.s.Err() != nil:
 		return ReasonSessionClosed
@@ -783,7 +855,10 @@ func (a *Attempt) finishLocked(reason AttemptReason, err error, peerRetry time.D
 	current := a.tx.currentLocked()
 	if !current {
 		reason, err = ReasonCancelled, ErrStaleBinding
-	} else if c.closing || c.s.Err() != nil || a.ctx.Err() != nil || a.tx.ctx.Err() != nil || !c.clk.source().Now().Before(a.deadlineAt()) {
+	} else if c.closing || c.s.Err() != nil || a.ctx.Err() != nil || a.tx.ctx.Err() != nil ||
+		// A confirmation was judged against the deadline when its input
+		// was applied; reading the clock now would expire it late.
+		reason != ReasonConfirmed && !c.clk.source().Now().Before(a.deadlineAt()) {
 		reason = a.cancellation()
 	}
 	switch reason {
