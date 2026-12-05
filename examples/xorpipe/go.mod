@@ -2,7 +2,7 @@ module github.com/zmuxio/zmux-go/examples/xorpipe
 
 go 1.27
 
-require github.com/zmuxio/zmux-go v1.6.6
+require github.com/zmuxio/zmux-go v1.6.8
 
 require (
 	github.com/djylb/netx v0.0.0-20261205071955-360d95249533 // indirect
