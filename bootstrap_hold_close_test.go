@@ -40,7 +40,8 @@ func TestBootstrapHoldDeliversClose(t *testing.T) {
 		err := <-peer
 		var te *TransportError
 		var ae *ApplicationError
-		if !(errors.As(err, &te) && te.Remote) && !(errors.As(err, &ae) && ae.Remote) {
+		remote := errors.As(err, &te) && te.Remote || errors.As(err, &ae) && ae.Remote
+		if !remote {
 			t.Fatalf("client ended with %v (%T), want a remote CONNECTION_CLOSE", err, err)
 		}
 	})
