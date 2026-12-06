@@ -560,7 +560,11 @@ if err != nil {
 conn, err := zmux.Start(ctx, p, zmux.RoleClient, cfg)
 ```
 
-`Gate` decides who may establish on the server and `Anchor` whom the client trusts. An
+`Gate` decides who may establish on the server and `Anchor` whom the client trusts.
+`Gate.Resolve` returns `seal.ErrUnknownHandle` (or an error wrapping it) for a Handle it
+does not know, the reject reason `unknown_handle`; any other error is a host failure,
+`gate_error`. `Gate.Commit` is the handshake's last step that can fail: once it returns a
+value the carrier is accepted, even if the handshake deadline expired while it ran. An
 `Anchor` judges the peer's static key, its one opaque credential and the PSK identity, and
 its `VerifyVerdict` can require a transcript signature, which makes the peer post-quantum
 authenticated (`RequirePQAuth` insists on it). Both ends can exchange opaque application
@@ -1036,6 +1040,13 @@ datagrams held for streams not opened yet share `DatagramReceiveBytes`
 and payload bytes (`DatagramStreamBytes`, 512 KiB; negative: no byte
 bound), a single larger datagram being kept alone. An application that
 forwards packets at a high rate raises both.
+
+The send side has one byte bound, `DatagramSendBytes` (1 MiB; zero is the
+default, negative invalid): the session queue, every stream's send queue,
+extra copies waiting for dispatch and native submissions not settled yet
+all count against it. An original that does not fit drops the oldest
+queued originals; a copy that does not fit is not made (counted as a copy
+degraded by budget); a single larger datagram is kept alone.
 
 Every datagram queue, the send queue included, also bounds how long its
 datagrams wait (`DatagramQueueDelay`, 20 ms; negative: off): once the

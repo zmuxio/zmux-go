@@ -7,6 +7,11 @@ import (
 
 // A request keeps its slot until adoption or refund. It can outlive its
 // direction and never retains either stream.
+//
+// Contract: a refund is visible only once the slot is free. Every path
+// that holds both a slot and a grant releases the slot first: returnGrant
+// for a grant nobody takes, take for an adopted one (its holder refunds
+// what it does not use only after take returned).
 type spliceSlots struct {
 	used chan struct{}
 	wake chan struct{}
@@ -65,8 +70,8 @@ func (s *spliceSlots) request(ctx context.Context, lim Limiter, minimum, maximum
 }
 
 func (p *splicePermit) returnGrant(n int64) {
-	p.lim.Refund(n)
 	p.slots.release()
+	p.lim.Refund(n)
 }
 
 // revoke and take have one caller, the direction owner. Only completion

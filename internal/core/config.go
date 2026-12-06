@@ -73,13 +73,14 @@ type Config struct {
 	SendBuffer        uint64
 	SendBufferMax     uint64 // 0 = auto
 	DgramWindow       int
-	// DatagramFlowQ bounds the queued and native in-flight entries of one
-	// send flow (64). Per-stream send bytes are bounded by DgramStreamSize.
-	DatagramFlowQ, DatagramSendBytes int
-	DgramSendQ                       int
-	DgramRecvQ                       int
-	DgramStreamQ                     int
-	DgramRecvSize                    uint64
+	// DatagramSendBytes bounds the send payload bytes (send_bytes).
+	DatagramSendBytes int
+	DgramSendQ        int
+	DgramRecvQ        int
+	// DgramStreamQ counts a stream's queued datagrams per direction, capsules
+	// included on the send side; negative sets no count.
+	DgramStreamQ  int
+	DgramRecvSize uint64
 	// DgramStreamSize bounds the payload bytes a stream holds per
 	// direction: its received datagram queue, and its send charge
 	// (streamSendCharge); 0 = unlimited.
@@ -199,7 +200,6 @@ func DefaultConfig() Config {
 		SendBuffer:        4 << 20,
 		DgramWindow:       1024,
 		DatagramUrgency:   3,
-		DatagramFlowQ:     64,
 		DatagramSendBytes: 1 << 20,
 		DgramSendQ:        64,
 		DgramRecvQ:        128,

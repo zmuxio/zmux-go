@@ -243,8 +243,8 @@ type attach struct {
 	dir                     uint8 // the pipe direction as the joiner states it: 0 up, 1 down, 2 bidi
 	out                     OutState
 	in                      InState
-	hs                      bool // the Join handshake is running: nothing but it on the carrier
-	activeHeld              bool // attached, waiting for the host's BeforeActive: no I/O on the carrier
+	hs                      bool      // the Join handshake is running: nothing but it on the carrier
+	hold                    holdState // the activation hold: Activating and Failed allow no I/O on the carrier
 	mode                    join.Mode
 	proven                  bool // the Reply verified; JoinFinish is to come
 	early                   bool // JoinPrepare found no usable pipe

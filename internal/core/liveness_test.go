@@ -8,7 +8,7 @@ func TestSetLivenessKeepAlive(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.ProbeJitter = 0
 	s := New(cfg, 0)
-	s.peerSeen, s.state = true, StateActive
+	s.peerSeen, s.bootSetup, s.state = true, true, StateActive
 	if at, ok := s.keepAliveAt(); !ok || at != Time(15*Second) {
 		t.Fatalf("default keep-alive at %v %v", at, ok)
 	}

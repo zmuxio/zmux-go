@@ -184,6 +184,9 @@ type outDir struct {
 	sig         *WriteSignal
 	lo          laneOut
 	lanes       []*outLane
+	laneOf      map[*Stream]uint64 // the lane each bound stream direction is on
+	asm         *Batch             // the batch being assembled for asmLane (nil: none)
+	asmLane     *outLane
 	tierWaiters []*outLane
 	q           pipeQuality
 	snd         pipeSend
@@ -211,15 +214,16 @@ type outLane struct {
 	tierWaitOwner    *Pipe
 	tierWaitOn       *Pipe
 	tierWaitIndex    int
-	unsentKnown      bool         // the adapter reports an unsent count for the lane
-	notWritable      bool         // SetWritable reported the carrier accepts no bytes (since stallAt)
-	waiting          bool         // was refused data for its turn
-	log              []retained   // multipath retention
-	segs             []sendSeg    // unacknowledged bytes in send order
-	activity         []uint64     // end positions of records with activity frames
-	answers          []epochAck   // records carrying a SESSION_EPOCH answer
-	boundSt          []*Stream    // stream directions bound to the lane
-	sig              *WriteSignal // wakes the lane's writer (lanes above 0; lane 0 uses the pipe's)
+	unsentKnown      bool            // the adapter reports an unsent count for the lane
+	notWritable      bool            // SetWritable reported the carrier accepts no bytes (since stallAt)
+	waiting          bool            // was refused data for its turn
+	log              []retained      // multipath retention
+	segs             []sendSeg       // unacknowledged bytes in send order
+	activity         []uint64        // end positions of records with activity frames
+	answers          []epochAck      // records carrying a SESSION_EPOCH answer
+	boundSt          []laneBind      // stream directions bound to the lane, with their ends
+	bindIdx          map[*Stream]int // each bound direction's index in boundSt
+	sig              *WriteSignal    // wakes the lane's writer (lanes above 0; lane 0 uses the pipe's)
 	openedAt         Time
 	laneFirst        bool // the PIPE_LANE record is still to be written
 	confirmed        bool

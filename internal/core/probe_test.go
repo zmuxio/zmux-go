@@ -12,7 +12,7 @@ import (
 func probeSession(cfg Config) (*Session, *Pipe) {
 	s := New(cfg, 0)
 	s.AttachBootstrap(CarrierInfo{}, CarrierInfo{}, nil)
-	s.peerSeen, s.state = true, StateActive
+	s.peerSeen, s.bootSetup, s.state = true, true, StateActive
 	s.mp = &multiPath{}
 	p := s.pipes[0]
 	p.mp = &attach{out: OutActive, in: InOpen, probOpt: -1, weight: 1}
@@ -178,7 +178,7 @@ func TestKeepAliveWait(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Test.Seed = 3
 	s := New(cfg, 0)
-	s.peerSeen = true
+	s.peerSeen, s.bootSetup = true, true
 	if k := s.cfg.KeepAlive; k != 15*Second {
 		t.Fatalf("default keep-alive %v", k)
 	}
@@ -331,7 +331,7 @@ func TestProbeAcceptedJoinFirstWait(t *testing.T) {
 		s.rng = nil
 		s.cfg.Test.Seed = uint64(i + 1)
 		s.role, s.roleKnown = RoleInitiator, true
-		s.peerSeen, s.mp.cap = true, 16
+		s.peerSeen, s.bootSetup, s.mp.cap = true, true, 16
 		s.prepareAdditional()
 		if !acceptJoinForTest(t, s, 7) {
 			t.Fatal("join")

@@ -61,8 +61,8 @@ func guardLimiter(l Limiter) Limiter {
 	return guardedLimiter{l}
 }
 
-// limitArgs normalizes a request as the contract reads it; ok is false
-// when it takes nothing.
+// limitArgs normalizes a request: a positive maximum takes at least one
+// byte and at most the maximum; ok is false when it takes nothing.
 func limitArgs(minBytes, maxBytes int64) (int64, int64, bool) {
 	if maxBytes <= 0 {
 		return 0, 0, false

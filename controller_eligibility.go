@@ -239,19 +239,22 @@ func (sc *SessionControl) eligibilityExpiryLocked(now time.Time) time.Time {
 	return next
 }
 
-// Keep the existing recovery order within each eligibility class.
-func (sc *SessionControl) orderRecoveryEligibilityLocked(candidates []Candidate, need Directions) {
+// degradedCandidatesLocked is the set of candidates with a needed
+// direction degraded; recovery ranks them after the others of their stage
+// and tier.
+func (sc *SessionControl) degradedCandidatesLocked(candidates []Candidate, need Directions) map[CandidateID]bool {
+	if len(sc.eligibility.degraded) == 0 {
+		return nil
+	}
 	now := sc.c.clk.source().Now()
-	var rank map[CandidateID]int
+	var set map[CandidateID]bool
 	for _, c := range candidates {
 		if !sc.degradationUntilLocked(c.ID, candidateDirections(c)&need, now).IsZero() {
-			if rank == nil {
-				rank = make(map[CandidateID]int)
+			if set == nil {
+				set = make(map[CandidateID]bool)
 			}
-			rank[c.ID] = 1
+			set[c.ID] = true
 		}
 	}
-	if len(rank) != 0 {
-		slices.SortStableFunc(candidates, func(a, b Candidate) int { return rank[a.ID] - rank[b.ID] })
-	}
+	return set
 }

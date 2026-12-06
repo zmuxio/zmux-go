@@ -66,7 +66,7 @@ func TestStatsSuspendedTime(t *testing.T) {
 func TestStatsJoinAuthAndReplays(t *testing.T) {
 	s, p := statsMP()
 	s.role, s.roleKnown = RoleInitiator, true
-	s.peerSeen = true
+	s.peerSeen, s.bootSetup = true, true
 	su, _ := join.LookupSuite(join.SuiteAES)
 	key := make([]byte, 32)
 	setTestKeys(s, su.ID, key)

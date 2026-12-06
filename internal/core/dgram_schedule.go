@@ -213,22 +213,28 @@ func (f *datagramFlow) urgency(s *Session) uint8 {
 func (s *Session) enqueueDatagram(o outDgram) {
 	d := s.dgState()
 	f := d.appendDatagram(o)
-	// A single datagram above the byte budget is kept alone.
-	for len(f.queue) != 0 && len(f.queue)+f.nativeCount > s.cfg.DatagramFlowQ {
-		s.dropDatagram(f)
+	// Copies and native submissions are never evicted. A datagram that
+	// cannot fit beside them even with every queued original gone is
+	// refused at once, and no queued original is dropped for it.
+	if held := d.copyBytes + d.nativeBytes; held > 0 && o.n > s.cfg.DatagramSendBytes-held {
+		s.dropDatagramAt(f, len(f.queue)-1, DatagramDropQueueOverflow)
 		s.countPacketOverflow(f.stream)
+		return
 	}
 	if f.stream != nil {
 		s.fitStreamBudget(f.stream, o.admission)
 	}
-	for s.datagramSendSlots() < 0 || s.datagramSendRoom() < 0 {
+	// An original that does not fit either session bound drops the oldest
+	// queued originals, never a copy. One larger than send_bytes stays
+	// once it is the only datagram holding send bytes.
+	for len(d.active) != 0 && (s.datagramSendSlots() < 0 || s.datagramSendRoom() < 0 && (d.sendCount > 1 || d.copyBytes+d.nativeBytes > 0)) {
 		oldest := d.active[0]
 		for _, q := range d.active[1:] {
 			if q.queue[0].at < oldest.queue[0].at {
 				oldest = q
 			}
 		}
-		s.dropDatagram(oldest)
+		s.dropDatagram(oldest, DatagramDropQueueOverflow)
 		s.countPacketOverflow(oldest.stream)
 	}
 	if len(f.queue) != 0 {
@@ -254,7 +260,7 @@ func (d *dgramState) appendDatagram(o outDgram) *datagramFlow {
 	f.bytes += o.n
 	d.sendCount++
 	d.armDatagramExpiry(&f.expiry, datagramExpiry{flow: f}, o.deadline)
-	d.sendBytes += o.data.cost()
+	d.sendBytes += o.n
 	return f
 }
 
@@ -365,17 +371,45 @@ func (s *Session) streamSendCharge(st *Stream) int {
 	return n
 }
 
-func (s *Session) dropDatagram(f *datagramFlow) {
-	s.dropDatagramAt(f, 0)
+// streamSendEntries counts the entries of st's send charge: its queued and
+// native in-flight datagrams and its queued and committed unsent capsules,
+// one each. DgramStreamQ bounds it.
+func (s *Session) streamSendEntries(st *Stream) int {
+	n := 0
+	if pq := st.pkt; pq != nil {
+		n += len(pq.q) + pq.committedUnsentCount()
+	}
+	if s.dg != nil {
+		if f := s.dg.flows[st]; f != nil {
+			n += len(f.queue) + f.nativeCount
+		}
+	}
+	return n
 }
 
-func (s *Session) dropDatagramAt(f *datagramFlow, i int) {
+// streamSendSlots is the room left in st's entry bound (DgramStreamQ):
+// negative when over, maxInt for session datagrams (st nil) or with no
+// per-stream count (DgramStreamQ negative).
+func (s *Session) streamSendSlots(st *Stream) int {
+	if st == nil || s.cfg.DgramStreamQ < 0 {
+		return math.MaxInt
+	}
+	return s.cfg.DgramStreamQ - s.streamSendEntries(st)
+}
+
+// dropDatagram drops f's head, counted under reason ("" counts only the
+// total).
+func (s *Session) dropDatagram(f *datagramFlow, reason DatagramDropReason) {
+	s.dropDatagramAt(f, 0, reason)
+}
+
+func (s *Session) dropDatagramAt(f *datagramFlow, i int, reason DatagramDropReason) {
 	if i == 0 {
 		s.removeDatagram(f, false)
 	} else {
 		s.removeDatagramAt(f, i)
 	}
-	s.stats.DatagramsDroppedSend++
+	s.countSendDrop(reason)
 }
 
 func (s *Session) removeDatagram(f *datagramFlow, rotate bool) {
@@ -444,27 +478,41 @@ func (s *Session) pruneDatagramHeads() {
 		o := &f.queue[0]
 		_, dead := o.ready()
 		if o.deadline <= s.now || f.route.late {
-			s.stats.DatagramDeadlineDropped++
-			s.dropDatagram(f)
+			s.dropDatagram(f, DatagramDropDeadline)
 			continue
 		}
 		if g := o.egress; g.Guarded() && g.pathMax(s, o.st, s.datagramDataLen(o)-o.n) < o.n {
-			s.dropDatagram(f)
+			s.dropDatagram(f, DatagramDropNoEligiblePath)
 			continue
 		}
-		if dead || s.datagramExhausted() || uint64(1+s.datagramDataLen(o)) > s.peerMaxDgram {
-			s.dropDatagram(f)
+		switch {
+		case dead:
+			s.dropDatagram(f, DatagramDropFlowClosed)
+			continue
+		case s.datagramExhausted():
+			s.dropDatagram(f, DatagramDropSequenceExhausted)
+			continue
+		case uint64(1+s.datagramDataLen(o)) > s.peerMaxDgram:
+			s.dropDatagram(f, "")
 			continue
 		}
 		i++
 	}
 }
 
+// datagramCoDel runs CoDel on f's head as it leaves. Its sojourn starts
+// when it entered the queue and excludes the time the shaping engine held
+// it on purpose.
 func (s *Session) datagramCoDel(f *datagramFlow) bool {
-	if !f.codel.drop(f.queue[0].at, s.now, s.cfg.DgramTarget, len(f.queue) == 1) {
+	o := &f.queue[0]
+	held := o.delay.spent
+	if f.delay.pipe != nil {
+		held += o.delay.elapsed(f.delay.end(), s.now)
+	}
+	if !f.codel.drop(o.at.Add(held), s.now, s.cfg.DgramTarget, len(f.queue) == 1) {
 		return false
 	}
-	s.dropDatagram(f)
+	s.dropDatagram(f, DatagramDropCoDel)
 	return true
 }
 
@@ -479,7 +527,7 @@ func (s *Session) removeDatagramAt(f *datagramFlow, index int) {
 		}
 		old.reserved.cancelNative(r)
 	}
-	size, deadline := old.data.cost(), old.deadline
+	size, deadline := old.n, old.deadline
 	old.data.unref()
 	old.handoff.datagramDone(false)
 	f.bytes -= old.n
@@ -531,8 +579,7 @@ func (s *Session) expireDatagramSends(now Time) {
 		if f := timer.Value.flow; f != nil {
 			for j, datagram := range slices.Backward(f.queue) {
 				if datagram.deadline <= now {
-					s.stats.DatagramDeadlineDropped++
-					s.dropDatagramAt(f, j)
+					s.dropDatagramAt(f, j, DatagramDropDeadline)
 				}
 			}
 			s.refreshDatagramFlowExpiry(f)

@@ -64,12 +64,13 @@ type Conn struct {
 	// before the session is shared, never changed).
 	bootstrapAdmission any // entry admission value, before any inner peer credential
 	admitted           any
-	lctx               context.Context // the goroutine labels of the session (labels.go)
-	s                  *core.Session   // the sans-IO core (session lock)
-	cfg                *Config         // The listener's sessions may share this immutable configuration.
-	authorizeJoin      JoinAuthorizer  // authorizer for subsequent Joins (session lock)
-	joinRefs           atomic.Uint64   // the last JoinRef issued
-	bootHold           *bootActive     // a responder's bootstrap hold, set before the session is shared
+	lctx               context.Context       // the goroutine labels of the session (labels.go)
+	s                  *core.Session         // the sans-IO core (session lock)
+	cfg                *Config               // The listener's sessions may share this immutable configuration.
+	authorizeJoin      JoinAuthorizer        // authorizer for subsequent Joins (session lock)
+	joinRefs           atomic.Uint64         // the last JoinRef issued
+	bootHold           *bootActive           // a responder's bootstrap hold, set before the session is shared
+	holdCancels        []*context.CancelFunc // BeforeActive contexts, cancelled when the session starts closing
 	bindingGeneration  uint64
 	nextCapacityBatch  uint64
 	control            *SessionControl
@@ -261,6 +262,12 @@ func (c *Conn) finishDrive(held *bool) {
 	}
 	c.s.DispatchCapsules()
 	c.bootDueLocked()
+	if len(c.holdCancels) != 0 && c.s.State() >= core.StateClosing {
+		for _, cancel := range c.holdCancels {
+			(*cancel)()
+		}
+		c.holdCancels = nil
+	}
 	if c.s.SettlePending() {
 		c.s.Settle()
 	}
@@ -435,8 +442,11 @@ func (c *Conn) publishEnd() {
 // owns the lock on entry and delivers shutdown work after releasing it.
 func (c *Conn) endDrive(p any) error {
 	reason := "internal error"
-	if message, ok := p.(string); ok {
-		reason += ": " + message
+	switch v := p.(type) {
+	case string:
+		reason += ": " + v
+	case error:
+		reason += ": " + v.Error()
 	}
 	var abort []*pipeDrv
 	var wakes []*core.Signal
@@ -859,7 +869,7 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 	flight, err := reserveReceiveFlight(c.s.Config().Budget, p.R)
 	if err != nil {
 		if prep != nil {
-			c.closeUnstarted(p, nil)
+			c.closeUnstarted(p, nil, nil)
 		}
 		c.Abort(0, "")
 		return c, err
@@ -879,7 +889,7 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 		_, earlyClient = earlyCarrier(p, &c.cfg.EarlyData)
 	}) {
 		if prep != nil {
-			c.closeUnstarted(p, nil)
+			c.closeUnstarted(p, nil, nil)
 			return c, errRejected
 		}
 		c.Abort(0, "early carrier")
@@ -932,7 +942,7 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 	})
 	if setupErr != nil {
 		if prep != nil {
-			c.closeUnstarted(p, nil)
+			c.closeUnstarted(p, nil, nil)
 		}
 		closePipe(p)
 		c.Abort(0, "")
@@ -1728,15 +1738,22 @@ type ConnectionStats struct {
 	// datagram channel (DatagramChannel).
 	DatagramsSent, DatagramsReceived               uint64
 	DatagramsSentChannel, DatagramsReceivedChannel uint64
-	// DatagramsDroppedSend counts datagrams dropped from the send queue,
-	// DatagramsDroppedRecv received ones dropped (a full queue, an unknown
-	// or closed stream, the byte limit), DatagramsDroppedLimit those a
-	// datagram limiter dropped, either way.
+	// DatagramsDroppedSend counts every datagram dropped on the send side,
+	// DatagramSendDrops those of them by reason; DatagramsDroppedRecv
+	// received ones dropped (a full queue, an unknown or closed stream, the
+	// byte limit), DatagramsDroppedLimit received ones the receive limiter
+	// dropped.
 	DatagramsDroppedSend, DatagramsDroppedRecv, DatagramsDroppedLimit uint64
+	DatagramSendDrops                                                 DatagramDrops
 	DatagramDuplicatesDropped, DatagramStaleDropped                   uint64
-	DatagramDeadlineDropped, DatagramNativeDropped                    uint64
 	DatagramCopiesSent, DatagramCopyBytes                             uint64
-	DatagramCopyBudgetDropped, DatagramCopyPathDropped                uint64
+	// DatagramCopyBudgetDropped, DatagramCopyPathDropped and
+	// DatagramCopyIndependenceDropped count requested extra copies not
+	// dispatched, one each, by the first reason: the copy budget or
+	// DatagramSendBytes; no eligible pipe (size, deadline, writability);
+	// no pipe independent of the original's (fate evidence).
+	DatagramCopyBudgetDropped, DatagramCopyPathDropped uint64
+	DatagramCopyIndependenceDropped                    uint64
 	// CapsulesSent counts the PacketStream capsules committed to their
 	// streams, CapsuleBytesSent their payload bytes, CapsulesDroppedSend
 	// those dropped before, by reason. A capsule drop is never in
@@ -1818,10 +1835,11 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 			DatagramsSentChannel: s.DatagramsSentChannel, DatagramsReceivedChannel: s.DatagramsReceivedChannel,
 			DatagramsDroppedSend: s.DatagramsDroppedSend, DatagramsDroppedRecv: s.DatagramsDroppedRecv,
 			DatagramDuplicatesDropped: s.DatagramDuplicatesDropped, DatagramStaleDropped: s.DatagramStaleDropped,
-			DatagramDeadlineDropped: s.DatagramDeadlineDropped, DatagramNativeDropped: s.DatagramNativeDropped,
+			DatagramSendDrops:  s.DatagramSendDrops,
 			DatagramCopiesSent: s.DatagramCopiesSent, DatagramCopyBytes: s.DatagramCopyBytes,
 			DatagramCopyBudgetDropped: s.DatagramCopyBudgetDropped, DatagramCopyPathDropped: s.DatagramCopyPathDropped,
-			DatagramsDroppedLimit: s.DatagramsDroppedLimit, NoEffectBudget: c.s.BudgetTokens(),
+			DatagramCopyIndependenceDropped: s.DatagramCopyIndependenceDropped,
+			DatagramsDroppedLimit:           s.DatagramsDroppedLimit, NoEffectBudget: c.s.BudgetTokens(),
 			CapsulesSent: s.CapsulesSent, CapsuleBytesSent: s.CapsuleBytesSent, CapsulesDroppedSend: s.CapsulesDroppedSend,
 			SmoothedRTT: time.Duration(g.SmoothedRTT), MinRTT: time.Duration(g.MinRTT),
 			LatestRTT: time.Duration(g.LatestRTT), MeanDeviation: time.Duration(g.MeanDeviation),

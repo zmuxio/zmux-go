@@ -205,7 +205,7 @@ func (s *Session) TightenJoinDeadline(id uint64, deadline Time) {
 
 func (s *Session) pathDeadlineAt(p *Pipe, kind pathDeadlineKind) Time {
 	a, c := p.mp, &s.mp.clock
-	if a.retired || a.activeHeld || s.state == StateClosed {
+	if a.retired || a.hold.silent() || s.state == StateClosed {
 		return Never
 	}
 	switch kind {
@@ -392,6 +392,7 @@ func (s *Session) firePathDeadline(p *Pipe, kind pathDeadlineKind) {
 			a.out = OutClosed
 			s.emit(Event{Kind: EvFirstRTT, Pipe: p.id, Cause: ErrPipeGone})
 		}
+		s.keepaliveEnded(p)
 		if p.in != nil {
 			a.in = InEnded
 		}

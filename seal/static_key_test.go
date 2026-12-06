@@ -29,7 +29,7 @@ type keyGate struct {
 func (g *keyGate) Resolve(_ context.Context, h []byte, _ netip.AddrPort) (seal.Resolution, error) {
 	r, ok := g.links[string(h)]
 	if !ok {
-		return seal.Resolution{}, errors.New("unknown handle")
+		return seal.Resolution{}, seal.ErrUnknownHandle
 	}
 	return r, nil
 }

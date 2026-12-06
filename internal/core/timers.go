@@ -104,7 +104,7 @@ func (s *Session) handleDue(now Time) {
 	}
 	if now >= s.timers.handshake {
 		s.timers.handshake = Never
-		if !s.peerSeen {
+		if !s.handshakeDone() {
 			s.closeWith(&SessionError{Kind: CloseHandshakeTimeout}, nil)
 			return
 		}

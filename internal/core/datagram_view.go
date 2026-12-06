@@ -11,20 +11,6 @@ type dgramView struct {
 
 func (d dgramView) len() int { return len(d.head) + len(d.payload) }
 
-func (d dgramView) cost() int {
-	if d.storage != nil {
-		n := cap(d.storage.B)
-		if d.buf != nil {
-			n += cap(d.buf.B)
-		}
-		return n
-	}
-	if d.buf != nil {
-		return cap(d.head) + cap(d.buf.B)
-	}
-	return cap(d.head) + cap(d.payload)
-}
-
 func (d dgramView) ref() {
 	if d.storage != nil {
 		d.storage.Ref()

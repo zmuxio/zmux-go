@@ -33,10 +33,10 @@ func (s *Session) commitDatagram(p *Pipe, o *outDgram, data dgramView, channel b
 		s.datagramDispatch(p, false, seq)
 	}
 	s.datagramDispatched()
-	if s.mp == nil || p.mp == nil {
-		return
+	multipath := s.mp != nil && p.mp != nil
+	if multipath {
+		s.replicaBytes(uint64(o.n), false)
 	}
-	s.replicaBytes(uint64(o.n), false)
 	if _, unacked := s.datagramOpening(o.st); unacked || o.egress.Guarded() {
 		return
 	}
@@ -54,6 +54,13 @@ func (s *Session) commitDatagram(p *Pipe, o *outDgram, data dgramView, channel b
 	if extras <= 0 {
 		return
 	}
+	if !multipath {
+		// An explicit Duplicate has no second path to take its copies.
+		if !adaptive {
+			s.stats.DatagramCopyPathDropped += uint64(extras)
+		}
+		return
+	}
 	tier, _ := p.mp.effPrio()
 	next := s.replicaTier(tier)
 	// Bound temporary selection by the number of admitted attachments.
@@ -61,26 +68,43 @@ func (s *Session) commitDatagram(p *Pipe, o *outDgram, data dgramView, channel b
 	targets := first[:0]
 	independent := o.opts.Independent || adaptive
 	for len(targets) < extras {
-		if s.dg.copyCount >= s.cfg.DgramSendQ || s.dg.copyBytes+data.cost() > s.cfg.DatagramSendBytes ||
+		// Copies share the session's send_queue and send_bytes bounds with
+		// the originals and the native submissions; a copy that does not
+		// fit is not made and never evicts an original. Degradation counts
+		// the requested copies not made. A nonurgent Adaptive packet is
+		// not evaluated without budget, so it requested nothing.
+		// The original is still queued until the caller removes it. A
+		// native one is also charged as a submission and so counts once;
+		// a written record one is no longer held and counts not at all.
+		slots, room := s.datagramSendSlots()+1, s.datagramSendRoom()+o.n
+		if slots <= 0 || room < o.n ||
 			uint64(max(o.n, 1)) > s.replicaRoom() {
-			s.stats.DatagramCopyBudgetDropped++
+			if !adaptive || urgent {
+				s.stats.DatagramCopyBudgetDropped += uint64(extras - len(targets))
+			}
 			break
 		}
 		var best datagramPath
 		var paths [8]datagramPath
 		candidates := paths[:0]
+		fate := false // a pipe was passed over only for its fate evidence
 		for _, q := range s.pipes {
-			if !s.replicaEligible(p, q, next, independent) {
+			if !s.replicaEligible(p, q, next, false) {
 				continue
 			}
-			skip := false
+			skip, shared := false, independent && !independentCarriers(p, q)
 			for _, selected := range targets {
-				if q == selected || independent && !independentCarriers(q, selected) {
+				if q == selected {
 					skip = true
 					break
 				}
+				shared = shared || independent && !independentCarriers(q, selected)
 			}
 			if skip {
+				continue
+			}
+			if shared {
+				fate = true
 				continue
 			}
 			path, ok := s.datagramPlacement(q, nil, data.len(), o.opts.Carrier, o.deadline, true)
@@ -112,8 +136,13 @@ func (s *Session) commitDatagram(p *Pipe, o *outDgram, data dgramView, channel b
 			}
 		}
 		if best.pipe == nil {
-			if !adaptive || urgent {
-				s.stats.DatagramCopyPathDropped++
+			switch {
+			case adaptive && !urgent:
+				// No qualifying impairment: no copy was requested.
+			case fate:
+				s.stats.DatagramCopyIndependenceDropped += uint64(extras - len(targets))
+			default:
+				s.stats.DatagramCopyPathDropped += uint64(extras - len(targets))
 			}
 			break
 		}
@@ -134,7 +163,7 @@ func (s *Session) commitDatagram(p *Pipe, o *outDgram, data dgramView, channel b
 			target.sh.refreshRecordCopyDelay()
 		}
 		s.dg.copyCount++
-		s.dg.copyBytes += data.cost()
+		s.dg.copyBytes += o.n
 		s.dg.armDatagramExpiry(&target.datagramCopyExpiry, datagramExpiry{pipe: target}, o.deadline)
 		s.wakeDatagramCopy(target)
 	}
@@ -156,7 +185,8 @@ func (s *Session) removeDatagramCopy(p *Pipe, index int) {
 		ps.cancelNative(r)
 	}
 	d.copyCount--
-	d.copyBytes -= queued.data.cost()
+	d.copyBytes -= queued.payload
+	s.wakeSendRoom(1)
 	queued.data.unref()
 	queued.handoff.datagramDone(false)
 	clearAt(q, index)
@@ -187,7 +217,7 @@ func (s *Session) dropDatagramCopies(p *Pipe) {
 		p.sh.settleRecordCopyDelay()
 	}
 	for _, replica := range p.datagramCopies {
-		d.copyBytes -= replica.data.cost()
+		d.copyBytes -= replica.payload
 		replica.data.unref()
 		replica.handoff.datagramDone(false)
 	}
@@ -196,6 +226,7 @@ func (s *Session) dropDatagramCopies(p *Pipe) {
 	}
 	p.datagramCopies = nil
 	d.copyCount -= count
+	s.wakeSendRoom(count)
 	s.stats.DatagramCopyPathDropped += uint64(count)
 	d.expiry.Cancel(&p.datagramCopyExpiry)
 }
@@ -240,12 +271,11 @@ func (s *Session) useDatagramCopy(p *Pipe, channel bool) *datagramCopy {
 		case uint64(max(c.payload, 1)) > s.replicaRoom():
 			s.stats.DatagramCopyBudgetDropped++
 		case c.deadline <= s.now || path.late && (p.sh == nil || !p.sh.native.replica) ||
-			!ok || !s.replicaEligible(c.source, p, s.replicaTier(tier), c.independent) ||
+			!ok || !s.replicaEligible(c.source, p, s.replicaTier(tier), false) ||
 			c.adaptive && channel != c.targetChannel:
-			if c.adaptive && !c.urgent && c.source.datagramFeedback != nil {
-				delete(c.source.datagramFeedback.pairs, datagramPairKey{p, c.originChannel, c.targetChannel})
-			}
 			s.stats.DatagramCopyPathDropped++
+		case c.independent && !independentCarriers(c.source, p):
+			s.stats.DatagramCopyIndependenceDropped++
 		case c.adaptive && !s.allowAdaptiveCopy(c, p, channel):
 			s.stats.DatagramCopyPathDropped++
 		default:
@@ -256,10 +286,19 @@ func (s *Session) useDatagramCopy(p *Pipe, channel bool) *datagramCopy {
 	return nil
 }
 
+// allowAdaptiveCopy is the dispatch check of a planned Adaptive copy. It
+// only reads: the copy goes out when both evidence revisions bound at
+// planning are unchanged and the pair still qualifies under the stored
+// latch; no latch is entered, extended or cleared here.
 func (s *Session) allowAdaptiveCopy(c *datagramCopy, target *Pipe, channel bool) bool {
-	return c.source.datagramRevision(c.originChannel) == c.originRevision &&
-		target.datagramRevision(channel) == c.targetRevision &&
-		(c.urgent || s.adaptiveDatagramPair(c.source, target, c.originChannel, channel))
+	if c.source.datagramRevision(c.originChannel) != c.originRevision || target.datagramRevision(channel) != c.targetRevision {
+		return false
+	}
+	if c.urgent {
+		return true
+	}
+	_, ok := s.datagramPairNow(c.source, target, c.originChannel, channel, false)
+	return ok
 }
 
 func (s *Session) countDatagramCopy(p *Pipe, channel bool) {

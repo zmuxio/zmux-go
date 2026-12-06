@@ -44,7 +44,7 @@ func channelSessionWithConfig(t testing.TB, cfg Config, ch *testChannel, negotia
 		t.Fatal("zmux_carrier_datagrams not sent with a channel")
 	}
 	p.out.lanes[0].tpSent = true
-	s.peerSeen = true
+	s.peerSeen, s.bootSetup = true, true
 	s.state = StateActive
 	s.peerMaxDgram = 65535
 	s.peerMaxRecord = 65535

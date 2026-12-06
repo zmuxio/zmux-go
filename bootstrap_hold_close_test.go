@@ -3,6 +3,7 @@ package zmux
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"testing/synctest"
@@ -11,12 +12,14 @@ import (
 	"github.com/djylb/timeshim"
 )
 
-// A session closed while its bootstrap pipe is held for BeforeActive still
-// sends its CONNECTION_CLOSE: the client sees the remote close, not a lost
-// carrier.
-func TestBootstrapHoldDeliversClose(t *testing.T) {
+// bootstrapHoldClose shuts a listener down while its bootstrap pipe is held
+// for BeforeActive and returns the client's end. The hook sees its context
+// end, waits for proceed, and returns result.
+func bootstrapHoldClose(t *testing.T, result error) error {
+	t.Helper()
+	var end error
 	synctest.Test(t, func(t *testing.T) {
-		entered := make(chan struct{})
+		entered, cancelled, proceed := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		// The bubble's clock: Windows sessions otherwise read QueryPerformanceCounter.
 		domain := NewClockDomain(timeshim.Real)
 		scfg := mpConfig()
@@ -24,7 +27,9 @@ func TestBootstrapHoldDeliversClose(t *testing.T) {
 		scfg.BeforeActive = func(ctx context.Context, _ ActivePoint) error {
 			close(entered)
 			<-ctx.Done()
-			return ctx.Err()
+			close(cancelled)
+			<-proceed
+			return result
 		}
 		lst := mustNewListener(&ListenerConfig{Config: scfg})
 		defer func() { _ = lst.Close() }()
@@ -41,15 +46,133 @@ func TestBootstrapHoldDeliversClose(t *testing.T) {
 			peer <- err
 		}()
 		<-entered
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		_ = lst.Shutdown(ctx, 7, "DRAIN")
-		err := <-peer
-		var te *TransportError
-		var ae *ApplicationError
-		remote := errors.As(err, &te) && te.Remote || errors.As(err, &ae) && ae.Remote
-		if !remote {
-			t.Fatalf("client ended with %v (%T), want a remote CONNECTION_CLOSE", err, err)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = lst.Shutdown(ctx, 7, "DRAIN")
+		}()
+		<-cancelled
+		synctest.Wait()
+		// The close is pending while the hook runs: nothing reached the client.
+		select {
+		case err := <-peer:
+			t.Fatalf("client ended with %v while the hook ran", err)
+		default:
 		}
+		close(proceed)
+		end = <-peer
 	})
+	return end
+}
+
+func remoteClose(err error) bool {
+	var te *TransportError
+	var ae *ApplicationError
+	return errors.As(err, &te) && te.Remote || errors.As(err, &ae) && ae.Remote
+}
+
+// A close during Activating waits for the hook; once it succeeds
+// (Released) the CONNECTION_CLOSE goes out through the ordinary path.
+func TestBootstrapHoldCloseAfterRelease(t *testing.T) {
+	if err := bootstrapHoldClose(t, nil); !remoteClose(err) {
+		t.Fatalf("client ended with %v (%T), want a remote CONNECTION_CLOSE", err, err)
+	}
+}
+
+// A hook that fails (Failed) writes no record: CONNECTION_CLOSE included.
+func TestBootstrapHoldFailedWritesNoClose(t *testing.T) {
+	if err := bootstrapHoldClose(t, errors.New("refused by host")); err == nil || remoteClose(err) {
+		t.Fatalf("client ended with %v (%T), want a lost carrier", err, err)
+	}
+}
+
+// gatedWriter holds every write until gate closes.
+type gatedWriter struct {
+	io.WriteCloser
+	gate chan struct{}
+}
+
+func (w gatedWriter) Write(p []byte) (int, error) {
+	<-w.gate
+	return w.WriteCloser.Write(p)
+}
+
+// A session closed while its hold is Presenting (published, its parameters
+// not yet written, so the hook is not yet due) never calls the hook. Its
+// reader, waiting at the activation point since the peer's parameters,
+// must still go on: the close lingers until it reads the peer's end, and
+// the hold goroutine and the reader otherwise wait for the session's
+// context, which ends only after that linger.
+func TestBootstrapHoldPresentingCloseEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(*testing.T, *Listener)
+	}{
+		{"Shutdown", func(_ *testing.T, l *Listener) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = l.Shutdown(ctx, 7, "DRAIN")
+		}},
+		{"Close", func(t *testing.T, l *Listener) {
+			t.Helper()
+			c, err := l.Accept(t.Context())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = c.Close()
+		}},
+		{"Abort", func(t *testing.T, l *Listener) {
+			t.Helper()
+			c, err := l.Accept(t.Context())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			c.Abort(0, "")
+		}},
+		{"ListenerClose", func(_ *testing.T, l *Listener) { _ = l.Close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				domain := NewClockDomain(timeshim.Real)
+				scfg := mpConfig()
+				scfg.ClockDomain = domain
+				scfg.BeforeActive = func(context.Context, ActivePoint) error {
+					t.Error("BeforeActive called after the close")
+					return nil
+				}
+				lst := mustNewListener(&ListenerConfig{Config: scfg})
+				defer func() { _ = lst.Close() }()
+				a, b := net.Pipe()
+				gate := make(chan struct{})
+				p := NetPipe(b)
+				p.W = gatedWriter{b, gate}
+				setup := make(chan error, 1)
+				go func() { setup <- lst.HandlePipe(t.Context(), p, PipeHint{}) }()
+				peer := make(chan error, 1)
+				go func() {
+					ccfg := mpConfig()
+					ccfg.ClockDomain = domain
+					c, err := Client(t.Context(), a, ccfg)
+					if err == nil {
+						err = c.Wait()
+					}
+					peer <- err
+				}()
+				// Established on the client's parameters and published while
+				// the server's own are held at the carrier.
+				if err := <-setup; err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				go tc.end(t, lst)
+				synctest.Wait()
+				close(gate)
+				if err := <-peer; !remoteClose(err) {
+					t.Fatalf("client ended with %v (%T), want a remote CONNECTION_CLOSE", err, err)
+				}
+			})
+		})
+	}
 }

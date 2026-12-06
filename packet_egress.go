@@ -47,6 +47,9 @@ type PacketEgressPolicy struct {
 // input continue to use the reliable stream. Guarded DATAGRAMs use only the
 // selected path, including when the send options request additional copies.
 // Replacing the policy can discard data still queued under the old policy.
+// It is a Go-only local extension with no wire effect; packets under it
+// still pass every datagram gate: the OPEN fence, the copy budget, their
+// deadline and DatagramSendBytes.
 func (s *Stream) SetPacketEgressPolicy(policy *PacketEgressPolicy) error {
 	if s == nil || s.h == nil {
 		return net.ErrClosed

@@ -280,6 +280,15 @@ func (e *RejectError) Error() string {
 // Unwrap returns Err.
 func (e *RejectError) Unwrap() error { return e.Err }
 
+// carriedRefusalError is a layer's refusal of a session whose parameters it
+// carried: q is the layer's completed carrier for the refusal close.
+type carriedRefusalError struct {
+	q     PipeIO
+	close *carrierio.UnstartedCloseError
+}
+
+func (e *carriedRefusalError) Error() string { return errRejected.Error() }
+
 // PipeHint is what a carrier's request said out of band (HTTP headers).
 type PipeHint struct {
 	// Admitted is Decision.Value of the admission that accepted the
@@ -940,16 +949,34 @@ func (l *Listener) wrapPipe(ctx context.Context, p PipeIO, hint PipeHint, wait *
 	defer cancel()
 	// A layer that does not watch ctx is interrupted by closing p, through
 	// the closer every failure below shares.
-	stop := interruptOnCancel(ctx, func() { closePipe(p) })
+	interrupt := interruptOnCancel(ctx, func() { closePipe(p) })
+	// A layer past its commit point (carrierio.CommitPoint) is no longer
+	// interrupted: the deadline then reaches it only through ctx.
+	var once sync.Once
+	var fired bool
+	stop := func() bool {
+		once.Do(func() { fired = !interrupt() })
+		return !fired
+	}
+	ctx = carrierio.WithCommitPoint(ctx, stop)
 	// The layer is a host callback the peer drives (seal's Gate, AppData,
 	// Signer included): a panic in it fails this carrier, not the process.
 	var q PipeIO
 	err := hostCall(l.cfg.Logger, "ListenerConfig.WrapPipe", func() error { var err error; q, err = wrap.WrapPipe(ctx, p, hint); return err })
-	fired := !stop()
+	stop()
 	if rej := (*RejectError)(nil); !fired && errors.As(err, &rej) {
 		markTaken(p)
 		l.st.rejected.Add(1)
-		l.onReject(p, wait, RejectInfo{Profile: rej.Profile, RecordMode: rej.RecordMode, Reason: rej.Reason, Src: hint.Source, Err: rej.Err})
+		info := RejectInfo{Profile: rej.Profile, RecordMode: rej.RecordMode, Reason: rej.Reason, Src: hint.Source, Err: rej.Err}
+		if uc := (*carrierio.UnstartedCloseError)(nil); errors.As(err, &uc) {
+			if cq, ok := uc.Carrier.(PipeIO); ok {
+				// The client holds the session's parameters: the session
+				// writes the refusal (refuseCarried), no stall.
+				l.onReject(p, nil, info)
+				return PipeIO{}, &carriedRefusalError{q: cq, close: uc}
+			}
+		}
+		l.onReject(p, wait, info)
 		return PipeIO{}, errRejected
 	}
 	if err != nil {
@@ -1043,6 +1070,13 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 		}}
 	}
 	p, err := l.wrapPipe(ctx, wait.pipe, hint, wait)
+	if cr := (*carriedRefusalError)(nil); errors.As(err, &cr) {
+		if !early.refuseCarried(hint.FirstBytes, cr.q, cr.close) {
+			closePipe(cr.q)
+		}
+		early.release()
+		return errRejected
+	}
 	if err != nil {
 		early.release()
 		return err
@@ -1590,7 +1624,10 @@ func (bp *bootParams) offerBytes(mode RecordMode) []byte {
 		framing = core.FramingRecords // a sealed carrier's records
 	}
 	var local *wire.Params
-	c.locked(func() { local = c.s.PresentParams() })
+	c.locked(func() {
+		c.s.HoldHandshakeClock() // until the layer's commit point (carried)
+		local = c.s.PresentParams()
+	})
 	rec, werr := paramsRecordBytes(local, framing)
 	if werr != nil {
 		return nil
@@ -1651,7 +1688,12 @@ func (bp *bootParams) carried(fb *FirstBytes, p PipeIO) (bool, error) {
 		return false, err
 	}
 	var ok bool
-	c.locked(func() { ok = c.presentBootLocked(a) })
+	c.locked(func() {
+		// The carrier passed its commit point just now: the session's
+		// handshake timeout runs from here, not from message 2.
+		c.s.StartHandshakeClock(c.clk.now())
+		ok = c.presentBootLocked(a)
+	})
 	bp.mu.Lock()
 	bp.c, bp.a = c, a
 	bp.mu.Unlock()
@@ -1686,10 +1728,27 @@ func (bp *bootParams) disarm() error {
 func (bp *bootParams) closeSent(p PipeIO, readDone <-chan struct{}) {
 	if c := bp.take(); c != nil {
 		bp.locatorDone()
-		c.closeUnstarted(p, readDone)
+		c.closeUnstarted(p, readDone, nil)
 		return
 	}
 	closePipe(p)
+}
+
+// refuseCarried ends bp's session, whose parameters the layer carried,
+// with the layer's refusal written by the session core on the layer's
+// completed carrier q. It reports false when the session cannot take q:
+// the caller closes it.
+func (bp *bootParams) refuseCarried(fb *FirstBytes, q PipeIO, refuse *carrierio.UnstartedCloseError) bool {
+	if carried, err := bp.carried(fb, q); err != nil || !carried {
+		return false
+	}
+	c := bp.take()
+	if c == nil {
+		return false
+	}
+	bp.locatorDone()
+	c.closeUnstarted(q, nil, refuse)
+	return true
 }
 
 // locatorDone ends the pending registration of the made session's
@@ -1796,10 +1855,9 @@ func (l *Listener) publishBootstrap(ctx context.Context, c *Conn, wait *attachme
 		if refuse {
 			c.s.SetNow(c.clk.now())
 			if c.bootHold != nil {
-				// The callback has not started. Release the hold and queue
-				// the refusal before any writer can poll the bootstrap.
-				c.s.ReleaseActive(0)
-				close(c.bootHold.release)
+				// The callback never starts: the presenting bootstrap
+				// writes the refusal after its parameters.
+				c.bootHold.releaseLocked()
 			}
 			c.s.Refuse(reason)
 		} else {

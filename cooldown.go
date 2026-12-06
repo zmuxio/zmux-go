@@ -1,11 +1,9 @@
 package zmux
 
 import (
-	"context"
 	"errors"
 	"maps"
 	"math"
-	"net"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -143,36 +141,21 @@ func (cc *CarrierCache) publishCooldownLocked(event CooldownEvent) {
 	}
 }
 
-// RetrySuppression identifies a gate that prevented an opener from starting.
-type RetrySuppression string
-
-// Reasons a candidate cannot start an opener.
-const (
-	RetryAlreadyInFlight RetrySuppression = "already_in_flight"
-	RetryCooling         RetrySuppression = "cooling"
-	RetryAfter           RetrySuppression = "retry_after"
-	RetryDialAfter       RetrySuppression = "dial_after"
-	RetryCoverage        RetrySuppression = "coverage"
-	RetryUnauthorized    RetrySuppression = "unauthorized"
-	RetryCapacity        RetrySuppression = "capacity"
-	RetryDeadline        RetrySuppression = "deadline"
-	RetryStale           RetrySuppression = "stale"
-)
-
 // RetryMetrics contains process-local counters for one cache key. Faults
 // counts distinct committed episodes. Elapsed is nil before a cooldown or
 // after its health reset. Elapsed and Remaining describe the local wait,
-// independently of peer retry and other admission gates.
+// independently of peer retry and other admission gates. Suppressions
+// counts blocked starts by the gate's blocking reason.
 type RetryMetrics struct {
 	AttemptedStarts, Faults uint64
-	Suppressions            map[RetrySuppression]uint64
+	Suppressions            map[BlockReason]uint64
 	Elapsed                 *time.Duration
 	Remaining               time.Duration
 }
 
 type retryCounters struct {
 	starts, faults uint64
-	suppressions   map[RetrySuppression]uint64
+	suppressions   map[BlockReason]uint64
 }
 
 func incrementRetryCount(count *uint64) {
@@ -202,50 +185,30 @@ func (cc *CarrierCache) RetryMetrics(key string, kind CarrierKind, variant strin
 	return out
 }
 
-func (c *retryCounters) suppress(reason RetrySuppression) {
+func (c *retryCounters) suppress(reason BlockReason) {
 	if c.suppressions == nil {
-		c.suppressions = make(map[RetrySuppression]uint64)
+		c.suppressions = make(map[BlockReason]uint64)
 	}
 	n := c.suppressions[reason]
 	incrementRetryCount(&n)
 	c.suppressions[reason] = n
 }
 
-func (cc *CarrierCache) suppress(key CarrierCacheKey, reason RetrySuppression) {
-	if reason == "" {
-		return
+// suppressionReason is the blocking reason a blocked start is counted
+// under: the controller's own classification (one reason per error, never
+// merged), so a counter and the snapshot name a block alike. BlockNone is
+// not counted.
+//
+// One error reads differently per start: ErrNoDirectionCoverage on a start
+// means that candidate cannot supply the needed directions, which is
+// no_eligible_candidate; the coverage reason names a retirement that would
+// remove required coverage, which no start reports. Rust's
+// ControllerBlock::from_admission and Java's Blocking.of count it alike.
+func suppressionReason(err error) BlockReason {
+	if errors.Is(err, ErrNoDirectionCoverage) {
+		return BlockNoEligibleCandidate
 	}
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	e := cc.entry(key)
-	e.counters.suppress(reason)
-	cc.evictLocked(e)
-}
-
-func retrySuppression(err error) RetrySuppression {
-	switch {
-	case errors.Is(err, ErrCarrierInFlight):
-		return RetryAlreadyInFlight
-	case errors.Is(err, ErrCarrierCooling):
-		return RetryCooling
-	case errors.Is(err, ErrPeerRetry):
-		return RetryAfter
-	case errors.Is(err, ErrControllerDialAfter):
-		return RetryDialAfter
-	case errors.Is(err, ErrNoEligibleCandidate), errors.Is(err, ErrNoDirectionCoverage), errors.Is(err, errRecoveryNoLongerNeeded):
-		return RetryCoverage
-	case errors.Is(err, ErrTopologyExcluded), errors.Is(err, ErrJoinAuthorizationChanged), errors.Is(err, ErrSessionPolicyConflict):
-		return RetryUnauthorized
-	case sharedControllerBlock(err), errors.Is(err, ErrControllerQueueFull), errors.Is(err, ErrCapacityBlocked),
-		errors.Is(err, ErrCarrierCapacity), errors.Is(err, ErrAttemptIDExhausted), errors.Is(err, ErrChangePending):
-		return RetryCapacity
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrJoinTimeout):
-		return RetryDeadline
-	case errors.Is(err, context.Canceled), errors.Is(err, ErrTargetConflict), errors.Is(err, ErrStaleBinding), errors.Is(err, ErrStaleDecision), errors.Is(err, errControllerStaleStart), errors.Is(err, net.ErrClosed):
-		return RetryStale
-	default:
-		return ""
-	}
+	return controllerReason(err)
 }
 
 // cooldownHealth tracks only currently healthy members. Its single timer is

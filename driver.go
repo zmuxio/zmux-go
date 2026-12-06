@@ -675,7 +675,16 @@ func (s writerStart) run() {
 // addBootstrap attaches pipe 0 and starts its goroutines (under the lock).
 // bootActive holds a responder's bootstrap pipe for Config.BeforeActive.
 type bootActive struct {
-	due, release chan struct{}
+	due, release      chan struct{}
+	dueSent, released bool
+}
+
+// releaseLocked lets the bootstrap reader go on, once.
+func (b *bootActive) releaseLocked() {
+	if !b.released {
+		b.released = true
+		close(b.release)
+	}
 }
 
 // holdBootstrapLocked starts the activation hold of a responder's
@@ -699,16 +708,25 @@ func (c *Conn) holdBootstrapLocked(admitted any) {
 			} else {
 				c.s.ReleaseActive(0)
 			}
-			close(c.bootHold.release)
+			c.bootHold.releaseLocked()
 		})
 	}()
 }
 
 // bootDueLocked reports the bootstrap activation point once the listener
-// has decided to keep the session.
+// has decided to keep the session. A session that starts closing before
+// that point never calls the hook: the hold ends, so that the reader
+// waiting at the activation point goes on to the close.
 func (c *Conn) bootDueLocked() {
-	if c.bootHold != nil && !c.provisional && c.s.BootstrapActiveDue() {
-		close(c.bootHold.due)
+	b := c.bootHold
+	if b == nil || b.dueSent || b.released {
+		return
+	}
+	if !c.provisional && c.s.BootstrapActiveDue() {
+		b.dueSent = true
+		close(b.due)
+	} else if c.s.State() >= core.StateClosing {
+		b.releaseLocked()
 	}
 }
 
@@ -1502,6 +1520,8 @@ func (pd *pipeDrv) closeHalves(abort bool, bound time.Duration) {
 		for lane := range in {
 			if !lane.owner.reserveRefs(refs) {
 				delete(in, lane)
+			} else if !abort {
+				lane.graceHeld = true
 			}
 		}
 		if !abort {
@@ -1510,14 +1530,15 @@ func (pd *pipeDrv) closeHalves(abort bool, bound time.Duration) {
 				defer pd.gs.done()
 				defer pd.c.peek(func() { pd.graceAb, pd.graceT = nil, nil })
 				for lane := range in {
-					lane.abort()
-					lane.owner.release()
+					pd.c.settleGrace(lane)
 				}
 				safeLog(pd.c.cfg.Logger, "carrier Abort", func() { pd.hc.abort(net.ErrClosed) })
 				for _, lo := range lanes {
 					lo.abort()
 				}
 			}
+			// Host time, like closeFlush: a bound on carrier IO must expire
+			// even when the session clock (ClockDomain) is frozen.
 			pd.graceT = time.AfterFunc(bound, pd.graceAb)
 		}
 	})

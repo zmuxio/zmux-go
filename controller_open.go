@@ -45,11 +45,18 @@ type bootstrapStarts struct {
 func (b *bootstrapStarts) start(ctx context.Context, clk *ClockDomain, token keyReservation) (AttemptID, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// Nothing has started yet: a check before a start may refuse at the
+	// deadline. It is checked after the key's own gates, so a start held
+	// by both reports the key's reason.
+	expired := false
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return 0, err
+		}
+		expired = true
 	}
 	if deadline, ok := ctx.Deadline(); ok && !clk.clockSource().Now().Before(deadline) {
-		return 0, context.DeadlineExceeded
+		expired = true
 	}
 	if b.closed {
 		return 0, context.Canceled
@@ -57,7 +64,7 @@ func (b *bootstrapStarts) start(ctx context.Context, clk *ClockDomain, token key
 	if b.next == ^AttemptID(0) {
 		return 0, ErrAttemptIDExhausted
 	}
-	if err := token.start(); err != nil {
+	if err := token.start(expired); err != nil {
 		return 0, err
 	}
 	b.next++
@@ -180,6 +187,7 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 				}
 				work, at, err := ctl.acquire(c, AttemptBootstrap, &demand, 1, time.Time{})
 				if err != nil {
+					ctl.suppressStart(&demand, candKey(c.CacheKey, c), at, err)
 					next = earliest(next, at)
 					if sharedControllerBlock(err) {
 						blocked = err

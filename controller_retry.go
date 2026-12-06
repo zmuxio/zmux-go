@@ -4,15 +4,45 @@ import (
 	"maps"
 	"sync"
 	"time"
+	"weak"
 )
 
-// dueStarts records one suppression for each candidate in a start
-// opportunity. Resource notifications can recheck an opportunity without
-// opening a new one. A timed retry can become independently due.
+// dueStarts names the start opportunities of one demand owner; it does
+// not deduplicate. The once-per-opportunity rule lives in exactly one
+// place, the key owner's suppression counter (CarrierCache.suppressStart),
+// keyed by (key, demand owner, opportunity): every blocked start is
+// reported to it. An opportunity ends when the target revision (or the
+// group, quota or upgrade it plans) changes, the demand is satisfied, the
+// recovery demand is withdrawn, or the key's start happened. A change of
+// the missing directions alone keeps it: an unstarted start whose need
+// widens from Send to Both is still the same outstanding start. Resource
+// notifications and rescans recheck it without opening a new one.
 type dueStarts struct {
-	mu      sync.Mutex
-	blocked map[CarrierCacheKey]time.Time
-	plan    retryPlan
+	mu    sync.Mutex
+	owner *startOwner // the demand owner; a takeover keeps it
+	keys  map[CarrierCacheKey]uint64
+	plan  retryPlan
+	epoch uint64
+	// stagger is the recovery race stagger: no recovery start is due
+	// before it. recover sets it where it schedules the stagger.
+	stagger time.Time
+}
+
+// startOwner identifies a demand owner to the key owner's counter.
+type startOwner struct{ _ byte }
+
+// startOpportunity is one start opportunity of one demand owner on a key.
+// slot tells apart the starts of one opportunity that wait at once (the
+// further slots of an affinity quota behind its attempt); 0 otherwise.
+type startOpportunity struct {
+	owner            weak.Pointer[startOwner]
+	epoch, key, slot uint64
+}
+
+// startSlot is a blocked start's place in the key owner's counter.
+type startSlot struct {
+	owner weak.Pointer[startOwner]
+	slot  uint64
 }
 
 type retryPlan struct {
@@ -33,25 +63,34 @@ func (m *dueStarts) prepare(plan reconcilePlan) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.plan != key {
-		m.plan = key
-		clear(m.blocked)
+	ended := m.plan.need != 0 && key.need == 0 // satisfied or withdrawn
+	prev := m.plan
+	prev.need = key.need
+	m.plan = key
+	if prev != key || ended {
+		m.epoch++
+		clear(m.keys)
 	}
 }
 
+// transfer hands the demand's opportunities, ordinary and recovery alike,
+// to its successor at a binding commit: identity, epoch and start counts
+// move over and no new opportunity opens at the cut.
 func (m *dueStarts) transfer(next *dueStarts, revision uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.plan.need == 0 {
-		next.plan = m.plan
-		next.plan.revision = revision
-		next.blocked = maps.Clone(m.blocked)
-	}
+	next.plan = m.plan
+	next.plan.revision = revision
+	next.owner, next.epoch, next.keys = m.ownerLocked(), m.epoch, maps.Clone(m.keys)
 }
 
+// started ends the key's opportunity: the next blocked start is new.
 func (m *dueStarts) started(key CarrierCacheKey) {
 	m.mu.Lock()
-	delete(m.blocked, key)
+	if m.keys == nil {
+		m.keys = make(map[CarrierCacheKey]uint64)
+	}
+	m.keys[key]++
 	m.mu.Unlock()
 }
 
@@ -61,28 +100,50 @@ func (m *dueStarts) recovery() bool {
 	return m.plan.need != 0
 }
 
-func (m *dueStarts) suppress(cache *CarrierCache, key CarrierCacheKey, retryAt time.Time, err error) {
-	reason := retrySuppression(err)
-	if reason == "" {
-		return
-	}
+// setStagger records the recovery race stagger recover scheduled.
+func (m *dueStarts) setStagger(at time.Time) {
 	m.mu.Lock()
-	if _, ok := m.blocked[key]; ok {
-		m.mu.Unlock()
-		return
-	}
-	if m.blocked == nil {
-		m.blocked = make(map[CarrierCacheKey]time.Time)
-	}
-	m.blocked[key] = retryAt
+	m.stagger = at
 	m.mu.Unlock()
-	cache.suppress(key, reason)
 }
 
-func (ctl *SessionController) suppressStart(demand *controllerDemand, key CarrierCacheKey, wake time.Time, err error) {
-	if demand.session != nil && demand.starts.recovery() {
-		ctl.cache.suppressRecovery(key, demand.session, retrySuppression(err))
-		return
+func (m *dueStarts) raceStagger() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stagger
+}
+
+func (m *dueStarts) opportunity(key CarrierCacheKey) startOpportunity {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return startOpportunity{owner: weak.Make(m.ownerLocked()), epoch: m.epoch, key: m.keys[key]}
+}
+
+func (m *dueStarts) ownerLocked() *startOwner {
+	if m.owner == nil {
+		m.owner = new(startOwner)
 	}
-	demand.starts.suppress(ctl.cache, key, wake, err)
+	return m.owner
+}
+
+// suppressStart reports a blocked start of demand on key. A recovery start
+// counts only once its scheduled retry and its race stagger arrived;
+// waiting for them is no suppression.
+func (ctl *SessionController) suppressStart(demand *controllerDemand, key CarrierCacheKey, _ time.Time, err error) {
+	var recovery *Conn
+	var stagger time.Time
+	if demand.session != nil && demand.starts.recovery() {
+		recovery, stagger = demand.session, demand.starts.raceStagger()
+	}
+	ctl.cache.suppressStart(key, demand.starts.opportunity(key), suppressionReason(err), recovery, stagger)
+}
+
+// suppressWaitingStarts reports the n further starts of demand's current
+// opportunity on key that wait behind its own attempt: one each, once.
+func (ctl *SessionController) suppressWaitingStarts(demand *controllerDemand, key CarrierCacheKey, n int, err error) {
+	opp := demand.starts.opportunity(key)
+	for i := range n {
+		opp.slot = uint64(i) + 1
+		ctl.cache.suppressStart(key, opp, suppressionReason(err), nil, time.Time{})
+	}
 }

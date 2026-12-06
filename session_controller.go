@@ -48,6 +48,14 @@ type MemberQuota struct {
 	Count      int
 	Directions Directions
 	Affinity   QuotaAffinity
+	// PrimaryPercent keeps max(1, floor(n*PrimaryPercent/100)) of the n
+	// complete members matched to the quota as primaries and marks the
+	// others standby in every direction. It decides how many members carry
+	// traffic, not how traffic is split among them (that is Weight). Zero
+	// disables the split: every member keeps its candidate's preferences.
+	// Values above 100 are a configuration error. It can be changed by
+	// SetTarget and takes effect on the existing members.
+	PrimaryPercent int
 }
 
 // RotationPolicy bounds a member's service age or first carrier handoff bytes.
@@ -352,6 +360,22 @@ func (ctl *SessionController) grantPermitsLocked(d *controllerDemand, permits co
 		return err
 	}
 	ctl.setDemandPermitsLocked(d, permits)
+	if err := ctl.permitContestLocked(d, permits); err != nil {
+		return err
+	}
+	if permits.opener {
+		ctl.work++
+		d.billedOpeners++
+	}
+	ctl.cleanup += permits.cleanup
+	d.billedCleanup += permits.cleanup
+	ctl.dropDemandLocked(d)
+	return nil
+}
+
+// permitContestLocked reports whether demands queued before d, or the
+// limits, hold permits back from d; an unqueued d queues last.
+func (ctl *SessionController) permitContestLocked(d *controllerDemand, permits controllerPermits) error {
 	var reserved permitClasses
 	for _, earlier := range ctl.pending {
 		if earlier == d {
@@ -369,13 +393,44 @@ func (ctl *SessionController) grantPermitsLocked(d *controllerDemand, permits co
 	if contested&cleanupPermit != 0 || permits.cleanup > ctl.opts.Limits.CleanupAttachments-ctl.cleanup {
 		return ErrControllerCleanup
 	}
-	if permits.opener {
-		ctl.work++
-		d.billedOpeners++
+	return nil
+}
+
+// admissible is acquire's verdict without its effects: no queue place, no
+// permit and no key reservation. acquire decides again atomically.
+func (ctl *SessionController) admissible(c Candidate, intent AttemptCause, demand *controllerDemand, attachments int, cutoff time.Time) (time.Time, error) {
+	ctl.mu.Lock()
+	defer ctl.mu.Unlock()
+	if ctl.closed {
+		return time.Time{}, net.ErrClosed
 	}
-	ctl.cleanup += permits.cleanup
-	d.billedCleanup += permits.cleanup
-	ctl.dropDemandLocked(d)
+	next, err := ctl.cache.admissible(candKey(c.CacheKey, c), intent, demand.session, cutoff)
+	if err != nil {
+		return next, err
+	}
+	permits := controllerPermits{opener: true, cleanup: attachments}
+	switch {
+	case permits.cleanup > ctl.opts.Limits.CleanupAttachments:
+		return time.Time{}, ErrControllerCleanup
+	case !demand.queued && len(ctl.pending)+ctl.preparing >= ctl.opts.Limits.PendingOwners:
+		return time.Time{}, ErrControllerQueueFull
+	}
+	return time.Time{}, ctl.permitContestLocked(demand, permits)
+}
+
+// awaitPermits applies a choice that found the demand ready but for shared
+// permits: the demand takes its ready place and holds the permit classes
+// it needs, as a grant would, so the domain accumulates them for it.
+func (ctl *SessionController) awaitPermits(demand *controllerDemand, attachments int) error {
+	ctl.mu.Lock()
+	defer ctl.mu.Unlock()
+	if ctl.closed {
+		return net.ErrClosed
+	}
+	if err := ctl.queueLocked(demand); err != nil {
+		return err
+	}
+	ctl.setDemandPermitsLocked(demand, controllerPermits{opener: true, cleanup: attachments})
 	return nil
 }
 
@@ -390,6 +445,21 @@ func (ctl *SessionController) queueLocked(d *controllerDemand) error {
 	ctl.pending = append(ctl.pending, d)
 	ctl.signalLocked()
 	return nil
+}
+
+// blockedLocked moves a queued demand blocked for its own reasons to the
+// tail with no permits requested; it keeps its entry in the count (the
+// limit counts ready and blocked owners). Only the permit classes a demand
+// holds affect other demands, so only releasing them signals: a demand
+// already holding none changes nothing another session reads, and waking
+// the domain for it would let blocked sessions wake each other forever.
+func (ctl *SessionController) blockedLocked(d *controllerDemand) {
+	if !d.queued {
+		return
+	}
+	i := slices.Index(ctl.pending, d)
+	ctl.pending = append(slices.Delete(ctl.pending, i, i+1), d)
+	ctl.setDemandPermitsLocked(d, controllerPermits{})
 }
 
 func (ctl *SessionController) dropDemandLocked(d *controllerDemand) {
@@ -534,6 +604,14 @@ func (ctl *SessionController) orderIn(reg *candidateRegistry, allowed []Candidat
 			scores[c.ID] = ctl.cache.Score(c.CacheKey, c.Kind, c.Variant)
 		}
 	}
+	rankCandidates(list, scores)
+	return list
+}
+
+// rankCandidates sorts candidates given in registration order: standby
+// last, then by tier, then by descending score (absent scores tie), keeping
+// registration order among equals.
+func rankCandidates(list []Candidate, scores map[CandidateID]CarrierScore) {
 	slices.SortStableFunc(list, func(a, b Candidate) int {
 		if a.Standby != b.Standby {
 			if a.Standby {
@@ -546,7 +624,6 @@ func (ctl *SessionController) orderIn(reg *candidateRegistry, allowed []Candidat
 		}
 		return cmp.Compare(carrierScoreOrder(scores[b.ID].Score), carrierScoreOrder(scores[a.ID].Score))
 	})
-	return list
 }
 
 // acquire reserves a key. A nonzero cutoff is the latest recovery start the
@@ -556,7 +633,6 @@ func (ctl *SessionController) acquire(c Candidate, intent AttemptCause, demand *
 	defer ctl.mu.Unlock()
 	key := candKey(c.CacheKey, c)
 	if ctl.closed {
-		ctl.suppressStart(demand, key, time.Time{}, net.ErrClosed)
 		return nil, time.Time{}, net.ErrClosed
 	}
 	var reservedAt time.Time
@@ -569,9 +645,8 @@ func (ctl *SessionController) acquire(c Candidate, intent AttemptCause, demand *
 	})
 	if err != nil {
 		if !sharedControllerBlock(err) {
-			ctl.setDemandPermitsLocked(demand, controllerPermits{})
+			ctl.blockedLocked(demand)
 		}
-		ctl.suppressStart(demand, key, next, err)
 		return nil, next, err
 	}
 	return &controllerWork{ctl: ctl, key: token, demand: demand, attachments: attachments, reservedAt: reservedAt}, time.Time{}, nil
@@ -646,7 +721,7 @@ func (ctl *SessionController) validateTarget(t SessionTarget) (SessionTarget, er
 		}
 		g.Quotas = slices.Clone(g.Quotas)
 		for j, q := range g.Quotas {
-			if q.ID == "" || q.Count < 0 || q.Directions == 0 || q.Directions&^Both != 0 || q.Count != 0 && len(q.Candidates) == 0 {
+			if q.ID == "" || q.Count < 0 || q.PrimaryPercent < 0 || q.PrimaryPercent > 100 || q.Directions == 0 || q.Directions&^Both != 0 || q.Count != 0 && len(q.Candidates) == 0 {
 				return t, ErrInvalidConfig
 			}
 			q.Candidates = slices.Clone(q.Candidates)
@@ -752,14 +827,19 @@ type ControllerSnapshot struct {
 	BindingGeneration, PreviousGeneration uint64
 	BindingCause                          BindingCause
 	NextRetry                             time.Time
-	Block                                 error
-	LastRefusal                           error // latest refusal at the opener fence
-	Attempts                              []AttemptID
-	Capacity                              CapacitySnapshot
+	// Reason is the blocking reason; Block is its detail.
+	Reason      BlockReason
+	Block       error
+	LastRefusal error // latest refusal at the opener fence
+	Attempts    []AttemptID
+	Capacity    CapacitySnapshot
 	// Quotas reports each affinity quota; AffinitySwitches counts the
 	// binding's anchor changes by cause.
 	Quotas           []QuotaAffinityView
 	AffinitySwitches AffinitySwitches
+	// Roles reports each quota with a PrimaryPercent: its primary and
+	// standby members as last applied.
+	Roles []QuotaRoles
 	// Replacements reports each member of the target's ReplaceIntents: a
 	// satisfied intent (none of its members pending) no longer constrains
 	// the binding, and the target need not be submitted again to clear it.
@@ -1129,12 +1209,14 @@ func (sc *SessionControl) Snapshot() (ControllerSnapshot, error) {
 	var v ControllerSnapshot
 	sc.c.peek(func() {
 		v = sc.view
+		v.Reason = controllerReason(v.Block)
 		sc.ctl.mu.Lock()
 		v.ExecutingOpeners, v.CleanupAttachments = sc.demand.billedOpeners, sc.demand.billedCleanup
 		sc.ctl.mu.Unlock()
 		v.TargetRevision = sc.target.Revision
 		v.Capacity = sc.c.capacityLocked()
 		v.Replacements = sc.replacementsLocked(v.Capacity)
+		v.Roles = sc.rolesLocked()
 		if tx := sc.batch; tx != nil {
 			for _, a := range tx.attempts {
 				if a != nil && a.view.ID != 0 && !a.done {

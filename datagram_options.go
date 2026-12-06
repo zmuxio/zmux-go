@@ -187,7 +187,12 @@ const (
 	// DatagramDropFlowClosed is the drop of a queued packet whose stream
 	// ended its sending part, or whose session closed.
 	DatagramDropFlowClosed = core.DatagramDropFlowClosed
+	// DatagramDropCoDel is a queued datagram CoDel dropped as it left.
+	DatagramDropCoDel = core.DatagramDropCoDel
 )
+
+// DatagramDrops counts send-side datagram drops by reason.
+type DatagramDrops = core.DatagramDrops
 
 // CapsuleDrops counts dropped PacketStream capsules by reason.
 type CapsuleDrops = core.CapsuleDrops

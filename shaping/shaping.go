@@ -353,7 +353,7 @@ var runtimeReasonNames = [...]string{
 	"partial_progress", "cancelled", "disabled", "rate_limit", "target_met",
 }
 
-// String returns the reason's name in the shaping contract.
+// String returns the reason's stable name, the same in every binding.
 func (r RuntimeReason) String() string {
 	if int(r) < len(runtimeReasonNames) {
 		return runtimeReasonNames[r]

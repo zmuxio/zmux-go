@@ -21,6 +21,12 @@ type ioProbe struct {
 	during          atomic.Int32
 	reads, writes   atomic.Int32
 	writesAtRelease atomic.Int32
+	closed          atomic.Bool
+}
+
+func (p *ioProbe) Close() error {
+	p.closed.Store(true)
+	return p.Conn.Close()
 }
 
 func (p *ioProbe) Read(b []byte) (int, error) {
@@ -287,6 +293,42 @@ func TestBeforeActiveCloseDuringHold(t *testing.T) {
 			t.Fatal("success after the session ended")
 		}
 		noReport(t, r)
+	})
+}
+
+// Session end during Activating: the held Join pipe is never released or
+// written on, and its carrier is closed only once the hook returned, even
+// when the hook succeeds.
+func TestBeforeActiveJoinCarrierClosedAfterHook(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newActiveRig()
+		scfg := mpConfig()
+		r.configure(scfg)
+		e := r.env(t, scfg)
+		probe, _, _ := r.join(t, e)
+		<-r.auths
+		<-r.entered
+		before := probe.writes.Load()
+		_ = e.server.Close()
+		_ = e.server.Wait()
+		synctest.Wait()
+		if probe.closed.Load() {
+			t.Fatal("the held carrier was closed while the hook ran")
+		}
+		r.release <- nil
+		if err := <-r.ctxErr; err == nil {
+			t.Fatal("hook context was not canceled by the close")
+		}
+		synctest.Wait()
+		if !probe.closed.Load() {
+			t.Fatal("the held carrier was not closed after the hook returned")
+		}
+		if probe.writes.Load() != before {
+			t.Fatal("a record was written on the held pipe")
+		}
+		if rep := <-r.reports; rep.Err == nil {
+			t.Fatal("the pipe was released after the session ended")
+		}
 	})
 }
 

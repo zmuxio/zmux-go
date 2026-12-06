@@ -11,7 +11,7 @@ func TestMultipathCloseWaitsForLaneData(t *testing.T) {
 	s := New(cfg, 0)
 	info := CarrierInfo{Lanes: true}
 	p := s.AttachBootstrap(info, info, nil)
-	s.peerSeen = true
+	s.peerSeen, s.bootSetup = true, true
 	s.state = StateActive
 	s.feat = Features{PipeAck: true, LanesOut: true, LanesIn: true, Multipath: true}
 	p.out.lanes = append(p.out.lanes, &outLane{lane: 1, info: info, confirmed: true, pos: 10, elicitPos: 10})

@@ -994,18 +994,20 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 	if p.member != nil {
 		p.member.peer, p.member.generation = true, pj.authGeneration
 	}
-	a.activeHeld = c.HoldActive
-	if p.out != nil && !a.activeHeld {
+	if c.HoldActive {
+		a.hold = holdActivating
+	}
+	if p.out != nil && !a.hold.silent() {
 		s.startProbation(p)
 		s.startReinjectHold(p)
 	}
 	s.emitPipeState(p)
 	// A pipe held for activation reports its hold when the host releases
 	// it, so a Join the host then refuses never reports one.
-	if a.keepalivePeer && !a.activeHeld {
+	if a.keepalivePeer && !a.hold.silent() {
 		s.emit(Event{Kind: EvPipeHold, Pipe: id, Saturated: true, Code: uint64(a.heldBy())})
 	}
-	if p.out != nil && !a.activeHeld {
+	if p.out != nil && !a.hold.silent() {
 		s.requestPoll(p.id, 0, c.OutSig)
 	}
 	s.checkTakeover()

@@ -91,16 +91,16 @@ func TestControllerSuppressionFollowsActualCandidateStart(t *testing.T) {
 	key := CarrierCacheKey{Key: "first", Kind: CarrierRaw}
 	other := CarrierCacheKey{Key: "second", Kind: CarrierRaw}
 	starts := dueStarts{}
-	block := func() { starts.suppress(cache, key, time.Time{}, ErrControllerDialAfter) }
+	block := func() { cache.suppressStart(key, starts.opportunity(key), BlockDialAfter, nil, time.Time{}) }
 	block()
 	starts.started(other)
 	block()
-	if m := cache.RetryMetrics(key.Key, key.Kind, key.Variant); m.Suppressions[RetryDialAfter] != 1 {
+	if m := cache.RetryMetrics(key.Key, key.Kind, key.Variant); m.Suppressions[BlockDialAfter] != 1 {
 		t.Fatalf("another candidate consumed the opportunity: %+v", m)
 	}
 	starts.started(key)
 	block()
-	if m := cache.RetryMetrics(key.Key, key.Kind, key.Variant); m.Suppressions[RetryDialAfter] != 2 {
+	if m := cache.RetryMetrics(key.Key, key.Kind, key.Variant); m.Suppressions[BlockDialAfter] != 2 {
 		t.Fatalf("new opportunity not counted: %+v", m)
 	}
 }

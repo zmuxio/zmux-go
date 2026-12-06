@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 )
@@ -11,6 +12,9 @@ var (
 	ErrChangePending     = errors.New("zmux: settle_pending")
 	ErrUnknownMember     = errors.New("zmux: unknown_member")
 	ErrCandidateExcluded = errors.New("zmux: candidate_excluded")
+	// ErrChangeUnconfirmed is a pending change whose added member is not
+	// yet confirmed: an attachment is missing or a direction uncovered.
+	ErrChangeUnconfirmed = fmt.Errorf("%w: confirmation", ErrChangePending)
 )
 
 type ChangeMember struct {
@@ -253,8 +257,8 @@ func (b *CapacityBatch) CommitAlternative(m *Member) error {
 	if err := b.Valid(); err != nil {
 		return err
 	}
-	if !b.s.memberReady(m, false) {
-		return ErrChangePending
+	if err := b.s.memberReady(m, false); err != nil {
+		return err
 	}
 	b.releaseAlternative(m)
 	return nil
@@ -296,18 +300,19 @@ func (b *CapacityBatch) CommitWithRetirement(admit func([]uint64) error) ([]Memb
 	if b.s.Epoch() < b.minEpoch {
 		return nil, ErrChangePending
 	}
-	pending := false
+	var pending error
 	for _, m := range b.added {
 		if b.s.memberLost(m) {
 			return nil, ErrUnknownMember
 		}
 		// Only a batch that still drains needs settled replacements.
-		if !b.s.memberReady(m, len(draining) != 0) {
-			pending = true
+		// An unconfirmed member names the wait over an unstable one.
+		if err := b.s.memberReady(m, len(draining) != 0); err != nil && !errors.Is(pending, ErrChangeUnconfirmed) {
+			pending = err
 		}
 	}
-	if pending {
-		return nil, ErrChangePending
+	if pending != nil {
+		return nil, pending
 	}
 	if len(pipes) != 0 {
 		if err := b.s.drainAttachments(pipes, admit); err != nil {
@@ -333,20 +338,33 @@ func (s *Session) memberLost(m *Member) bool {
 	return false
 }
 
-func (s *Session) memberReady(m *Member, requireStable bool) bool {
+// memberReady reports what m still waits for: ErrChangeUnconfirmed while
+// an attachment is missing or a direction uncovered, ErrChangePending
+// while, with requireStable, a covered direction is not yet stable.
+func (s *Session) memberReady(m *Member, requireStable bool) error {
 	if m == nil {
-		return false
+		return ErrChangeUnconfirmed
 	}
-	ready := len(m.pipes) == m.Attachments
+	var err error
+	if len(m.pipes) != m.Attachments {
+		err = ErrChangeUnconfirmed
+	}
 	for _, p := range m.pipes {
 		covered, stable := s.directionCoverage(p)
 		expected := directionsOf(p.in != nil, p.out != nil)
-		if covered != expected || requireStable && stable != expected {
-			s.ObserveStability(p.id)
-			ready = false
+		switch {
+		case covered != expected:
+			err = ErrChangeUnconfirmed
+		case requireStable && stable != expected:
+			if err == nil {
+				err = ErrChangePending
+			}
+		default:
+			continue
 		}
+		s.ObserveStability(p.id)
 	}
-	return ready
+	return err
 }
 
 func (b *CapacityBatch) Cancel() {

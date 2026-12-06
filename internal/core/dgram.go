@@ -196,18 +196,17 @@ type ChannelOut struct {
 
 // A value copied by an adapter keeps the original completion identity.
 type channelReceipt struct {
-	pipe      *Pipe
-	shape     *pipeShape
-	dispatch  shapeDispatch
-	handoff   *Handoff
-	stream    *Stream
-	obs       obsDispatch
-	flow      *datagramFlow
-	payload   int
-	seq       uint64
-	charged   int64
-	queueCost int
-	replica   bool
+	pipe     *Pipe
+	shape    *pipeShape
+	dispatch shapeDispatch
+	handoff  *Handoff
+	stream   *Stream
+	obs      obsDispatch
+	flow     *datagramFlow
+	payload  int
+	seq      uint64
+	charged  int64
+	replica  bool
 }
 
 // ready reports whether the datagram may go now; dead reports one of a
@@ -353,9 +352,9 @@ func (s *Session) PollChannel(pipe uint64, use ChannelUse, dst []ChannelOut, now
 				break
 			}
 			data := s.datagramData(o)
-			out, ok := s.channelOut(p, ps, ch, data, pad, o.st, o.n, o.data.cost(), o.handoff, s.dg.nextSequence, o.deadline, f)
+			out, ok := s.channelOut(p, ps, ch, data, pad, o.st, o.n, o.handoff, s.dg.nextSequence, o.deadline, f)
 			if !ok {
-				s.dropDatagram(f)
+				s.dropDatagram(f, "")
 				continue
 			}
 			dst = append(dst, out)
@@ -370,7 +369,7 @@ func (s *Session) PollChannel(pipe uint64, use ChannelUse, dst []ChannelOut, now
 			if !ready {
 				break
 			}
-			out, ok := s.channelOut(p, ps, ch, c.data, pad, c.st, c.payload, c.data.cost(), c.handoff, c.sequence, c.deadline, nil)
+			out, ok := s.channelOut(p, ps, ch, c.data, pad, c.st, c.payload, c.handoff, c.sequence, c.deadline, nil)
 			if !ok {
 				s.removeDatagramCopy(p, 0)
 				s.stats.DatagramCopyBudgetDropped++
@@ -388,7 +387,7 @@ func (s *Session) PollChannel(pipe uint64, use ChannelUse, dst []ChannelOut, now
 	return dst, true
 }
 
-func (s *Session) channelOut(p *Pipe, ps *pipeShape, ch ChannelUse, data dgramView, pad int, st *Stream, n, cost int, handoff *Handoff, seq uint64, deadline Time, flow *datagramFlow) (ChannelOut, bool) {
+func (s *Session) channelOut(p *Pipe, ps *pipeShape, ch ChannelUse, data dgramView, pad int, st *Stream, n int, handoff *Handoff, seq uint64, deadline Time, flow *datagramFlow) (ChannelOut, bool) {
 	nBytes := int64(wire.ChannelDatagramLen(ch.HasID, ch.ID, data.len()) + pad)
 	if !s.datagramMemory.adjust(nBytes) {
 		return ChannelOut{}, false
@@ -398,10 +397,10 @@ func (s *Session) channelOut(p *Pipe, ps *pipeShape, ch ChannelUse, data dgramVi
 	// Transfer the queue charge to the receipt before removing the entry.
 	if flow == nil {
 		s.dg.copyCount++
-		s.dg.copyBytes += cost
+		s.dg.copyBytes += n
 	} else {
 		s.dg.nativeCount++
-		s.dg.nativeBytes += cost
+		s.dg.nativeBytes += n
 		flow.nativeCount++
 		flow.nativeBytes += n
 	}
@@ -411,7 +410,7 @@ func (s *Session) channelOut(p *Pipe, ps *pipeShape, ch ChannelUse, data dgramVi
 		obs = p.sh.obs.dispatch(len(frame))
 	}
 	return ChannelOut{Frame: frame, Deadline: deadline, channelReceipt: &channelReceipt{stream: st, payload: n,
-		replica: flow == nil, flow: flow, pipe: p, seq: seq, shape: ps, dispatch: dispatch, handoff: handoff.hold(), charged: nBytes, queueCost: cost, obs: obs}}, true
+		replica: flow == nil, flow: flow, pipe: p, seq: seq, shape: ps, dispatch: dispatch, handoff: handoff.hold(), charged: nBytes, obs: obs}}, true
 }
 
 // ChannelDone counts the channel datagrams of out that PollChannel
@@ -469,10 +468,11 @@ func (s *Session) ChannelDone(out []ChannelOut, now Time) {
 		s.datagramMemory.adjust(-x.charged)
 		if x.replica {
 			s.dg.copyCount--
-			s.dg.copyBytes -= x.queueCost
+			s.dg.copyBytes -= x.payload
+			s.wakeSendRoom(1)
 		} else {
 			s.dg.nativeCount--
-			s.dg.nativeBytes -= x.queueCost
+			s.dg.nativeBytes -= x.payload
 			f := x.flow
 			f.nativeCount--
 			f.nativeBytes -= x.payload
@@ -684,6 +684,8 @@ const (
 	DatagramDropLimiter           DatagramDropReason = "limiter"
 	DatagramDropQueueOverflow     DatagramDropReason = "queue_overflow"
 	DatagramDropSequenceExhausted DatagramDropReason = "sequence_exhausted"
+	// DatagramDropCoDel is a queued datagram CoDel dropped as it left.
+	DatagramDropCoDel DatagramDropReason = "codel"
 )
 
 type DatagramDroppedError struct{ Reason DatagramDropReason }
@@ -691,17 +693,42 @@ type DatagramDroppedError struct{ Reason DatagramDropReason }
 func (e DatagramDroppedError) Error() string { return "zmux: datagram dropped: " + string(e.Reason) }
 
 func (s *Session) rejectDatagram(reason DatagramDropReason) error {
-	s.stats.DatagramsDroppedSend++
-	switch reason {
-	case DatagramDropDeadline:
-		s.stats.DatagramDeadlineDropped++
-	case DatagramDropNoNativePath:
-		s.stats.DatagramNativeDropped++
-	case DatagramDropLimiter:
-		s.stats.DatagramsDroppedLimit++
-	case DatagramDropSequenceExhausted, DatagramDropQueueOverflow, DatagramDropFlowClosed, DatagramDropNoEligiblePath:
-	}
+	s.countSendDrop(reason)
 	return DatagramDroppedError{Reason: reason}
+}
+
+// DatagramDrops counts the datagrams dropped on the send side, by reason.
+// Every DatagramDropReason has its field; a drop without a reason (memory,
+// a size the peer refuses, a policy change, a carrier failure) counts only
+// in DatagramsDroppedSend.
+type DatagramDrops struct {
+	NoNativePath, NoEligiblePath, QueueOverflow, Limiter, CoDel uint64
+	Expiry, SequenceExhausted, FlowClosed                       uint64
+}
+
+// countSendDrop counts one send-side datagram drop, in the total and under
+// its reason.
+func (s *Session) countSendDrop(reason DatagramDropReason) {
+	s.stats.DatagramsDroppedSend++
+	d := &s.stats.DatagramSendDrops
+	switch reason {
+	case DatagramDropNoNativePath:
+		d.NoNativePath++
+	case DatagramDropNoEligiblePath:
+		d.NoEligiblePath++
+	case DatagramDropQueueOverflow:
+		d.QueueOverflow++
+	case DatagramDropLimiter:
+		d.Limiter++
+	case DatagramDropCoDel:
+		d.CoDel++
+	case DatagramDropDeadline:
+		d.Expiry++
+	case DatagramDropSequenceExhausted:
+		d.SequenceExhausted++
+	case DatagramDropFlowClosed:
+		d.FlowClosed++
+	}
 }
 
 // rejectCapsule is rejectDatagram for a packet already in capsule form:
@@ -915,8 +942,7 @@ func (s *Session) commitDatagramAdmission(r DatagramRequest, plan datagramPlan, 
 		return DatagramRefused, DatagramDroppedError{Reason: DatagramDropQueueOverflow}
 	}
 	if len(f.queue) == 1 && f.route.late {
-		s.stats.DatagramDeadlineDropped++
-		s.dropDatagram(f)
+		s.dropDatagram(f, DatagramDropDeadline)
 		return DatagramRefused, DatagramDroppedError{Reason: DatagramDropDeadline}
 	}
 	s.attachDatagramHandoff(&f.queue[len(f.queue)-1], r)
@@ -946,7 +972,7 @@ func (s *Session) attachDatagramHandoff(entry *outDgram, r DatagramRequest) {
 func (s *Session) closeDatagramSends() {
 	if d := s.dg; d != nil {
 		for len(d.active) != 0 {
-			s.dropDatagram(d.active[0])
+			s.dropDatagram(d.active[0], DatagramDropFlowClosed)
 		}
 		for _, p := range s.pipes {
 			s.dropDatagramCopies(p)
@@ -977,12 +1003,12 @@ func (s *Session) writeDatagram(w *recWriter, p *Pipe, urgency uint8) (sent, ful
 		}
 		data := s.datagramData(o)
 		if s.datagramExhausted() {
-			s.dropDatagram(f)
+			s.dropDatagram(f, DatagramDropSequenceExhausted)
 			continue
 		}
 		sent, never := w.datagram(data, o.handoff, s.peerMaxDgram, o.n)
 		if never {
-			s.dropDatagram(f)
+			s.dropDatagram(f, "")
 			continue
 		}
 		if !sent {
@@ -1018,11 +1044,15 @@ func (s *Session) DatagramQueueFull() bool {
 }
 
 func (s *Session) datagramSendSlots() int {
-	return s.cfg.DgramSendQ - s.dg.sendCount - s.dg.nativeCount
+	return s.cfg.DgramSendQ - s.dg.sendCount - s.dg.nativeCount - s.dg.copyCount
 }
 
+// datagramSendSlots and datagramSendRoom are what remains of send_queue
+// and send_bytes, in payload bytes, the one bound of the
+// session queue, the copies waiting for dispatch and the native
+// submissions not settled yet.
 func (s *Session) datagramSendRoom() int {
-	return s.cfg.DatagramSendBytes - s.dg.sendBytes - s.dg.nativeBytes
+	return s.cfg.DatagramSendBytes - s.dg.sendBytes - s.dg.copyBytes - s.dg.nativeBytes
 }
 
 // WaitDatagramSend registers sig for room in the send queue.
@@ -1307,7 +1337,7 @@ func (s *Session) queueDatagram(st *Stream, e receivedDgram) bool {
 		// The count, then the bytes: the oldest go, each counted; a
 		// datagram above the byte bound is kept alone.
 		n := uint64(len(e.data))
-		for len(st.dg.q) > 0 && (len(st.dg.q) >= s.cfg.DgramStreamQ ||
+		for len(st.dg.q) > 0 && (s.cfg.DgramStreamQ >= 0 && len(st.dg.q) >= s.cfg.DgramStreamQ ||
 			s.cfg.DgramStreamSize > 0 && st.dg.size+n > s.cfg.DgramStreamSize) {
 			s.dropReceivedDatagram(st.dg.pop())
 			s.dropRecv(1)

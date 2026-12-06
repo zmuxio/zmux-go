@@ -26,9 +26,11 @@ type Batch struct {
 	recs                         []recMark
 	handoffs                     []batchHandoff
 	pins                         []pin
-	touched                      []*Stream   // scratch for lane position accounting during assembly
-	pieces                       []pendPiece // scratch for the frame currently being assembled
-	descs                        []recDesc   // scratch for the frames retained by multipath
+	touched                      []*Stream            // scratch for lane position accounting during assembly, each once
+	touchedSet                   map[*Stream]struct{} // the directions in touched
+	touchedUnbound               int                  // those of touched not bound to a lane when touched
+	pieces                       []pendPiece          // scratch for the frame currently being assembled
+	descs                        []recDesc            // scratch for the frames retained by multipath
 	bufs                         [][]byte
 	msgs                         [][]byte             // Messages' result, reused
 	mbuf                         carrierio.FlatBuffer // message and flat-write storage, reused
@@ -149,6 +151,26 @@ func (b *Batch) reset() {
 func (b *Batch) clearTouched() {
 	clear(b.touched)
 	b.touched = b.touched[:0]
+	clear(b.touchedSet)
+	b.touchedUnbound = 0
+}
+
+// touch lists st among the directions the batch carries, once. Bindings
+// change only when a batch is produced (bindBatch), on acknowledgement or
+// when a direction ends, never while a batch is assembled, so whether st
+// was bound when touched stays true until the batch is produced.
+func (b *Batch) touch(st *Stream, bound bool) {
+	if _, ok := b.touchedSet[st]; ok {
+		return
+	}
+	if b.touchedSet == nil {
+		b.touchedSet = make(map[*Stream]struct{})
+	}
+	b.touchedSet[st] = struct{}{}
+	b.touched = append(b.touched, st)
+	if !bound {
+		b.touchedUnbound++
+	}
 }
 
 // Bufs returns the batch as iovecs (byte framing).
@@ -222,8 +244,38 @@ func (b *Batch) release() {
 	b.pins = b.pins[:0]
 }
 
+// writeCtx is the part of a recWriter that outlives building: handOff,
+// afterBatch, acknowledgement send-order bookkeeping (ackState.onSent) and
+// multipath retention (mpAfterBatch, retainBatch) read it once the batch is
+// written. The rest of recWriter is build-time scratch. A frozen layout part
+// takes the frozen writer's writeCtx whole and adjusts only what a part
+// genuinely changes (writeCtx.part), so a new field here reaches both paths.
+type writeCtx struct {
+	pipe               *Pipe // the pipe of the batch (multipath retention)
+	abandonsSent       []*Pipe
+	descs              []recDesc
+	recs               int
+	elicEnd            int    // batch bytes up to the end of the last ack-eliciting record
+	epochAnswer        uint64 // the epoch of a SESSION_EPOCH answer written, 0: none
+	framing            Framing
+	delayed            bool // the next record waits for its shaping delay
+	anyElic            bool // the batch has an ack-eliciting byte
+	activity           bool // an activity frame was written
+	traffic            bool // a traffic frame: an activity frame but QX_PING
+	onlyPing           bool // records so far carry only QX_PING requests and PADDING
+	closed             bool // nothing else: CONNECTION_CLOSE written, or laneOnly
+	laneOnly           bool // only the lane's first record (TP or PIPE_LANE), without shutdown
+	revalPing          bool // the PIPE_PING of a revalidation was written
+	pingWritten        bool // a PIPE_PING was written
+	suspPing           bool // it is the PIPE_PING of a suspicion
+	controlFull        bool // a queued control frame needs another batch
+	capped             bool // nextRecord stopped at recBound while data may wait
+	deliveryRestricted bool
+}
+
 // recWriter builds records into a batch.
 type recWriter struct {
+	writeCtx
 	// Only the next ordinary frame accepted by this poll can turn the
 	// previous ordinary group's terminal Flush into a carrier boundary.
 	pendingFlush  *pipeShape
@@ -239,22 +291,16 @@ type recWriter struct {
 	stopShape *pipeShape
 	quality   *ackState // PIPE_QUALITY source for the records of qualityOn
 	qualityOn *Pipe
-	pipe      *Pipe // the pipe of the batch (multipath retention)
 	sh        *pipeShape
 	// The shaping gate of the batch's pipe, read live: a gate that a
 	// record's plan sets in the middle of the batch applies to the data
 	// written after it.
-	gate         *pipeShape
-	abandonsSent []*Pipe
-	descs        []recDesc
-	pend         pendStream
-	recMax       int // largest Size (frames bytes) of a record
-	budget       int // bytes left in the batch
-	sizeSeg      int
-	recBytes     int
-	recs         int
-	elicEnd      int    // batch bytes up to the end of the last ack-eliciting record
-	epochAnswer  uint64 // the epoch of a SESSION_EPOCH answer written, 0: none
+	gate     *pipeShape
+	pend     pendStream
+	recMax   int // largest Size (frames bytes) of a record
+	budget   int // bytes left in the batch
+	sizeSeg  int
+	recBytes int
 	// The batch pins from pendPins on are the pending frame's, in piece
 	// order: pieces are pinned when added (their stream may release its
 	// bytes before the frame is encoded) and flushPend releases the pins
@@ -274,31 +320,17 @@ type recWriter struct {
 	gateGen                                              uint64 // gate generation the batch follows
 	gateBase                                             uint64 // dataSpent when that gate took effect in the batch
 	recordOwn                                            uint32
-	framing                                              Framing
 	open                                                 bool
-	delayed                                              bool // the next record waits for its shaping delay
 	datagramPlanning                                     bool // a DATAGRAM is opening the next record
 	elicit                                               bool // the open record has an ack-eliciting frame
-	anyElic                                              bool // the batch has an ack-eliciting byte
-	activity                                             bool // an activity frame was written
-	traffic                                              bool // a traffic frame: an activity frame but QX_PING
-	onlyPing                                             bool // records so far carry only QX_PING requests and PADDING
-	closed                                               bool // nothing else: CONNECTION_CLOSE written, or laneOnly
-	laneOnly                                             bool // only the lane's first record (TP or PIPE_LANE), without shutdown
 	retain                                               bool
 	newData                                              bool // new stream data was written (idle copy)
-	revalPing                                            bool // the PIPE_PING of a revalidation was written
-	pingWritten                                          bool // a PIPE_PING was written
-	suspPing                                             bool // it is the PIPE_PING of a suspicion
-	controlFull                                          bool // a queued control frame needs another batch
-	capped                                               bool // nextRecord stopped at recBound while data may wait
 	dataOut, controlOut, setup                           bool
 	mergeCover                                           bool
 	gateShut                                             bool // that gate holds stream data for the rest of the batch
 	gateOn                                               bool // gateGen and gateBase are set
 	gateWaiting                                          bool // data encountered a shaping gate during this batch
 	oversize                                             bool // an unsplittable frame was longer than recMax: it could never be written
-	deliveryRestricted                                   bool
 }
 
 // batchRecBound is the bytes after which stream data opens no further
@@ -359,8 +391,14 @@ func (w *recWriter) blocked() bool {
 }
 
 func (w *recWriter) init(b *Batch, framing Framing, recMax, budget int) {
-	*w = recWriter{b: b, framing: framing, recMax: recMax, budget: budget, onlyPing: true,
-		descs: b.descs[:0], dataRoom: -1, recBound: batchRecBound}
+	w.start(b, writeCtx{framing: framing, onlyPing: true, descs: b.descs[:0]})
+	w.recMax, w.budget = recMax, budget
+}
+
+// start is the one construction of a writer: the batch, its completion
+// context and the build-time defaults (no limiter bound, the record bound).
+func (w *recWriter) start(b *Batch, ctx writeCtx) {
+	*w = recWriter{writeCtx: ctx, b: b, dataRoom: -1, recBound: batchRecBound}
 }
 
 // sizeCost returns the bytes a new record's Size field costs.

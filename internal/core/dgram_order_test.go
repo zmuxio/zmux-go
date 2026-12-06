@@ -87,7 +87,7 @@ func TestDatagramsQueuedBeforeOpeningPrecedeStreamData(t *testing.T) {
 // (MULTIPATH.md S7).
 func TestStreamDatagramsFollowUnackedOpening(t *testing.T) {
 	s, _ := statsMP()
-	s.peerSeen, s.state = true, StateActive
+	s.peerSeen, s.bootSetup, s.state = true, true, StateActive
 	s.peerMaxDgram, s.peerMaxRecord = 65535, 65535
 	s.feat = Features{DatagramFamily: true, Multipath: true}
 	prim, _ := s.primary()

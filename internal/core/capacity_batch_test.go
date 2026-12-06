@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"slices"
 	"testing"
 )
@@ -82,5 +83,21 @@ func TestReplacementRoomSkipsFailedDrained(t *testing.T) {
 	}
 	if err := s.allowCapacityBatch(2, DirectionBoth, s.drainedJoins(drain), 0); err == nil {
 		t.Fatal("batch of 2 admitted beyond the steady quota")
+	}
+}
+
+// A member short of an attachment or with an uncovered direction is
+// unconfirmed; the controller reports it as a confirmation wait.
+func TestMemberReadyUnconfirmed(t *testing.T) {
+	s := replacementSession(4, 0)
+	if err := s.memberReady(nil, false); !errors.Is(err, ErrChangeUnconfirmed) {
+		t.Fatalf("nil member: %v", err)
+	}
+	m := s.NewMember("c", DirectionBoth, 2)
+	if err := s.memberReady(m, false); !errors.Is(err, ErrChangeUnconfirmed) {
+		t.Fatalf("no attachment yet: %v", err)
+	}
+	if !errors.Is(ErrChangeUnconfirmed, ErrChangePending) {
+		t.Fatal("an unconfirmed change is not pending")
 	}
 }

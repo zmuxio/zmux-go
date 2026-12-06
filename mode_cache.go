@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -149,7 +150,8 @@ type cacheEntry struct {
 	cooling    cacheCooling
 	episode    uint64
 	recovery   RecoveryCadence
-	demands    map[*Conn]bool
+	demands    map[*Conn]struct{}
+	suppressed map[startSlot]startOpportunity // the opportunity each demand owner counted
 	waiters    []*Conn
 	token      uint64
 	peerRetry  time.Time
@@ -419,9 +421,14 @@ func (cc *CarrierCache) newPhysicalFaultLocked(k CarrierCacheKey, f *core.Physic
 
 // carrierScoreOrder groups neighbouring D160 estimates for deterministic
 // ordering across implementations. The original values still drive the
-// upgrade threshold and appear in snapshots.
+// upgrade threshold and appear in snapshots. At 2^23 and above the 1e-9
+// grid no longer separates adjacent float64 scores, so those compare
+// unrounded.
 func carrierScoreOrder(score float64) float64 {
-	return math.RoundToEven(score * 1e9)
+	if score >= 1<<23 {
+		return score
+	}
+	return math.RoundToEven(score*1e9)/1e9 + 0
 }
 
 // PerformanceEvidence reports the original time, local age and expiry of
@@ -538,7 +545,21 @@ type keyReservation struct {
 // cacheKey is the key the reservation was admitted under.
 func (p keyReservation) cacheKey() CarrierCacheKey { return p.entry.key }
 
-func (p keyReservation) start() error {
+// timedGate is the first of the key's timed gates that holds the
+// reservation's start now, or nil; it changes nothing.
+func (p keyReservation) timedGate() error {
+	p.cache.mu.Lock()
+	defer p.cache.mu.Unlock()
+	if _, err := p.entry.admission(p.cache.nowLocked(), p.intent, p.token, p.cutoff); retryGate(err) {
+		return err
+	}
+	return nil
+}
+
+// start takes the key's start at opener entry. The attempt's deadline
+// (expired) is the gate after the key's own: it refuses only a start the
+// key would admit.
+func (p keyReservation) start(expired bool) error {
 	p.cache.mu.Lock()
 	defer p.cache.mu.Unlock()
 	e := p.entry
@@ -548,10 +569,10 @@ func (p keyReservation) start() error {
 	if _, err := e.admission(p.cache.nowLocked(), p.intent, p.token, p.cutoff); err != nil {
 		return err
 	}
-	e.started = true
-	if _, live := e.demands[p.session]; live {
-		e.demands[p.session] = false
+	if expired {
+		return context.DeadlineExceeded
 	}
+	e.started = true
 	incrementRetryCount(&e.counters.starts)
 	p.cache.relinkLocked(e, true)
 	return nil
@@ -1006,19 +1027,13 @@ func (cc *CarrierCache) admitChecked(key CarrierCacheKey, intent AttemptCause, s
 	e := cc.entry(key)
 	defer cc.evictLocked(e)
 	cc.resetCooldownIfDueLocked(key, e, now)
-	wake, err := e.admission(now, intent, 0, cutoff)
+	wake, err := cc.admitVerdictLocked(e, now, intent, session, cutoff)
 	if intent == AttemptRecovery && session != nil && (e.inFlight || len(e.waiters) > 0) {
 		// Only a session with demand on the key queues: withdrawing the
 		// demand, as a rekey does, also ends its place in the queue.
 		if _, live := e.demands[session]; live && !slices.Contains(e.waiters, session) {
 			cc.addWaiterLocked(e, session)
 		}
-		if err == nil && (len(e.waiters) == 0 || e.waiters[0] != session) {
-			err = ErrCarrierInFlight
-		}
-	}
-	if err == nil && e.token == math.MaxUint64 {
-		err = ErrAttemptIDExhausted
 	}
 	if err == nil && grant != nil {
 		err = grant()
@@ -1034,15 +1049,74 @@ func (cc *CarrierCache) admitChecked(key CarrierCacheKey, intent AttemptCause, s
 	return keyReservation{cache: cc, session: session, entry: e, token: e.token, intent: intent, cutoff: cutoff}, time.Time{}, nil
 }
 
+// admissible is admitChecked's verdict without its effects: no entry is
+// made, no cooldown reset applied (one that is due counts as applied), no
+// waiter queued and nothing reserved. A start it admits can still be
+// refused by admitChecked when another reservation came first.
+func (cc *CarrierCache) admissible(key CarrierCacheKey, intent AttemptCause, session *Conn, cutoff time.Time) (time.Time, error) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	e := cc.m[key]
+	if e == nil {
+		return time.Time{}, nil
+	}
+	return cc.admitVerdictLocked(e, cc.nowLocked(), intent, session, cutoff)
+}
+
+// admitVerdictLocked is the admission of a start on e, read only. A
+// recovery start of session waits behind the key's queue, where session
+// would join at its end when it has demand on the key.
+func (cc *CarrierCache) admitVerdictLocked(e *cacheEntry, now time.Time, intent AttemptCause, session *Conn, cutoff time.Time) (time.Time, error) {
+	resetDue := e.health != nil && e.health.timer != nil && !now.Before(e.health.timer.due) && e.cooling.committed()
+	wake, err := e.admissionGate(now, intent, 0, cutoff, resetDue)
+	if intent == AttemptRecovery && session != nil && (e.inFlight || len(e.waiters) > 0) {
+		first := len(e.waiters) > 0 && e.waiters[0] == session
+		if len(e.waiters) == 0 {
+			_, first = e.demands[session]
+		}
+		if err == nil && !first {
+			err = ErrCarrierInFlight
+		}
+	}
+	if err == nil && e.token == math.MaxUint64 {
+		err = ErrAttemptIDExhausted
+	}
+	return wake, err
+}
+
 func (e *cacheEntry) admission(now time.Time, intent AttemptCause, token uint64, cutoff time.Time) (time.Time, error) {
-	gate, reason := e.cooling.until, ErrCarrierCooling
-	if intent == AttemptRecovery {
-		gate, reason = e.recovery.gate(cutoff), ErrRecoveryWait
+	return e.admissionGate(now, intent, token, cutoff, false)
+}
+
+// admissionGate is admission, with the ordinary cooldown cleared when a
+// due health reset is to clear it (cooled).
+func (e *cacheEntry) admissionGate(now time.Time, intent AttemptCause, token uint64, cutoff time.Time, cooled bool) (time.Time, error) {
+	// The timed gates in their fixed order: recovery wait or ordinary
+	// cooldown, peer retry, refusal backoff. The first failing one names
+	// the reason; the gate is the latest of those failing.
+	var gate time.Time
+	var reason error
+	check := func(until time.Time, err error) {
+		if now.Before(until) {
+			if reason == nil {
+				reason = err
+			}
+			gate = latest(gate, until)
+		}
 	}
-	if !e.peerRetry.Before(gate) {
-		gate, reason = e.peerRetry, ErrPeerRetry
+	var refusal time.Time
+	switch {
+	case intent == AttemptRecovery:
+		check(e.recovery.gate(cutoff), ErrRecoveryWait)
+	case cooled:
+	case e.cooling.reason == CooldownRejected:
+		refusal = e.cooling.until
+	default:
+		check(e.cooling.until, ErrCarrierCooling)
 	}
-	if now.Before(gate) {
+	check(e.peerRetry, ErrPeerRetry)
+	check(refusal, errRefusalCooling)
+	if reason != nil {
 		return gate, reason
 	}
 	if e.inFlight && e.token != token {

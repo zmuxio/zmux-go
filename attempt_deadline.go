@@ -95,6 +95,7 @@ func (a *Attempt) armDeadlineLocked() {
 			if a.done || !a.deadlineAt().Equal(deadline) {
 				return
 			}
+			// Early firing guard of the verdict's own timer.
 			if c.clk.source().Now().Before(deadline) {
 				a.armDeadlineLocked()
 				return
@@ -116,17 +117,15 @@ func (c *Conn) tightenAttemptDeadlinesLocked(grace core.Time) {
 	}
 	end := grace.Add(-core.Duration(c.clk.domain.resolution()))
 	deadline := c.clk.wall(end)
-	now := c.clk.source().Now()
 	for _, tx := range c.changes {
 		for _, a := range tx.attempts {
 			if a == nil || a.done || !deadline.Before(a.deadlineAt()) {
 				continue
 			}
 			a.ctx.at.Store(&deadline)
-			if !deadline.After(now) {
-				a.finishLocked(ReasonDeadline, context.DeadlineExceeded, 0)
-				continue
-			}
+			// The Joins' own deadlines tighten too, due or not; when the
+			// bound is already due, the re-armed timer fires at once and
+			// its verdict, after input already read, ends the attempt.
 			for _, attachment := range a.view.Attachments {
 				if attachment.Pipe != UnassignedPipeID {
 					c.s.TightenJoinDeadline(uint64(attachment.Pipe), end)

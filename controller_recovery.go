@@ -31,6 +31,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 	}()
 	round := &recoveryRound{tried: make(map[CandidateID]bool)}
 	var stagger time.Time
+	sc.demand.starts.setStagger(stagger)
 	for sc.ctx.Err() == nil {
 		domain := sc.ctl.watch()
 		cache := sc.ctl.cache.watch()
@@ -94,6 +95,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 		active = keep
 		if failed&p.need&^running != 0 {
 			stagger = time.Time{}
+			sc.demand.starts.setStagger(stagger)
 		}
 		if winner && batchDone || p.need == 0 {
 			sc.dropDemand(revision)
@@ -104,7 +106,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 		next := stagger
 		var blocked error
 		if !sc.c.clk.source().Now().Before(stagger) {
-			candidate, work, wake, err := sc.choose(p, round)
+			candidate, work, wake, err := sc.pick(p, round)
 			if errors.Is(err, errEligibilityChanged) {
 				continue
 			}
@@ -137,11 +139,15 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 				active = append(active, recoveryAttempt{Attempt: a, work: work})
 				round.tried[candidate.ID] = true
 				stagger = a.Snapshot().Started.Add(controllerStagger)
+				sc.demand.starts.setStagger(stagger)
 				next = stagger
 			}
 		}
-		if !sharedControllerBlock(blocked) && !errors.Is(blocked, ErrControllerQueueFull) {
+		if blocked == nil {
 			sc.dropDemand(revision)
+			domain = sc.ctl.watch()
+		} else if !sharedControllerBlock(blocked) && !errors.Is(blocked, ErrControllerQueueFull) {
+			sc.blockDemand(revision)
 			domain = sc.ctl.watch()
 		}
 		if len(active) == 0 && blocked != nil {
@@ -302,5 +308,5 @@ func (sc *SessionControl) startRecovery(revision uint64, capacity CapacitySnapsh
 	return tx.startAlternative(applyPreference(candidate, nil), work.reservedAt, func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 		defer work.releaseWork()
 		return openCandidate(ctx, req, candidate)
-	}, func() error { return sc.checkOpenerStart(revision, candidate, work) }, work)
+	}, func(expired bool) error { return sc.checkOpenerStart(revision, candidate, work, expired) }, work)
 }

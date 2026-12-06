@@ -89,6 +89,10 @@ func testPacketTryBounded(t *testing.T, name string) {
 
 // fillWindow writes until the peer's stream window is used up and the
 // queue holds packets, returning the next sequence number.
+// fillQueue is a stream queue bound above everything fillWindow and the
+// tests after it queue, so none of their packets is evicted.
+const fillQueue = 1024
+
 func fillWindow(t *testing.T, w *PacketStream) int {
 	t.Helper()
 	for i := 0; ; i++ {
@@ -125,7 +129,7 @@ func TestPacketStreamBlockingWriteInQueue(t *testing.T) {
 func testPacketBlocking(t *testing.T, cancel bool) {
 	t.Helper()
 	a, b := net.Pipe()
-	cfg := &Config{EnableDatagrams: true}
+	cfg := &Config{EnableDatagrams: true, DatagramStreamQueue: fillQueue}
 	client, server := pair(t, a, b, cfg, cfg)
 	ctx := t.Context()
 	cs, ss := openPackets(t, ctx, client, server)
@@ -214,7 +218,7 @@ func TestPacketStreamQueuedDeadline(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		cfg := &Config{EnableDatagrams: true}
+		cfg := &Config{EnableDatagrams: true, DatagramStreamQueue: fillQueue}
 		client, server := pair(t, a, b, cfg, cfg)
 		ctx := t.Context()
 		cs, ss := openPackets(t, ctx, client, server)

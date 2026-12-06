@@ -47,12 +47,14 @@ func TestDataLaneTurns(t *testing.T) {
 	}
 }
 
-// A record batch must retain the direction's lane until its final position is accounted.
-func TestBatchKeepsDirectionOnItsPhysicalLane(t *testing.T) {
+// laneSession is an active session whose pipe 0 has confirmed data lanes
+// 1..n, the peer accepting 3.
+func laneSession(t *testing.T, n uint64) (*Session, *Pipe) {
+	t.Helper()
 	s := New(DefaultConfig(), 0)
 	info := CarrierInfo{Lanes: true}
 	p := s.AttachBootstrap(info, info, nil)
-	s.peerSeen = true
+	s.peerSeen, s.bootSetup = true, true
 	s.state = StateActive
 	s.peer.MaxLanes = 3
 	s.peer.MaxStreamDataBidiRem = 1 << 20
@@ -60,46 +62,245 @@ func TestBatchKeepsDirectionOnItsPhysicalLane(t *testing.T) {
 	s.conn.sendMax = 1 << 20
 	s.feat = Features{PipeAck: true, LanesOut: true, LanesIn: true}
 	p.out.lo.offered = true
-	for i := uint64(1); i <= 2; i++ {
+	for i := uint64(1); i <= n; i++ {
 		p.out.lanes = append(p.out.lanes, &outLane{lane: i, info: info, confirmed: true})
 	}
+	return s, p
+}
+
+func laneStream(t *testing.T, s *Session, n int) *Stream {
+	t.Helper()
 	st, err := s.OpenStream(true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	st.urgency = 3
-	if _, err := s.Write(st, make([]byte, 48<<10), false); err != nil {
+	if _, err := s.Write(st, make([]byte, n), false); err != nil {
 		t.Fatal(err)
 	}
+	return st
+}
+
+// produce has lane ol's writer assemble a batch; handed reports whether
+// it is produced (afterBatch) or dropped before that.
+func produce(s *Session, p *Pipe, ol *outLane, handed bool) uint64 {
 	var b Batch
 	var w recWriter
-	w.init(&b, info.Framing, 65536, 65536)
+	w.init(&b, ol.info.Framing, 16<<10, 16<<10)
 	defer b.Discard()
-	s.writeData(&w, p, p.out.lanes[1])
+	s.writeData(&w, p, ol)
 	w.end()
-	if len(b.touched) != 1 || b.touched[0] != st {
-		t.Fatal("batch did not account the stream direction exactly once")
+	if handed && b.n > 0 {
+		s.afterBatch(&w, p, ol)
 	}
-	if st.snd.lane != 1 {
-		t.Fatalf("batch rebound its direction to lane %d, want 1", st.snd.lane)
+	return uint64(b.n)
+}
+
+func boundOn(p *Pipe, st *Stream) (uint64, uint64, bool) {
+	n, ok := p.out.laneOf[st]
+	if !ok {
+		return 0, 0, false
 	}
-	ol := p.out.lanes[1]
-	s.afterBatch(&w, p, ol)
-	if len(b.touched) != 0 || b.touched[:1][0] != nil {
-		t.Fatal("batch scratch retained a stream direction")
+	for _, b := range p.out.lane(n).boundSt {
+		if b.st == st {
+			return n, b.end, true
+		}
 	}
-	if st.snd.laneEnd != uint64(b.Len()) || st.snd.laneEnd != ol.pos {
-		t.Fatal("direction's end did not include the batch's complete byte-stream position")
+	panic("binding listed on the pipe but not on its lane")
+}
+
+// A direction binds only to the lane a produced batch carried it on, up
+// to the lane position after that batch, and stays until the lane
+// acknowledges it.
+func TestBatchKeepsDirectionOnItsPhysicalLane(t *testing.T) {
+	s, p := laneSession(t, 2)
+	st := laneStream(t, s, 48<<10)
+	l1, l2 := p.out.lanes[1], p.out.lanes[2]
+	if s.laneFor(p, st) != l1 {
+		t.Fatal("not placed on the first free data lane")
 	}
-	ol.acked = ol.pos - 1
-	s.lanesAcked(p, ol)
-	if got, keep, _ := s.laneFor(p, st); got != ol || !keep {
-		t.Fatal("direction moved before its batch was acknowledged")
+	if produce(s, p, l1, false) == 0 {
+		t.Fatal("nothing assembled")
 	}
-	ol.acked = ol.pos
-	s.lanesAcked(p, ol)
-	if st.snd.laneBound || len(ol.boundSt) != 0 {
+	if _, _, ok := boundOn(p, st); ok {
+		t.Fatal("bound by a batch that was never produced")
+	}
+	produce(s, p, l1, true)
+	n, end, ok := boundOn(p, st)
+	if !ok || n != 1 || end != l1.pos {
+		t.Fatalf("binding lane %d end %d (bound %v), want lane 1 end %d", n, end, ok, l1.pos)
+	}
+	// Lane 1 is now the worse lane; the binding still holds.
+	if s.laneFor(p, st) != l1 {
+		t.Fatal("bound direction placed elsewhere")
+	}
+	l1.acked = l1.pos - 1
+	s.lanesAcked(p, l1)
+	if _, _, ok := boundOn(p, st); !ok {
+		t.Fatal("released before its batch was acknowledged")
+	}
+	l1.acked = l1.pos
+	s.lanesAcked(p, l1)
+	if _, _, ok := boundOn(p, st); ok || len(l1.boundSt) != 0 {
 		t.Fatal("acknowledged direction stayed bound")
+	}
+	if s.laneFor(p, st) != l1 || l2.pos != 0 {
+		t.Fatal("placement after release")
+	}
+	s.Release(st)
+}
+
+// laneFor changes nothing, so every lane's writer gets the same answer for
+// a direction: a writer whose lane is not the answer sends nothing and
+// binds nothing, and the answer's writer sends it. (Placement that
+// depended on where a direction was listed once had two idle writers hand
+// a direction back and forth forever.)
+func TestStaleLaneBindingIsPlacedOnce(t *testing.T) {
+	s, p := laneSession(t, 2)
+	l1, l2 := p.out.lanes[1], p.out.lanes[2]
+	l1.pos, l1.acked = 9000, 9000
+	l2.pos, l2.acked = 4000, 4000
+	held := laneStream(t, s, 1)
+	produce(s, p, l1, true) // lane 1 carries held: lane 2 is the free one
+	l1.acked = l1.pos - 1
+	st := laneStream(t, s, 4<<10)
+	want := s.laneFor(p, st)
+	if want != l2 {
+		t.Fatalf("placed on lane %d, want 2", want.lane)
+	}
+	for turn, ol := range []*outLane{l1, p.out.lanes[0], l1, l2} {
+		if got := s.laneFor(p, st); got != want {
+			t.Fatalf("turn %d: placement changed to lane %d", turn, got.lane)
+		}
+		before := ol.pos
+		produce(s, p, ol, true)
+		_, _, bound := boundOn(p, st)
+		if ol != want {
+			if bound || st.snd.sent != 0 {
+				t.Fatalf("turn %d: lane %d's writer took the direction", turn, ol.lane)
+			}
+			continue
+		}
+		if !bound || st.snd.sent == 0 || ol.pos == before {
+			t.Fatalf("turn %d: the chosen lane's writer did not send it", turn)
+		}
+	}
+	s.Release(st)
+	s.Release(held)
+}
+
+// A bound direction never moves to another lane of its pipe: a later batch
+// on its lane extends the binding, placement keeps returning its lane, and
+// only the acknowledgement of the last batch releases it.
+func TestReboundLaneEndFollowsNewLane(t *testing.T) {
+	s, p := laneSession(t, 2)
+	st := laneStream(t, s, 64<<10)
+	l1, l2 := p.out.lanes[1], p.out.lanes[2]
+	produce(s, p, l1, true)
+	_, first, _ := boundOn(p, st)
+	l1.acked = first // the first batch is acknowledged as the second goes
+	if s.laneFor(p, st) != l1 {
+		t.Fatal("bound direction placed elsewhere")
+	}
+	produce(s, p, l1, true)
+	if n, end, ok := boundOn(p, st); !ok || n != 1 || end != l1.pos || end <= first {
+		t.Fatalf("binding lane %d end %d, want lane 1 end %d", n, end, l1.pos)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("a bound direction moved to another lane")
+			}
+		}()
+		s.bindBatch(p, l2, []*Stream{st}, l2.pos+1)
+	}()
+	s.lanesAcked(p, l1) // acknowledged up to the first batch only
+	if n, _, ok := boundOn(p, st); !ok || n != 1 {
+		t.Fatal("released by the acknowledgement of an earlier batch")
+	}
+	l1.acked = l1.pos
+	s.lanesAcked(p, l1)
+	if _, _, ok := boundOn(p, st); ok {
+		t.Fatal("binding outlived its lane's acknowledgement")
+	}
+	s.Release(st)
+}
+
+// wantsDataLane asks for a lane only for an unbound direction that finds
+// every data lane taken; at the peer's limit the request is not made.
+func TestWantsDataLaneAtTheLimit(t *testing.T) {
+	s, p := laneSession(t, 1)
+	p.out.lanes[0].acked = 1
+	a := laneStream(t, s, 1)
+	if s.wantsDataLane(p, a) {
+		t.Fatal("lane wanted while lane 1 is free")
+	}
+	produce(s, p, p.out.lanes[1], true)
+	if s.wantsDataLane(p, a) {
+		t.Fatal("lane wanted for a bound direction")
+	}
+	b := laneStream(t, s, 1)
+	if !s.wantsDataLane(p, b) {
+		t.Fatal("no lane wanted with every data lane taken")
+	}
+	produce(s, p, p.out.lanes[1], true)
+	if !p.out.lo.requested {
+		t.Fatal("no lane requested")
+	}
+	p.out.lo.requested = false
+	p.out.lanes = append(p.out.lanes, &outLane{lane: 2, info: p.out.lanes[1].info, confirmed: true})
+	c := laneStream(t, s, 1)
+	produce(s, p, p.out.lanes[2], true)
+	d := laneStream(t, s, 1)
+	if !s.wantsDataLane(p, d) {
+		t.Fatal("no lane wanted with every data lane taken")
+	}
+	s.wantLane(p)
+	if p.out.lo.requested {
+		t.Fatal("a lane requested beyond the peer's limit")
+	}
+	for _, st := range []*Stream{a, b, c, d} {
+		s.Release(st)
+	}
+}
+
+// A direction waiting for a coming lane takes the lanes there are once the
+// open fails: a driver that keeps failing opens never starves it.
+func TestFailedLaneOpenEndsTheWait(t *testing.T) {
+	s, p := laneSession(t, 1)
+	p.out.lanes[0].acked = 1
+	l1 := p.out.lanes[1]
+	a := laneStream(t, s, 1)
+	produce(s, p, l1, true)
+	b := laneStream(t, s, 1)
+	if writes, _, want := s.lanePlace(p, l1, b); writes || !want {
+		t.Fatalf("with a lane coming: writes %v, want %v", writes, want)
+	}
+	s.wantLane(p)
+	s.LaneOpenFailed(p.id)
+	if writes, _, _ := s.lanePlace(p, l1, b); !writes {
+		t.Fatal("the direction still waits after the lane open failed")
+	}
+	if !s.dataPendingOn(p, l1) {
+		t.Fatal("the lane reports no data for the direction it writes")
+	}
+	s.wantLane(p)
+	if !p.out.lo.requested {
+		t.Fatal("no lane requested again after a failed open")
+	}
+	for _, st := range []*Stream{a, b} {
+		s.Release(st)
+	}
+}
+
+// A failed pipe forgets its bindings: its lanes carry nothing more.
+func TestFailedPipeForgetsLaneBindings(t *testing.T) {
+	s, p := laneSession(t, 2)
+	st := laneStream(t, s, 1)
+	produce(s, p, p.out.lanes[1], true)
+	p.out.forgetLaneBindings()
+	if _, _, ok := boundOn(p, st); ok || len(p.out.lanes[1].boundSt) != 0 {
+		t.Fatal("a failed pipe kept its bindings")
 	}
 	s.Release(st)
 }
@@ -131,7 +332,7 @@ func TestLaneFirstRecordShaped(t *testing.T) {
 	info := CarrierInfo{Lanes: true}
 	p := s.AttachBootstrap(info, info, nil)
 	p.out.lanes[0].tpSent = true
-	s.peerSeen = true
+	s.peerSeen, s.bootSetup = true, true
 	s.state = StateActive
 	s.peer.MaxLanes = 3
 	s.peerMaxRecord = 65535
@@ -191,7 +392,7 @@ func TestCloseLaneWaitKeepsHandOff(t *testing.T) {
 	s := New(cfg, 0)
 	info := CarrierInfo{Lanes: true}
 	p := s.AttachBootstrap(info, info, nil)
-	s.peerSeen = true
+	s.peerSeen, s.bootSetup = true, true
 	s.state = StateActive
 	s.feat = Features{PipeAck: true, LanesOut: true, LanesIn: true}
 	p.out.lanes = append(p.out.lanes, &outLane{lane: 1, info: info, confirmed: true, pos: 10, elicitPos: 10})
@@ -218,4 +419,189 @@ func TestCloseLaneWaitKeepsHandOff(t *testing.T) {
 	if s.state != StateClosed {
 		t.Fatalf("close not bounded: state %v", s.state)
 	}
+}
+
+// Six streams each way start at once, before the pipe has a data lane,
+// over a pipe whose peer accepts three lanes: the pipe opens all three, the streams spread over the data lanes
+// (bound counts within one of each other), a bound direction is always
+// listed on its lane, every byte arrives, and once everything is
+// acknowledged no binding is left.
+func TestLanesCappedScenario(t *testing.T) {
+	cfg := cwConfigs()
+	for i := range cfg {
+		cfg[i].Local.MaxLanes = 3
+	}
+	m := newCWSim(t, cfg, CarrierInfo{Lanes: true}, 5*Millisecond)
+	m.established()
+	const size = 1 << 20 // beyond the first stream windows: most of it goes on data lanes
+	var readers []*cwReader
+	type writer struct {
+		st   *Stream
+		rest []byte
+		i    int
+	}
+	var writers []*writer
+	for i := range 2 {
+		for k := range 6 {
+			st, err := m.end[i].OpenStream(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.urgency = 3
+			writers = append(writers, &writer{st: st, rest: cwPayload(size, byte(10*i+k)), i: i})
+			readers = append(readers, &cwReader{m: m, i: i ^ 1})
+		}
+	}
+	// write gives each stream what its send buffer takes now.
+	write := func() {
+		for _, w := range writers {
+			if len(w.rest) == 0 {
+				continue
+			}
+			n, err := m.end[w.i].Write(w.st, w.rest, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.rest = w.rest[n:]
+		}
+	}
+	spread := [2]bool{}
+	check := func() {
+		for i := range 2 {
+			p := m.end[i].pipes[0]
+			if n := len(p.out.lanes); n > 3 {
+				t.Fatalf("side %d: %d lanes, cap 3", i, n)
+			}
+			listed := 0
+			for _, l := range p.out.lanes {
+				for _, b := range l.boundSt {
+					if p.out.laneOf[b.st] != l.lane {
+						t.Fatalf("side %d: binding listed on lane %d, recorded on %d", i, l.lane, p.out.laneOf[b.st])
+					}
+					listed++
+				}
+			}
+			if listed != len(p.out.laneOf) {
+				t.Fatalf("side %d: %d bindings listed, %d recorded", i, listed, len(p.out.laneOf))
+			}
+			// Whenever all six directions are on the two data lanes, they
+			// are spread evenly.
+			if len(p.out.lanes) == 3 {
+				a, b := len(p.out.lanes[1].boundSt), len(p.out.lanes[2].boundSt)
+				if a+b == 6 {
+					if a-b > 1 || b-a > 1 {
+						t.Fatalf("side %d: %d and %d directions on the data lanes", i, a, b)
+					}
+					spread[i] = true
+				}
+			}
+		}
+	}
+	done := func() bool {
+		write()
+		check()
+		all := true
+		for _, r := range readers {
+			r.read()
+			if len(r.got) < size {
+				all = false
+			}
+		}
+		return all
+	}
+	if !m.run(20*Second, done) {
+		for _, r := range readers {
+			t.Logf("side %d: %d of %d", r.i, len(r.got), size)
+		}
+		t.Fatal("streams stalled")
+	}
+	for _, r := range readers {
+		if len(r.got) != size || r.got[1]-r.got[0] != 7 {
+			t.Fatalf("side %d: stream content", r.i)
+		}
+	}
+	m.run(200*Millisecond, func() bool { return false })
+	for i := range 2 {
+		p := m.end[i].pipes[0]
+		if len(p.out.lanes) != 3 {
+			t.Fatalf("side %d: %d lanes, want the cap of 3", i, len(p.out.lanes))
+		}
+		if !spread[i] {
+			t.Fatalf("side %d: the six directions were never all on the data lanes", i)
+		}
+		if len(p.out.laneOf) != 0 {
+			t.Fatalf("side %d: %d bindings left after acknowledgement", i, len(p.out.laneOf))
+		}
+	}
+}
+
+// A shaped group held for later physical writes is produced for its lane
+// when it is frozen: its directions bind then, up to the lane position
+// after its last part, so no other lane takes them while it waits.
+func TestFrozenGroupBindsAtFreeze(t *testing.T) {
+	s, p := laneSession(t, 2)
+	st := laneStream(t, s, 8<<10)
+	l1 := p.out.lanes[1]
+	b := GetBatch()
+	var w recWriter
+	w.init(b, l1.info.Framing, 16<<10, 16<<10)
+	s.writeData(&w, p, l1)
+	w.end()
+	want := l1.pos + uint64(w.lanePos())
+	s.freezeWrites(&w, p, l1)
+	f := l1.frozen
+	defer func() { l1.frozen = nil; f.writer.b.Discard(); PutBatch(f.writer.b); PutBatch(b) }()
+	if n, end, ok := boundOn(p, st); !ok || n != 1 || end != want {
+		t.Fatalf("binding lane %d end %d (bound %v), want lane 1 end %d", n, end, ok, want)
+	}
+	if len(f.writer.b.touched) != 0 {
+		t.Fatal("the frozen group still lists its directions")
+	}
+	if s.laneFor(p, st) != l1 {
+		t.Fatal("a direction of a frozen group placed elsewhere")
+	}
+}
+
+// A direction bound to lane 0 for want of a data lane goes on there while
+// there is none; once a data lane is confirmed lane 0 writes no more of it,
+// and after lane 0 acknowledges what it carried it goes on the data lane.
+func TestLane0BindingMovesToADataLane(t *testing.T) {
+	s, p := laneSession(t, 0)
+	l0 := p.out.lanes[0]
+	l0.acked = 1
+	st := laneStream(t, s, 64<<10)
+	produce(s, p, l0, true)
+	if n, _, ok := boundOn(p, st); !ok || n != 0 {
+		t.Fatal("not bound to lane 0")
+	}
+	sent := st.snd.sent
+	produce(s, p, l0, true)
+	if st.snd.sent == sent {
+		t.Fatal("lane 0 stopped writing it without a data lane")
+	}
+	l1 := &outLane{lane: 1, info: l0.info, confirmed: true}
+	p.out.lanes = append(p.out.lanes, l1)
+	p.out.lo.requested = false
+	sent = st.snd.sent
+	produce(s, p, l0, true)
+	if st.snd.sent != sent {
+		t.Fatal("lane 0 kept writing it with a data lane there")
+	}
+	if s.laneFor(p, st) != l0 {
+		t.Fatal("placement moved a bound direction")
+	}
+	produce(s, p, l1, true)
+	if st.snd.sent != sent {
+		t.Fatal("the data lane took it while it is bound to lane 0")
+	}
+	l0.acked = l0.pos
+	s.lanesAcked(p, l0)
+	if s.laneFor(p, st) != l1 {
+		t.Fatal("not placed on the data lane after lane 0's acknowledgement")
+	}
+	produce(s, p, l1, true)
+	if n, _, ok := boundOn(p, st); !ok || n != 1 || st.snd.sent == sent {
+		t.Fatal("the data lane did not take it")
+	}
+	s.Release(st)
 }

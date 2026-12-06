@@ -53,7 +53,7 @@ func TestDatagramMaxPayloadIsSendable(t *testing.T) {
 			if err := s.SendDatagram(nil, 0, make([]byte, 70000)); !errors.Is(err, ErrNotNegotiated) {
 				t.Fatal(err)
 			}
-			s.peerSeen = true
+			s.peerSeen, s.bootSetup = true, true
 			if err := s.SendDatagram(nil, 0, []byte("y")); err != nil {
 				t.Fatal(err)
 			}
@@ -103,7 +103,7 @@ func TestDatagramAtRecordFloor(t *testing.T) {
 	if err := s.SendDatagram(nil, 0, make([]byte, 9000)); !errors.Is(err, ErrNotNegotiated) {
 		t.Fatal(err)
 	}
-	s.peerSeen = true
+	s.peerSeen, s.bootSetup = true, true
 	if err := s.SendDatagram(nil, 0, []byte("y")); err != nil {
 		t.Fatal(err)
 	}

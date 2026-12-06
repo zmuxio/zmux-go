@@ -404,7 +404,7 @@ func TestHoldHello(t *testing.T) {
 	}{{"negotiated", true, false, true}, {"not negotiated", false, false, false}, {"first batch", true, true, false}} {
 		s, _ := statsMP()
 		s.role, s.roleKnown = RoleInitiator, true
-		s.peerSeen, s.mp.cap = true, 16
+		s.peerSeen, s.bootSetup, s.mp.cap = true, true, 16
 		s.feat.Multipath, s.feat.Hold = true, c.negotiated
 		su, _ := join.LookupSuite(join.SuiteAES)
 		psk := make([]byte, 32)
@@ -518,7 +518,7 @@ func TestHoldJoinEventFollowsActivation(t *testing.T) {
 	for _, release := range []bool{true, false} {
 		s, _ := statsMP()
 		s.role, s.roleKnown = RoleInitiator, true
-		s.peerSeen, s.mp.cap = true, 16
+		s.peerSeen, s.bootSetup, s.mp.cap = true, true, 16
 		s.feat.Multipath, s.feat.Hold = true, true
 		su, _ := join.LookupSuite(join.SuiteAES)
 		psk := make([]byte, 32)

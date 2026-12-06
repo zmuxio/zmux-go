@@ -19,7 +19,12 @@ var (
 )
 
 // A provider generation is scoped to one outgoing representation. The
-// revision also tracks engine replacements, even with no registered provider.
+// revision is the path's evidence revision: it changes only when the
+// evidence sequence restarts (a generation change, the engine replacing
+// the path, also with no registered provider, evidence expiry, or the
+// path's retirement), never on an accepted sample. An Adaptive copy binds
+// the revisions of both paths when it is planned; the dispatch check sees
+// samples through the evidence itself.
 type datagramSource struct {
 	generation, revision uint64
 	expired              bool
@@ -117,6 +122,17 @@ func (s *Session) resetDatagramEvidence(p *Pipe, channel bool, generation uint64
 	s.clearDatagramPairs(p, channel)
 }
 
+// retireDatagramPath restarts both evidence sequences of a retiring path:
+// a copy planned on it, or from it, no longer matches.
+func (s *Session) retireDatagramPath(p *Pipe) {
+	if f := p.datagramFeedback; f != nil {
+		f.sent[0].source.revision++
+		f.sent[1].source.revision++
+	}
+	s.clearDatagramPairs(p, false)
+	s.clearDatagramPairs(p, true)
+}
+
 func (s *Session) expireDatagramSource(p *Pipe, channel bool) {
 	generation := p.datagramSource(channel).generation
 	s.resetDatagramEvidence(p, channel, generation, generation != 0)
@@ -175,28 +191,41 @@ func (l datagramLatch) evaluate(now Time, originalRun, otherRun uint64, enter, r
 	return datagramLatch{}
 }
 
-// adaptiveDatagramPair evaluates this pair alone. Callers must resolve the
-// budget and any Urgent override before evaluating impairment.
-func (s *Session) adaptiveDatagramPair(original, other *Pipe, originalChannel, otherChannel bool) bool {
+// datagramPairNow is the pair's latch state at s.now, from the stored
+// latch and the current evidence, without recording anything. enter lets a
+// qualifying impairment enter a latch: only a planning evaluation does.
+func (s *Session) datagramPairNow(original, other *Pipe, originalChannel, otherChannel, enter bool) (datagramPair, bool) {
 	left, right := original.datagramFeedback, other.datagramFeedback
 	if left == nil || right == nil {
-		return false
+		return datagramPair{}, false
 	}
-	key := datagramPairKey{other, originalChannel, otherChannel}
-	pair := left.pairs[key]
+	pair := left.pairs[datagramPairKey{other, originalChannel, otherChannel}]
 	a, b := &left.sent[b2i(originalChannel)], &right.sent[b2i(otherChannel)]
 	if a.loss.fresh(s.now) && b.loss.fresh(s.now) && b.loss.comparePercent(2) <= 0 {
-		pair.loss = pair.loss.evaluate(s.now, a.lossRun, b.lossRun, a.loss.comparePercent(5) >= 0, a.loss.comparePercent(2) > 0)
+		pair.loss = pair.loss.evaluate(s.now, a.lossRun, b.lossRun, enter && a.loss.comparePercent(5) >= 0, a.loss.comparePercent(2) > 0)
 	} else {
 		pair.loss = datagramLatch{}
 	}
 	if a.timingFresh(s.now) && b.timingFresh(s.now) {
 		at, bt := a.rtt+4*a.variation, b.rtt+4*b.variation
-		pair.timing = pair.timing.evaluate(s.now, a.timingRun, b.timingRun, 2*at > 3*bt, 4*at > 5*bt)
+		pair.timing = pair.timing.evaluate(s.now, a.timingRun, b.timingRun, enter && 2*at > 3*bt, 4*at > 5*bt)
 	} else {
 		pair.timing = datagramLatch{}
 	}
-	if !pair.loss.active && !pair.timing.active {
+	return pair, pair.loss.active || pair.timing.active
+}
+
+// adaptiveDatagramPair is the planning evaluation of this pair, the only
+// one that writes latch state. Callers must resolve the budget and any
+// Urgent override before evaluating impairment.
+func (s *Session) adaptiveDatagramPair(original, other *Pipe, originalChannel, otherChannel bool) bool {
+	pair, ok := s.datagramPairNow(original, other, originalChannel, otherChannel, true)
+	left := original.datagramFeedback
+	if left == nil || other.datagramFeedback == nil {
+		return false
+	}
+	key := datagramPairKey{other, originalChannel, otherChannel}
+	if !ok {
 		delete(left.pairs, key)
 		return false
 	}

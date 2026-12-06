@@ -50,7 +50,7 @@ func TestRecoverySuppressionCountsDueStartOnce(t *testing.T) {
 			ctl.mu.Unlock()
 			synctest.Wait()
 		}
-		if m := cache.RetryMetrics(id, CarrierRaw, ""); m.Suppressions[RetryDialAfter] != 1 || m.AttemptedStarts != 0 {
+		if m := cache.RetryMetrics(id, CarrierRaw, ""); m.Suppressions[BlockDialAfter] != 1 || m.AttemptedStarts != 0 {
 			t.Fatalf("suppression charged on rescan: %+v", m)
 		}
 		advanceClock(fake, time.Second)
@@ -59,7 +59,7 @@ func TestRecoverySuppressionCountsDueStartOnce(t *testing.T) {
 		default:
 			t.Fatal("scheduled retry did not start")
 		}
-		if m := cache.RetryMetrics(id, CarrierRaw, ""); m.Suppressions[RetryDialAfter] != 1 || m.AttemptedStarts != 1 {
+		if m := cache.RetryMetrics(id, CarrierRaw, ""); m.Suppressions[BlockDialAfter] != 1 || m.AttemptedStarts != 1 {
 			t.Fatalf("after cooldown expiry: %+v", m)
 		}
 	})
@@ -95,7 +95,7 @@ func TestBootstrapSuppressionCountsScheduleOnce(t *testing.T) {
 			ctl.mu.Unlock()
 			synctest.Wait()
 		}
-		if m := cache.RetryMetrics(id, CarrierRaw, ""); m.Suppressions[RetryDialAfter] != 1 || m.AttemptedStarts != 0 {
+		if m := cache.RetryMetrics(id, CarrierRaw, ""); m.Suppressions[BlockDialAfter] != 1 || m.AttemptedStarts != 0 {
 			t.Fatalf("suppression charged on wake: %+v", m)
 		}
 		advanceClock(fake, time.Second)
@@ -107,6 +107,105 @@ func TestBootstrapSuppressionCountsScheduleOnce(t *testing.T) {
 		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("bootstrap: %v", err)
+		}
+	})
+}
+
+// A widening of the missing directions alone keeps the unstarted start's
+// opportunity; withdrawing the recovery demand ends it.
+func TestSuppressionNeedWideningKeepsOpportunity(t *testing.T) {
+	cache := testCarrierCache(t, CarrierCacheOptions{})
+	const id = "k"
+	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
+	var starts dueStarts
+	report := func() { cache.suppressStart(key, starts.opportunity(key), BlockDialAfter, nil, time.Time{}) }
+	count := func() uint64 { return cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter] }
+	starts.prepare(reconcilePlan{revision: 1, need: Send})
+	report()
+	starts.prepare(reconcilePlan{revision: 1, need: Both})
+	report()
+	if n := count(); n != 1 {
+		t.Fatalf("need widening counted the same start %d times", n)
+	}
+	starts.prepare(reconcilePlan{revision: 1})
+	report()
+	if n := count(); n != 2 {
+		t.Fatalf("withdrawn recovery demand kept its opportunity: %d", n)
+	}
+}
+
+// A takeover hands a recovery demand's opportunities to its successor.
+func TestSuppressionTakeoverCarriesRecoveryOpportunity(t *testing.T) {
+	cache := testCarrierCache(t, CarrierCacheOptions{})
+	const id = "k"
+	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
+	var prev, next dueStarts
+	prev.prepare(reconcilePlan{revision: 1, need: Send})
+	cache.suppressStart(key, prev.opportunity(key), BlockDialAfter, nil, time.Time{})
+	prev.transfer(&next, 2)
+	next.prepare(reconcilePlan{revision: 2, need: Send})
+	cache.suppressStart(key, next.opportunity(key), BlockDialAfter, nil, time.Time{})
+	if n := cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter]; n != 1 {
+		t.Fatalf("takeover counted the recovery start %d times", n)
+	}
+}
+
+// A recovery start is due at the later of its scheduled retry and its race
+// stagger: held only by the stagger it counts no suppression, even with
+// DialAfter blocking it; once the stagger passes it counts.
+func TestRecoverySuppressionWaitsForRaceStagger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fake := timeshim.NewFake(time.Unix(0, 0))
+		domain := NewClockDomain(fake)
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: domain})
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: domain, Cache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ctl.Close(); <-ctl.Done() }()
+		const id = "k"
+		key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
+		session := new(Conn)
+		cache.mu.Lock()
+		cache.addDemandLocked(cache.entry(key), session)
+		cache.mu.Unlock()
+		demand := controllerDemand{session: session}
+		demand.starts.prepare(reconcilePlan{revision: 1, need: Send})
+		demand.starts.setStagger(fake.Now().Add(controllerStagger))
+		count := func() uint64 { return cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter] }
+		ctl.suppressStart(&demand, key, time.Time{}, ErrControllerDialAfter)
+		if n := count(); n != 0 {
+			t.Fatalf("start held by its race stagger counted %d suppressions", n)
+		}
+		advanceClock(fake, controllerStagger)
+		ctl.suppressStart(&demand, key, time.Time{}, ErrControllerDialAfter)
+		if n := count(); n != 1 {
+			t.Fatalf("due start after the stagger counted %d suppressions", n)
+		}
+	})
+}
+
+// The bootstrap opener fence checks the deadline after the key's gates: a
+// cooling key past the attempt's deadline reports cooling, not deadline.
+func TestBootstrapFenceChecksDeadlineAfterKeyGates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, cfg, _ := fakeConfigs(func(*Config) {})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.ClockDomain})
+		key := CarrierCacheKey{Key: "k", Kind: CarrierRaw}
+		token, _, err := cache.admitChecked(key, AttemptGrowth, nil, time.Time{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer token.release()
+		if err := cache.applyFeedback(key, CacheFailed, CarrierObservation{}, cacheFeedback{}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := timeshim.WithDeadline(t.Context(), clk, clk.Now().Add(time.Second))
+		defer cancel()
+		advanceClock(clk, 2*time.Second)
+		var starts bootstrapStarts
+		if _, err := starts.start(ctx, cfg.ClockDomain, token); controllerReason(err) != BlockCooling {
+			t.Fatalf("fence: %v (%v), want cooling", controllerReason(err), err)
 		}
 	})
 }

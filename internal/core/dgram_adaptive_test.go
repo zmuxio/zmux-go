@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"maps"
 	"testing"
 
 	"github.com/zmuxio/zmux-go/internal/wire"
@@ -31,7 +32,7 @@ func TestDatagramEvidenceGenerationsByRepresentation(t *testing.T) {
 	record := &p.datagramFeedback.sent[0]
 	native := &p.datagramFeedback.sent[1]
 	if record.samples != 1 || record.source.revision != 0 || record.loss.set || native.source.generation != 0 {
-		t.Fatal("first declaration changed record evidence or native source")
+		t.Fatal("first declaration or a sample changed record evidence revision or native source")
 	}
 
 	reportDatagramLoss(t, s, p, false, 5, 6)
@@ -262,8 +263,10 @@ func TestDatagramAdaptiveBudgetAndUrgentLeaveLatchesUntouched(t *testing.T) {
 	}
 	send(false)
 	if a.datagramFeedback.pairs[key] != prior || len(a.datagramFeedback.pairs) != 1 ||
-		len(b.datagramCopies) != 0 || s.SessionStats().DatagramCopyBudgetDropped != 2 {
-		t.Fatal("a budget refusal evaluated an existing latch")
+		len(b.datagramCopies) != 0 || s.SessionStats().DatagramCopyBudgetDropped != 1 {
+		// The one budget drop is the queued copy above; a nonurgent
+		// Adaptive packet without budget requested no copy.
+		t.Fatal("a budget refusal evaluated an existing latch or counted an unrequested copy")
 	}
 	s.replicaBytes(100, false)
 	send(true)
@@ -285,7 +288,9 @@ func TestSessionRejectsUnresolvedDatagramCopyLimit(t *testing.T) {
 	New(cfg, 0)
 }
 
-func TestDatagramAdaptiveDispatchClearsIneligibleTargetPair(t *testing.T) {
+// The dispatch check of a planned Adaptive copy only reads: dropping a
+// copy whose target became ineligible leaves every latch as it was.
+func TestDatagramAdaptiveDispatchKeepsLatches(t *testing.T) {
 	s, a, b, c := adaptiveDatagramPaths(t)
 	reportDatagramLoss(t, s, a, true, 1, 6)
 	reportDatagramLoss(t, s, b, true, 1, 0)
@@ -303,11 +308,73 @@ func TestDatagramAdaptiveDispatchClearsIneligibleTargetPair(t *testing.T) {
 	}
 	s.ChannelDone(out, s.now)
 	b.out.lanes[0].info.FateDomain = ""
+	before := maps.Clone(a.datagramFeedback.pairs)
 	out, _ = s.PollChannel(b.id, b.chUse, nil, s.now)
 	if len(out) != 0 || len(b.datagramCopies) != 0 {
 		t.Fatal("ineligible alternative dispatched")
 	}
-	if len(a.datagramFeedback.pairs) != 1 || !a.datagramFeedback.pairs[datagramPairKey{c, true, true}].loss.active {
-		t.Fatal("dispatch invalidated more than its ineligible pair")
+	if !maps.Equal(before, a.datagramFeedback.pairs) {
+		t.Fatalf("dispatch changed the latches: %v, was %v", a.datagramFeedback.pairs, before)
+	}
+}
+
+// The dispatch check never enters a latch: a planned copy whose stored
+// latch is gone does not go out, although the evidence would qualify a
+// new planning evaluation, and no latch is written.
+func TestDatagramAdaptiveDispatchEntersNoLatch(t *testing.T) {
+	s, a, b, _ := adaptiveDatagramPaths(t)
+	reportDatagramLoss(t, s, a, true, 1, 6)
+	reportDatagramLoss(t, s, b, true, 1, 0)
+	err := s.SendDatagramWith(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramAdaptive}, s.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := s.PollChannel(a.id, a.chUse, nil, s.now)
+	if len(out) != 1 || len(b.datagramCopies) != 1 {
+		t.Fatal("copy was not planned")
+	}
+	s.ChannelDone(out, s.now)
+	clear(a.datagramFeedback.pairs)
+	out, _ = s.PollChannel(b.id, b.chUse, nil, s.now)
+	if len(out) != 0 {
+		t.Fatal("a copy without its stored latch dispatched")
+	}
+	if len(a.datagramFeedback.pairs) != 0 {
+		t.Fatalf("dispatch entered a latch: %v", a.datagramFeedback.pairs)
+	}
+}
+
+// A sample accepted while an Adaptive copy is queued does not void it:
+// the revision changes only when an evidence sequence restarts, and the
+// dispatch check sees the sample through the evidence.
+func TestDatagramAdaptiveSampleKeepsQueuedCopy(t *testing.T) {
+	s, a, b, _ := adaptiveDatagramPaths(t)
+	reportDatagramLoss(t, s, a, true, 1, 6)
+	reportDatagramLoss(t, s, b, true, 1, 0)
+	if err := s.SendDatagramWith(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramAdaptive}, s.now); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := s.PollChannel(a.id, a.chUse, nil, s.now)
+	if len(out) != 1 || len(b.datagramCopies) != 1 {
+		t.Fatal("copy was not planned")
+	}
+	s.ChannelDone(out, s.now)
+	s.SetNow(s.now.Add(Millisecond))
+	reportDatagramLoss(t, s, a, true, 1, 7) // a new sample, same sequence
+	out, _ = s.PollChannel(b.id, b.chUse, nil, s.now)
+	if len(out) != 1 {
+		t.Fatal("a sample voided the queued copy")
+	}
+	s.ChannelDone(out, s.now)
+}
+
+// Retiring a path restarts its evidence sequences.
+func TestDatagramRetireRestartsRevision(t *testing.T) {
+	s, a, _, _ := adaptiveDatagramPaths(t)
+	reportDatagramLoss(t, s, a, true, 1, 6)
+	before := [2]uint64{a.datagramRevision(false), a.datagramRevision(true)}
+	s.retireDatagramPath(a)
+	if a.datagramRevision(false) == before[0] || a.datagramRevision(true) == before[1] {
+		t.Fatal("retirement kept the evidence revisions")
 	}
 }

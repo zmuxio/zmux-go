@@ -40,6 +40,16 @@ func (p Profile) HasPSK() bool {
 	return ok && pat.hasPSK()
 }
 
+// PSKLen is the pre-shared key length of p's suite, 0 for a Profile
+// without a pre-shared key or an unknown one.
+func (p Profile) PSKLen() int {
+	pat, ok := profiles[p]
+	if !ok || !pat.hasPSK() {
+		return 0
+	}
+	return pat.suite.pskLen
+}
+
 // Mode says who protects the records of a carrier. It is fixed by the
 // handshake.
 type Mode = join.Mode

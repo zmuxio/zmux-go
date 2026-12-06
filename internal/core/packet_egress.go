@@ -55,7 +55,7 @@ func (s *Session) SetPacketEgressPolicy(st *Stream, policy *PacketEgressPolicy) 
 		if f := s.dg.flows[st]; f != nil {
 			for i, o := range slices.Backward(f.queue) {
 				if o.egress.Guarded() && o.egress.policy != policy {
-					s.dropDatagramAt(f, i)
+					s.dropDatagramAt(f, i, DatagramDropNoEligiblePath)
 				}
 			}
 		}

@@ -57,27 +57,27 @@ func (c AffinityCause) String() string {
 // AffinityBlocker classifies the anchor's unavailability.
 type AffinityBlocker uint8
 
-// Blocker classes of a failover.
+// Blocker classes of a failover, named by their blocking reasons.
 const (
 	// AffinityBlockerNone is an available anchor.
 	AffinityBlockerNone AffinityBlocker = iota
-	// AffinityBlockerCooling is an ordinary cooldown.
+	// AffinityBlockerCooling is an ordinary cooldown or fresh host
+	// degradation evidence for a quota direction.
 	AffinityBlockerCooling
-	// AffinityBlockerRetryAfter is an authenticated peer retry or a
-	// protocol refusal backoff.
-	AffinityBlockerRetryAfter
-	// AffinityBlockerExcluded is a topology exclusion, a withdrawn
+	// AffinityBlockerPeerRetry is an authenticated peer retry.
+	AffinityBlockerPeerRetry
+	// AffinityBlockerRefusalBackoff is a protocol Join refusal backoff.
+	AffinityBlockerRefusalBackoff
+	// AffinityBlockerUnauthorized is a topology exclusion, a withdrawn
 	// authorization or a candidate no longer in the quota.
-	AffinityBlockerExcluded
+	AffinityBlockerUnauthorized
 	// AffinityBlockerCoverage is a layout that does not cover the quota's directions.
 	AffinityBlockerCoverage
-	// AffinityBlockerDegraded is fresh host evidence for a quota direction.
-	AffinityBlockerDegraded
 )
 
-var affinityBlockerNames = [...]string{"", "ordinary_cooling", "retry_after", "excluded", "coverage", "degraded"}
+var affinityBlockerNames = [...]string{"", "cooling", "peer_retry", "refusal_backoff", "unauthorized", "coverage"}
 
-// String returns the name the API specification uses ("ordinary_cooling", ...).
+// String returns the blocking reason's name ("cooling", ...).
 func (b AffinityBlocker) String() string {
 	if int(b) < len(affinityBlockerNames) {
 		return affinityBlockerNames[b]
@@ -95,17 +95,14 @@ func affinityBlocker(err error) AffinityBlocker {
 		return AffinityBlockerNone
 	case errors.Is(err, ErrNoDirectionCoverage):
 		return AffinityBlockerCoverage
-	case errors.Is(err, ErrCandidateDegraded):
-		return AffinityBlockerDegraded
 	case errors.Is(err, ErrPeerRetry):
-		return AffinityBlockerRetryAfter
-	case errors.Is(err, ErrCarrierCooling):
-		if errors.Is(err, ErrCarrierRefused) {
-			return AffinityBlockerRetryAfter
-		}
+		return AffinityBlockerPeerRetry
+	case errors.Is(err, ErrCarrierRefused):
+		return AffinityBlockerRefusalBackoff
+	case errors.Is(err, ErrCarrierCooling), errors.Is(err, ErrCandidateDegraded):
 		return AffinityBlockerCooling
 	}
-	return AffinityBlockerExcluded
+	return AffinityBlockerUnauthorized
 }
 
 // AffinitySwitches counts a binding's anchor switches by cause. Initial and
@@ -539,8 +536,9 @@ func affinityAnchors(views map[quotaKey]affinityView) map[CandidateID]bool {
 // holdAffinityStarts accounts for the starts an affinity quota's own attempt
 // holds back: the binding runs one attempt at a time, so while it is in
 // flight every further unfilled slot waits for the same key. Each waiting
-// start counts one in-flight suppression, once per attempt, so rescans add
-// nothing; the snapshot reports the wait.
+// start counts one in-flight suppression in the attempt's opportunity
+// through the one suppression counter, so a repeat adds nothing; the
+// snapshot reports the wait.
 func (sc *SessionControl) holdAffinityStarts(revision uint64, p reconcilePlan, c Candidate) bool {
 	if p.affinity == nil || p.quota == nil || len(p.drain) != 0 {
 		return false
@@ -557,9 +555,7 @@ func (sc *SessionControl) holdAffinityStarts(revision uint64, p reconcilePlan, c
 	}
 	sc.c.peek(func() {
 		if sc.currentLocked(revision) {
-			for range waiting {
-				sc.ctl.cache.suppress(candKey(c.CacheKey, c), RetryAlreadyInFlight)
-			}
+			sc.ctl.suppressWaitingStarts(&sc.demand, candKey(c.CacheKey, c), waiting, ErrCarrierInFlight)
 		}
 	})
 	sc.setProgress(revision, waiting+1, time.Time{}, ErrCarrierInFlight) // unfilled includes this attempt's slot

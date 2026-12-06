@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -320,6 +321,7 @@ func (tx *CapacityChange) armDeadlineLocked() {
 			if tx.done {
 				return
 			}
+			// Early firing guard of the verdict's own timer.
 			if c.clk.source().Now().Before(deadline) {
 				tx.armDeadlineLocked()
 				return
@@ -495,7 +497,7 @@ func (tx *CapacityChange) StartMember(index int, open CarrierOpener) (*Attempt, 
 
 // beforeStart is an internal fence evaluated by the session owner before
 // publishing an attempt or invoking any user work.
-func (tx *CapacityChange) startMember(index int, reservedAt time.Time, open CarrierOpener, beforeStart func() error, work *controllerWork) (*Attempt, error) {
+func (tx *CapacityChange) startMember(index int, reservedAt time.Time, open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
 	if tx == nil {
 		return nil, net.ErrClosed
 	}
@@ -505,7 +507,7 @@ func (tx *CapacityChange) startMember(index int, reservedAt time.Time, open Carr
 	return tx.startAttempt(index, tx.plans[index], core.ChangeMember{}, reservedAt, open, beforeStart, work)
 }
 
-func (tx *CapacityChange) startAlternative(plan MemberSpec, reservedAt time.Time, open CarrierOpener, beforeStart func() error, work *controllerWork) (*Attempt, error) {
+func (tx *CapacityChange) startAlternative(plan MemberSpec, reservedAt time.Time, open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
 	if tx.cause != AttemptRecovery {
 		return nil, errControllerBatchLayout
 	}
@@ -517,7 +519,7 @@ func (tx *CapacityChange) startAlternative(plan MemberSpec, reservedAt time.Time
 }
 
 func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.ChangeMember, reservedAt time.Time,
-	open CarrierOpener, beforeStart func() error, work *controllerWork) (*Attempt, error) {
+	open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
 	var a *Attempt
 	var err error
 	driveErr := tx.c.drive(func() bool {
@@ -622,10 +624,13 @@ func (tx *CapacityChange) reserveMember(index int, alt core.ChangeMember) (*core
 	return m, r, m.Expected, nil
 }
 
-func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func() error) {
+func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expired bool) error) {
 	c := a.tx.c
 	if beforeStart != nil {
 		controllerOpenerBarrier(c)
+		if h := testHookOpenerEntry.Load(); h != nil {
+			(*h)(c)
+		}
 	}
 	var request OpenRequest
 	c.locked(func() {
@@ -639,7 +644,7 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func() er
 			need = a.member.Expected & a.tx.batch.RecoveryNeed()
 		}
 		switch {
-		case !a.tx.currentLocked() || a.tx.ctx.Err() != nil || !c.clk.source().Now().Before(a.deadlineAt()):
+		case !a.tx.currentLocked() || a.tx.ctx.Err() != nil:
 			c.s.ReleaseOpener()
 			a.finishLocked(a.cancellation(), context.Cause(a.tx.ctx), 0)
 		case need == 0:
@@ -654,12 +659,25 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func() er
 				a.finishLocked(ReasonCancelled, apiErr(err), 0)
 				return
 			}
+			// The opener has not started, so no awaited event can have
+			// happened yet: the deadline may refuse the start. It is checked
+			// after the key's own gates (in flight, cooling, retry), so a
+			// start held by both reports the key's reason.
+			expired := !c.clk.source().Now().Before(a.deadlineAt())
+			err := context.DeadlineExceeded
 			if beforeStart != nil {
-				if err := beforeStart(); err != nil {
-					c.s.ReleaseOpener()
-					a.finishLocked(ReasonCancelled, err, 0)
-					return
+				err = beforeStart(expired)
+			} else if !expired {
+				err = nil
+			}
+			if err != nil {
+				reason := ReasonCancelled
+				if errors.Is(err, context.DeadlineExceeded) {
+					reason = ReasonDeadline
 				}
+				c.s.ReleaseOpener()
+				a.finishLocked(reason, err, 0)
+				return
 			}
 			c.nextAttempt++
 			a.observer = a.tx.owner
@@ -677,20 +695,31 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func() er
 	close(a.ready)
 	defer c.locked(a.releaseWorkLocked)
 	ps, panicked, err := invokeOpener(a.ctx, c.cfg, open, request)
-	c.locked(c.s.ReleaseOpener)
 	if err == nil {
 		err = validateOpened(ps, len(plan.Attachments))
 	}
+	// The opener's ending is applied as it is handed over, under the same
+	// lock: a deadline verdict that runs later finds the attempt done and
+	// keeps that reason.
+	c.locked(func() {
+		c.s.ReleaseOpener()
+		if err != nil {
+			reason := ReasonDialFailed
+			if panicked {
+				reason = ReasonHookFailed
+			}
+			a.finishLocked(reason, err, peerRetryDelay(err))
+		}
+	})
+	if h := testHookOpenerHandedOver.Load(); h != nil {
+		(*h)(c)
+	}
 	if err == nil {
-		err = a.reservePhysical(ps)
+		if err = a.reservePhysical(ps); err != nil {
+			c.locked(func() { a.finishLocked(ReasonDialFailed, err, 0) })
+		}
 	}
 	if err != nil {
-		reason := ReasonDialFailed
-		if panicked {
-			reason = ReasonHookFailed
-		}
-		retry := peerRetryDelay(err)
-		c.locked(func() { a.finishLocked(reason, err, retry) })
 		closeReturned(ps)
 		return
 	}
@@ -703,6 +732,14 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func() er
 		<-a.closedWork
 	}
 }
+
+// testHookOpenerEntry, when set, runs as a controller attempt reaches
+// opener entry, before its gates are checked.
+var testHookOpenerEntry atomic.Pointer[func(*Conn)]
+
+// testHookOpenerHandedOver, when set, runs after an attempt handed over
+// its opener's result.
+var testHookOpenerHandedOver atomic.Pointer[func(*Conn)]
 
 func invokeOpener(ctx context.Context, cfg *Config, open CarrierOpener, request OpenRequest) (ps []PipeIO, panicked bool, err error) {
 	panicked = !safeLog(cfg.Logger, "CarrierOpener", func() { ps, err = open(ctx, request) })
@@ -835,7 +872,9 @@ func (a *Attempt) stillNeededLocked() bool {
 func (a *Attempt) cancellation() AttemptReason {
 	c := a.tx.c
 	switch {
-	case errors.Is(context.Cause(a.tx.ctx), context.DeadlineExceeded) || !c.clk.source().Now().Before(a.deadlineAt()):
+	// The batch verdict's record (or the caller's own deadline), never a
+	// clock reading, attributes an ending to the deadline.
+	case errors.Is(context.Cause(a.tx.ctx), context.DeadlineExceeded):
 		return ReasonDeadline
 	case c.closing || c.s.Err() != nil:
 		return ReasonSessionClosed
@@ -855,10 +894,10 @@ func (a *Attempt) finishLocked(reason AttemptReason, err error, peerRetry time.D
 	current := a.tx.currentLocked()
 	if !current {
 		reason, err = ReasonCancelled, ErrStaleBinding
-	} else if c.closing || c.s.Err() != nil || a.ctx.Err() != nil || a.tx.ctx.Err() != nil ||
-		// A confirmation was judged against the deadline when its input
-		// was applied; reading the clock now would expire it late.
-		reason != ReasonConfirmed && !c.clk.source().Now().Before(a.deadlineAt()) {
+	} else if c.closing || c.s.Err() != nil || a.tx.ctx.Err() != nil {
+		// An ending applied before the attempt's deadline verdict keeps its
+		// own reason even when the clock is already past the deadline; once
+		// the verdict ran the attempt is done and later endings are no-ops.
 		reason = a.cancellation()
 	}
 	switch reason {
@@ -982,13 +1021,10 @@ func (a *Attempt) reservePhysical(ps []PipeIO) error {
 	}
 	var err error
 	c.locked(func() {
+		// The opener already returned: only the deadline verdict, recorded
+		// by finishing the attempt, expires it now.
 		if a.done || a.tx.ctx.Err() != nil {
 			err = context.Canceled
-			return
-		}
-		if !c.clk.source().Now().Before(a.deadlineAt()) {
-			a.finishLocked(ReasonDeadline, context.DeadlineExceeded, 0)
-			err = context.DeadlineExceeded
 			return
 		}
 		if !a.stillNeededLocked() {

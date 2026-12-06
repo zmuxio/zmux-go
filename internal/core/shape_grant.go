@@ -8,7 +8,7 @@ import (
 
 // shapeGrant is one overhead grant: what a grant action took from the grant
 // account (Budget.Grant) at, granted allowance for ongoing increments until
-// the profile window has passed (shaping-engine.md, Overhead grants).
+// the profile window has passed.
 type shapeGrant struct {
 	pipe         *Pipe // whose machine asked
 	expires      Time

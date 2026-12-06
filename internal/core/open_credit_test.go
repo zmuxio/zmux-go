@@ -10,7 +10,7 @@ import (
 // reserved before then is not pinned beyond the limit.
 func TestOpenCreditCountsIdentifiersEverOpened(t *testing.T) {
 	s, _ := statsMP()
-	s.peerSeen = true
+	s.peerSeen, s.bootSetup = true, true
 	s.loc[0].limit = 2
 	var open []*Stream
 	for range 2 {

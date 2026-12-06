@@ -15,7 +15,8 @@ import (
 // carrier's first record. A new session goes on with it (adoptBootLocked);
 // a Join or a lane has the writer stopped and the session discarded
 // (discardBoot); a carrier refused or abandoned gets CONNECTION_CLOSE with
-// NO_ERROR after the parameters (closeUnstarted).
+// NO_ERROR after the parameters (closeUnstarted), a layer's refusal its
+// refusal close.
 
 // awaitBoot waits, within bound in the process's own time, until done
 // holds under the session lock; false when the bound passed or the session
@@ -113,8 +114,10 @@ func (c *Conn) detachBootLocked() {
 }
 
 // closeUnstarted lets the bootstrap writer finish its parameters, then
-// hand off CONNECTION_CLOSE(NO_ERROR) before releasing the carrier.
-func (c *Conn) closeUnstarted(p PipeIO, readDone <-chan struct{}) {
+// hand off CONNECTION_CLOSE before releasing the carrier: NO_ERROR, or the
+// refusal of a layer that carried the parameters (refuse non-nil). It is
+// the one writer of an unstarted session's close.
+func (c *Conn) closeUnstarted(p PipeIO, readDone <-chan struct{}, refuse *carrierio.UnstartedCloseError) {
 	bound := min(c.cfg.handshakeTimeout(), time.Duration(core.CloseLimit))
 	deadline := time.Now().Add(bound)
 	var params bool
@@ -126,8 +129,17 @@ func (c *Conn) closeUnstarted(p PipeIO, readDone <-chan struct{}) {
 	if params {
 		c.locked(func() {
 			c.s.SetNow(c.clk.now())
-			c.s.ReleaseActive(0)
-			c.s.CloseNoError()
+			// A presenting bootstrap writes CONNECTION_CLOSE after its
+			// parameters through the ordinary close path; the hold needs
+			// no release for it.
+			switch {
+			case refuse == nil:
+				c.s.CloseNoError()
+			case refuse.App:
+				c.s.Close(refuse.Code, []byte(refuse.Reason))
+			default:
+				c.s.Refuse("")
+			}
 		})
 		sent = c.awaitBoot(time.Until(deadline), c.s.CloseHandedOff)
 	}

@@ -272,7 +272,7 @@ func TestCooldownMetricsAndResetFromAlreadyHealthyMember(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.start(); err != nil {
+		if err := r.start(false); err != nil {
 			t.Fatal(err)
 		}
 		r.release()

@@ -23,8 +23,8 @@
 // signing key. An error matching ErrVerifyRejected rejects the peer and one
 // matching ErrVerifyUnavailable is temporary; both end the handshake. A Gate
 // finds the pre-shared key of a Handle and, optionally, the static key its
-// clients pin (Gate.Resolve), supplies the node's credential and accepts the
-// client (Gate.Commit).
+// clients pin (Gate.Resolve; ErrUnknownHandle for a Handle it does not know), supplies
+// the node's credential and accepts the client (Gate.Commit, the last step that can fail).
 //
 // Each end can carry opaque application data in its messages through an AppDataSource:
 // the client in message 1 (Profiles with a pre-shared key) and message 3, the server in

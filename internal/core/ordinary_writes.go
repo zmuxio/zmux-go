@@ -15,8 +15,13 @@ type frozenWrites struct {
 	handoff, desc int
 }
 
-func (s *Session) freezeWrites(w *recWriter, ol *outLane) {
+func (s *Session) freezeWrites(w *recWriter, p *Pipe, ol *outLane) {
 	b := w.b
+	// The group is produced for this lane, which writes nothing else until
+	// its last part: its directions bind now, up to the lane position after
+	// the last part, as the parts' afterBatch will account it.
+	s.bindBatch(p, ol, b.touched, ol.pos+uint64(w.lanePos()))
+	b.clearTouched()
 	owned := GetBatch()
 	*owned, *b = *b, *owned
 	f := &frozenWrites{writer: *w}
@@ -67,25 +72,9 @@ func (s *Session) submitFrozen(p *Pipe, ol *outLane, b *Batch) bool {
 		next := src.writes[f.next]
 		hi, end = next.first, next.at
 	}
-	b.Pipe, b.Lane, b.owner = src.Pipe, src.Lane, ol
-	b.provisional, b.trackProgress, b.shapeProgress, b.shape = src.provisional, src.trackProgress, src.shapeProgress, src.shape
-	b.arena, b.sharedArena = src.arena, true
-	first := src.recs[lo].firstSeg
-	segs := src.segs[first:src.recs[hi-1].endSeg]
-	b.segs = append(b.segs, segs...)
-	for _, sg := range segs {
-		if !sg.pin.none() {
-			sg.pin.ref()
-			b.pins = append(b.pins, sg.pin)
-		}
-	}
-	b.n = end - at
-	w := recWriter{b: b, recs: hi - lo, framing: f.writer.framing, deliveryRestricted: f.writer.deliveryRestricted, onlyPing: true}
-	for _, r := range src.recs[lo:hi] {
-		r.firstSeg -= first
-		r.endSeg -= first
-		b.recs = append(b.recs, r)
-	}
+	first := b.takePart(src, ol, lo, hi, end-at)
+	var w recWriter
+	w.start(b, f.writer.part(b.recs, last))
 	for f.desc < len(f.writer.descs) {
 		d := f.writer.descs[f.desc]
 		if d.rec >= hi {
@@ -148,29 +137,8 @@ func (s *Session) submitFrozen(p *Pipe, ol *outLane, b *Batch) bool {
 	for i := range b.layouts {
 		b.layouts[i].dispatch.second = second
 	}
-	var flags recordFlags
-	var body int
-	for _, r := range b.recs {
-		flags |= r.flags
-		body += w.recordWire(r.size)
-		if r.eliciting {
-			w.anyElic = true
-			w.elicEnd = body
-		}
-	}
-	w.activity = flags&(flagTraffic|flagPingRequest|flagPingResponse) != 0
-	w.traffic = flags&flagTraffic != 0
-	w.onlyPing = flags&(flagTraffic|flagPingResponse) == 0
-	if flags&flagEpoch != 0 {
-		w.epochAnswer = f.writer.epochAnswer
-	}
-	if flags&flagPipePing != 0 {
-		w.pingWritten, w.revalPing, w.suspPing = f.writer.pingWritten, f.writer.revalPing, f.writer.suspPing
-	}
 	s.observeShape(b)
 	if last {
-		w.capped, w.controlFull, w.closed, w.laneOnly = f.writer.capped, f.writer.controlFull, f.writer.closed, f.writer.laneOnly
-		b.touched = append(b.touched, src.touched...)
 		s.releaseFrozen(ol, false)
 	} else {
 		f.next++
@@ -180,6 +148,75 @@ func (s *Session) submitFrozen(p *Pipe, ol *outLane, b *Batch) bool {
 		}
 	}
 	return s.handOff(&w, p, ol, p.sh)
+}
+
+// takePart makes b the physical write of the frozen batch src's records
+// [lo, hi), n body bytes, handed off by lane owner: it takes src's identity
+// (pipe, lane, provisional and progress tracking, shaping state), shares its
+// arena, and references the records' segments and pins rebased to the part.
+// It returns the first segment of the part in src.
+func (b *Batch) takePart(src *Batch, owner *outLane, lo, hi, n int) int {
+	b.Pipe, b.Lane, b.owner = src.Pipe, src.Lane, owner
+	b.provisional, b.trackProgress, b.shapeProgress, b.shape = src.provisional, src.trackProgress, src.shapeProgress, src.shape
+	b.arena, b.sharedArena = src.arena, true
+	first := src.recs[lo].firstSeg
+	segs := src.segs[first:src.recs[hi-1].endSeg]
+	b.segs = append(b.segs, segs...)
+	for _, sg := range segs {
+		if !sg.pin.none() {
+			sg.pin.ref()
+			b.pins = append(b.pins, sg.pin)
+		}
+	}
+	b.n = n
+	for _, r := range src.recs[lo:hi] {
+		r.firstSeg -= first
+		r.endSeg -= first
+		b.recs = append(b.recs, r)
+	}
+	return first
+}
+
+// part derives the completion context of a frozen layout part carrying recs
+// (rebased) from the frozen writer's: a whole copy (pipe, framing,
+// deliveryRestricted, ...), then only what differs per part:
+//   - recs, anyElic, elicEnd, activity, traffic, onlyPing describe the
+//     part's own records;
+//   - epochAnswer and the PIPE_PING facts (pingWritten, revalPing, suspPing)
+//     stay only on the part carrying that frame;
+//   - descs and abandonsSent start empty: submitFrozen appends the part's
+//     own frames rebased to its records, without sharing the frozen log;
+//   - closed, laneOnly, capped and controlFull are the build's outcome and
+//     belong to the last part; earlier parts end nothing;
+//   - delayed is cleared: it was the build poll's shaping delay, which the
+//     part's release time has already waited out.
+func (c *writeCtx) part(recs []recMark, last bool) writeCtx {
+	p := *c
+	p.descs, p.abandonsSent = nil, nil
+	p.recs, p.anyElic, p.elicEnd = len(recs), false, 0
+	var flags recordFlags
+	var body int
+	for _, r := range recs {
+		flags |= r.flags
+		body += wireOf(r.size, p.framing == FramingBytes, 0)
+		if r.eliciting {
+			p.anyElic, p.elicEnd = true, body
+		}
+	}
+	p.activity = flags&(flagTraffic|flagPingRequest|flagPingResponse) != 0
+	p.traffic = flags&flagTraffic != 0
+	p.onlyPing = flags&(flagTraffic|flagPingResponse) == 0
+	if flags&flagEpoch == 0 {
+		p.epochAnswer = 0
+	}
+	if flags&flagPipePing == 0 {
+		p.pingWritten, p.revalPing, p.suspPing = false, false, false
+	}
+	if !last {
+		p.closed, p.laneOnly, p.capped, p.controlFull = false, false, false, false
+	}
+	p.delayed = false
+	return p
 }
 
 // submit installs the padding and, for byte framing, its canonical Size.
@@ -262,11 +299,6 @@ func (s *Session) releaseFrozen(ol *outLane, lost bool) {
 	if lost {
 		for _, entry := range f.writer.descs[f.desc:] {
 			s.lost(&entry.d)
-		}
-		for _, st := range b.touched {
-			if st.snd.laneEnd == pendingLaneEnd {
-				st.snd.laneEnd = ol.pos
-			}
 		}
 	}
 	b.handoffs = b.handoffs[f.handoff:]

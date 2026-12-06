@@ -265,3 +265,27 @@ func TestHoldResettlesAfterResume(t *testing.T) {
 		t.Fatal("not settled again after the resumption")
 	}
 }
+
+// Every entry of the "on its way out" list fails the settled wait and
+// wakes its waiters, a closed outbound half and a discarded peer
+// attachment included.
+func TestHoldSettleEndingList(t *testing.T) {
+	for name, end := range map[string]func(s *Session, p *Pipe){
+		"closed":        func(_ *Session, p *Pipe) { p.mp.out = OutClosed },
+		"peerDiscarded": func(_ *Session, p *Pipe) { p.mp.peer = peerDiscarded },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, a, p := heldPipes(t)
+			hold(t, s, p, true)
+			pollAll(t, s, p)
+			ackAll(t, s, p, a)
+			if !holdSettled(t, s, p) {
+				t.Fatal("not settled")
+			}
+			end(s, p)
+			if _, _, err := s.HoldSettled(p.id, 0, nil); !errors.Is(err, ErrPipeGone) {
+				t.Fatalf("HoldSettled after %s: %v, want ErrPipeGone", name, err)
+			}
+		})
+	}
+}

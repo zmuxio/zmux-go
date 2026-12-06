@@ -161,8 +161,8 @@ func TestNextBatchTransportHTTP3PostUsesRecords(t *testing.T) {
 			t.Fatalf("native-only POST datagram returned %v", err)
 		}
 		sent, received := pair[0].ConnectionStats(), pair[1].ConnectionStats()
-		if sent.DatagramNativeDropped != 1 {
-			t.Fatalf("native-only POST datagrams dropped: %d, want 1", sent.DatagramNativeDropped)
+		if sent.DatagramSendDrops.NoNativePath != 1 {
+			t.Fatalf("native-only POST datagrams dropped: %d, want 1", sent.DatagramSendDrops.NoNativePath)
 		}
 		if received.DatagramsReceived != 1 || received.DatagramsReceivedChannel != 0 {
 			t.Fatalf("ordinary POST received %+v", received)

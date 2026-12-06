@@ -78,7 +78,7 @@ func TestNextBatchE4QueuedDatagramExpiresWithoutWriteOpportunity(t *testing.T) {
 		t.Fatalf("next timeout = %v", at)
 	}
 	s.HandleTimeout(8 * Time(Millisecond))
-	if s.dg.sendCount != 0 || s.dg.nextSequence != 0 || s.SessionStats().DatagramDeadlineDropped != 1 {
+	if s.dg.sendCount != 0 || s.dg.nextSequence != 0 || s.SessionStats().DatagramSendDrops.Expiry != 1 {
 		t.Fatal("expired datagram stayed queued or consumed a sequence")
 	}
 }

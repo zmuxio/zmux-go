@@ -25,6 +25,7 @@ import (
 type countingCarrier struct {
 	done   chan struct{}
 	closes atomic.Int32
+	writes atomic.Int32 // non-empty writes: a late carrier must carry none (no Join)
 	once   sync.Once
 }
 
@@ -40,6 +41,9 @@ func (c *countingCarrier) Write(b []byte) (int, error) {
 	case <-c.done:
 		return 0, io.ErrClosedPipe
 	default:
+		if len(b) > 0 {
+			c.writes.Add(1)
+		}
 		return len(b), nil
 	}
 }

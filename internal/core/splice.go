@@ -134,11 +134,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	s.pruneDatagramHeads()
 	d := s.dgState()
 	slots, room := s.datagramSendSlots(), s.datagramSendRoom()
-	flowSlots := s.cfg.DatagramFlowQ
-	if f := d.flows[r.Stream]; f != nil {
-		flowSlots -= len(f.queue) + f.nativeCount
-	}
-	slots, room = min(slots, flowSlots), min(room, s.streamSendRoom(r.Stream))
+	slots, room = min(slots, s.streamSendSlots(r.Stream)), min(room, s.streamSendRoom(r.Stream))
 	if len(members) > slots {
 		return DatagramRefused, s.rejectDatagram(DatagramDropQueueOverflow)
 	}
@@ -157,7 +153,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 		}
 		views = append(views, view)
 		copied += uint64(n)
-		room -= view.cost()
+		room -= len(member.Payload)
 		if room < 0 {
 			return DatagramRefused, s.rejectDatagram(DatagramDropQueueOverflow)
 		}

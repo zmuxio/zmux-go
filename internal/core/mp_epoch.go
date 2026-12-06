@@ -15,8 +15,8 @@ import (
 // one exchange, one set of private values, two epoch secrets and two local
 // Locators at a time.
 
-// Default epoch policy (the development notes): an exchange every hour or every
-// 2^16 joins.
+// Default epoch policy: an exchange every hour or every 2^16 joins,
+// whichever comes first.
 const (
 	DefaultEpochPeriod = 3600 * Second
 	DefaultEpochJoins  = 1 << 16

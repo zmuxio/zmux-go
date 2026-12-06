@@ -166,7 +166,7 @@ func TestSpliceGroupCopiesCountOnlyAtCommit(t *testing.T) {
 	copied := uint64(initial)
 	req := DatagramRequest{Stream: st, At: s.now, PayloadCopied: &copied}
 	items := []DatagramGroupMember{{Payload: []byte("abc"), Queued: true}, {Payload: []byte("defg"), Queued: true}}
-	s.cfg.DatagramSendBytes = 20
+	s.cfg.DatagramSendBytes = 6 // the group's 7 payload bytes do not fit
 	class, err := s.AdmitDatagramGroup(req, items)
 	if !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) || class != DatagramRefused ||
 		copied != initial || s.dg.sendCount != 0 || items[0].Queued || items[1].Queued {

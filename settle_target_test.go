@@ -41,7 +41,7 @@ func TestRenewedReplacementWaitsForSettle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !errors.Is(v.Block, ErrChangePending) || sc.ctl.Snapshot().PendingOwners != 0 {
+			if !errors.Is(v.Block, ErrChangePending) || v.Reason != BlockStability || sc.ctl.Snapshot().PendingOwners != 0 {
 				t.Fatalf("revision %d: block %v, pending owners %d", revision, v.Block, sc.ctl.Snapshot().PendingOwners)
 			}
 		}

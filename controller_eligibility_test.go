@@ -3,6 +3,7 @@ package zmux
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -82,7 +83,7 @@ func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
 		}
 		synctest.Wait()
 		v, err := sc.Snapshot()
-		if err != nil || !v.NextRetry.Equal(ref.until) || len(v.Quotas) != 1 || v.Quotas[0].Block != AffinityBlockerDegraded {
+		if err != nil || !v.NextRetry.Equal(ref.until) || len(v.Quotas) != 1 || v.Quotas[0].Block != AffinityBlockerCooling {
 			t.Fatalf("blocked snapshot = %+v, %v", v, err)
 		}
 		select {
@@ -162,7 +163,7 @@ func TestCandidateEligibilityDirectionalSelectionAndFence(t *testing.T) {
 			} else {
 				p.quota = &MemberQuota{Directions: quota, Candidates: []TargetCandidate{{ID: a.ID}, {ID: b.ID}}}
 			}
-			candidate, work, _, err := sc.choose(p, round)
+			candidate, work, _, err := sc.pick(p, round)
 			if work != nil {
 				t.Cleanup(func() { work.releaseKey(); work.releaseWork(); work.releaseCleanup() })
 			}
@@ -204,7 +205,7 @@ func TestCandidateEligibilityDirectionalSelectionAndFence(t *testing.T) {
 		if err := sc.SetCandidateEligibility(update); err != nil {
 			t.Fatal(err)
 		}
-		c.peek(func() { err = sc.checkOpenerStart(0, a, work) })
+		c.peek(func() { err = sc.checkOpenerStart(0, a, work, false) })
 		if !errors.Is(err, errEligibilityChanged) {
 			t.Fatalf("reservation survived a qualification update: %v", err)
 		}
@@ -405,4 +406,225 @@ func TestCandidateEligibilityRetryInvalidation(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A degraded direction ranks a recovery candidate after the others of its
+// stage and tier only: a degraded ordinary candidate still comes before a
+// standby, and before a candidate of a worse tier.
+func TestCandidateEligibilityRanksWithinStageAndTier(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, cfg, server := fakeConfigs(func(c *Config) {
+			c.MaxIdleTimeout = -1
+			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+		})
+		env := newMemMPEnv(t, cfg, server)
+		cleanupFakeMPEnv(t, env, clk)
+		c := env.client
+		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		a := recoveryTestCandidate("a", "a", Both)
+		worse := recoveryTestCandidate("worse", "worse", Both)
+		worse.Tier = 1
+		standby := recoveryTestCandidate("standby", "standby", Both)
+		standby.Standby = true
+		peer := recoveryTestCandidate("peer", "peer", Both)
+		ctl := newRecoveryTestController(t, ControllerOptions{
+			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{a, peer, worse, standby},
+		})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		update := EligibilityUpdate{Generation: 1, Sequence: 1, Qualifications: []CandidateQualification{{
+			Candidate: a.ID, Direction: Send, State: EligibilityDegraded, Reference: eligibilitySendReference(t, c, time.Minute),
+		}}}
+		if err := sc.SetCandidateEligibility(update); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		p := reconcilePlan{need: Send, eligibility: eligibilityStamp{1, 1}}
+		var order []CandidateID
+		tried := map[CandidateID]bool{}
+		for range 4 {
+			candidate, work, _, err := sc.pick(p, &recoveryRound{tried: tried})
+			if err != nil {
+				t.Fatalf("after %v: %v", order, err)
+			}
+			work.releaseKey()
+			work.releaseWork()
+			work.releaseCleanup()
+			order = append(order, candidate.ID)
+			tried[candidate.ID] = true
+		}
+		if want := []CandidateID{peer.ID, a.ID, worse.ID, standby.ID}; !slices.Equal(order, want) {
+			t.Fatalf("recovery order %v, want %v", order, want)
+		}
+	})
+}
+
+// Direction degradation takes the ordinary cooldown's place in the gate
+// order: with a peer retry also pending, an ordinary start reports the
+// degradation as cooling, and its next retry is the later peer retry.
+func TestCandidateDegradationGatesBeforePeerRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, cfg, server := fakeConfigs(func(c *Config) {
+			c.MaxIdleTimeout = -1
+			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+		})
+		env := newMemMPEnv(t, cfg, server)
+		cleanupFakeMPEnv(t, env, clk)
+		c := env.client
+		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		candidate := recoveryTestCandidate("bound", "bound", Both)
+		ctl := newRecoveryTestController(t, ControllerOptions{
+			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{candidate},
+		})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := eligibilitySendReference(t, c, time.Minute)
+		degradedUntil := clk.Now().Add(7 * time.Second)
+		peerUntil := clk.Now().Add(20 * time.Second)
+		update := EligibilityUpdate{Generation: 1, Sequence: 1, Qualifications: []CandidateQualification{{
+			Candidate: candidate.ID, Direction: Send, State: EligibilityDegraded, Reference: ref, RetryAt: degradedUntil,
+		}}}
+		if err := sc.SetCandidateEligibility(update); err != nil {
+			t.Fatal(err)
+		}
+		cache := ctl.cache
+		cache.mu.Lock()
+		e := cache.entry(candKey(candidate.CacheKey, candidate))
+		e.peerRetry = peerUntil
+		cache.evictLocked(e)
+		cache.mu.Unlock()
+		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{
+			ID: "q", Count: 2, Directions: Send, Candidates: []TargetCandidate{{ID: candidate.ID}},
+		}}}}}
+		if err := sc.SetTarget(target); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		v, err := sc.Snapshot()
+		if err != nil || v.Reason != BlockCooling || !errors.Is(v.Block, ErrCandidateDegraded) || !v.NextRetry.Equal(peerUntil) {
+			t.Fatalf("snapshot reason %v, block %v, next %v, want cooling, degraded, %v (%v)", v.Reason, v.Block, v.NextRetry, peerUntil, err)
+		}
+	})
+}
+
+// The opener-entry fence checks the gates in the reservation's order: a
+// key cooling since the reservation reports cooling, not the DialAfter
+// also set, and the key is not marked started.
+func TestOpenerFenceGateOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, cfg, server := fakeConfigs(func(c *Config) {
+			c.MaxIdleTimeout = -1
+			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+		})
+		env := newMemMPEnv(t, cfg, server)
+		cleanupFakeMPEnv(t, env, clk)
+		c := env.client
+		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		a := recoveryTestCandidate("a", "a", Both)
+		ctl := newRecoveryTestController(t, ControllerOptions{
+			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{a},
+		})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		p := reconcilePlan{quota: &MemberQuota{Directions: Send, Candidates: []TargetCandidate{{ID: a.ID}}}}
+		_, work, _, err := sc.pick(p, nil)
+		if err != nil || work == nil {
+			t.Fatalf("pick: %v", err)
+		}
+		defer func() { work.releaseKey(); work.releaseWork(); work.releaseCleanup() }()
+		key := candKey(a.CacheKey, a)
+		if err := ctl.cache.applyFeedback(key, CacheFailed, CarrierObservation{}, cacheFeedback{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := sc.SetDialAfter(a.ID, clk.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		c.peek(func() { err = sc.checkOpenerStart(0, a, work, false) })
+		if controllerReason(err) != BlockCooling {
+			t.Fatalf("fence: %v (%v), want cooling", controllerReason(err), err)
+		}
+		ctl.cache.mu.Lock()
+		started := ctl.cache.m[key].started
+		ctl.cache.mu.Unlock()
+		if started {
+			t.Fatal("a refused fence marked the key started")
+		}
+	})
+}
+
+// The deadline is the gate after the key's own at opener entry: a start
+// held there while its key starts cooling and its deadline passes reports
+// cooling, not deadline.
+func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, cfg, server := fakeConfigs(func(c *Config) {
+			c.MaxIdleTimeout = -1
+			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+		})
+		env := newMemMPEnv(t, cfg, server)
+		cleanupFakeMPEnv(t, env, clk)
+		c := env.client
+		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		a := recoveryTestCandidate("a", "a", Both)
+		ctl := newRecoveryTestController(t, ControllerOptions{
+			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{a},
+		})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		p := reconcilePlan{quota: &MemberQuota{Directions: Send, Candidates: []TargetCandidate{{ID: a.ID}}}}
+		_, work, _, err := sc.pick(p, nil)
+		if err != nil || work == nil {
+			t.Fatalf("pick: %v", err)
+		}
+		defer func() { work.releaseKey(); work.releaseWork(); work.releaseCleanup() }()
+		v, err := c.Capacity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := c.beginChange(t.Context(), ChangeRequest{PolicyRevision: v.PolicyRevision, Observed: v.Observed,
+			Add: []MemberSpec{applyPreference(a, p.quota)}}, AttemptGrowth, sc, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Cancel() }()
+		key := candKey(a.CacheKey, a)
+		hook := func(conn *Conn) {
+			if conn != c {
+				return
+			}
+			// Held at opener entry: no verdict runs, the key starts
+			// cooling and the clock passes the attempt's deadline.
+			var deadline time.Time
+			c.locked(func() {
+				at := tx.attempts[0]
+				at.deadlineTimer.Stop()
+				tx.deadlineTimer.Stop()
+				deadline = at.deadlineAt()
+			})
+			if err := ctl.cache.applyFeedback(key, CacheFailed, CarrierObservation{}, cacheFeedback{}); err != nil {
+				t.Error(err)
+			}
+			clk.AdvanceTo(deadline.Add(time.Second))
+		}
+		testHookOpenerEntry.Store(&hook)
+		defer testHookOpenerEntry.Store(nil)
+		_, err = tx.startMember(0, work.reservedAt, func(context.Context, OpenRequest) ([]PipeIO, error) {
+			t.Error("the opener started")
+			return nil, errors.New("unexpected")
+		}, func(expired bool) error { return sc.checkOpenerStart(0, a, work, expired) }, work)
+		if controllerReason(err) != BlockCooling {
+			t.Fatalf("opener entry: %v (%v), want cooling", controllerReason(err), err)
+		}
+	})
 }

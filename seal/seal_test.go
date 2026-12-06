@@ -47,7 +47,7 @@ type gate struct {
 
 func (g *gate) Resolve(_ context.Context, h []byte, _ netip.AddrPort) (seal.Resolution, error) {
 	if !bytes.Equal(h, g.handle) {
-		return seal.Resolution{}, errors.New("unknown handle")
+		return seal.Resolution{}, seal.ErrUnknownHandle
 	}
 	return seal.Resolution{PSK: g.psk}, nil
 }

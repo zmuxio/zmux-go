@@ -931,6 +931,27 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 func (c *Conn) beforeActive(p ActivePoint) error {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
+	// The session's end begins at Closing: the hook learns it then, so a
+	// close kept while it runs is still written within the close linger.
+	var token *context.CancelFunc
+	c.locked(func() {
+		if c.s.State() >= core.StateClosing {
+			cancel()
+			return
+		}
+		token = &cancel
+		c.holdCancels = append(c.holdCancels, token)
+	})
+	if token != nil {
+		defer c.locked(func() {
+			for i, t := range c.holdCancels {
+				if t == token {
+					c.holdCancels = append(c.holdCancels[:i], c.holdCancels[i+1:]...)
+					break
+				}
+			}
+		})
+	}
 	if d := c.cfg.BeforeActiveTimeout; d >= 0 {
 		if d == 0 {
 			d = defaultBeforeActiveTimeout

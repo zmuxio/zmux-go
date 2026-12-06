@@ -90,8 +90,8 @@ func TestExportedDefaults(t *testing.T) {
 // TestDatagramStreamBytesSetting: zero is 512 KiB, a negative value
 // unlimited, a positive value itself.
 func TestDatagramStreamBytesSetting(t *testing.T) {
-	if d := core.DefaultConfig(); d.DgramStreamSize != DefaultDatagramStreamBytes || d.DatagramFlowQ != 64 {
-		t.Fatalf("core defaults: %d bytes, %d entries", d.DgramStreamSize, d.DatagramFlowQ)
+	if d := core.DefaultConfig(); d.DgramStreamSize != DefaultDatagramStreamBytes || d.DgramStreamQ != 32 {
+		t.Fatalf("core defaults: %d bytes, %d entries", d.DgramStreamSize, d.DgramStreamQ)
 	}
 	for v, want := range map[int64]uint64{0: 512 << 10, -1: 0, 4096: 4096} {
 		cc, err := (&Config{DatagramStreamBytes: v}).coreConfig(core.RoleInitiator, core.RoleInitiator)
@@ -100,6 +100,19 @@ func TestDatagramStreamBytesSetting(t *testing.T) {
 		}
 		if cc.DgramStreamSize != want {
 			t.Fatalf("%d: %d", v, cc.DgramStreamSize)
+		}
+	}
+}
+
+// DatagramStreamQueue: zero is 32, a negative value no per-stream count.
+func TestDatagramStreamQueueSetting(t *testing.T) {
+	for v, want := range map[int]int{0: 32, -1: -1, 7: 7} {
+		cc, err := (&Config{DatagramStreamQueue: v}).coreConfig(core.RoleInitiator, core.RoleInitiator)
+		if err != nil {
+			t.Fatalf("%d: %v", v, err)
+		}
+		if cc.DgramStreamQ != want {
+			t.Fatalf("%d: %d, want %d", v, cc.DgramStreamQ, want)
 		}
 	}
 }

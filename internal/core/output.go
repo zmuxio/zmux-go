@@ -98,7 +98,7 @@ func (s *Session) dataPending(binding *Pipe, ol *outLane) bool {
 		if binding == nil {
 			return true
 		}
-		if l, _, _ := s.laneFor(binding, st); l == ol {
+		if writes, _, _ := s.lanePlace(binding, ol, st); writes {
 			return true
 		}
 	}
@@ -455,7 +455,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		s.writeParams(&w, ol)
 	}
 	switch {
-	case pipe == 0 && s.bootHeld && !s.closeNow():
+	case pipe == 0 && s.bootHeld() && !s.closeNow():
 		// Only the parameters before BeforeActive releases the pipe.
 	case ol.laneFirst:
 		if s.state < StateClosing {
@@ -512,7 +512,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		return false
 	}
 	if len(b.writes) > 0 {
-		s.freezeWrites(&w, ol)
+		s.freezeWrites(&w, p, ol)
 		return s.submitFrozen(p, ol, b)
 	}
 	return s.handOff(&w, p, ol, ps)
@@ -549,23 +549,27 @@ func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) boo
 
 // afterBatch accounts positions and statistics of a produced batch; p and
 // its outbound direction are live (PollTransmit checked them).
-func (s *Session) afterBatch(w *recWriter, p *Pipe, ol *outLane) {
-	// A byte-stream batch already includes each record's canonical Size.
-	// Message carriers omit Size on the wire but still count it in positions.
+// lanePos is the batch's length in lane positions. A byte-stream batch
+// already includes each record's canonical Size; message carriers omit
+// Size on the wire but still count it in positions.
+func (w *recWriter) lanePos() int {
 	pos := w.b.n
 	if w.framing == FramingRecords {
 		for _, r := range w.b.recs {
 			pos += varint.SizeVarint(uint64(r.size))
 		}
 	}
+	return pos
+}
+
+func (s *Session) afterBatch(w *recWriter, p *Pipe, ol *outLane) {
+	pos := w.lanePos()
 	start := ol.pos
 	ahead := s.snapAhead(p) // what waits ahead of this batch
 	ol.pos += uint64(pos)
 	ol.handed += uint64(pos)
 	w.b.pos = uint64(pos)
-	for _, st := range w.b.touched {
-		st.snd.laneEnd = ol.pos
-	}
+	s.bindBatch(p, ol, w.b.touched, ol.pos)
 	w.b.clearTouched()
 	if w.anyElic {
 		// A message carrier's batch counts whole, as for the samples.
@@ -715,8 +719,11 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 		}
 		ol.handed -= min64(ol.handed, b.pos)
 		ol.closeDone = ol.closeSent && err == nil
-		if err == nil && b.Pipe == 0 && b.Lane == 0 && ol.tpSent && s.bootHeld {
+		if err == nil && b.Pipe == 0 && b.Lane == 0 && ol.tpSent && !s.bootSetup {
 			s.bootSetup = true
+			if s.peerSeen {
+				s.timers.handshake = Never // established (SPEC.md Section 6.1 step 3)
+			}
 		}
 		if ol.notWritable {
 			ol.stallAt = s.now
@@ -851,7 +858,7 @@ func (s *Session) ReleaseFirstFlight(now Time) bool {
 		return false
 	}
 	s.firstHeld = false
-	if s.state == StateEstablishing && !s.peerSeen {
+	if s.state < StateClosing && !s.handshakeDone() {
 		s.timers.handshake = now.Add(s.cfg.HandshakeTimeout)
 	}
 	if p := s.pipe(0); p != nil {
@@ -1227,6 +1234,12 @@ func (s *Session) writeData(w *recWriter, p *Pipe, ol *outLane) {
 // writeScheduledData shares stream scheduling with early data. Only an
 // established, datagram-capable lane zero supplies dgPipe.
 func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *decision, dgPipe *Pipe) {
+	if lp != nil {
+		// Placement counts the directions this batch carries as bound to
+		// its lane while it is assembled.
+		lp.out.asm, lp.out.asmLane = w.b, ol
+		defer func() { lp.out.asm, lp.out.asmLane = nil, nil }()
+	}
 	preferStream := false
 	for s.sched.mask != 0 || dgPipe != nil && s.recordDatagrams(dgPipe) {
 		// A record that is not open yet is planned by the chunk that
@@ -1246,10 +1259,16 @@ func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *dec
 				continue
 			}
 			if lp != nil {
-				if l := s.bindLane(lp, st); l != ol {
-					// Bound to another lane: its writer may be idle, so it
-					// is woken to take the data.
-					s.wakeLaneWriter(lp, l)
+				writes, other, want := s.lanePlace(lp, ol, st)
+				if other != nil {
+					// Its lane is another: that lane's writer may be idle,
+					// so it is woken to take the data.
+					s.wakeLaneWriter(lp, other)
+				}
+				if want {
+					s.wantLane(lp)
+				}
+				if !writes {
 					continue
 				}
 			}
@@ -1277,12 +1296,11 @@ func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *dec
 				break
 			}
 			if r == chunkSent {
-				if lp != nil && st.snd.laneEnd != pendingLaneEnd {
-					// Assembly is serialized by the session. Until afterBatch
-					// accounts the final end, this direction stays on this lane
-					// and needs only one entry, even across several records.
-					st.snd.laneEnd = pendingLaneEnd
-					w.b.touched = append(w.b.touched, st)
+				if lp != nil {
+					// The direction binds to this lane once the batch is
+					// produced (bindBatch); it is listed once.
+					_, bound := lp.out.laneOf[st]
+					w.b.touch(st, bound)
 				}
 				progressed, preferStream = true, false
 				break

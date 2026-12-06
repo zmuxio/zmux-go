@@ -14,30 +14,35 @@ import (
 	"github.com/zmuxio/zmux-go/admit"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/join"
-	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/seal/proto"
 	"github.com/zmuxio/zmux-go/shaping"
-	"github.com/zmuxio/zmux-go/varint"
 )
 
 // Gate is the server's host: it decides who may establish.
 type Gate interface {
 	// Resolve returns what the host knows of a Handle: its pre-shared key and
 	// the static key its clients pin. It runs before any authentication, for
-	// whoever sends a Handle, and has no side effect; an unknown Handle is an
-	// error (the local reason unknown_handle). A host negatively caches what it
-	// looks up, unknown Handles included.
+	// whoever sends a Handle, and has no side effect. An unknown Handle is an
+	// error that errors.Is ErrUnknownHandle (the local reason
+	// unknown_handle); any other error is a host failure (gate_error). Both
+	// look the same to the client. A host negatively caches what it looks
+	// up, unknown Handles included.
 	Resolve(ctx context.Context, handle []byte, src netip.AddrPort) (Resolution, error)
 	// Credential returns the node's credential for message 2, nil: none.
 	Credential(ctx context.Context, r CredentialRequest) (*Credential, error)
 	// Commit accepts a client after message 3 passed. It is where any state that
 	// takes effect only with a successful handshake is stored. Its value is
-	// Peer.Value; an error closes the carrier.
+	// Peer.Value; an error closes the carrier. It is the handshake's last
+	// step that can fail: once it returns a value the carrier is accepted, a
+	// deadline that expires while it runs is seen only through ctx.
 	Commit(ctx context.Context, r CommitRequest) (any, error)
 }
 
 // Resolution is what a Gate knows of a Handle before any authentication.
 type Resolution struct {
+	// PSK is the Handle's pre-shared key, of the Profile suite's length
+	// (gate_error otherwise). The server copies it when Resolve returns
+	// and never reads the slice again.
 	PSK []byte
 	// StaticKey is the X25519 server key this Handle's clients pin; nil
 	// uses ServerConfig.StaticKey.
@@ -47,8 +52,13 @@ type Resolution struct {
 	// key. Several deployments can share one listener this way, each with
 	// its own key; a Profile without a pre-shared key has no Handle to
 	// choose by and always uses ServerConfig.StaticKey.
+	// It must be an X25519 key whose scalar is not all zero (gate_error).
 	StaticKey *ecdh.PrivateKey
 }
+
+// ErrUnknownHandle is the error Gate.Resolve returns, or wraps, for a
+// Handle it does not know: the local reason unknown_handle.
+var ErrUnknownHandle = errors.New("seal: unknown handle")
 
 // CredentialRequest is what Gate.Credential knows of a handshake: the gate
 // chooses the credential the client can accept.
@@ -237,13 +247,23 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	key := c.StaticKey
 	if withPSK {
 		r, err := c.Gate.Resolve(ctx, h.Handle, src)
-		if err != nil {
-			return reject(fmt.Errorf("%w: %w", errHandle, err))
+		switch {
+		case errors.Is(err, ErrUnknownHandle):
+			return reject(err)
+		case err != nil:
+			return reject(fmt.Errorf("%w: %w", errGate, err))
 		}
-		psk = r.PSK
+		// The Resolution is checked here, in one place. The server keeps
+		// its own copy of the key and zeroes it when the handshake ends,
+		// so the host may change its buffer once Resolve has returned.
+		if n, want := len(r.PSK), h.Profile.PSKLen(); n != want {
+			return reject(fmt.Errorf("%w: Resolve's pre-shared key is %d bytes, not %d", errGate, n, want))
+		}
+		psk = slices.Clone(r.PSK)
+		defer clear(psk)
 		if r.StaticKey != nil {
-			if r.StaticKey.Curve() != ecdh.X25519() {
-				return reject(fmt.Errorf("%w: Resolve's static key is not X25519", errGate))
+			if err := checkStaticKey(r.StaticKey); err != nil {
+				return reject(fmt.Errorf("%w: Resolve's static key %w", errGate, err))
 			}
 			key = r.StaticKey
 		}
@@ -332,23 +352,29 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	if c.AllowRecordMode != nil && !c.AllowRecordMode(carrierInfo(p), mode, peer) {
 		return reject(errMode)
 	}
-	if peer.Value, err = c.Gate.Commit(ctx, CommitRequest{Handle: h.Handle, Source: src, Peer: peer, StaticKeyID: keyID}); err != nil {
-		if carried > 0 {
-			// The client holds the session's parameters from message 2
-			// and may already run it: the refusal goes to it as the
-			// session's CONNECTION_CLOSE, a sealed record after the
-			// handshake, so that it ends at once instead of taking the
-			// carrier's end for a lost pipe.
-			refuseSession(hs, p, u, peer, err)
-		}
-		return reject(fmt.Errorf("%w: %w", errCommit, err))
-	}
+	// Commit is the last step that can fail: the handshake completes and
+	// the deadline is checked before it, and nothing refuses the carrier
+	// after it returned a value.
 	res, err := hs.Finish()
 	if err != nil {
 		return reject(err)
 	}
+	if err := ctx.Err(); err != nil || !carrierio.CommitPoint(ctx) {
+		return zmux.PipeIO{}, context.Cause(ctx)
+	}
 	q := wrapResult(p, u, res, peer)
 	q.HandshakeWrites = writes
+	if peer.Value, err = c.Gate.Commit(ctx, CommitRequest{Handle: h.Handle, Source: src, Peer: peer, StaticKeyID: keyID}); err != nil {
+		err = fmt.Errorf("%w: %w", errCommit, err)
+		if carried > 0 {
+			// The client holds the session's parameters from message 2
+			// and may already run it: the session core writes its
+			// CONNECTION_CLOSE on the completed carrier, so that it ends
+			// at once instead of taking the carrier's end for a lost pipe.
+			err = refusal(q, err)
+		}
+		return zmux.PipeIO{}, &zmux.RejectError{Profile: uint64(h.Profile), RecordMode: mode, Reason: reasonOf(err), Err: err}
+	}
 	return q, nil
 }
 
@@ -365,26 +391,32 @@ func (r *RefusalError) Error() string {
 	return fmt.Sprintf("seal: refused (code %#x): %s", uint64(r.Code), r.Reason)
 }
 
-// refuseSession writes the session's CONNECTION_CLOSE for a refusal at
-// Commit after message 2 carried the session's first bytes: the
-// application close of a RefusalError, else CONNECTION_REFUSED, as the next
-// record after them. A write that fails leaves the carrier's end to tell.
-func refuseSession(hs *proto.Handshake, p zmux.PipeIO, u *unitReader, peer *Peer, cause error) {
-	res, err := hs.Finish()
-	if err != nil {
-		return
-	}
-	q := wrapResult(p, u, res, peer)
-	var frame []byte
+// refusal is the refusal at Commit of a client whose message 2 carried the
+// session's first bytes: the session core writes the unstarted session's
+// close on q, the application close of a RefusalError, else
+// CONNECTION_REFUSED.
+func refusal(q zmux.PipeIO, cause error) error {
+	u := &carrierio.UnstartedCloseError{Carrier: q, Err: cause}
 	if r, ok := errors.AsType[*RefusalError](cause); ok {
-		frame = wire.AppendClose(nil, true, uint64(r.Code), 0, []byte(wire.TruncateReason(r.Reason)))
-	} else {
-		frame = wire.AppendClose(nil, false, wire.ConnectionRefused, 0, nil)
+		u.App, u.Code, u.Reason = true, uint64(r.Code), r.Reason
 	}
-	if q.Framing != zmux.FramingRecords {
-		frame = append(varint.AppendVarint(nil, uint64(len(frame))), frame...)
+	return u
+}
+
+// checkStaticKey reports a static key that is not X25519 or whose scalar
+// is all zero.
+func checkStaticKey(k *ecdh.PrivateKey) error {
+	if k.Curve() != ecdh.X25519() {
+		return errors.New("is not X25519")
 	}
-	_ = carrierio.WriteUnit(q.W, q.Framing == zmux.FramingRecords, frame)
+	var zero byte
+	for _, b := range k.Bytes() {
+		zero |= b
+	}
+	if zero == 0 {
+		return errors.New("has an all-zero scalar")
+	}
+	return nil
 }
 
 // buildReply holds one execution permit through the last host callback and
@@ -447,7 +479,6 @@ var (
 	errProfile           = errors.New("profile_disabled")
 	errMode              = errors.New("record_mode")
 	errBinding           = errors.New("binding_unavailable")
-	errHandle            = errors.New("unknown_handle")
 	errGate              = errors.New("gate_error")
 	errCommit            = errors.New("commit")
 	errHandshakeCapacity = errors.New("handshake_capacity")
@@ -477,6 +508,11 @@ func (c *ServerConfig) accepted() ([]proto.Profile, error) {
 	}
 	if err := checkPQAuth(c.RequirePQAuth, c.ClientAnchor); err != nil {
 		return nil, err
+	}
+	if c.StaticKey != nil {
+		if err := checkStaticKey(c.StaticKey); err != nil {
+			return nil, fmt.Errorf("%w: ServerConfig.StaticKey %w", proto.ErrInvalidConfig, err)
+		}
 	}
 	accepted := c.AcceptedProfiles
 	if len(accepted) == 0 {
@@ -512,7 +548,7 @@ func reasonOf(err error) string {
 		name string
 	}{
 		{errProfile, "profile_disabled"}, {errMode, "record_mode"},
-		{errBinding, "binding_unavailable"}, {errHandle, "unknown_handle"},
+		{errBinding, "binding_unavailable"}, {ErrUnknownHandle, "unknown_handle"},
 		{errGate, "gate_error"}, {errCommit, "commit"}, {errHandshakeCapacity, "handshake_capacity"},
 		{errNoStaticKey, "no_static_key"},
 	} {

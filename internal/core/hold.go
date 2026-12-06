@@ -111,11 +111,13 @@ func (s *Session) wakeKeepalive(a *attach) {
 	a.keepaliveWaiters = nil
 }
 
-// keepaliveEnding reports an attachment on its way out (failed, draining,
-// abandoned or retired): its hold settles no more.
+// keepaliveEnding reports an attachment on its way out, the one list
+// of held attachments: retired, draining, its outbound half failed or
+// ended (closed), an ABANDON sent, received or queued, or the peer's
+// attachment discarded. Its hold settles no more.
 func (s *Session) keepaliveEnding(p *Pipe) bool {
 	a := p.mp
-	return a.retired || a.draining || a.out == OutFailed || a.abandonSent || a.abandonRecv ||
+	return a.retired || a.draining || a.out == OutFailed || a.out == OutClosed || a.abandonSent || a.abandonRecv ||
 		a.peer == peerDiscarded || s.mp.abandonQ.contains(p)
 }
 

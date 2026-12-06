@@ -160,6 +160,15 @@ func TestCarrierScoreOrderBuckets(t *testing.T) {
 	if carrierScoreOrder(math.Copysign(0, -1)) != carrierScoreOrder(0) {
 		t.Fatal("zero representations sort differently")
 	}
+	// Above 2^23 adjacent scores keep their order: scaling them by 1e9
+	// would round both to one value.
+	big := 1.0000000000000013e+07
+	if carrierScoreOrder(big) >= carrierScoreOrder(math.Nextafter(big, math.Inf(1))) {
+		t.Fatal("adjacent large scores share a bucket")
+	}
+	if carrierScoreOrder(1<<23-1) >= carrierScoreOrder(1<<23) {
+		t.Fatal("bucket order breaks at 2^23")
+	}
 }
 
 func TestCarrierReportSourceAppliesEachSequenceOnce(t *testing.T) {

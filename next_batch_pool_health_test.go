@@ -55,7 +55,8 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 		if err := rx.Revalidate(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Commit(); !errors.Is(err, ErrChangePending) {
+		// Confirmed but not yet stable: a stability wait, not a confirmation one.
+		if _, err := tx.Commit(); !errors.Is(err, ErrChangePending) || controllerReason(err) != BlockStability {
 			t.Fatalf("before settle: %v", err)
 		}
 		advanceClock(clk, hold)

@@ -93,7 +93,7 @@ func handleLane(ctx context.Context, l *Listener, p PipeIO, first wire.Parts, wa
 	if l == nil {
 		wait = newAttachment(c.lst, true)
 	}
-	closeLane, err := func() (func(), error) {
+	endLane, err := func() (func(), error) {
 		if l == nil && c.lst != nil {
 			setup, unlink := c.lst.stopContext(ctx)
 			defer unlink()
@@ -131,7 +131,7 @@ func handleLane(ctx context.Context, l *Listener, p PipeIO, first wire.Parts, wa
 	select {
 	case <-wait.done:
 	case <-ctx.Done():
-		closeLane()
+		endLane()
 		<-wait.done
 	}
 	return nil
@@ -139,13 +139,31 @@ func handleLane(ctx context.Context, l *Listener, p PipeIO, first wire.Parts, wa
 
 // An inbound lane owns its individual lifetime even when its parent
 // retires. Only live lanes can be acquired by a retiring driver.
+//
+// The owner's references: one per worker (reader, unused half), released
+// when it ends; a retiring driver's close pass, released when the pass
+// returns; and a graceful close's deferred abort (graceHeld), settled
+// exactly once by whichever comes first of the abort bound, an escalation
+// to abort, and the cancellation of the lane's own caller (endLane).
 type inboundLane struct {
 	owner     *attachment
 	close     func()
 	half      io.Closer
 	unused    io.Closer
-	workers   int // reader and optional unused half, under the session lock
+	workers   int  // reader and optional unused half, under the session lock
+	graceHeld bool // a graceful retirement's abort is pending, under the session lock
 	abortOnce sync.Once
+}
+
+// settleGrace takes the pending graceful abort of l, if any, aborts the
+// lane and releases the reference held for it. Exactly one caller wins.
+func (c *Conn) settleGrace(l *inboundLane) {
+	held := false
+	c.peek(func() { held, l.graceHeld = l.graceHeld, false })
+	if held {
+		l.abort()
+		l.owner.release()
+	}
 }
 
 func (l *inboundLane) abort() {
@@ -158,7 +176,8 @@ func (l *inboundLane) abort() {
 	})
 }
 
-// acceptLane attaches an inbound lane and starts its reader.
+// acceptLane attaches an inbound lane and starts its reader. The returned
+// function ends the lane for a caller that waits on wait (HandleLane).
 func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane uint64, wait *attachment) (func(), error) {
 	if err := wait.acceptHead(ctx); err != nil {
 		closePipe(p)
@@ -178,7 +197,7 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 		return nil, err
 	}
 	defer func() { flight.release() }()
-	var closeLane func()
+	var endLane func()
 	var startRead func()
 	err = lockedError(c, func() error {
 		pd := c.pipes[pipe]
@@ -217,7 +236,7 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 			unused = p.W
 		}
 		// The reader, the pipe and a standalone HandleLane share this close.
-		closeLane = sync.OnceFunc(func() {
+		closeLane := sync.OnceFunc(func() {
 			carrierio.CloseHalf(half)
 		})
 		child := &inboundLane{owner: wait, half: half, unused: unused, close: closeLane, workers: 1}
@@ -252,6 +271,12 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 				c.readLoop(pd, lane, r, closeLane, account)
 			})
 		}
+		// The caller's cancellation closes the lane and brings forward
+		// the abort a graceful retirement still holds for it.
+		endLane = func() {
+			closeLane()
+			c.settleGrace(child)
+		}
 		return nil
 	})
 	if startRead != nil {
@@ -261,7 +286,7 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 		closePipe(p)
 		return nil, err
 	}
-	return closeLane, nil
+	return endLane, nil
 }
 
 // waitJoinKeys waits until the join keys exist (Conn.SetJoinSecret) or

@@ -34,6 +34,7 @@ func (s *Session) failPipeWithEvidence(p *Pipe, code uint64, cause error, fault 
 		a.bytesLost = sent - min64(sent, p.out.snd.cum)
 		s.stats.PipeFailures++
 		p.out.failed = true
+		p.out.forgetLaneBindings()
 		s.dropDatagramCopies(p)
 		if s.shp != nil {
 			s.shapePipeDown(p)
@@ -318,8 +319,7 @@ func (s *Session) retire(p *Pipe, keepBackoff bool) {
 	// repeated), or a unilateral end would drop it with the log.
 	s.reinjectPipe(p)
 	s.dropDatagramCopies(p)
-	s.clearDatagramPairs(p, false)
-	s.clearDatagramPairs(p, true)
+	s.retireDatagramPath(p)
 	a.retired = true
 	s.keepaliveEnded(p)
 	s.forgetMemberPipe(p)

@@ -73,36 +73,27 @@ func TestDatagramFlowDelaySurvivesNativeFallback(t *testing.T) {
 }
 
 func TestNativeInFlightKeepsDatagramQueueSlot(t *testing.T) {
-	for _, name := range []string{"session", "flow"} {
-		t.Run(name, func(t *testing.T) {
-			cfg := DefaultConfig()
-			switch name {
-			case "session":
-				cfg.DgramSendQ = 1
-			case "flow":
-				cfg.DatagramFlowQ = 1
-			}
-			s, p := channelSessionWithConfig(t, cfg, &testChannel{max: 1200}, true)
-			if err := s.SendDatagram(nil, 0, []byte("first")); err != nil {
-				t.Fatal(err)
-			}
-			out, _ := s.PollChannel(p.id, p.chUse, nil, 0)
-			if len(out) != 1 {
-				t.Fatalf("dispatched %d datagrams", len(out))
-			}
-			s.SetPipeShaper(p.id, &delayShaper{})
-			if err := s.SendDatagram(nil, 0, []byte("second")); !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) {
-				t.Fatalf("admission with a full queue: %v", err)
-			}
-			s.ChannelDone(out, s.now)
-			if err := s.SendDatagram(nil, 0, []byte("third")); err != nil {
-				t.Fatal(err)
-			}
-			s.ChannelDone(out, s.now)
-			if s.dg.nativeCount != 0 || s.dg.nativeBytes != 0 || s.dg.sendCount != 1 || s.dg.flows[nil].nativeCount != 0 {
-				t.Fatal("duplicate completion changed queue accounting")
-			}
-		})
+	cfg := DefaultConfig()
+	cfg.DgramSendQ = 1
+	s, p := channelSessionWithConfig(t, cfg, &testChannel{max: 1200}, true)
+	if err := s.SendDatagram(nil, 0, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := s.PollChannel(p.id, p.chUse, nil, 0)
+	if len(out) != 1 {
+		t.Fatalf("dispatched %d datagrams", len(out))
+	}
+	s.SetPipeShaper(p.id, &delayShaper{})
+	if err := s.SendDatagram(nil, 0, []byte("second")); !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) {
+		t.Fatalf("admission with a full queue: %v", err)
+	}
+	s.ChannelDone(out, s.now)
+	if err := s.SendDatagram(nil, 0, []byte("third")); err != nil {
+		t.Fatal(err)
+	}
+	s.ChannelDone(out, s.now)
+	if s.dg.nativeCount != 0 || s.dg.nativeBytes != 0 || s.dg.sendCount != 1 || s.dg.flows[nil].nativeCount != 0 {
+		t.Fatal("duplicate completion changed queue accounting")
 	}
 }
 

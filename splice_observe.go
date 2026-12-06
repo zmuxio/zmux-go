@@ -8,7 +8,7 @@ import (
 // SpliceDropReason identifies the local disposition of a source group.
 type SpliceDropReason string
 
-// Local drop reasons use the contract names.
+// Local drop reasons use the stable names every binding reports.
 const (
 	SpliceDropHook              SpliceDropReason = "dropped_hook"
 	SpliceDropExpired           SpliceDropReason = "dropped_expired"
@@ -37,6 +37,8 @@ func spliceDropFor(err error) SpliceDropReason {
 			return SpliceDropSequenceExhausted
 		case DatagramDropFlowClosed:
 			return SpliceDropFlowClosed
+		case DatagramDropCoDel:
+			return SpliceDropCoDel
 		}
 	}
 	if _, ok := errors.AsType[*DatagramTooLargeError](err); ok {
@@ -123,7 +125,7 @@ const (
 	SpliceVerdictReset   SpliceVerdict = "reset"
 )
 
-// Verdict returns the contract name of a hook decision.
+// Verdict returns the stable name of a hook decision.
 func (d SpliceDecision) Verdict() SpliceVerdict {
 	switch d.Action {
 	case SpliceDrop:
@@ -152,7 +154,7 @@ const (
 	SpliceCallCancelled    SpliceRejection = "cancelled"
 )
 
-// SpliceErrorName returns the contract name for a local splice error,
+// SpliceErrorName returns the stable name for a local splice error,
 // including an error wrapped with additional context. Other errors have no
 // local splice name and remain available through the direction's Cause.
 func SpliceErrorName(err error) string {

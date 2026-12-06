@@ -172,9 +172,11 @@ type Config struct {
 	// SchedulerParams tune the scheduler and failure detection.
 	SchedulerParams SchedulerParams
 	Accounting      AccountingPolicy
-	// HandshakeTimeout bounds establishment: the peer's transport
-	// parameters must arrive within it. Zero is 10 s; a negative value is
-	// no timeout. It does not bound joins (JoinTimeout).
+	// HandshakeTimeout bounds the handshake, which completes only once the
+	// local transport parameters are written and the peer's are processed.
+	// Established can be reported before that, so a HandshakeTimeout may
+	// still follow Established. Zero is 10 s; a negative value is no
+	// timeout. It does not bound joins (JoinTimeout).
 	HandshakeTimeout time.Duration
 	// JoinTimeout is the deadline of every join: a pipe this endpoint adds
 	// (a Join without a context deadline), a pipe or
@@ -232,10 +234,15 @@ type Config struct {
 	MaxIncomingUniStreams int64
 	// DatagramSendQueue, DatagramReceiveQueue, DatagramStreamQueue (per
 	// stream) and DatagramReceiveBytes size the datagram queues. Zero is
-	// 64, 128, 32 and 1 MiB (an empty queue would drop every datagram); a
-	// negative value is invalid. DatagramReceiveBytes bounds the session
+	// 64, 128, 32 and 1 MiB (an empty queue would drop every datagram). A
+	// negative DatagramStreamQueue sets no per-stream count, leaving the
+	// session bounds; a negative value of the others is invalid.
+	// DatagramReceiveBytes bounds the session
 	// queue and the datagrams held for streams not opened yet, not the
-	// stream queues.
+	// stream queues. DatagramSendQueue counts the queued originals, the
+	// copies waiting for dispatch and the unsettled native submissions
+	// together. On the send side DatagramStreamQueue counts a stream's
+	// datagrams and capsules together, one entry each.
 	DatagramSendQueue int
 	// DatagramFrameSize caps the encoded incoming DATAGRAM frame. Zero
 	// uses the default. It applies when EnableDatagrams is set.
@@ -251,6 +258,17 @@ type Config struct {
 	DatagramReceiveQueue int
 	DatagramStreamQueue  int
 	DatagramReceiveBytes int64
+	// DatagramSendBytes bounds the datagram payload bytes the session holds
+	// for sending, one bound for all of it: the session queue, every
+	// stream's send queue, extra copies waiting for dispatch and native
+	// submissions whose carrier outcome is not settled yet. An original that
+	// does not fit drops the oldest queued originals, each counted as
+	// dropped; a copy that does not fit is not made (a copy degraded by
+	// budget) and never drops an original; a single datagram larger than it
+	// is admitted only when nothing else holds send bytes. Zero is
+	// 1 MiB; a negative value is invalid. It has no unlimited setting: it
+	// is a memory bound.
+	DatagramSendBytes int64
 	// DatagramStreamBytes bounds the payload bytes each stream holds per
 	// direction: its received datagram queue, and on the send side its
 	// queued and in-flight datagrams together with its PacketStream
@@ -527,7 +545,7 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	p := &c.SchedulerParams
 	if c.LatencyBudget < 0 || c.InitialStreamReceiveWindow < 0 || c.MaxStreamReceiveWindow < 0 ||
 		c.InitialConnectionReceiveWindow < 0 || c.MaxConnectionReceiveWindow < 0 || c.ReceiveLoanBudget < 0 || c.SendBuffer < 0 || c.SendBufferMax < 0 ||
-		c.DatagramSendQueue < 0 || c.DatagramReceiveQueue < 0 || c.DatagramStreamQueue < 0 || c.DatagramReceiveBytes < 0 ||
+		c.DatagramSendQueue < 0 || c.DatagramReceiveQueue < 0 || c.DatagramReceiveBytes < 0 || c.DatagramSendBytes < 0 ||
 		c.MaxLanes < 0 || c.ResumeTimeout < 0 ||
 		c.JoinTimeout < 0 ||
 		p.OverflowDelay < 0 ||
@@ -647,9 +665,16 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	setInt(&cc.DgramWindow, c.DatagramWindow)
 	setInt(&cc.DgramSendQ, c.DatagramSendQueue)
 	setInt(&cc.DgramRecvQ, c.DatagramReceiveQueue)
-	setInt(&cc.DgramStreamQ, c.DatagramStreamQueue)
+	if c.DatagramStreamQueue < 0 {
+		cc.DgramStreamQ = -1 // no per-stream count
+	} else {
+		setInt(&cc.DgramStreamQ, c.DatagramStreamQueue)
+	}
 	if c.DatagramReceiveBytes > 0 {
 		cc.DgramRecvSize = uint64(c.DatagramReceiveBytes)
+	}
+	if c.DatagramSendBytes > 0 {
+		cc.DatagramSendBytes = int(min(c.DatagramSendBytes, math.MaxInt))
 	}
 	switch {
 	case c.DatagramStreamBytes < 0:

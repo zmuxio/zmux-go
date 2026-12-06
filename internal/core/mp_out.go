@@ -532,7 +532,7 @@ func (s *Session) anyStreamOn(p *Pipe, ol *outLane) bool {
 			continue
 		}
 		if p.out.lo.offered {
-			if l, _, _ := s.laneFor(p, st); l != ol {
+			if s.laneFor(p, st) != ol {
 				continue
 			}
 		}

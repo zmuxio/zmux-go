@@ -387,6 +387,9 @@ func (c *Conn) addPipe(p PipeIO, o PipeOptions, j core.JoinOptions, out *joinOut
 		aRun := out.attempt
 		c.s.SetNow(c.clk.now())
 		j.Deadline = core.Time(out.deadlineAt().Sub(c.clk.base))
+		// The Join is not sent yet, so no awaited event can have happened:
+		// a check before sending may refuse at the deadline. Once the Join
+		// is sent, only the deadline verdict decides expiry.
 		if c.s.Now() >= j.Deadline {
 			return nil, ErrJoinTimeout
 		}

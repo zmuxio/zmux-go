@@ -70,11 +70,9 @@ func (cc *CarrierCache) setRecoveryDemand(c *Conn, key CarrierCacheKey, live boo
 // are the only writers of an entry's demands and waiters.
 func (cc *CarrierCache) addDemandLocked(e *cacheEntry, c *Conn) {
 	if e.demands == nil {
-		e.demands = make(map[*Conn]bool)
+		e.demands = make(map[*Conn]struct{})
 	}
-	if _, ok := e.demands[c]; !ok {
-		e.demands[c] = false
-	}
+	e.demands[c] = struct{}{}
 	cc.relinkLocked(e, false)
 }
 
@@ -218,6 +216,20 @@ func sampleWait(source <-chan float64, b ResolvedBackoff, nominal time.Duration)
 	return b.Wait(nominal)
 }
 
+// joinWaiter queues c for the key's next recovery start when c has demand
+// on it and the key is busy: what acquire's refusal would have queued.
+func (cc *CarrierCache) joinWaiter(key CarrierCacheKey, c *Conn) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	e := cc.m[key]
+	if e == nil || !e.inFlight && len(e.waiters) == 0 {
+		return
+	}
+	if _, live := e.demands[c]; live && !slices.Contains(e.waiters, c) {
+		cc.addWaiterLocked(e, c)
+	}
+}
+
 func (cc *CarrierCache) withdrawWaiter(key CarrierCacheKey, c *Conn) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
@@ -232,17 +244,37 @@ func (cc *CarrierCache) withdrawWaiter(key CarrierCacheKey, c *Conn) {
 	cc.evictLocked(e)
 }
 
-func (cc *CarrierCache) suppressRecovery(key CarrierCacheKey, c *Conn, reason RetrySuppression) {
-	if reason == "" {
+// suppressStart counts a blocked start once per (key, demand owner,
+// opportunity): the one place of the once-per-opportunity rule. A
+// recovery start (recovery non-nil) counts only while recovery's demand is
+// live and its due time arrived: the later of its scheduled retry and its
+// race stagger.
+func (cc *CarrierCache) suppressStart(key CarrierCacheKey, opp startOpportunity, reason BlockReason, recovery *Conn, stagger time.Time) {
+	if reason == BlockNone {
 		return
 	}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	e := cc.entry(key)
 	defer cc.evictLocked(e)
-	counted, live := e.demands[c]
-	if live && !counted && !cc.nowLocked().Before(e.recovery.RetryAt) {
-		e.demands[c] = true
-		e.counters.suppress(reason)
+	if recovery != nil {
+		now := cc.nowLocked()
+		if _, live := e.demands[recovery]; !live || now.Before(e.recovery.RetryAt) || now.Before(stagger) {
+			return
+		}
 	}
+	at := startSlot{owner: opp.owner, slot: opp.slot}
+	if counted, ok := e.suppressed[at]; ok && counted == opp {
+		return
+	}
+	if e.suppressed == nil {
+		e.suppressed = make(map[startSlot]startOpportunity)
+	}
+	for k := range e.suppressed {
+		if k.owner.Value() == nil {
+			delete(e.suppressed, k) // an ended demand owner
+		}
+	}
+	e.suppressed[at] = opp
+	e.counters.suppress(reason)
 }

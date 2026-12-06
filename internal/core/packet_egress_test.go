@@ -11,7 +11,7 @@ import (
 func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 	s, large := statsMP()
 	small, tcp := s.pipes[0], capacityExtra(s)
-	s.peerSeen, s.state = true, StateActive
+	s.peerSeen, s.bootSetup, s.state = true, true, StateActive
 	s.peerMaxDgram, s.peerMaxRecord = 65535, 65535
 	s.feat = Features{DatagramFamily: true, CarrierDatagrams: true, Multipath: true}
 	for _, p := range s.pipes {
@@ -72,11 +72,17 @@ func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 	r.Limited = true
 	_ = write(1, 0, DatagramDroppedError{Reason: DatagramDropLimiter})
 	r.Limited = false
+	// The send_bytes gate: an original that does not fit drops the oldest
+	// queued original (the 92-byte one); alone it is kept.
 	sendBytes := s.cfg.DatagramSendBytes
 	s.cfg.DatagramSendBytes = 1
-	_ = write(1, 0, DatagramDroppedError{Reason: DatagramDropQueueOverflow})
+	dropped := s.stats.DatagramsDroppedSend
+	_ = write(1, PacketDatagram, nil)
+	if s.stats.DatagramsDroppedSend != dropped+1 || s.dg.sendCount != 1 {
+		t.Fatalf("send_bytes overflow dropped %d, %d queued; want the oldest dropped, 1 queued",
+			s.stats.DatagramsDroppedSend-dropped, s.dg.sendCount)
+	}
 	s.cfg.DatagramSendBytes = sendBytes
-	_ = write(92, PacketDatagram, nil)
 	poll(small, use, 0)
 	use.Room = use.Limit
 	poll(small, use, 1)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -146,7 +147,7 @@ func TestRecoveryOrderScoresAndRegistrationTies(t *testing.T) {
 			if err := cache.update(candKey("c", c), CacheUsable, CarrierObservation{}); err != nil {
 				t.Fatal(err)
 			}
-			got := ctl.recoveryOrder(ctl.candidates(), []Candidate{b, c, a}, nil)
+			got := ctl.recoveryOrder(ctl.candidates(), []Candidate{b, c, a}, nil, nil)
 			if got[0].ID != "c" || got[1].ID != "a" || got[2].ID != "b" {
 				t.Fatalf("recovery order: %v %v %v", got[0].ID, got[1].ID, got[2].ID)
 			}
@@ -236,10 +237,46 @@ func TestZeroDrawRecoveryRetriesAtOnce(t *testing.T) {
 	})
 }
 
-func TestStaleRetrySuppression(t *testing.T) {
-	for _, err := range []error{ErrStaleBinding, ErrStaleDecision} {
-		if got := retrySuppression(fmt.Errorf("handoff: %w", err)); got != RetryStale {
-			t.Errorf("%v classified as %q", err, got)
+// Suppressions are counted under the spec's closed blocking reasons, by
+// the controller's own classification: no two reasons merge, and only a
+// start's missing direction coverage reads no_eligible_candidate.
+func TestSuppressionReasonUsesBlockReasons(t *testing.T) {
+	for err, want := range map[error]BlockReason{
+		ErrCarrierInFlight:       BlockInFlight,
+		ErrCandidateAvoided:      BlockCandidateAvoided,
+		ErrRecoveryWait:          BlockRecoveryWait,
+		ErrCarrierCooling:        BlockCooling,
+		ErrCandidateDegraded:     BlockCooling,
+		ErrPeerRetry:             BlockPeerRetry,
+		errRefusalCooling:        BlockRefusalBackoff,
+		ErrControllerDialAfter:   BlockDialAfter,
+		ErrNoDirectionCoverage:   BlockNoEligibleCandidate,
+		ErrTopologyExcluded:      BlockUnauthorized,
+		ErrCarrierCapacity:       BlockCapacity,
+		ErrControllerExecution:   BlockExecution,
+		ErrControllerCleanup:     BlockCleanup,
+		ErrControllerQueueFull:   BlockQueueFull,
+		ErrNoJoinCapacity:        BlockNoJoinCapacity,
+		ErrChangePending:         BlockStability,
+		context.DeadlineExceeded: BlockDeadline,
+		ErrTargetConflict:        BlockStaleTarget,
+		ErrStaleDecision:         BlockStaleDecision,
+		ErrStaleBinding:          BlockOwnerClosed,
+		net.ErrClosed:            BlockOwnerClosed,
+	} {
+		if got := suppressionReason(fmt.Errorf("handoff: %w", err)); got != want {
+			t.Errorf("%v counted as %q, want %q", err, got, want)
+		}
+	}
+	if got := suppressionReason(nil); got != BlockNone {
+		t.Errorf("nil counted as %q", got)
+	}
+	// Apart from a start's direction coverage, a counter and the snapshot
+	// name every error alike.
+	for _, err := range []error{ErrStaleBinding, ErrStaleDecision, ErrControllerQueueFull, ErrControllerExecution,
+		ErrControllerCleanup, ErrChangePending, errEpochPending, errRecoveryNoLongerNeeded, errors.New("unclassified")} {
+		if got, want := suppressionReason(err), controllerReason(err); got != want {
+			t.Errorf("%v counted as %q, reported as %q", err, got, want)
 		}
 	}
 }

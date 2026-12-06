@@ -185,9 +185,6 @@ type sendPart struct {
 	resetRel   uint64 // reliable size (0: RESET_STREAM)
 	stopCode   uint64
 	bufLimit   uint64
-	lane       uint64 // lane binding (lanes without multipath)
-	lanePipe   uint64 // pipe of the bound lane
-	laneEnd    uint64 // lane position after the direction's last frame on it
 	appWritten uint64 // application bytes written (excludes the preamble)
 	// Ages for tier saturation.
 	waitAt    Time // the oldest unsent byte's write
@@ -202,7 +199,6 @@ type sendPart struct {
 	resetAt   bool // send RESET_STREAM_AT
 	resetSent bool
 	stopped   bool
-	laneBound bool
 	wwait     bool
 	wwaitSet  bool
 }

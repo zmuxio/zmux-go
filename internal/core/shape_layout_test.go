@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"io"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -311,6 +312,43 @@ func TestOrdinaryLayoutCloseReleasesDelayedSuffix(t *testing.T) {
 	s.WriteDone(b, b.Len(), nil, s.now)
 	if reserved := s.ShapeMeters().Profile.ReservedBytes; reserved != 0 {
 		t.Fatalf("cancelled suffix kept %d bytes reserved", reserved)
+	}
+}
+
+// On a multipath session each part of a frozen layout is retained against its
+// pipe: fresh stream frames in a delayed part schedule their prefix
+// confirmation there.
+func TestOrdinaryLayoutDelayedSuffixMultipath(t *testing.T) {
+	s, p := multiSession(t, 65535, 240)
+	s.peerZmux = true
+	s.feat.Multipath, s.ack, s.mp = true, newAckState(s), &multiPath{}
+	p.mp = &attach{out: OutActive, in: InOpen, probOpt: -1, weight: 1}
+	sh := recordFuncShaper{draw: func(v shaping.RecordView) (pl shaping.RecordPlan) {
+		pl.MaxLen = 100
+		if v.Seq == 1 {
+			pl.Delay = time.Millisecond
+		}
+		return pl
+	}}
+	budget := shaping.Budget{Profile: &shaping.ProfileLimits{WindowSeconds: 1, FloorBytes: 128, MaxAddedDelay: time.Millisecond}}
+	if !s.ConfigureShaper(func(uint64, uint8, int) shaping.Shaper { return sh }, budget) {
+		t.Fatal("configure")
+	}
+	now := Time(Second)
+	if got := poll(t, s, p, DefaultBatch, now); len(got) != 1 {
+		t.Fatalf("first write %v, want the record before the delay", got)
+	}
+	ol := p.out.lane(0)
+	if ol == nil || ol.frozen == nil {
+		t.Fatal("delayed suffix not frozen")
+	}
+	due := now.Add(Millisecond)
+	s.HandleTimeout(due)
+	if got := poll(t, s, p, DefaultBatch, due); len(got) == 0 {
+		t.Fatal("nothing sent after the delay")
+	}
+	if len(ol.log) < 2 || ol.log[len(ol.log)-1].confirm == 0 {
+		t.Fatal("delayed part not retained with a prefix deadline")
 	}
 }
 
@@ -792,5 +830,69 @@ func TestOrdinaryLayoutOwnerEventOrder(t *testing.T) {
 		if sh.trace != tc.trace {
 			t.Fatalf("room %d: committed %q want %q", tc.room, sh.trace, tc.trace)
 		}
+	}
+}
+
+// A frozen layout part's completion context is the frozen writer's, but for
+// the per-part differences writeCtx.part documents.
+func TestFrozenPartWriteCtx(t *testing.T) {
+	orig := writeCtx{
+		pipe: &Pipe{id: 3}, abandonsSent: []*Pipe{{id: 4}}, descs: []recDesc{{rec: 1}},
+		recs: 5, elicEnd: 77, epochAnswer: 9, framing: FramingRecords, delayed: true,
+		anyElic: true, activity: true, traffic: true, onlyPing: true, closed: true, laneOnly: true,
+		revalPing: true, pingWritten: true, suspPing: true, controlFull: true, capped: true,
+		deliveryRestricted: true,
+	}
+	// Every field is set, so a field the copy dropped would show.
+	v := reflect.ValueOf(orig)
+	for i := range v.NumField() {
+		if v.Field(i).IsZero() {
+			t.Fatalf("fixture leaves %s zero", v.Type().Field(i).Name)
+		}
+	}
+	recs := []recMark{{size: 10, eliciting: true, flags: flagEpoch | flagPipePing}, {size: 20}}
+	for _, last := range []bool{false, true} {
+		got := orig.part(recs, last)
+		want := orig
+		want.descs, want.abandonsSent = nil, nil
+		want.recs, want.anyElic, want.elicEnd = 2, true, wireOf(10, false, 0)
+		want.activity, want.traffic, want.onlyPing = false, false, true
+		want.delayed = false
+		if !last {
+			want.closed, want.laneOnly, want.capped, want.controlFull = false, false, false, false
+		}
+		if !sameValue(reflect.ValueOf(got), reflect.ValueOf(want)) {
+			t.Fatalf("last=%v: part ctx %+v, want %+v", last, got, want)
+		}
+	}
+	got := orig.part(recs[1:], true)
+	if got.epochAnswer != 0 || got.pingWritten || got.revalPing || got.suspPing || got.anyElic {
+		t.Fatalf("part without the frames kept their facts: %+v", got)
+	}
+}
+
+// sameValue compares field by field, pointers by identity: a pointer the
+// copy keeps is the same pointer, not an equal value.
+func sameValue(a, b reflect.Value) bool {
+	switch a.Kind() {
+	case reflect.Slice:
+		if a.Len() != b.Len() {
+			return false
+		}
+		for i := range a.Len() {
+			if !sameValue(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !sameValue(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return a.Equal(b)
 	}
 }

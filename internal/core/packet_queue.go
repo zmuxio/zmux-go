@@ -180,7 +180,7 @@ func (s *Session) packetCapsule(context uint64, payload []byte) *Buf {
 }
 
 func (s *Session) capsuleQueueFits(pq *packetQueue, entries, payload int) bool {
-	return entries <= s.cfg.DatagramFlowQ-len(pq.q) && payload <= s.streamSendRoom(pq.st)
+	return entries <= s.streamSendSlots(pq.st) && payload <= s.streamSendRoom(pq.st)
 }
 
 // CancelCapsule removes a blocking entry that was not committed yet and
@@ -239,7 +239,9 @@ func (s *Session) countCapsuleDrop(pq *packetQueue, reason DatagramDropReason) {
 		c.FlowClosed++
 	case DatagramDropNoEligiblePath:
 		c.NoEligiblePath++
-	case DatagramDropNoNativePath, DatagramDropLimiter, DatagramDropSequenceExhausted:
+	case DatagramDropNoNativePath, DatagramDropLimiter, DatagramDropSequenceExhausted, DatagramDropCoDel:
+		// Admission reasons a capsule never meets, and CoDel, which runs
+		// only on the datagram queue as a datagram leaves it.
 	}
 }
 
@@ -270,7 +272,7 @@ func (s *Session) evictStreamOldest(st *Stream, keep uint64) bool {
 	if dg == 0 || f == nil {
 		return false
 	}
-	s.dropDatagram(f)
+	s.dropDatagram(f, DatagramDropQueueOverflow)
 	s.countPacketOverflow(st)
 	return true
 }
@@ -278,7 +280,7 @@ func (s *Session) evictStreamOldest(st *Stream, keep uint64) bool {
 // fitStreamBudget evicts st's oldest evictable entries other than keep
 // until its send charge fits DgramStreamSize or none is left.
 func (s *Session) fitStreamBudget(st *Stream, keep uint64) {
-	for s.streamSendRoom(st) < 0 && s.evictStreamOldest(st, keep) {
+	for (s.streamSendRoom(st) < 0 || s.streamSendSlots(st) < 0) && s.evictStreamOldest(st, keep) {
 		continue
 	}
 }
@@ -288,6 +290,12 @@ func (s *Session) countPacketOverflow(st *Stream) {
 	if st != nil && st.pkt != nil {
 		st.pkt.stats.DroppedOverflow++
 	}
+}
+
+// committedUnsentCount is the number of committed capsules not yet written.
+func (pq *packetQueue) committedUnsentCount() int {
+	pq.committedUnsent() // drops the written ones
+	return len(pq.committed)
 }
 
 // committedUnsent is the payload of committed capsules not yet written.

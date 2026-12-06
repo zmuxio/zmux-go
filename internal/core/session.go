@@ -163,11 +163,11 @@ type Session struct {
 	greaseFirst       bool
 	paramsPresented   bool // PresentParams fixed the parameters
 	closedEmitted     bool
-	preSuspend        State // the state before the suspension, restored at its end
-	firstHeld         bool  // pipe 0 writes nothing until ReleaseFirstFlight
-	bootHeld          bool  // pipe 0 writes only its parameters until ReleaseActive
-	bootSetup         bool  // the record with pipe 0's parameters was written
-	bootDue           bool  // the bootstrap activation point was reported
+	preSuspend        State     // the state before the suspension, restored at its end
+	firstHeld         bool      // pipe 0 writes nothing until ReleaseFirstFlight
+	hsHeld            bool      // the handshake timeout waits for StartHandshakeClock
+	bootSetup         bool      // the record with pipe 0's parameters was written
+	bootPhase         holdState // the bootstrap activation hold (active_hold.go)
 	earlyAccepted     bool
 	carrierEarlyIn    bool // the bootstrap carrier delivers early data not yet confirmed by its handshake
 	copyMaxData       bool
@@ -197,10 +197,10 @@ type sessionCounters struct {
 	DatagramsDroppedRecv                               uint64
 	DatagramDuplicatesDropped                          uint64
 	DatagramStaleDropped                               uint64
-	DatagramDeadlineDropped                            uint64
-	DatagramNativeDropped                              uint64
+	DatagramSendDrops                                  DatagramDrops
 	DatagramCopiesSent, DatagramCopyBytes              uint64
 	DatagramCopyBudgetDropped, DatagramCopyPathDropped uint64
+	DatagramCopyIndependenceDropped                    uint64
 	AppBytesWritten                                    uint64
 	AppBytesRead                                       uint64
 	BytesRedundant                                     uint64
@@ -423,6 +423,21 @@ func (s *Session) endSuspension() {
 // Established reports whether the peer's parameters were processed.
 func (s *Session) Established() bool { return s.peerSeen }
 
+// paramsOut reports that pipe 0's record with the local parameters was
+// written, or that pipe 0 has no outbound half to write it on.
+func (s *Session) paramsOut() bool {
+	if s.bootSetup {
+		return true
+	}
+	p := s.pipe(0)
+	return p == nil || p.out == nil
+}
+
+// handshakeDone reports establishment in the sense of SPEC.md Section 6.1
+// step 3, which ends the handshake timeout: the local parameters were
+// written and the peer's processed.
+func (s *Session) handshakeDone() bool { return s.peerSeen && s.paramsOut() }
+
 func (s *Session) isClosing() bool { return s.state >= StateClosing }
 
 // transportLive reports whether the session still does transport work:
@@ -550,7 +565,9 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	if s.state == StateEstablishing {
 		s.state = StateActive
 	}
-	s.timers.handshake = Never
+	if s.paramsOut() {
+		s.timers.handshake = Never
+	}
 	s.noteActivity(s.now)
 	s.timers.lastKeepRef = -1
 	s.emit(Event{Kind: EvEstablished, Features: *f, Role: s.role})
@@ -706,6 +723,27 @@ func (s *Session) CloseNoError() {
 // reason: a local failure outside the protocol.
 func (s *Session) FailInternal(reason string) {
 	s.failLocal(&wire.Error{Code: wire.InternalError, Reason: reason})
+}
+
+// HoldHandshakeClock stops the handshake timeout of a session made while a
+// secure carrier's handshake runs; StartHandshakeClock starts it at that
+// carrier's commit point (Gate.Commit): time in the carrier's
+// handshake and its Commit is not charged to the session.
+func (s *Session) HoldHandshakeClock() {
+	if s.state == StateEstablishing && !s.firstHeld {
+		s.timers.handshake, s.hsHeld = Never, true
+	}
+}
+
+// StartHandshakeClock starts a held handshake timeout from now.
+func (s *Session) StartHandshakeClock(now Time) {
+	s.SetNow(now)
+	if s.hsHeld {
+		s.hsHeld = false
+		if s.state < StateClosing && !s.handshakeDone() {
+			s.timers.handshake = now.Add(s.cfg.HandshakeTimeout)
+		}
+	}
 }
 
 // EndInternal ends a failed drive immediately. Cleanup releases owned state

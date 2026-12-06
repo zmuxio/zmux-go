@@ -89,14 +89,21 @@ func TestQuotaAffinityFaultSurvivesHealthReset(t *testing.T) {
 	}
 }
 
+// Affinity blockers report the spec's blocking reasons; degradation is
+// cooling.
 func TestAffinityBlockerClasses(t *testing.T) {
-	for err, want := range map[error]AffinityBlocker{
-		nil: AffinityBlockerNone, ErrCarrierCooling: AffinityBlockerCooling, errRefusalCooling: AffinityBlockerRetryAfter,
-		ErrPeerRetry: AffinityBlockerRetryAfter, ErrTopologyExcluded: AffinityBlockerExcluded,
-		ErrNoEligibleCandidate: AffinityBlockerExcluded, ErrNoDirectionCoverage: AffinityBlockerCoverage,
+	for err, want := range map[error]string{
+		nil:                    "",
+		ErrCarrierCooling:      "cooling",
+		ErrCandidateDegraded:   "cooling",
+		errRefusalCooling:      "refusal_backoff",
+		ErrPeerRetry:           "peer_retry",
+		ErrTopologyExcluded:    "unauthorized",
+		ErrNoEligibleCandidate: "unauthorized",
+		ErrNoDirectionCoverage: "coverage",
 	} {
-		if got := affinityBlocker(err); got != want {
-			t.Errorf("%v -> %v, want %v", err, got, want)
+		if got := affinityBlocker(err).String(); got != want {
+			t.Errorf("%v -> %q, want %q", err, got, want)
 		}
 	}
 }
@@ -157,11 +164,11 @@ func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 			t.Fatalf("starts x=%d y=%d, want one x and no y", xStarts, yStarts)
 		}
 		// The two further starts are due and held back by the attempt in flight.
-		if !errors.Is(snap.Block, ErrCarrierInFlight) || snap.Unfilled != 3 || m.Suppressions[RetryAlreadyInFlight] != 2 {
+		if !errors.Is(snap.Block, ErrCarrierInFlight) || snap.Unfilled != 3 || m.Suppressions[BlockInFlight] != 2 {
 			t.Fatalf("block %v unfilled %d suppressions %v", snap.Block, snap.Unfilled, m.Suppressions)
 		}
 		advanceClock(clk, 5*time.Second) // rescans within the attempt count nothing more
-		if m := cache.RetryMetrics("x", CarrierRaw, ""); m.Suppressions[RetryAlreadyInFlight] != 2 || len(m.Suppressions) != 1 {
+		if m := cache.RetryMetrics("x", CarrierRaw, ""); m.Suppressions[BlockInFlight] != 2 || len(m.Suppressions) != 1 {
 			t.Fatalf("suppressions %v", m.Suppressions)
 		}
 	})
