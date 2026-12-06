@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/zmuxio/zmux-go/internal/core"
@@ -64,7 +65,7 @@ func TestListenerSetMemoryBudget(t *testing.T) {
 	if err := l.SetLimits(lim); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("limit below commitment: %v", err)
 	}
-	if l.budget.Pressure() || l.Limits() != original {
+	if l.budget.Pressure() || !reflect.DeepEqual(l.Limits(), original) {
 		t.Fatal("rejected limits changed the listener")
 	}
 	lim.MemoryBudget = -1

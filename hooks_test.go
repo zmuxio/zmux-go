@@ -58,42 +58,43 @@ func (p *pickLast) Pick(_ []PickRequest, pipes []PickPipe, out []PickAnswer) {
 	}
 }
 
+// TestCustomPolicy: the policy's answer places the data, over the tiers
+// (pipe 2 is a lower tier, the affinity fallback's choice is pipe 0). The
+// bubble keeps the session clock still while the decision goroutine is
+// runnable, so the answer always comes before the fallback deadline.
 func TestCustomPolicy(t *testing.T) {
-	leakcheck.Check(t)
-	pol := &pickLast{}
-	ccfg := mpConfig()
-	ccfg.Scheduler = SchedulerCustom(pol)
-	e := newMPEnv(t, ccfg, mpConfig())
-	p2 := e.addPipe(t, PipeOptions{})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	received := make(chan error, 1)
-	go func() {
-		s, err := e.server.AcceptStream(ctx)
-		if err == nil {
-			_, err = io.Copy(io.Discard, s)
-		}
-		received <- err
-	}()
-	s, err := e.client.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Write(make([]byte, 256<<10)); err != nil {
-		t.Fatal(err)
-	}
-	_ = s.Close()
-	select {
-	case err := <-received:
+	synctest.Test(t, func(t *testing.T) {
+		pol := &pickLast{}
+		ccfg := mpConfig()
+		ccfg.Scheduler = SchedulerCustom(pol)
+		e := newMemMPEnv(t, ccfg, mpConfig())
+		p2 := e.addPipe(t, PipeOptions{SendPriority: Set[uint64](1)})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		received := make(chan error, 1)
+		go func() {
+			s, err := e.server.AcceptStream(ctx)
+			if err == nil {
+				_, err = io.Copy(io.Discard, s)
+			}
+			received <- err
+		}()
+		s, err := e.client.OpenStreamSync(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if st := pipeStat(t, p2); st.BytesSent <= 200<<10 {
-		t.Fatalf("pipe 2 carried %d bytes; policy called %d times", st.BytesSent, pol.calls.Load())
-	}
+		if _, err := s.Write(make([]byte, 256<<10)); err != nil {
+			t.Fatal(err)
+		}
+		_ = s.Close()
+		if err := <-received; err != nil {
+			t.Fatal(err)
+		}
+		if st := pipeStat(t, p2); st.BytesSent <= 200<<10 {
+			t.Fatalf("pipe 2 carried %d bytes; policy called %d times, %d fallbacks",
+				st.BytesSent, pol.calls.Load(), e.client.ConnectionStats().SchedulerFallbacks)
+		}
+	})
 }
 
 // TestTracerMayWait: Tracer callbacks may call Wait and Done; neither they

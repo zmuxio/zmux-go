@@ -148,7 +148,7 @@ type CarrierInfo struct {
 	// reports (TrustedProxies; port 0 when it reports none), what the
 	// host gave as PipeHint.Source, and otherwise Peer. The listener's
 	// per-source limits and the stall duration count it aggregated to
-	// its source prefix (ListenerConfig.SourcePrefixV4, SourcePrefixV6),
+	// its source prefix (ListenerLimits.SourcePrefixV4, SourcePrefixV6),
 	// the port ignored.
 	Source netip.AddrPort
 	// Peer is the address the carrier arrived from: the remote address of
@@ -552,17 +552,20 @@ func drawDuration(lo, hi time.Duration) time.Duration {
 // sourceKey is the one aggregation of a source for the listener's
 // per-source state (the source slots, the count of stalled carriers, the
 // stall duration): the address, an IPv4-mapped one as IPv4, to its source
-// prefix (ListenerConfig.SourcePrefixV4, SourcePrefixV6), the port and the
-// zone ignored; the zero Prefix for an invalid address. Nothing else
-// aggregates a source.
+// prefix (ListenerLimits.SourcePrefixV4, SourcePrefixV6, as in effect
+// now), the port and the zone ignored; the zero Prefix for an invalid
+// address. Nothing else aggregates a source. The key is taken once, at
+// arrival, and kept with the carrier (Arrival.key, its pending slot), so
+// a later SetLimits never changes the source a held carrier releases.
 func (l *Listener) sourceKey(src netip.AddrPort) netip.Prefix {
 	if !src.IsValid() {
 		return netip.Prefix{}
 	}
 	a := addrclass.CanonicalAddr(src.Addr())
-	bits := l.cfg.SourcePrefixV6
+	lim := l.lim.Load()
+	bits := *lim.SourcePrefixV6
 	if a.Is4() {
-		bits = l.cfg.SourcePrefixV4
+		bits = *lim.SourcePrefixV4
 	}
 	p, _ := a.Prefix(bits) // bits is in range (resolve)
 	return p
@@ -607,7 +610,7 @@ func peerOf(p PipeIO) netip.AddrPort {
 // StallDuration is the duration of a VerdictStall of l's admission for a
 // carrier from source: in [StallMin, StallMax], and the same for every
 // carrier from one source (aggregated as CarrierInfo.Source says) during
-// l's lifetime. It is HMAC-SHA-256, under a key NewListener drew, of the
+// l's lifetime; a changed source prefix makes a new source. It is HMAC-SHA-256, under a key NewListener drew, of the
 // source, reduced to the interval; no state is kept per source. It is 0
 // without an Admission.
 func (a *ListenerAdapter) StallDuration(source netip.AddrPort) time.Duration {

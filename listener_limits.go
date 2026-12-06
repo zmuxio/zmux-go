@@ -12,9 +12,7 @@ import (
 // it runs; ListenerConfig embeds them for their initial values.
 //
 // The other settings are fixed for the listener's life: Backlog (the
-// capacity of the accept queue), SourcePrefixV4 and SourcePrefixV6 (they
-// key the slots live carriers hold), InstanceID, the callbacks and
-// Config, whose HandshakeTimeout bounds the carriers.
+// capacity of the accept queue), InstanceID, the callbacks and Config, whose HandshakeTimeout bounds the carriers.
 // The bounds of a session itself are its Config: SessionConfig, called for
 // every new session, returns the Config current at the time; an established
 // session keeps the Config it started with.
@@ -52,6 +50,32 @@ type ListenerLimits struct {
 	// window may be reduced to fit. Establishment fails if 16 KiB cannot be
 	// granted. SetLimits rejects any limit below existing commitments.
 	MemoryBudget int64
+	// SourcePrefixV4 and SourcePrefixV6 aggregate a source to its prefix:
+	// an IPv4 source (an IPv4-mapped IPv6 one included) counts by its first
+	// *SourcePrefixV4 bits (0 to 32; nil: 32, the address on its own), an
+	// IPv6 source by its first *SourcePrefixV6 bits (0 to 128; nil: 64),
+	// ports and zones ignored. An explicit 0 is valid and aggregates every
+	// source of that family into one. This one aggregation is used by
+	// everything the listener keeps per source: the MaxPendingPerSource
+	// slots, the count of a source's stalled carriers and the stall
+	// duration (ListenerAdapter.StallDuration). A shorter prefix groups
+	// more clients into one share, which tightens the bound against one
+	// network and lets its clients crowd each other out; the defaults suit
+	// public listeners. A value beyond the address length is invalid.
+	// After SetLimits, new carriers count at the new prefixes at once; a
+	// carrier already held keeps the source it was counted under until it
+	// leaves.
+	SourcePrefixV4, SourcePrefixV6 *int
+}
+
+// resolvePrefix is the prefix length p sets, def for nil, in a pointer of
+// its own; false beyond 0..maxBits.
+func resolvePrefix(p *int, def, maxBits int) (*int, bool) {
+	v := def
+	if p != nil {
+		v = *p
+	}
+	return &v, v >= 0 && v <= maxBits
 }
 
 // resolve validates the limits and fills in the defaults.
@@ -77,6 +101,12 @@ func (r ListenerLimits) resolve() (ListenerLimits, error) {
 	} else if r.FirstRecordTimeout < 0 {
 		r.FirstRecordTimeout = -1
 	}
+	var ok4, ok6 bool
+	r.SourcePrefixV4, ok4 = resolvePrefix(r.SourcePrefixV4, defaultSourcePrefixV4, 32)
+	r.SourcePrefixV6, ok6 = resolvePrefix(r.SourcePrefixV6, defaultSourcePrefixV6, 128)
+	if !ok4 || !ok6 {
+		return r, fmt.Errorf("%w: SourcePrefixV4 beyond 0..32 or SourcePrefixV6 beyond 0..128", ErrInvalidConfig)
+	}
 	if r.MemoryBudget == 0 {
 		r.MemoryBudget = defaultMemoryBudget
 	} else if r.MemoryBudget < 0 {
@@ -92,12 +122,20 @@ func (r ListenerLimits) firstRecord() time.Duration {
 
 // Limits returns the limits in effect, defaults filled in: a zero count
 // or timeout reads as its default, no timeout as -1, unlimited
-// MaxPending as -1, so that a changed copy keeps the others' meaning.
-func (l *Listener) Limits() ListenerLimits { return *l.lim.Load() }
+// MaxPending as -1, a nil source prefix as its length, so that a changed
+// copy keeps the others' meaning. The prefix pointers are the caller's own.
+func (l *Listener) Limits() ListenerLimits {
+	r := *l.lim.Load()
+	r.SourcePrefixV4, _ = resolvePrefix(r.SourcePrefixV4, 0, 32)
+	r.SourcePrefixV6, _ = resolvePrefix(r.SourcePrefixV6, 0, 128)
+	return r
+}
 
 // SetLimits replaces the listener's limits; invalid limits change nothing
 // and return an error wrapping ErrInvalidConfig. New carriers and the next
-// decisions on held ones use them at once: lowered pending bounds refuse or
+// decisions on held ones use them at once: changed source prefixes count
+// new carriers at once, while a held carrier keeps the source it was
+// counted under until it leaves; lowered pending bounds refuse or
 // displace new carriers until the count is below them, but close no
 // carrier already held; a lowered MaxSuspended closes the
 // longest-suspended sessions beyond it with ZMUX_RESUME_TIMEOUT; a changed

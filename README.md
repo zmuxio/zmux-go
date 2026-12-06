@@ -172,7 +172,8 @@ switched off; `HandshakeTimeout` bounds establishment only.
 `ListenerConfig.MaxPending` (1024 by default) bounds the carriers a
 listener holds during setup and refusal cleanup. The listener's bounds
 (`ListenerLimits`: the pending, join and suspension counts, the
-first-record timeout and the memory budget) change while it runs:
+first-record timeout, the memory budget and the source prefixes) change
+while it runs:
 
 ```go
 lim := l.Limits()
@@ -182,7 +183,9 @@ if err := l.SetLimits(lim); err != nil { // invalid: nothing changes
 }
 ```
 
-New carriers and the next decisions use them at once. A new session's
+New carriers and the next decisions use them at once. A carrier already
+held keeps the source it was counted under until it leaves, whatever the
+source prefixes become. A new session's
 own bounds come from `ListenerConfig.SessionConfig`, called for each new
 session. `Config.Logger` (a `*slog.Logger`) receives the
 warnings an application would otherwise not see.
@@ -829,11 +832,13 @@ the first `Peek` bytes of the first WebTransport stream), within the same
 label in `Listener.VariantStats` (one of a few host constants, never derived
 from the peer's bytes). A source holds at most `MaxPendingPerSource - 1` stalled
 carriers, and a stall lasts the same duration for every carrier from one
-source during the listener's lifetime (`Listener.Adapter().StallDuration`). A source
-is a client address aggregated to its prefix, `SourcePrefixV4` bits for IPv4
-(default 32, the address on its own) and `SourcePrefixV6` bits for IPv6
-(default 64), ports ignored; the slots, the stalled-carrier count and the
-stall duration all use it.
+source while its prefix stays (`Listener.Adapter().StallDuration`). A source
+is a client address (an IPv4-mapped one as IPv4) aggregated to its prefix,
+`ListenerLimits.SourcePrefixV4` bits for IPv4 (nil: 32, the address on its
+own) and `SourcePrefixV6` bits for IPv6 (nil: 64), ports ignored; an
+explicit 0 (`new(0)`) aggregates every source of the family into one. The
+slots, the stalled-carrier count and the stall duration all use it;
+`SetLimits` changes it for new carriers.
 `ListenerStats.Admission` counts the outcomes. An adapter with its own
 accept loop takes a carrier with `Listener.Adapter().Arrive`
 (`AdmitUpgrade` for an HTTP upgrade) and hands it on with

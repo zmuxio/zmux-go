@@ -455,6 +455,8 @@ func (c *Conn) startReaderLocked(pd *pipeDrv, held *receiveFlight) {
 	c.side.add()
 	pd.gs.add()
 	labels.Go(pd.lctx, "read", func() {
+		// The session ends (Done) only after the flight's bytes are back.
+		defer c.side.done()
 		defer pd.gs.done()
 		defer flight.release()
 		c.readLoop(pd, 0, pd.hc.io.R, pd.hc.closeRead, pd.accountRead)
@@ -805,8 +807,9 @@ func (c *Conn) bootstrapExporter(pd *pipeDrv, lane uint64) *lateExporter {
 }
 
 // readLoop delivers owned, bounded input without waiting for the writer.
+// Its caller holds a side count and the receive flight: the flight goes
+// back before the count, so the session's end finds it released.
 func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(), account *accountHalf) {
-	defer c.side.done()
 	defer func() {
 		if p := recover(); p != nil {
 			c.fail(p)

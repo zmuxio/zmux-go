@@ -265,6 +265,7 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 		flight = receiveFlight{}
 		startRead = func() {
 			labels.Go(pd.lctx, "lane-read", func() {
+				defer c.side.done()
 				defer pd.gs.done()
 				defer finished()
 				defer held.release()

@@ -150,19 +150,6 @@ type ListenerConfig struct {
 	// ListenerLimits are the bounds SetLimits changes while the listener
 	// runs; these are their initial values.
 	ListenerLimits
-	// SourcePrefixV4 and SourcePrefixV6 aggregate a source to its prefix:
-	// an IPv4 source (an IPv4-mapped IPv6 one included) counts by its first
-	// SourcePrefixV4 bits (1 to 32; zero: 32, the address on its own), an
-	// IPv6 source by its first SourcePrefixV6 bits (1 to 128; zero: 64),
-	// ports ignored. This one aggregation is used by everything the
-	// listener keeps per source: the MaxPendingPerSource slots, the count of
-	// a source's stalled carriers and the stall duration
-	// (Listener.StallDuration). A shorter prefix groups more clients into
-	// one share, which tightens the bound against one network and lets its
-	// clients crowd each other out; the defaults suit public listeners. A
-	// negative value or one beyond the address length makes NewListener
-	// fail with ErrInvalidConfig; there is no off setting.
-	SourcePrefixV4, SourcePrefixV6 int
 	// Backlog bounds established sessions waiting for Accept (zero: 1024).
 	// A bootstrap that finds the queue full sends its transport parameters
 	// and then CONNECTION_CLOSE with CONNECTION_REFUSED.
@@ -220,15 +207,6 @@ func (c *ListenerConfig) resolve() (ListenerConfig, error) {
 		if err := v.Validate(); err != nil {
 			return r, fmt.Errorf("ListenerConfig.WrapPipe: %w", err)
 		}
-	}
-	if r.SourcePrefixV4 < 0 || r.SourcePrefixV4 > 32 || r.SourcePrefixV6 < 0 || r.SourcePrefixV6 > 128 {
-		return r, fmt.Errorf("%w: ListenerConfig.SourcePrefixV4 beyond 0..32 or SourcePrefixV6 beyond 0..128", ErrInvalidConfig)
-	}
-	if r.SourcePrefixV4 == 0 {
-		r.SourcePrefixV4 = defaultSourcePrefixV4
-	}
-	if r.SourcePrefixV6 == 0 {
-		r.SourcePrefixV6 = defaultSourcePrefixV6
 	}
 	if err := r.Admission.Validate(); err != nil {
 		return r, err

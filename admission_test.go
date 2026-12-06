@@ -237,19 +237,19 @@ func TestCloseEndsFallbackStall(t *testing.T) {
 }
 
 // TestSourcePrefixes checks the source aggregation of
-// ListenerConfig.SourcePrefixV4 and SourcePrefixV6: sources in one prefix
+// ListenerLimits.SourcePrefixV4 and SourcePrefixV6: sources in one prefix
 // share the per-source slots and the stall duration, sources in different
 // prefixes do not, an IPv4-mapped address counts as IPv4, and a prefix
 // length beyond its range is the configuration error.
 func TestSourcePrefixes(t *testing.T) {
-	for _, lc := range []ListenerConfig{{SourcePrefixV4: 33}, {SourcePrefixV4: -1}, {SourcePrefixV6: 129}, {SourcePrefixV6: -1}} {
+	for _, lc := range []ListenerConfig{{SourcePrefixV4: new(33)}, {SourcePrefixV4: new(-1)}, {SourcePrefixV6: new(129)}, {SourcePrefixV6: new(-1)}} {
 		if _, err := NewListener(&lc); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("%+v: %v", lc, err)
 		}
 	}
 	stall := func(context.Context, CarrierInfo, []byte) Decision { return Decision{Verdict: VerdictStall} }
 	a := &Admission{Decide: stall, StallMin: time.Second, StallMax: 1 << 40}
-	lst := mustNewListener(&ListenerConfig{MaxPendingPerSource: 2, SourcePrefixV4: 24, SourcePrefixV6: 56, Admission: a})
+	lst := mustNewListener(&ListenerConfig{MaxPendingPerSource: 2, SourcePrefixV4: new(24), SourcePrefixV6: new(56), Admission: a})
 	defer func() { _ = lst.Close() }()
 	ap := netip.MustParseAddrPort
 	for _, g := range [][3]string{
@@ -295,5 +295,96 @@ func TestSourcePrefixes(t *testing.T) {
 		for _, ar := range held {
 			ar.Release()
 		}
+	}
+}
+
+// TestSourcePrefixesHot checks SetLimits on the source prefixes: new
+// arrivals count at the new prefixes at once, carriers already held keep
+// and release the source they were counted under, an explicit 0
+// aggregates every source of its family into one, an IPv4-mapped source
+// counts as IPv4, and nil reads back as the default.
+func TestSourcePrefixesHot(t *testing.T) {
+	lst := mustNewListener(&ListenerConfig{MaxPendingPerSource: 2})
+	defer func() { _ = lst.Close() }()
+	if g := lst.Limits(); *g.SourcePrefixV4 != 32 || *g.SourcePrefixV6 != 64 {
+		t.Fatalf("defaults %d %d", *g.SourcePrefixV4, *g.SourcePrefixV6)
+	}
+	ap := netip.MustParseAddrPort
+	key := func(s string) netip.Prefix { return lst.sourceKey(ap(s)) }
+	arrive := func(s string) *Arrival {
+		t.Helper()
+		ar, err := lst.Adapter().Arrive(ap(s), netip.AddrPort{})
+		if err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+		return ar
+	}
+	held := func(p string) int { return lst.pending.Held(netip.MustParsePrefix(p)) }
+
+	// At /32 two carriers of one address fill its share; another address
+	// has its own.
+	a1, a2 := arrive("192.0.2.1:1"), arrive("[::ffff:192.0.2.1]:2")
+	b1 := arrive("192.0.2.9:1")
+	if held("192.0.2.1/32") != 2 || held("192.0.2.9/32") != 1 {
+		t.Fatalf("held %d %d", held("192.0.2.1/32"), held("192.0.2.9/32"))
+	}
+
+	// Aggregate everything: the held carriers stay under their /32 keys,
+	// new arrivals of either address share the /0 source.
+	lim := lst.Limits()
+	lim.SourcePrefixV4 = new(0)
+	if err := lst.SetLimits(lim); err != nil {
+		t.Fatal(err)
+	}
+	if k := key("[::ffff:198.51.100.7]:3"); k != netip.MustParsePrefix("0.0.0.0/0") {
+		t.Fatalf("mapped source at /0: %v", k)
+	}
+	if k := key("[2001:db8::1]:1"); k != netip.MustParsePrefix("2001:db8::/64") {
+		t.Fatalf("IPv6 kept at /64: %v", k)
+	}
+	c1, c2 := arrive("198.51.100.7:1"), arrive("192.0.2.1:3")
+	if _, err := lst.Adapter().Arrive(ap("203.0.113.5:1"), netip.AddrPort{}); err == nil {
+		t.Fatal("a third IPv4 carrier entered the full /0 source")
+	}
+	if held("0.0.0.0/0") != 2 {
+		t.Fatalf("held at /0: %d", held("0.0.0.0/0"))
+	}
+
+	// The old carriers release their /32 keys, not the /0 one.
+	a1.Release()
+	a2.Release()
+	b1.Release()
+	if held("192.0.2.1/32") != 0 || held("192.0.2.9/32") != 0 || held("0.0.0.0/0") != 2 {
+		t.Fatalf("after release: %d %d %d", held("192.0.2.1/32"), held("192.0.2.9/32"), held("0.0.0.0/0"))
+	}
+
+	// Back to the default with nil: the /0 carriers release their key.
+	lim.SourcePrefixV4 = nil
+	if err := lst.SetLimits(lim); err != nil {
+		t.Fatal(err)
+	}
+	if g := lst.Limits(); *g.SourcePrefixV4 != 32 {
+		t.Fatalf("nil reads back %d", *g.SourcePrefixV4)
+	}
+	d := arrive("192.0.2.1:4")
+	c1.Release()
+	c2.Release()
+	if held("0.0.0.0/0") != 0 || held("192.0.2.1/32") != 1 {
+		t.Fatalf("after reset: %d %d", held("0.0.0.0/0"), held("192.0.2.1/32"))
+	}
+	d.Release()
+	if n := lst.pending.Total(); n != 0 {
+		t.Fatalf("%d slots left", n)
+	}
+
+	// Limits hands out copies: changing one leaves the live limits alone;
+	// an invalid prefix changes nothing.
+	*lst.Limits().SourcePrefixV6 = 0
+	if *lst.Limits().SourcePrefixV6 != 64 {
+		t.Fatal("Limits shares the live prefix")
+	}
+	lim.SourcePrefixV6 = new(129)
+	if err := lst.SetLimits(lim); !errors.Is(err, ErrInvalidConfig) || *lst.Limits().SourcePrefixV6 != 64 {
+		t.Fatalf("invalid prefix: %v", err)
 	}
 }
