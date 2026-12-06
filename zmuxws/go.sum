@@ -4,5 +4,5 @@ github.com/djylb/netx v0.0.0-20261205231126-5f374556b2b9 h1:MQbD1XAJhRUumd7bKsDn
 github.com/djylb/netx v0.0.0-20261205231126-5f374556b2b9/go.mod h1:ePDEMDD1l5vYUJ78p+nemU5VvBzfWIdxfCinm4+p378=
 github.com/djylb/timeshim v0.0.0-20261205172209-dd4a81d840f3 h1:NUAgzUJmfiF91eFQW567nCG/ErnA5XYRxfWk75kIxhA=
 github.com/djylb/timeshim v0.0.0-20261205172209-dd4a81d840f3/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
-github.com/zmuxio/zmux-go v1.6.9 h1:AeST3Lh/RTS9VgiW2yZpOFTpEp9R+W0zCu23YIyvKtE=
-github.com/zmuxio/zmux-go v1.6.9/go.mod h1:U7oYy0dwaSDraSvab/iBRkAzPVGRXK3mDsfBId1JR6U=
+github.com/zmuxio/zmux-go v1.6.8 h1:0FGradzay45AQiezJU5/dGTk15nQf+RbNbhJBzvUeWA=
+github.com/zmuxio/zmux-go v1.6.8/go.mod h1:7y70HAaEnHJ6HOfhjHuYbnaExWwsykP7cWw/lJtbaRM=

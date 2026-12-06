@@ -200,12 +200,7 @@ func TestSplicePacketsMalformed(t *testing.T) {
 }
 
 // dropLimiter refuses datagrams of one size and allows everything else.
-// dropLimiter refuses a datagram of size bytes and reports each refusal on
-// refused, when set.
-type dropLimiter struct {
-	refused chan struct{}
-	size    int
-}
+type dropLimiter struct{ size int }
 
 func (dropLimiter) MaxBurstBytes() int64 { return -1 }
 
@@ -214,9 +209,6 @@ func (l dropLimiter) Acquire(_ context.Context, _, maxBytes int64) (int64, error
 }
 func (l dropLimiter) TryAcquire(_, maxBytes int64) (int64, error) {
 	if maxBytes == int64(l.size) {
-		if l.refused != nil {
-			l.refused <- struct{}{}
-		}
 		return 0, errors.New("refused")
 	}
 	return maxBytes, nil
@@ -230,8 +222,12 @@ func TestSpliceDatagramDropCauses(t *testing.T) {
 	client, rin, rout, server := packetRelayEnv(t, "tls")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	refused := make(chan struct{}, 1)
-	opts := &SpliceOptions{AtoB: dropLimiter{size: 200, refused: refused}}
+	// The mirror reports each drop once the direction has counted it.
+	drops, err := NewSpliceMirror(SpliceMirrorOptions{Items: 8, BackingBytes: 1 << 16, Every: 1, Phases: SpliceMirrorDrop})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &SpliceOptions{AtoB: dropLimiter{size: 200}, MirrorAtoB: drops}
 	cs, ss, done := relayStreams(t, ctx, client, rin, rout, server,
 		func(ctx context.Context, a, b *Stream) (SpliceResult, error) { return Splice(ctx, a, b, opts) })
 	// Fits the first hop, not the second (TLS records).
@@ -244,13 +240,13 @@ func TestSpliceDatagramDropCauses(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A capsule that follows a downgraded group yields to reliable input
-	// already waiting: "last" goes out only after the limiter has priced
-	// the 200-byte datagram.
-	select {
-	case <-refused:
-	case <-ctx.Done():
-		t.Fatal("the limiter never saw the 200-byte datagram")
+	// Both are dropped and counted before "last" is sent: a datagram still
+	// waiting for its limiter grant when the splice ends is discarded
+	// with the direction, not counted as a drop.
+	for range 2 {
+		if _, err := drops.Next(ctx); err != nil {
+			t.Fatal("drops never observed:", err)
+		}
 	}
 	if err := cs.SendDatagram(0, []byte("last")); err != nil {
 		t.Fatal(err)
