@@ -6,7 +6,7 @@ require (
 	github.com/flynn/noise v1.1.0
 	github.com/zmuxio/zmux-go v1.6.9
 	golang.org/x/crypto v0.60.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
