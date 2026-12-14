@@ -77,28 +77,26 @@ func (s *Session) WantsWrite(pipe, lane uint64) bool {
 	return s.dataPendingOn(p, ol) && !s.limHeld(p) && (s.shp == nil || !s.shapeHeld(p))
 }
 
-// dataPendingOn reports stream data that would go on the lane now.
+// dataPendingOn checks lane placement without a multipath decision.
 func (s *Session) dataPendingOn(p *Pipe, ol *outLane) bool {
-	if p.out.lo == nil {
-		return s.dataPending(nil, nil)
-	}
-	return s.dataPending(p, ol)
+	return s.dataPending(p, ol, nil)
 }
 
-// dataPending uses an optional lane binding. Early data has no binding.
-func (s *Session) dataPending(binding *Pipe, ol *outLane) bool {
+// dataPending checks credit, retransmit budget and, when supplied, the
+// scheduler's choice of pipe. A nil lane matches any lane of that pipe.
+func (s *Session) dataPending(p *Pipe, ol *outLane, d *decision) bool {
 	if s.sched.mask == 0 {
 		return false
 	}
 	it := s.sched.iter()
 	for st := it.next(); st != nil; st = it.next() {
-		if !s.canSendNow(st) {
+		if !s.canSendNow(st) || d != nil && !s.onPipe(d, st) {
 			continue
 		}
-		if binding == nil {
+		if p == nil || p.out.lo == nil {
 			return true
 		}
-		if writes, _, _ := s.lanePlace(binding, ol, st); writes {
+		if writes, _, _ := s.lanePlace(p, ol, st); writes {
 			return true
 		}
 	}
@@ -343,8 +341,11 @@ func (s *Session) sessionControlOn(p *Pipe) bool {
 // application-limited: a pipe whose writer is woken while held (arriving
 // data wakes it on a pipe loaded in both directions), or whose write calls
 // are bounded (multipath), then never takes a bottleneck sample.
-func (s *Session) rateMoment(p *Pipe, ol *outLane) {
-	if s.dataPendingOn(p, ol) {
+func (s *Session) rateMoment(p *Pipe) {
+	// All lanes share one send order and limiter. An idle lane or a
+	// control-only batch must not renew the application-limited bubble
+	// while another lane has data waiting for its turn.
+	if s.dataForPipe(p) {
 		p.out.snd.re.blocked()
 	} else {
 		p.out.snd.re.appLimited(p.out.snd.so)
@@ -516,7 +517,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 			s.DiscardBatch(b)
 		}
 		if s.ack != nil && !ol.notWritable {
-			s.rateMoment(p, ol)
+			s.rateMoment(p)
 		}
 		return false
 	}
@@ -535,7 +536,7 @@ func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) boo
 		s.wakeLaneWriter(p, ol)
 	}
 	if s.ack != nil {
-		s.rateMoment(p, ol)
+		s.rateMoment(p)
 	}
 	ol.writing = true
 	if ps != nil {

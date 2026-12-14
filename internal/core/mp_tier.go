@@ -229,7 +229,7 @@ func (s *Session) open(p *Pipe) bool {
 	if p.out == nil || p.out.failed {
 		return false
 	}
-	return s.laneOpen(p, p.out.lanes[0])
+	return s.mp != nil && s.mp.unpaced == p || s.laneOpen(p, p.out.lanes[0])
 }
 
 // laneOpen reports whether lane ol of p takes bytes now: its carrier

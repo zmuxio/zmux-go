@@ -607,3 +607,73 @@ func TestLane0BindingMovesToADataLane(t *testing.T) {
 	}
 	s.Release(st)
 }
+
+// An idle writer on a sibling lane must not mark the whole pipe
+// application-limited while a bulk stream is waiting for paced room.
+func TestLaneDeliveryRate(t *testing.T) {
+	s, p := laneSession(t, 2)
+	s.ack = newAckState(s)
+	s.peerMaxRecord = 65535
+	data := p.out.lanes[1]
+	st := laneStream(t, s, 256<<10)
+	defer s.Release(st)
+	b := GetBatch()
+	defer PutBatch(b)
+	for range 2 {
+		if !s.PollTransmit(p.id, data.lane, b, DefaultBatch, s.now) {
+			t.Fatal("data lane did not send")
+		}
+		s.WriteDone(b, b.Len(), nil, s.now)
+		if !s.dataPendingOn(p, data) {
+			t.Fatal("no backlog on data lane")
+		}
+		if s.PollTransmit(p.id, 2, b, DefaultBatch, s.now) {
+			t.Fatal("idle lane sent data")
+		}
+		s.SetNow(s.now.Add(Millisecond))
+		data.acked = data.pos
+		s.ack.advanced(p, data, wire.AckEntry{Lane: data.lane, Position: data.pos}, s.now)
+	}
+	// The first ACK clears the initial bubble. The next round must
+	// supply a bottleneck sample even though lane 2 had no work.
+	if !p.out.snd.re.measured {
+		t.Fatal("idle lane suppressed the busy pipe's delivery-rate sample")
+	}
+}
+
+// Both pipes are active, but session affinity selects only the faster one.
+// An empty poll on the other pipe must leave it application-limited.
+func TestDeliveryRateSeparatesPipes(t *testing.T) {
+	s, a, b := quietWriterPipes()
+	s.feat.Multipath = true
+	s.cfg.Policy = PolicySessionAffinity
+	a.mp.rtt = rttEst{has: true, min: 10 * Millisecond}
+	b.mp.rtt = rttEst{has: true, min: Millisecond}
+	s.loc[0].limit, s.peer.MaxStreamDataBidiRem, s.conn.sendMax = 1, 1<<20, 1<<20
+	st := laneStream(t, s, 64<<10)
+	defer s.Release(st)
+	if s.WantsWrite(a.id, 0) || !s.WantsWrite(b.id, 0) {
+		t.Fatal("expected only pipe B to take the stream")
+	}
+
+	// A has already passed its initial bubble. A small outstanding
+	// sample must not become a bottleneck observation on B's account.
+	ps := &a.out.snd
+	ps.cum, ps.so = 100, 120
+	bubble, epoch := ps.re.sendFlags(ps.cum)
+	batch := GetBatch()
+	defer PutBatch(batch)
+	if s.PollTransmit(a.id, 0, batch, DefaultBatch, s.now) {
+		t.Fatal("idle pipe sent a batch")
+	}
+	if ps.re.recordRate(s, 5000, bubble, false, epoch, s.now, nil) != 0 || ps.re.bubble != ps.so {
+		t.Fatal("pipe B's backlog made idle pipe A a bottleneck")
+	}
+
+	// The limiter holds B, but the waiting stream still belongs to it.
+	b.out.snd.gated = true
+	s.rateMoment(b)
+	if b.out.snd.re.blockEpoch == 0 || s.open(b) {
+		t.Fatal("rate observation lost the backlog or released pipe B")
+	}
+}

@@ -172,7 +172,7 @@ func (s *Session) startEarly(assumed wire.Params) {
 // earlyActive reports whether early data may be sent now.
 func (s *Session) earlyActive() bool { return s.early != nil && !s.peerSeen }
 
-func (s *Session) earlyWants() bool { return s.dataPending(nil, nil) }
+func (s *Session) earlyWants() bool { return s.dataPending(nil, nil, nil) }
 
 // writeEarly writes the plain QMux STREAM data in a carrier's 0-RTT.
 func (s *Session) writeEarly(w *recWriter) { s.writeScheduledData(w, nil, nil, nil, nil) }

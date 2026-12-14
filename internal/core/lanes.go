@@ -174,7 +174,11 @@ func (s *Session) wantsDataLane(p *Pipe, st *Stream) bool {
 // the lane st belongs to when that is not ol; want reports that a new data
 // lane would be useful. It changes nothing.
 func (s *Session) lanePlace(p *Pipe, ol *outLane, st *Stream) (writes bool, other *outLane, want bool) {
-	if l := s.laneFor(p, st); l != ol {
+	l := s.laneFor(p, st)
+	if ol == nil {
+		// A pipe-wide query accepts whichever lane placement selects.
+		ol = l
+	} else if l != ol {
 		return false, l, false
 	}
 	if ol.lane == 0 && s.lane0Held(p, st) {

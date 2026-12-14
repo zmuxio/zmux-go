@@ -61,6 +61,7 @@ type multiPath struct {
 	gapTrace          *streamGapTrace // nil until stream tracing exposes a receive gap
 	fateHist          map[fateKey]*history
 	openAs            *Pipe // a pipe evaluated as if its carrier took bytes (waitsFor)
+	unpaced           *Pipe // the pipe whose rate probe assumes a write opportunity
 	control           controlOrder
 	candidateOrder    []*Pipe
 	abandonQ, statusQ pathControls

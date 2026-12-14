@@ -514,7 +514,7 @@ func (s *Session) mpWantsWrite(p *Pipe, ol *outLane) bool {
 	if p.out.isCopy(ol) && len(a.selfCopyQ) > 0 && s.laneOpen(p, ol) {
 		return true
 	}
-	return s.dataPendingOn(p, ol) && s.anyStreamOn(p, ol) && (s.shp == nil || !s.shapeHeld(p))
+	return s.anyStreamOn(p, ol) && (s.shp == nil || !s.shapeHeld(p))
 }
 
 // waitsFor reports whether records or stream data wait for lane ol of p:
@@ -528,8 +528,19 @@ func (s *Session) waitsFor(p *Pipe, ol *outLane) bool {
 	return s.mpWantsWrite(p, ol)
 }
 
-// anyStreamOn reports whether some stream direction would put data on
-// lane ol of p now.
+// dataForPipe asks which data would go on p if its writer had room.
+// Keep other pipes' availability and the actual queues in the decision.
+func (s *Session) dataForPipe(p *Pipe) bool {
+	if p.mp == nil {
+		return s.dataPendingOn(p, nil)
+	}
+	s.mp.unpaced = p
+	defer func() { s.mp.unpaced = nil }()
+	return s.anyStreamOn(p, nil)
+}
+
+// anyStreamOn probes the scheduler without consuming a turn or waking
+// another writer. A nil lane checks all lanes of p in one pass.
 func (s *Session) anyStreamOn(p *Pipe, ol *outLane) bool {
 	if s.sched.mask == 0 {
 		return false
@@ -540,19 +551,7 @@ func (s *Session) anyStreamOn(p *Pipe, ol *outLane) bool {
 	d := s.mp.probe
 	s.newDecision(d, p)
 	d.probe = true
-	it := s.sched.iter()
-	for st := it.next(); st != nil; st = it.next() {
-		if !s.canSendNow(st) || !s.onPipe(d, st) {
-			continue
-		}
-		if p.out.lo != nil {
-			if s.laneFor(p, st) != ol {
-				continue
-			}
-		}
-		return true
-	}
-	return false
+	return s.dataPending(p, ol, d)
 }
 
 // mpAfterBatch accounts a produced batch on a pipe of a multipath session.
