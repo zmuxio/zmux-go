@@ -208,7 +208,7 @@ jobs:
         if: matrix.peer == 'java'
         working-directory: ${{ runner.temp }}/peer
         run: |
-          timeout 900 mvn -B -q -pl zmux -am -DskipTests test-compile
+          timeout 900 ./mvnw -B -q -pl zmux -am -DskipTests test-compile
           echo "ZMUX_INTEROP_PEER=$RUNNER_TEMP/peer/tools/interop-peer.sh" >> "$GITHUB_ENV"
 
       - name: root suites
