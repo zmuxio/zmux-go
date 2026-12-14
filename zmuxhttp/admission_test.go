@@ -380,6 +380,7 @@ func TestListenerStatsIdentity(t *testing.T) {
 	clock := &listenerTestClock{Fake: timeshim.NewFake(time.Now()), armed: map[time.Duration]chan struct{}{
 		statsFirstRecordTimeout: make(chan struct{}, 1),
 		statsHandshakeTimeout:   make(chan struct{}, 1),
+		carrierio.Linger(0):     make(chan struct{}, 1),
 	}}
 	scfg := mpConfig()
 	scfg.HandshakeTimeout = statsHandshakeTimeout
@@ -477,10 +478,12 @@ func TestListenerStatsIdentity(t *testing.T) {
 	if _, err := nc.Write([]byte("GET / HTTP/1.1\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
+	expire(clock.armed[carrierio.Linger(0)], carrierio.Linger(0))
 	check(done, false)
 	clearSignal(clock.armed[statsFirstRecordTimeout])
 	_, done = dial()
 	expire(clock.armed[statsFirstRecordTimeout], statsFirstRecordTimeout)
+	expire(clock.armed[carrierio.Linger(0)], carrierio.Linger(0))
 	check(done, false)
 
 	// A split half whose other half never arrives.

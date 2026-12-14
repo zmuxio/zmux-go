@@ -10,25 +10,45 @@ import (
 // NeedsProgress tells the driver to preserve message-prefix progress when shaping,
 // member rotation or a splice uses the completed prefix.
 func (b *Batch) NeedsProgress() bool {
-	return b.Handoffs() || b.trackProgress || b.shape != nil || b.cover.n != 0
+	return b.Handoffs() || b.trackProgress || b.shape != nil || b.cover.n != 0 || len(b.incs) != 0
 }
 
 // commitShape publishes the outcome once the batch can no longer be rolled back.
+// A batch of several writes is held: each part commits when it is handed
+// off (submitFrozen).
 func (s *Session) commitShape(w *recWriter) {
-	w.b.dispatch = s.reserveShape(s.pipe(w.b.Pipe), w.added)
+	b := w.b
+	b.scope = scopeOf(s.pipe(b.Pipe))
+	if len(b.writes) == 0 {
+		s.commitIncrements(b)
+	}
 	if s.shp == nil {
 		return
 	}
 	if len(w.b.writes) == 0 {
 		s.observeShape(w.b)
 	}
-	sh := s.shp
-	w.b.shapeProgress = sh.eff.Profile != nil || w.b.shape != nil || w.b.dispatch.extra != 0
+	w.b.shapeProgress = s.acct.Enabled() || w.b.shape != nil || len(w.b.incs) != 0
 	// Inline cover is in the first physical write, which this poll hands
 	// off immediately. Frozen cover settles with its own write.
 	s.reportCover(w.b.cover)
 	if w.stopShape != nil {
 		w.stopShape.stop(true)
+	}
+}
+
+// commitIncrements binds every increment of a batch handed off now to the
+// dispatch bin, and counts the shortfall and clipping of its charges.
+func (s *Session) commitIncrements(b *Batch) {
+	bk := s.book()
+	b.second = s.shapeSecond()
+	for i := range b.incs {
+		c := &b.incs[i]
+		bk.CommitAt(&c.pay, b.second)
+		if c.clipped != 0 {
+			bk.Clip(b.scope, c.clipped)
+			c.clipped = 0
+		}
 	}
 }
 
@@ -65,13 +85,16 @@ func (s *Session) completeShape(b *Batch, n int, current *outLane) {
 	}
 	s.shapeProgress(b, n, current, reason)
 	b.obs.progress(b.shapePrefix, true)
-	for i := range b.layouts {
-		c := &b.layouts[i]
-		// Every hidden envelope in this submitted batch belongs to its
-		// first physical write. The driver cannot observe it separately.
-		c.finish(s, c.opaque())
+	bk := s.book()
+	for i := range b.incs {
+		c := &b.incs[i]
+		// The driver cannot observe a hidden envelope separately: one of a
+		// write the carrier took bytes of stays unresolved.
+		bk.Unknown(&c.pay, b.opaqueBefore(c, b.shapePrefix))
+		bk.Settle(&c.pay)
 	}
-	s.settleShape(b.dispatch, 0, 0)
+	b.incs = b.incs[:0]
+	b.spans = recycleScratch(b.spans, &b.smallSpans)
 }
 
 // EncodedLen includes the immutable sealing headers and tags.
@@ -109,11 +132,15 @@ func (s *Session) emitShaping(e shaping.Event) {
 	s.emit(Event{Kind: EvShaping, Pipe: e.Pipe, Shape: &e})
 }
 
+// completeOwn earns the own bytes of a complete record; those of early
+// data earn nothing.
 func (s *Session) completeOwn(b *Batch, current *outLane, n uint64) {
-	if !b.provisional || s.earlyAccepted {
-		s.shapingEarn(n)
-	} else if b.owner == current {
-		s.earlyEarn = satAdd(s.earlyEarn, n)
+	if !b.provisional {
+		var p *Pipe
+		if b.owner == current {
+			p = s.pipe(b.Pipe) // the attachment that wrote them is the pipe's
+		}
+		s.earnOwn(p, n)
 	}
 }
 
@@ -128,53 +155,49 @@ func (s *Session) outbound(ps *pipeShape, lane uint64, size int, unit shaping.Un
 }
 
 // markShapeSpans translates frame-relative optional fields after the final
-// Size is known. The driver retains these offsets along with the batch.
+// Size is known, each to the increment it belongs to: the record's or its
+// cover's. The driver retains these offsets along with the batch.
 func (w *recWriter) markShapeSpans() {
-	start := w.b.n - w.recBytes + len(w.b.recs)*w.b.EnvelopeSize()
-	if w.b.owner != nil {
-		start += w.b.owner.info.SealPrefix
+	if w.recAdded != 0 && w.sh != nil {
+		w.payRecord(0, 0) // a report of a record that was not planned
 	}
-	add := func(at, n int) {
-		if n > 0 {
-			w.b.extraSpans = append(w.b.extraSpans, [2]int{at, at + n})
-		}
+	rec, cov := w.recInc, w.coverInc
+	w.recInc, w.coverInc = -1, -1
+	b := w.b
+	start := b.n - w.recBytes + len(b.recs)*b.EnvelopeSize()
+	if b.owner != nil {
+		start += b.owner.info.SealPrefix
 	}
-	standalone := w.coverLen != 0 && w.b.cover.standalone
-	if standalone && w.b.owner != nil {
-		info := w.b.owner.info
-		add(start-info.SealPrefix, info.SealPrefix)
-		add(start+w.recBytes, info.SealSuffix)
+	standalone := w.coverLen != 0 && b.cover.standalone
+	if standalone && b.owner != nil {
+		info := b.owner.info
+		b.addSpan(cov, start-info.SealPrefix, info.SealPrefix)
+		b.addSpan(cov, start+w.recBytes, info.SealSuffix)
 	}
 	if w.framing == FramingBytes && (w.baseFrames > 0 || standalone) {
+		// The Size field: what the ordinary layout has, what the record's
+		// own increment grew it to, and what its cover grew it by.
 		head := varint.SizeVarint(uint64(w.recBytes))
-		ordinary := 0
+		ordinary, record := 0, 0
 		if !standalone {
 			ordinary = varint.SizeVarint(uint64(w.baseFrames - w.qualityLen - w.qualityLengthLen))
+			record = max(varint.SizeVarint(uint64(w.recBytes-w.coverLen)), ordinary)
 		}
-		add(start-head+ordinary, head-ordinary)
+		// A Size field widened by both plans starts with the cover's growth,
+		// then the record's growth, then its ordinary width.
+		b.addSpan(cov, start-head, head-record)
+		b.addSpan(rec, start-record, record-ordinary)
 	}
-	add(start+w.qualityStart, w.qualityLen)
-	add(start+w.qualityLengthStart, w.qualityLengthLen)
-	add(start+w.lengthStart, w.lengthLen)
-	add(start+w.padStart, w.padLen)
+	b.addSpan(rec, start+w.qualityStart, w.qualityLen)
+	b.addSpan(rec, start+w.qualityLengthStart, w.qualityLengthLen)
+	b.addSpan(rec, start+w.lengthStart, w.lengthLen)
+	b.addSpan(rec, start+w.padStart, w.padLen)
 	if w.coverLen != 0 {
-		w.b.coverOffset = start + w.coverStart
+		b.coverOffset = start + w.coverStart
 	}
-	add(start+w.coverStart, w.coverLen)
+	b.addSpan(cov, start+w.coverStart, w.coverLen)
 	w.baseFrames, w.padLen, w.lengthLen = 0, 0, 0
 	w.qualityLen, w.qualityLengthLen = 0, 0
-}
-
-func (b *Batch) acceptedExtra(n int) uint64 {
-	return spanPrefix(b.extraSpans, n)
-}
-
-func spanPrefix(spans [][2]int, n int) uint64 {
-	var extra uint64
-	for _, span := range spans {
-		extra += uint64(max(0, min(n, span[1])-span[0]))
-	}
-	return extra
 }
 
 // TracksShapeProgress reports whether a live prefix can affect shaping.
@@ -191,34 +214,39 @@ func (s *Session) ShapeWriteProgress(b *Batch, n int, now Time) {
 	s.shapeProgress(b, n, current, shaping.ReasonNone)
 }
 
+// shapeProgress settles the newly proved prefix of a batch: each
+// increment's proved part is its encoded ranges in the prefix, the rest
+// being ordinary bytes.
 func (s *Session) shapeProgress(b *Batch, n int, current *outLane, reason shaping.RuntimeReason) {
 	n = min(n, b.EncodedLen())
 	if b.owner == nil {
 		return
 	}
 	n = max(n, b.shapePrefix)
-	extra := b.acceptedExtra(n) - b.acceptedExtra(b.shapePrefix)
-	if n == b.EncodedLen() {
-		extra = b.dispatch.extra
-	}
-	total := extra
-	for i := range b.layouts {
-		c := &b.layouts[i]
-		cost := spanPrefix(c.spans, n) - spanPrefix(c.spans, b.shapePrefix)
-		if cost != 0 {
-			s.proveShape(&c.dispatch, 0, cost)
-			total += cost
+	full := n == b.EncodedLen()
+	var total uint64
+	b.attribute(b.shapePrefix, n)
+	for i := range b.incs {
+		c := &b.incs[i]
+		if full {
+			// The whole batch is proved but its hidden envelopes.
+			left := c.pay.Left()
+			c.proved = max(c.proved, left-min(left, c.opaque()))
 		}
+		total += c.proved
 	}
 	baseline := uint64(n-b.shapePrefix) - min(total, uint64(n-b.shapePrefix))
+	bk := s.book()
 	if b.provisional && !s.earlyAccepted {
-		if b.owner == current && b.dispatch.second >= s.pruneShape() {
-			bin := s.shapeBin(b.dispatch.second)
-			bin.provisional = satAdd(bin.provisional, baseline)
+		if b.owner == current {
+			bk.Ordinary(b.scope, b.second, baseline, true)
 		}
 		baseline = 0
 	}
-	s.proveShape(&b.dispatch, baseline, extra)
+	bk.Ordinary(b.scope, b.second, baseline, false)
+	for i := range b.incs {
+		bk.Prove(&b.incs[i].pay, b.incs[i].proved)
+	}
 	sent := min(n, b.coverOffset+b.cover.n) - max(b.shapePrefix, b.coverOffset)
 	b.shapePrefix = n
 	b.obs.progress(n, false)
@@ -238,19 +266,6 @@ func (s *Session) ShapeWriteUnknown(b *Batch, attemptedEnd int) {
 	if b.owner == nil {
 		return
 	}
-	end := max(b.shapePrefix, min(attemptedEnd, b.EncodedLen()))
-	unresolved := min(b.dispatch.extra, b.acceptedExtra(end)-b.acceptedExtra(b.shapePrefix))
-	if end == b.EncodedLen() {
-		unresolved = b.dispatch.extra
-	}
-	for i := range b.layouts {
-		c := &b.layouts[i]
-		c.finish(s, c.opaque()+spanPrefix(c.spans, end)-spanPrefix(c.spans, b.shapePrefix))
-	}
-	if unresolved != 0 {
-		s.unknownShape(&b.dispatch, unresolved)
-	}
-	s.settleShape(b.dispatch, 0, 0)
-	b.dispatch.extra = 0
+	s.settleIncrements(b, true, max(b.shapePrefix, min(attemptedEnd, b.EncodedLen())))
 	b.obs.progress(b.shapePrefix, true) // only the proved prefix counts
 }

@@ -329,7 +329,8 @@ func (m *cwSim) dataPipe(i int) (uint64, bool) {
 			continue
 		}
 		for _, l := range p.out.lanes {
-			for _, e := range l.log {
+			for i := range l.log.n {
+				e := l.log.at(i)
 				if e.d.kind == dStream && e.d.n > 0 {
 					return p.id, true
 				}
@@ -362,7 +363,7 @@ func TestCloseWaitReinjectsFailedPipe(t *testing.T) {
 	}
 	r := &cwReader{m: m, i: 1}
 	m.flush(0)
-	if c.Flushable() {
+	if !m.run(Second, func() bool { return !c.Flushable() }) {
 		t.Fatal("the data was not handed to the carriers")
 	}
 	x, ok := m.dataPipe(0)

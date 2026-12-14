@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
@@ -46,7 +47,7 @@ func TestSessionSettingGetters(t *testing.T) {
 	check := func(when string) {
 		t.Helper()
 		if !isScheduler(client.Scheduler(), SchedulerSpreadETA()) || client.QualityBand() != band ||
-			client.CapacityFloor() != floor || client.ShapingLimits() != limits ||
+			client.CapacityFloor() != floor || !reflect.DeepEqual(client.ShapingLimits(), limits) ||
 			client.Liveness().KeepAlivePeriod != live.KeepAlivePeriod {
 			t.Fatalf("%s: scheduler %T band %+v floor %+v limits %+v liveness %+v",
 				when, client.Scheduler(), client.QualityBand(), client.CapacityFloor(), client.ShapingLimits(), client.Liveness())

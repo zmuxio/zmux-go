@@ -801,7 +801,7 @@ func TestJoinReportHoldsRetirement(t *testing.T) {
 		<-p.Done()
 		e.client.peek(func() {
 			h := e.client.events.held[uint64(p.ID())]
-			if h == nil || !h.retired || e.client.events.idx[eventKey{kind: EventPipesRetired}] != nil {
+			if h == nil || !h.retired || e.client.events.lookup(eventKey{kind: EventPipesRetired}) != nil {
 				t.Error("retirement must remain private while the hook runs")
 			}
 		})

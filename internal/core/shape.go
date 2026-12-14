@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
@@ -21,17 +22,11 @@ var zeroPad [wire.MaxRecordSize]byte
 type shapeSess struct {
 	fac    Factory
 	waits  map[*HandshakeWait]struct{}
-	eff    shaping.Limits // the local limits under the budget
 	timers DeadlineQueue[*pipeShape]
 	stats  shaping.Stats
-	acct   wireAccount
-	// grantAcct is the overhead grant account (Budget.Grant); grants are
-	// the allowance taken from it, oldest first (shape_grant.go).
-	grantAcct wireAccount
-	grants    []shapeGrant
-	grantSeq  uint64
-	gen       uint64 // bumped by SetShaper; a pipe's instance of an older one is replaced
-	delayed   int
+	gen    uint64 // bumped by SetShaper; a pipe's instance of an older one is replaced
+	// delayed counts the pipes whose planned record waits for its delay.
+	delayed int
 	// feedback holds adjudications awaiting dispatch, in event order across
 	// pipes; each is a later owner turn of its adjudication.
 	feedback    []coverFeedback
@@ -67,18 +62,18 @@ type pipeShape struct {
 	heldSince      Time // the rate gate holds data since then; Never: not held
 	heldLane       *outLane
 	req            shaping.Injection // the published cover intent; ID 0: none
-	injReservation shapeDispatch
+	injReservation shapeacct.Payment // what a len intent not yet due holds
 	deferredCover  *deferredCover
 	obs            coverObs
 	feedbackQueued int // its entries in the session's feedback queue
 	windowBuf      []uint64
+	accountBuf     []shaping.AccountReading
 	pauseAsked     Time // the latest PauseUntil taken
 	// How the current record's wire lengths convert to frame bytes (with
 	// sizeField below).
 	over int
 	// The plan's MaxLen and PadTo as asked, on the wire.
 	wireMaxLen, wirePadTo int
-	refusedCut            int // a MaxLen boundary the overhead allowance refused for the open record
 	caps                  shaping.Caps
 	weight                uint32
 	delayActive           bool
@@ -91,55 +86,95 @@ type pipeShape struct {
 	reqLead               bool // the intent waited for batch room: it leads the next batch
 }
 
-// SetShapeLimits replaces the session's local limits; the account carries over.
+// shapeBudget is the direction budget in force, Lightweight for an Unset one;
+// the zero Budget while shaping is not enabled.
+func (s *Session) shapeBudget() shaping.Budget {
+	if s.cfg.ShapeBudget == nil {
+		return shaping.Budget{}
+	}
+	return s.cfg.ShapeBudget.Resolved()
+}
+
+// delayLimit is the added delay a unit may have under the budget and the
+// local limits.
+func (s *Session) delayLimit() Duration {
+	if s.cfg.ShapeLimits.NoPause {
+		return 0
+	}
+	return Duration(s.cfg.ShapeLimits.DelayLimit(s.shapeBudget()))
+}
+
+func (s *Session) noPadding() bool { return s.cfg.ShapeLimits.NoPadding }
+
+func (s *Session) noPause() bool { return s.cfg.ShapeLimits.NoPause }
+
+func (s *Session) noInjection() bool {
+	return s.cfg.ShapeLimits.NoInjection || s.cfg.ShapeBudget == nil || s.cfg.ShapeBudget.NoInjection
+}
+
+// SetShapeLimits replaces the session's local limits; the accounts carry
+// over.
 func (s *Session) SetShapeLimits(l shaping.Limits) bool {
-	return s.setShapeLimits(l, s.cfg.ShapeBudget, false)
+	return s.setShapeLimits(l, s.cfg.ShapeBudget)
 }
 
 // ShapeLimits returns the session's local limits.
 func (s *Session) ShapeLimits() shaping.Limits { return s.cfg.ShapeLimits.Clone() }
 
-// ShapeLimitsInForce returns the local limits under the budget.
+// ShapeLimitsInForce returns the bounds a handshake unit is planned under:
+// the local switches, cover off when either side turns it off, and the
+// smaller added delay of the budget and the local limits.
 func (s *Session) ShapeLimitsInForce() shaping.Limits {
-	if s.shp != nil {
-		return s.shp.eff
+	l := s.cfg.ShapeLimits.Clone()
+	if s.cfg.ShapeBudget != nil {
+		l = l.InForce(*s.cfg.ShapeBudget)
 	}
-	return s.cfg.ShapeLimits.With(s.cfg.ShapeBudget)
+	return l
 }
 
-func (s *Session) setShapeLimits(l shaping.Limits, b shaping.Budget, compile bool) bool {
-	if !l.Wire.Valid() || !b.Wire.Valid() || !b.Grant.Valid() || !l.Profile.Valid() || !b.Profile.Valid() || b.Boundary > shaping.BoundaryCarrierInterface {
+// checkShape reports whether the local limits l and the budget b (nil:
+// shaping is disabled) can be installed together.
+func (s *Session) checkShape(l shaping.Limits, b *shaping.Budget) bool {
+	if l.Validate() != nil {
 		return false
 	}
-	if compile && b.Profile == nil {
-		profile := shaping.Lightweight()
-		b.Profile = &profile
+	if b == nil {
+		return true
 	}
-	checked := b
+	if b.Validate() != nil || b.Boundary > shaping.BoundaryCarrierInterface {
+		return false
+	}
+	checked := *b
 	if s.feat.Preamble {
 		checked = b.WithPreamble(s.preambleMax())
 	} else if !s.peerSeen && s.cfg.Local.Has&wire.HasPreamble != 0 {
 		checked = b.WithPreamble(wire.MaxPreambleSize)
 	}
-	if !checked.Fits(l) {
+	return checked.Fits(l)
+}
+
+// setShapeLimits validates and publishes the local limits l and the budget
+// b (nil: shaping is disabled) in one turn; a refused pair changes nothing.
+func (s *Session) setShapeLimits(l shaping.Limits, b *shaping.Budget) bool {
+	if !s.checkShape(l, b) {
 		return false
 	}
-	s.pruneShape()
-	s.cfg.ShapeLimits, s.cfg.ShapeBudget = l.Clone(), b.Clone()
-	if s.shp == nil && !compile && l.Wire == nil && b.Wire == nil && l.Profile == nil && b.Profile == nil {
+	if b != nil {
+		c := b.Resolved().Clone()
+		b = &c
+	}
+	s.cfg.ShapeLimits, s.cfg.ShapeBudget = l.Clone(), b
+	s.installAccounts()
+	if s.shp == nil {
 		return true
 	}
-	sh := s.shapeSess()
-	sh.eff = s.cfg.ShapeLimits.With(s.cfg.ShapeBudget)
-	sh.acct.set(usOf(s.now), sh.eff.Wire)
-	sh.grantAcct.set(usOf(s.now), s.cfg.ShapeBudget.Grant)
 	for _, p := range s.pipes {
 		ps := p.sh
 		if ps == nil || ps.sh == nil {
 			continue
 		}
 		ps.checkCoverLimits()
-		if sh.eff.NoPause {
+		if s.noPause() {
 			ps.settleHeld(s.now)
 			ps.hold, ps.rateAsked, ps.bucket = 0, 0, tokenBucket{}
 			ps.gateGen++
@@ -172,54 +207,6 @@ func (s *Session) setShapeLimits(l shaping.Limits, b shaping.Budget, compile boo
 		s.wakePipe(p)
 	}
 	return true
-}
-
-// usOf is t in microseconds of the session clock.
-func usOf(t Time) uint64 { return uint64(max(int64(t), 0)) / 1000 }
-
-// AdmitHandshake transfers a proved Establish once, when its carrier attaches.
-// The messages' proved bytes count in the pipe's wire_out.
-func (s *Session) AdmitHandshake(pipe uint64, writes shaping.HandshakeWrites, wallNow time.Time) bool {
-	p, l := s.shapeProfiles()
-	if !writes.Fits(p, l) {
-		return false
-	}
-	h := &s.shapeLedger.handshake
-	for _, u := range writes {
-		if u.At.IsZero() {
-			continue
-		}
-		offset := time.Duration(s.now.Sub(s.start)) - max(wallNow.Sub(u.At), 0)
-		second := int64(offset / time.Second)
-		if offset%time.Second < 0 {
-			second--
-		}
-		s.settleShape(shapeDispatch{second: second}, u.Baseline, 0)
-		s.observeHandshake(pipe, satAdd(u.Baseline, u.Extra))
-		h.ConsumedBytes = satAdd(h.ConsumedBytes, u.Extra)
-		if u.Delay > 0 {
-			sh := s.shapeSess()
-			sh.noteDelay(u.Delay)
-			sh.addStall(u.Delay)
-		}
-	}
-	return true
-}
-
-func (s *Session) shapingEarn(n uint64) {
-	s.earnBytes = satAdd(s.earnBytes, n)
-	if s.shp != nil {
-		s.shp.acct.accrue(usOf(s.now), n)
-		s.shp.grantAcct.accrue(usOf(s.now), n)
-	}
-}
-
-// ConfirmJoinOwnBytes earns the confirmed original bytes in an accepted Hello.
-func (s *Session) ConfirmJoinOwnBytes(n uint64, now Time) {
-	if n != 0 {
-		s.SetNow(now)
-		s.shapingEarn(n)
-	}
 }
 
 // HandshakeWait owns the delay of one Join unit while the driver waits outside
@@ -293,45 +280,34 @@ func heldDelay(start, until, now Time) time.Duration {
 	return time.Duration(max(minT(now, until).Sub(start), 0))
 }
 
-// ShapeMeters returns the session's readings.
+// ShapeMeters returns the session's direction readings that are not
+// accounts (ShapeReadings has those).
 func (s *Session) ShapeMeters() shaping.Meters {
-	if s.shp == nil {
-		return shaping.Meters{Handshake: s.shapeLedger.handshake, Boundary: shaping.BoundaryCarrierInterface, Precision: s.shapePrecision(), StallLeft: math.MaxUint64, EarnedBytes: s.earnBytes, ConsumedBytes: s.shapeLedger.measured}
+	m := shaping.Meters{Boundary: shaping.BoundaryCarrierInterface, Precision: s.shapePrecision(), StallLeft: math.MaxUint64,
+		EarnedBytes: s.acct.Earned()}
+	if s.shp != nil {
+		m.StallSpent = uint64(s.shp.stats.StallSpent / time.Microsecond)
+		m.MaxAddedDelay = s.maxShapeDelay()
 	}
-	m := s.shapeMeters()
-	m.MaxAddedDelay = s.maxShapeDelay()
 	return m
 }
 
-// shapeMeters are the readings a CapBudget instance gets.
-func (s *Session) shapeMeters() shaping.Meters {
-	sh := s.shp
-	acct := sh.acct
-	acct.accrue(usOf(s.now), 0)
-	p, l := s.shapeProfiles()
-	return shaping.Meters{Handshake: s.shapeLedger.handshake, Boundary: shaping.BoundaryCarrierInterface, Precision: s.shapePrecision(), Bounded: s.cfg.ShapeBudget.Profile != nil,
-		WireLeft: acct.left(), WireSpent: acct.spent, EarnedBytes: s.earnBytes, StallLeft: math.MaxUint64,
-		StallSpent: uint64(sh.stats.StallSpent / time.Microsecond), MaxAddedDelay: sh.stats.MaxAddedDelay,
-		Profile: s.shapeSnapshot(p, 0), Local: s.shapeSnapshot(l, 0), ConsumedBytes: s.shapeLedger.measured}
-}
-
-// meters are the session meters with the pipe's observation.
+// meters are what the pipe's instance reads under CapBudget: the direction
+// readings, its accounts and its observation.
 func (ps *pipeShape) meters() shaping.Meters {
-	m := ps.s.shapeMeters()
+	s := ps.s
+	m := shaping.Meters{Boundary: shaping.BoundaryCarrierInterface, Precision: s.shapePrecision(), StallLeft: math.MaxUint64,
+		StallSpent: uint64(s.shp.stats.StallSpent / time.Microsecond), MaxAddedDelay: s.shp.stats.MaxAddedDelay,
+		EarnedBytes: s.acct.Earned()}
+	ps.accountBuf = s.book().Fill(ps.accountBuf, scopeOf(ps.p))
 	ps.windowBuf = ps.obs.windows(ps.windowBuf)
-	m.WireOut, m.WindowOut = ps.obs.wireOut(), ps.windowBuf
+	m.Accounts, m.WireOut, m.WindowOut = ps.accountBuf, ps.obs.wireOut(), ps.windowBuf
 	return m
 }
 
 func (s *Session) shapeSess() *shapeSess {
 	if s.shp == nil {
 		s.shp = &shapeSess{}
-		// First enable anchors income at this owner turn.
-		s.shp.eff = s.cfg.ShapeLimits.With(s.cfg.ShapeBudget)
-		s.shp.acct.lastUS = usOf(s.now)
-		s.shp.acct.set(usOf(s.now), s.shp.eff.Wire)
-		s.shp.grantAcct.lastUS = usOf(s.now)
-		s.shp.grantAcct.set(usOf(s.now), s.cfg.ShapeBudget.Grant)
 	}
 	return s.shp
 }
@@ -341,17 +317,54 @@ func (s *Session) shapeSess() *shapeSess {
 // (CarrierInfo.WriteOverhead); nil: the pipe is not shaped.
 type Factory func(pipe uint64, carrier uint8, overhead int) shaping.Shaper
 
-// ConfigureShaper atomically installs the host's plan and resolved limits.
-func (s *Session) ConfigureShaper(f Factory, b shaping.Budget) bool {
-	if !s.setShapeLimits(s.cfg.ShapeLimits, b, f != nil) {
+// ConfigureShaper atomically installs the host's factory and direction
+// budget; a nil budget disables shaping, and the factory with it. A Budget
+// that is Unset is Lightweight.
+//
+// The factory's instances for the outbound pipes are made first: one that
+// names a charge or an account the budget does not have refuses the whole
+// installation, which then changes nothing.
+func (s *Session) ConfigureShaper(f Factory, b *shaping.Budget) bool {
+	if !s.checkShape(s.cfg.ShapeLimits, b) {
 		return false
 	}
-	s.installFactory(f)
+	var made map[*Pipe]shaping.Shaper
+	switch {
+	case b == nil:
+		f = nil
+	case f != nil:
+		names := shaping.NewInstalled(b.Resolved())
+		made = make(map[*Pipe]shaping.Shaper)
+		for _, p := range s.pipes {
+			if p.out == nil {
+				continue
+			}
+			x := s.makeShaper(f, p)
+			if bd, ok := x.(shaping.Binder); ok && !bd.Bind(names) {
+				return false
+			}
+			made[p] = x
+		}
+	}
+	s.setShapeLimits(s.cfg.ShapeLimits, b)
+	s.installFactory(f, made)
 	return true
 }
 
-// installFactory publishes the resolved factory to every outbound pipe.
-func (s *Session) installFactory(f Factory) {
+// makeShaper is the instance f makes for p; nil when f panics.
+func (s *Session) makeShaper(f Factory, p *Pipe) (x shaping.Shaper) {
+	defer func() {
+		if recover() != nil {
+			x = nil
+			s.shapeSess().stats.Faults++
+		}
+	}()
+	return f(p.id, p.carrier, writeOverhead(p))
+}
+
+// installFactory publishes the resolved factory to every outbound pipe,
+// with the instances made for them.
+func (s *Session) installFactory(f Factory, made map[*Pipe]shaping.Shaper) {
 	if f == nil && s.shp == nil {
 		return
 	}
@@ -359,7 +372,9 @@ func (s *Session) installFactory(f Factory) {
 	sh.fac = f
 	sh.gen++
 	for _, p := range s.pipes {
-		if p.out != nil {
+		if x, ok := made[p]; ok {
+			s.shapeInstall(p, x)
+		} else if p.out != nil {
 			s.shapeOf(p)
 		}
 	}
@@ -402,7 +417,6 @@ func (s *Session) ShapingStats() shaping.Stats {
 		return shaping.Stats{}
 	}
 	st := s.shp.stats
-	st.WireSpent = s.shp.acct.spent
 	st.MaxAddedDelay = s.maxShapeDelay()
 	return st
 }
@@ -417,15 +431,7 @@ func (s *Session) shapeOf(p *Pipe) *pipeShape {
 	if ps == nil || ps.gen != s.shp.gen {
 		var x shaping.Shaper
 		if f := s.shp.fac; f != nil {
-			func() {
-				defer func() {
-					if recover() != nil {
-						x = nil
-						s.shp.stats.Faults++
-					}
-				}()
-				x = f(p.id, p.carrier, writeOverhead(p))
-			}()
+			x = s.makeShaper(f, p)
 		}
 		ps = s.shapeInstall(p, x)
 	}
@@ -454,6 +460,12 @@ func (s *Session) shapeInstall(p *Pipe, x shaping.Shaper) *pipeShape {
 		old.event(shaping.EventReplaced)
 		old.clearInjection()
 		old.cancelDeadlines()
+	}
+	// An instance names the charges and accounts of the installed budget;
+	// one that names what it does not have is not installed.
+	if bd, ok := x.(shaping.Binder); ok && !bd.Bind(s.acct.Names()) {
+		x = nil
+		s.shp.stats.Faults++
 	}
 	ps := &pipeShape{s: s, p: p, sh: x, gen: s.shp.gen, heldSince: Never, waitHistory: history}
 	p.sh = ps
@@ -551,7 +563,7 @@ func (ps *pipeShape) applyEffects(r *shaping.Effects, origin shaping.EventKind, 
 	}
 	if r.Set&shaping.EffectGate != 0 {
 		switch {
-		case s.shp.eff.NoPause:
+		case s.noPause():
 			s.shp.clip(shaping.ReasonDisabled)
 		default:
 			ps.applyGate(r)
@@ -560,8 +572,11 @@ func (ps *pipeShape) applyEffects(r *shaping.Effects, origin shaping.EventKind, 
 	if r.Set&shaping.EffectWeight != 0 && r.Weight != 0 {
 		ps.weight = r.Weight
 	}
-	if r.Set&shaping.EffectGrant != 0 {
-		ps.takeGrants(r)
+	if r.Set&shaping.EffectTransfer != 0 {
+		b := s.book()
+		for i := range r.Transfers {
+			b.Transfer(scopeOf(ps.p), &r.Transfers[i])
+		}
 	}
 	if r.Set&shaping.EffectStop != 0 {
 		ps.stop(true)
@@ -584,7 +599,7 @@ func (ps *pipeShape) applyGate(r *shaping.Effects) {
 			s.shp.clip(shaping.ReasonClippedRoom)
 		}
 		ps.settleHeld(s.now)
-		if profile := s.shp.eff.Profile; profile != nil && shaping.GateWait(rate, uint64(burst), 0) > profile.MaxAddedDelay {
+		if Duration(shaping.GateWait(rate, uint64(burst), 0)) > s.delayLimit() {
 			s.shp.clip(shaping.ReasonPolicyDeadline)
 			rate = 0
 		}
@@ -684,14 +699,10 @@ func wireOf(f int, sizeField bool, over int) int {
 }
 
 func (s *Session) boundedShapeDelay(d, prior Duration) Duration {
-	l := s.shp.eff
-	if d <= 0 || l.NoPause {
+	if d <= 0 || s.noPause() {
 		return 0
 	}
-	if l.Profile != nil {
-		d = min(d, max(Duration(l.Profile.MaxAddedDelay)-prior, 0))
-	}
-	return d
+	return min(d, max(s.delayLimit()-prior, 0))
 }
 
 // shapePause bounds one proposed delay.
@@ -952,35 +963,11 @@ func (ps *pipeShape) prep(w *recWriter) {
 	if ps.over != ps.overHere(w) {
 		ps.fit(w, false)
 	}
-	w.cut, ps.refusedCut = 0, 0
-	if m := ps.plan.MaxLen; !w.exact && m > 0 && m < w.recMax {
-		w.cut = max(m, shaping.MinMaxLen)
-		// Under a budget profile the boundary is an ongoing increment,
-		// admitted when the layout is fixed, before cover sees the record.
-		if ps.s.shp.eff.Profile != nil && w.shapeRoom() < ps.cutFraming(w.cut) {
-			w.cut, ps.refusedCut = 0, w.cut
-		}
-	}
-}
-
-// cutFraming is the framing a record boundary at cut frame bytes adds to the
-// unsplit layout: the cut record's size field and, where every record starts
-// a write (Sealed), its write overhead. On a byte stream it bounds
-// Σvarintlen(F_i) − varintlen(ΣF_i) by the cut record's size field, the
-// remainder being unknown when the layout is fixed.
-func (ps *pipeShape) cutFraming(cut int) uint64 {
-	return uint64(wireOf(cut, ps.sizeField, ps.over) - cut)
-}
-
-// flushFraming is the framing a Flush boundary after a record of frames
-// bytes adds: the next write's overhead and the record's size field.
-func (ps *pipeShape) flushFraming(frames int) uint64 {
-	return uint64(wireOf(frames, ps.sizeField, writeOverhead(ps.p)) - frames)
 }
 
 // splitOutcome counts a priced record boundary on the pipe and the session.
 func (ps *pipeShape) splitOutcome(admitted bool) {
-	st, pp := &ps.s.shp.stats, &ps.p.recordSplits
+	st, pp := &ps.s.shp.stats, &ps.p.shapeCounters().recordSplits
 	if admitted {
 		st.RecordSplits, pp.Splits = satAdd(st.RecordSplits, 1), satAdd(pp.Splits, 1)
 		return
@@ -1043,36 +1030,14 @@ func (ps *pipeShape) padFor(n int) int {
 	return max(framesOf(t, ps.sizeField, ps.over), n) - n
 }
 
-// endShaped fixes the business layout before trying to add cover.
+// endShaped fixes the business layout and pays its increment before
+// trying to add cover.
 func (w *recWriter) endShaped() {
 	ps := w.sh
 	without, with := w.pendLen(false), w.pendLen(true)
 	base := w.recBytes + without
 	w.baseFrames = base
-	profile := ps.s.shp.eff.Profile != nil
-	switch {
-	case !w.exact && w.cut > 0 && w.recBytes+with >= w.cut:
-		w.added += ps.cutFraming(w.cut)
-		if profile {
-			ps.splitOutcome(true)
-		}
-	case ps.refusedCut > 0 && w.recBytes+with > ps.refusedCut:
-		ps.splitOutcome(false) // the record would have split; it stays whole
-	}
-	ps.refusedCut = 0
-	flush := ps.plan.Flush && !w.exact
-	if flush && profile {
-		// The forced boundary is priced like a split, before padding and
-		// cover; refused, the record coalesces with what follows.
-		if cost := ps.flushFraming(base); w.shapeRoom() >= cost {
-			w.added += cost
-			ps.splitOutcome(true)
-		} else {
-			flush = false
-			ps.splitOutcome(false)
-		}
-	}
-	if !ps.s.shp.eff.NoPadding {
+	if !ps.s.noPadding() {
 		pad, tail := ps.padFor(base), without
 		if after := ps.padFor(w.recBytes + with); after > 0 {
 			pad, tail = after, with
@@ -1090,24 +1055,30 @@ func (w *recWriter) endShaped() {
 			pad = min(pad, max(target-base, 0))
 		}
 		want := pad
-		// If retaining Length would exceed the profile room, use the
+		room := w.shapeRoom()
+		// If retaining Length would exceed what the charge admits, use the
 		// no-length tail and put the optional bytes in front of it.
 		if tail > without {
 			current := w.recBytes + tail
-			if w.recordWire(current)-w.recordWire(base) > int(min(w.shapeRoom(), wire.MaxRecordSize+8)) ||
+			if w.recordWire(current)-w.recordWire(base) > int(min(room, wire.MaxRecordSize+8)) ||
 				current > w.recMax || w.recordWire(current)-w.recBytes > w.budget {
 				tail, pad = without, ps.padFor(base)
 			}
 		}
-		pad = w.paddingFit(base, w.recBytes+tail, pad, 0)
-		if pad < want {
+		cost := func(pad int) uint64 { return uint64(w.recordWire(w.recBytes+tail+pad) - w.recordWire(base)) }
+		admitted := w.paddingFit(base, w.recBytes+tail, pad, room)
+		var clipped uint64
+		if admitted < want {
 			r := shaping.ReasonClippedRoom
-			if w.shapeRoom() < uint64(want) {
-				r = shaping.ReasonOverheadLimit
+			// What the room alone would hold, less what the charge paid.
+			if free := w.paddingFit(base, w.recBytes+tail, pad, math.MaxUint64); admitted < free {
+				r = ps.s.book().Refusal(scopeOf(ps.p), w.recordCharge(), cost(free))
+				clipped = cost(free) - cost(admitted)
 			}
 			ps.s.shp.clip(r)
 		}
-		w.added += uint64(w.recordWire(w.recBytes+tail+pad) - w.recordWire(base))
+		pad = admitted
+		w.payRecord(cost(pad), clipped)
 		// Cover precedes an unflushed tail so its bytes never become
 		// part of the data of a no-Length frame.
 		if tail > without {
@@ -1121,6 +1092,7 @@ func (w *recWriter) endShaped() {
 		w.mergeInjection(w.recBytes + tail)
 		w.flushPend(false)
 	} else {
+		w.payRecord(0, 0)
 		w.claimNext()
 		w.mergeInjection(base)
 		w.flushPend(false)
@@ -1131,10 +1103,6 @@ func (w *recWriter) endShaped() {
 	}
 	ps.planned = false
 	ps.seq++
-	w.cut = 0
-	if flush {
-		w.budget = 0
-	}
 	if ps.plan.Stop {
 		w.stopShape = ps
 		w.sh, w.gate = nil, nil
@@ -1145,18 +1113,40 @@ func (w *recWriter) recordWire(frames int) int {
 	return wireOf(frames, w.framing == FramingBytes, 0)
 }
 
+// recordCharge is the charge the open record's increment pays under: its
+// plan's, or the default charge of records.
+func (w *recWriter) recordCharge() *shapeacct.Charge {
+	return w.sh.s.payCharge(shaping.ClassRecord, w.sh.plan.Charge)
+}
+
+// shapeRoom is what the open record's charge admits for a further
+// increment of it: what its accounts have less what the record already
+// laid out and has not paid yet.
 func (w *recWriter) shapeRoom() uint64 {
-	room := w.sh.s.shapeRoom()
-	return room - min(room, w.added)
+	room := w.sh.s.payRoom(w.sh.p, w.recordCharge())
+	return room - min(room, w.recAdded)
+}
+
+// payRecord reserves the open record's increment, n bytes and what it
+// already laid out, under its charge. clipped is the padding the charge
+// could not pay, counted when the batch commits.
+func (w *recWriter) payRecord(n, clipped uint64) {
+	n += w.recAdded
+	w.recAdded = 0
+	if n == 0 && clipped == 0 {
+		return
+	}
+	var pm shapeacct.Payment
+	w.sh.s.book().Pay(&pm, scopeOf(w.sh.p), w.recordCharge(), n)
+	w.recInc = w.b.addIncrement(&pm, clipped)
 }
 
 // paddingFit considers final framing and a still-unflushed tail. The
 // size prefix can cross at most one of the bounded record's thresholds
-// near the chosen end.
-func (w *recWriter) paddingFit(base, frames, n, fixed int) int {
+// near the chosen end. room is what the record's charge admits.
+func (w *recWriter) paddingFit(base, frames, n int, room uint64) int {
 	available := w.budget + w.recBytes
-	room := int(min(w.shapeRoom(), wire.MaxRecordSize+8))
-	limit := min(available, w.recordWire(base)+room-fixed)
+	limit := min(available, w.recordWire(base)+int(min(room, wire.MaxRecordSize+8)))
 	hi := max(0, min(w.recMax-frames, n, limit-frames))
 	for hi > 0 && w.recordWire(frames+hi) > limit {
 		hi--
@@ -1191,6 +1181,7 @@ func (s *Session) shapePipeDown(p *Pipe) {
 		ps.event(shaping.EventPipeFailed)
 		ps.stop(false)
 	}
+	s.endOut(p)
 }
 
 // shapeStream reports a stream event to the pipes that asked for it.

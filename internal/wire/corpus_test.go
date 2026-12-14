@@ -29,8 +29,11 @@ type corpusEntry struct {
 		Offset int `json:"offset"`
 		Count  int `json:"count"`
 	} `json:"zero_fill"`
+	Expect        string `json:"expect"`
 	MaxRecordSize uint64 `json:"max_record_size"`
+	DecidedAt     int    `json:"decided_at"`
 	Padding       int    `json:"padding"`
+	AcceptLane    bool   `json:"accept_lane"`
 	NonMinimal    bool   `json:"non_minimal"`
 }
 
@@ -63,7 +66,7 @@ func (e *corpusEntry) gates() Gates {
 			g.MaxDatagram = varint.MaxVarint
 		case "reset_stream_at":
 			g.ResetStreamAt = true
-		case "zmux_datagram_family":
+		case "zmux_family":
 			family = true
 		case "zmux_goaway":
 			g.GoAway = true
@@ -75,8 +78,6 @@ func (e *corpusEntry) gates() Gates {
 			g.PipeAck = true
 		case "zmux_peer_quality":
 			g.PeerQuality = true
-		case "zmux_pipe_hold":
-			g.Hold = true
 		case "zmux_max_lanes":
 			g.Lanes = true
 		}
@@ -86,7 +87,6 @@ func (e *corpusEntry) gates() Gates {
 	}
 	g.Lanes = g.Lanes && (g.Multipath || g.PipeAck)
 	g.PeerQuality = g.PeerQuality && (g.Multipath || g.PipeAck)
-	g.Hold = g.Hold && g.Multipath
 	g.DatagramAck = family && g.MaxDatagram > 0
 	return g
 }
@@ -126,6 +126,8 @@ func processEntry(e *corpusEntry) *Error {
 		limit = e.MaxRecordSize
 	}
 	switch e.Kind {
+	case "first_bytes":
+		return e.checkFirstBytes(limit)
 	case "frame":
 		b, _ := hex.DecodeString(e.Hex)
 		var f Frame
@@ -214,6 +216,24 @@ func (e *corpusEntry) processChannelDatagram(g *Gates) *Error {
 		return ErrFrame("wrong channel datagram payload or padding")
 	}
 	return nil
+}
+
+// checkFirstBytes feeds the entry's bytes one at a time to the full
+// first-record test, which must decide exactly at DecidedAt bytes.
+func (e *corpusEntry) checkFirstBytes(limit uint64) *Error {
+	b, _ := hex.DecodeString(e.Hex)
+	want := map[string]int{"session": FirstSession, "lane": FirstLane, "reject": FirstReject}[e.Expect]
+	for n := 1; n <= len(b); n++ {
+		got := FirstRecordKind(b[:n], limit, e.AcceptLane)
+		if got == FirstUndecided {
+			continue
+		}
+		if got != want || n != e.DecidedAt {
+			return ErrFrame("first bytes decided otherwise")
+		}
+		return nil
+	}
+	return ErrFrame("first bytes undecided")
 }
 
 func TestCorpusValid(t *testing.T) {

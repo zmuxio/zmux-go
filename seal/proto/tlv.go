@@ -15,12 +15,7 @@ const (
 	tlvCredential = 1
 	tlvAppData    = 2
 	tlvFirstBytes = 3
-	// tlvAcceptFirstBytes (empty, ignorable) in message 1 says that the
-	// client takes the server's carrier first bytes in message 2. A server
-	// sends them only then: an earlier client parses item 3 of message 2
-	// but drops its value, losing the session's first record.
-	tlvAcceptFirstBytes = 4
-	tlvProof            = 8
+	tlvProof      = 8
 )
 
 // Credential is an opaque credential; its Type selects how it is verified.
@@ -49,9 +44,6 @@ type Payload struct {
 	// PadEmpty asks for an item with no value.
 	Padding  int
 	PadEmpty bool
-	// AcceptsFirstBytes (message 1 of a PSK profile) offers to take the
-	// server's FirstBytes in message 2.
-	AcceptsFirstBytes bool
 }
 
 var appendItemHeader = join.AppendItemHeader
@@ -66,9 +58,6 @@ func (p Payload) known() (k payloadSet) {
 	}
 	if p.FirstBytes != nil {
 		k |= knownFirstBytes
-	}
-	if p.AcceptsFirstBytes {
-		k |= knownAcceptFirstBytes
 	}
 	if p.Proof != nil {
 		k |= knownProof
@@ -99,9 +88,6 @@ func appendPayload(p Payload, random bool) ([]byte, error) {
 	}
 	if p.FirstBytes != nil {
 		b = append(appendItemHeader(b, tlvFirstBytes, len(p.FirstBytes)), p.FirstBytes...)
-	}
-	if p.AcceptsFirstBytes {
-		b = appendItemHeader(b, tlvAcceptFirstBytes, 0)
 	}
 	if p.Proof != nil {
 		v := appendProof(nil, p.Proof)
@@ -138,8 +124,6 @@ func parsePayload(b []byte, known payloadSet, maxAppData int, refuseAppData bool
 			p.AppData = val
 		case typ == tlvFirstBytes && known&knownFirstBytes != 0:
 			p.FirstBytes = val
-		case typ == tlvAcceptFirstBytes && known&knownAcceptFirstBytes != 0:
-			p.AcceptsFirstBytes = true
 		case typ == tlvProof && known&knownProof != 0:
 			p.Proof, err = parseProof(val)
 		default:

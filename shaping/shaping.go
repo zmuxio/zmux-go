@@ -3,6 +3,7 @@
 package shaping
 
 import (
+	"maps"
 	"math"
 	"math/bits"
 	"slices"
@@ -18,6 +19,9 @@ type UnitPlan struct {
 	PadMultiple int           // then rounded up to a multiple of this
 	Pad         int           // then this many bytes are added
 	Delay       time.Duration // the write waits this long
+	// Charge names how the unit's increment pays; zero is the default
+	// charge of the unit's class.
+	Charge Charge
 }
 
 // PadFor is the length of a unit of n bytes under p.
@@ -37,8 +41,11 @@ func ApplyLimits(p *UnitPlan, l *Limits) {
 	if l.NoPause {
 		p.Delay = 0
 	}
-	if l.Profile != nil {
-		p.Delay = min(p.Delay, l.Profile.MaxAddedDelay)
+	switch {
+	case l.MaxAddedDelay < 0:
+		p.Delay = 0
+	case l.MaxAddedDelay > 0:
+		p.Delay = min(p.Delay, l.MaxAddedDelay)
 	}
 }
 
@@ -47,6 +54,9 @@ type HandshakeView struct {
 	Kind      string // the carrier's kind name; "": none
 	Handshake string // "establish" or "join"
 	Message   string // "hello", "hello_early", "reply", "finish" or "confirm"
+	// Charges resolves the names of the budget the message pays under, for
+	// UnitPlan.Charge.
+	Charges *Installed
 }
 
 // HandshakeShaper is asked for the plan of each handshake message; p is
@@ -240,7 +250,7 @@ const (
 	EffectWeight
 	EffectStop
 	EffectReset
-	EffectGrant
+	EffectTransfer
 )
 
 // Effects is the answer to an event. The session holds one of each item per
@@ -256,19 +266,18 @@ type Effects struct {
 	// order, each with its new window. The slice is valid until the next
 	// call of the instance; it is installed together with Injection.
 	Resets []WindowReset
-	// EffectGrant: the overhead each grant action of this entry asked for,
-	// in execution order; the core takes each from the direction's grant
-	// account (Budget.Grant). Valid until the next call of the instance.
-	Grants  []uint64
-	Weight  uint32 // EffectWeight: PickPipe.ShapingWeight; 0 is ignored
-	Set     EffectSet
-	HasWake bool // EffectWake: a wake time is set; false clears it
+	// EffectTransfer: the release and credit actions of this entry, in
+	// execution order. Valid until the next call of the instance.
+	Transfers []Transfer
+	Weight    uint32 // EffectWeight: PickPipe.ShapingWeight; 0 is ignored
+	Set       EffectSet
+	HasWake   bool // EffectWake: a wake time is set; false clears it
 }
 
 // Clone owns the variable-length effects across later shaper calls.
 func (e Effects) Clone() Effects {
 	e.Resets = slices.Clone(e.Resets)
-	e.Grants = slices.Clone(e.Grants)
+	e.Transfers = slices.Clone(e.Transfers)
 	return e
 }
 
@@ -319,6 +328,7 @@ type Injection struct {
 	Stream    uint64 // HasStream: the stream of PlaceMergeStreamFirstFrame
 	Owner     uint32 // the strategy of the instance that owns the request; returned in Event.RequestOwner
 	Place     Placement
+	Charge    Charge // how the cover pays; zero: the default charge of ClassCover
 	Target    bool
 	HasStream bool
 }
@@ -333,7 +343,7 @@ const (
 	ReasonClippedRoom
 	ReasonPolicyDeadline
 	ReasonApplicationExpired
-	ReasonInsufficientCoverCredit
+	ReasonInsufficientCredit
 	ReasonOverheadLimit
 	ReasonStaleGeneration
 	ReasonCarrierRejected
@@ -349,7 +359,7 @@ const (
 
 var runtimeReasonNames = [...]string{
 	"", "unsupported_capability", "clipped_room", "policy_deadline", "application_expired",
-	"insufficient_cover_credit", "overhead_limit", "stale_generation", "carrier_rejected",
+	"insufficient_credit", "overhead_limit", "stale_generation", "carrier_rejected",
 	"partial_progress", "cancelled", "disabled", "rate_limit", "target_met",
 }
 
@@ -372,47 +382,30 @@ const (
 	MaxAccountRate    = 1 << 43
 )
 
-// Account bounds accepted cover across one session's outbound direction.
+// MaxDelay is the largest MaxAddedDelay of a Budget or of Limits: 10^15 µs.
+const MaxDelay = 1_000_000_000_000_000 * time.Microsecond
+
+// Account is the definition of an account of a budget or of local limits:
+// a bounded source of bytes increments pay from. Its name, Scope and Kind
+// together identify it.
 type Account struct {
+	Scope AccountScope
+	Kind  AccountKind
+	// A gated balance pays only from unexpired tranches funded by Release.
+	Gated bool
+	// KindWindow: over the last WindowSeconds the account pays up to
+	// ExtraBytesPPM of the ordinary bytes its scope proved, and at least
+	// FloorBytes.
+	WindowSeconds uint32
+	ExtraBytesPPM uint32
+	FloorBytes    uint64
+	// KindBalance: the balance starts at Initial once per instance, earns
+	// PerSec bytes per second and PerMB bytes per megabyte of own bytes
+	// proved in its scope, and never exceeds Ceiling.
 	Ceiling uint64
 	Initial uint64
 	PerMB   uint64
 	PerSec  uint64
-}
-
-// Valid reports whether an optional account is within its ranges.
-func (a *Account) Valid() bool {
-	return a == nil || a.Ceiling <= MaxAccountInitial && a.Initial <= a.Ceiling &&
-		a.PerMB <= MaxAccountRate && a.PerSec <= MaxAccountRate
-}
-
-// ProfileLimits bound one direction at the carrier interface.
-type ProfileLimits struct {
-	WindowSeconds uint32
-	ExtraBytesPPM uint32
-	FloorBytes    uint64
-	MaxAddedDelay time.Duration
-}
-
-// Lightweight returns the default limits for an enabled selection.
-func Lightweight() ProfileLimits {
-	return ProfileLimits{WindowSeconds: 10, ExtraBytesPPM: 50000, FloorBytes: 540, MaxAddedDelay: 2 * time.Millisecond}
-}
-
-// Valid checks the representable profile fields.
-func (p *ProfileLimits) Valid() bool {
-	return p == nil || p.WindowSeconds != 0 && p.ExtraBytesPPM <= 1_000_000 &&
-		p.FloorBytes <= MaxAccountInitial && p.MaxAddedDelay >= 0 && p.MaxAddedDelay <= 1_000_000_000_000_000*time.Microsecond
-}
-
-// Allowance returns the shared incremental byte limit for the proved baseline.
-func (p *ProfileLimits) Allowance(b uint64) uint64 {
-	hi, lo := bits.Mul64(b, uint64(p.ExtraBytesPPM))
-	if hi >= 1_000_000 {
-		return math.MaxUint64
-	}
-	q, _ := bits.Div64(hi, lo, 1_000_000)
-	return max(q, p.FloorBytes)
 }
 
 // HandshakeRoom returns the one-shot padding allowance of this message. The
@@ -430,66 +423,84 @@ func HandshakeRoom(base, physicalRoom int, p *UnitPlan) int {
 	return join.RawFill(PadFor(basis, p)-base, min(physicalRoom, join.HandshakeFloor))
 }
 
-// HandshakeWrite transfers one completed outbound Establish layout.
+// HandshakeWrite transfers one completed outbound Establish message: when
+// it was written, its ordinary bytes, the optional bytes the protocol and
+// its charge allowed and those it carries, the charge it paid under and
+// its delay.
 type HandshakeWrite struct {
 	At               time.Time
 	Baseline         uint64
 	Allowance, Extra uint64
 	Delay            time.Duration
+	Charge           Charge
 }
 
 // HandshakeWrites holds the at most two outbound messages of an Establish.
 type HandshakeWrites [2]HandshakeWrite
 
-// Fits validates the one-shot accounts and the effective per-unit delay.
-func (h HandshakeWrites) Fits(policy, local *ProfileLimits) bool {
+// Fits validates the messages' order and protocol room. While shaping is
+// enabled (b is nonnil), it also checks the delay and local prohibitions.
+func (h HandshakeWrites) Fits(b *Budget, l Limits) bool {
+	limit := time.Duration(math.MaxInt64)
+	if b != nil {
+		limit = l.DelayLimit(*b)
+		if l.NoPause {
+			limit = 0
+		}
+	}
 	for i, u := range h {
 		if u == (HandshakeWrite{}) {
 			continue
 		}
-		if u.At.IsZero() || i > 0 && (h[0].At.IsZero() || u.At.Before(h[0].At)) || u.Allowance > join.HandshakeFloor || u.Extra > u.Allowance || u.Delay < 0 ||
-			policy != nil && u.Delay > policy.MaxAddedDelay || local != nil && u.Delay > local.MaxAddedDelay {
+		if u.At.IsZero() || i > 0 && (h[0].At.IsZero() || u.At.Before(h[0].At)) || u.Allowance > join.HandshakeFloor ||
+			u.Extra > u.Allowance || b != nil && l.NoPadding && u.Extra != 0 || u.Delay < 0 || u.Delay > limit {
 			return false
 		}
 	}
 	return true
 }
 
-// Limits are local bounds over a session.
+// Limits are local bounds over a session. They only tighten: a switch set
+// on either side is set, the smaller added delay applies, and every
+// requirement appends a chain to the charges the budget already has.
 type Limits struct {
-	Wire        *Account
-	Profile     *ProfileLimits
 	NoPadding   bool
 	NoPause     bool
 	NoInjection bool
+	// MaxAddedDelay bounds the delay shaping adds to a unit, together with
+	// the budget's. Its maximum is MaxDelay; 0 is no local bound and a
+	// negative value is none added.
+	MaxAddedDelay time.Duration
+	// Accounts are local accounts, constant balances and windows in a name
+	// space of their own, and Require says which unit classes must also
+	// pay from each. A class without a charge in the budget still has none.
+	Accounts map[string]Account
+	Require  []Requirement
 }
 
-// Budget is what a shaping configuration allows for a session.
+// Budget is the direction budget of a shaping configuration: its accounts,
+// its charges and the default charge of each unit class. A Budget with
+// none of the three takes them from Lightweight.
 type Budget struct {
 	// RequiredGateWait is the longest rate recovery certified by the compiler.
 	RequiredGateWait time.Duration
 	MinGateRate      uint64
-	Wire             *Account
-	// Grant is the overhead grant account the machine action grant draws
-	// on: each grant adds what it takes to the direction's overhead
-	// allowance until the profile window has passed (nil: no grants).
-	Grant       *Account
-	Profile     *ProfileLimits
-	NoInjection bool
-	Boundary    Boundary
+	NoInjection      bool
+	Boundary         Boundary
+	// MaxAddedDelay bounds the delay shaping adds to a unit, up to MaxDelay.
+	MaxAddedDelay time.Duration
+	// Accounts are the named sources of bytes increments pay from, Charges
+	// the named ways to pay: every chain of a charge pays the whole
+	// increment, its accounts in order. Defaults names the charge of a unit
+	// whose plan names none; a class without one has no optional bytes.
+	Accounts map[string]Account
+	Charges  map[string][][]string
+	Defaults map[UnitClass]string
 }
 
-// Fits checks the rate certificate against both applicable delay bounds.
+// Fits checks the rate certificate against the added delay b and l allow.
 func (b Budget) Fits(l Limits) bool {
-	if b.MinGateRate > MaxAccountRate {
-		return false
-	}
-	p := b.Profile
-	if p == nil {
-		v := Lightweight()
-		p = &v
-	}
-	return b.RequiredGateWait >= 0 && b.RequiredGateWait <= p.MaxAddedDelay && (l.Profile == nil || b.RequiredGateWait <= l.Profile.MaxAddedDelay)
+	return b.MinGateRate <= MaxAccountRate && b.RequiredGateWait >= 0 && b.RequiredGateWait <= l.DelayLimit(b)
 }
 
 // WithPreamble includes a reachable indivisible preamble in the rate certificate.
@@ -513,47 +524,41 @@ func GateWait(rate, burst, preamble uint64) time.Duration {
 
 // Clone takes ownership of a configuration snapshot.
 func (l Limits) Clone() Limits {
-	if l.Wire != nil {
-		a := *l.Wire
-		l.Wire = &a
-	}
-	if l.Profile != nil {
-		p := *l.Profile
-		l.Profile = &p
+	l.Accounts = maps.Clone(l.Accounts)
+	l.Require = slices.Clone(l.Require)
+	for i := range l.Require {
+		l.Require[i].Classes = slices.Clone(l.Require[i].Classes)
 	}
 	return l
 }
 
 // Clone takes ownership of a budget snapshot.
 func (b Budget) Clone() Budget {
-	l := (Limits{Wire: b.Wire, Profile: b.Profile}).Clone()
-	b.Wire, b.Profile = l.Wire, l.Profile
-	if b.Grant != nil {
-		g := *b.Grant
-		b.Grant = &g
+	b.Accounts = maps.Clone(b.Accounts)
+	b.Defaults = maps.Clone(b.Defaults)
+	if b.Charges != nil {
+		charges := make(map[string][][]string, len(b.Charges))
+		for name, chains := range b.Charges {
+			c := make([][]string, len(chains))
+			for i, chain := range chains {
+				c[i] = slices.Clone(chain)
+			}
+			charges[name] = c
+		}
+		b.Charges = charges
 	}
 	return b
 }
 
-// With applies the smaller bound from each configured object.
-func (l Limits) With(b Budget) Limits {
-	switch {
-	case b.Wire == nil || l.Wire == nil:
-		l.Wire = b.Wire
-	case b.Wire != nil:
-		a, b := l.Wire, b.Wire
-		l.Wire = &Account{Ceiling: min(a.Ceiling, b.Ceiling), Initial: min(a.Initial, b.Initial),
-			PerMB: min(a.PerMB, b.PerMB), PerSec: min(a.PerSec, b.PerSec)}
-	}
-	switch {
-	case l.Profile == nil:
-		l.Profile = b.Profile
-	case b.Profile != nil:
-		profile := *b.Profile
-		profile.MaxAddedDelay = min(profile.MaxAddedDelay, l.Profile.MaxAddedDelay)
-		l.Profile = &profile
-	}
+// InForce returns the bounds a unit is planned under with the budget b in
+// force: l's switches, cover off when either side turns it off, and the
+// smaller added delay of b and l.
+func (l Limits) InForce(b Budget) Limits {
 	l.NoInjection = l.NoInjection || b.NoInjection
+	l.MaxAddedDelay = l.DelayLimit(b)
+	if l.MaxAddedDelay == 0 {
+		l.MaxAddedDelay = -1 // none added
+	}
 	return l
 }
 
@@ -572,40 +577,39 @@ const (
 	CostUnavailable Precision = "unavailable"
 )
 
-// WindowMeters describes one applicable sliding admission test.
-type WindowMeters struct {
-	ProfileLimits
-	BaselineBytes, ConsumedBytes, ReservedBytes, AllowanceBytes uint64
-	HistoryComplete                                             bool
-}
-
-// HandshakeMeters counts optional structural bytes in this sending direction.
-// UnresolvedBytes is the upper bound left by writes with unknown progress.
-type HandshakeMeters struct {
-	ReservedBytes, ConsumedBytes, UnresolvedBytes uint64
-}
-
-// Meters reports accepted overhead and confirmed own bytes.
+// Meters are what a Shaper reads under CapBudget, and the session's
+// direction readings that are not accounts (Readings has those).
 type Meters struct {
-	Handshake                                               HandshakeMeters
-	Boundary                                                Boundary
-	Bounded                                                 bool // a profile enforces both limits at this boundary
-	WireLeft, StallLeft, WireSpent, StallSpent, EarnedBytes uint64
+	Boundary Boundary
+	// Precision is unavailable while a window account holds an unresolved
+	// estimate inside its window; it admits nothing by itself.
+	Precision             Precision
+	StallLeft, StallSpent uint64
+	EarnedBytes           uint64 // own bytes proved on the direction
 	// WireOut is the pipe's proved outbound wire bytes in its observation
 	// lifetime; WindowOut, by owner, those dispatched in the owner's current
 	// observation window. An owner past the end of WindowOut has not moved
 	// its window, which is then WireOut. Both are per pipe, the rest per send
 	// direction.
-	WireOut        uint64
-	WindowOut      []uint64
-	Profile, Local WindowMeters
-	ConsumedBytes  uint64 // lifetime measured ongoing overhead
-	Precision      Precision
-	MaxAddedDelay  time.Duration
+	WireOut       uint64
+	WindowOut     []uint64
+	MaxAddedDelay time.Duration
+	// Accounts are the budget's accounts as the pipe's Shaper reads them,
+	// by AccountRef less one. The slice is valid until the call returns.
+	Accounts []AccountReading
 }
 
-// WirePPM is s bytes in parts per million of e, rounded down.
-func WirePPM(s, e uint64) uint64 {
+// Readings are the account readings of a session or of one pipe.
+type Readings struct {
+	Accounts map[string]AccountMeters // the budget's accounts, by name
+	Local    map[string]AccountMeters // the accounts of the local limits
+	// ClippedBytes is the accompanying padding requested less the padding
+	// admitted, over every unit whose charge could not pay all of it.
+	ClippedBytes uint64
+}
+
+// SpentPPM is s bytes in parts per million of e, rounded down.
+func SpentPPM(s, e uint64) uint64 {
 	if s == 0 {
 		return 0
 	}
@@ -621,8 +625,8 @@ func WirePPM(s, e uint64) uint64 {
 // of the five refusal counts; a met target and a request withdrawn by a
 // window reset are not refusals.
 type InjectionStats struct {
-	Accepted, Rejected, TargetMet                                            uint64
-	Disabled, RateLimit, ClippedRoom, InsufficientCoverCredit, OverheadLimit uint64
+	Accepted, Rejected, TargetMet                                       uint64
+	Disabled, RateLimit, ClippedRoom, InsufficientCredit, OverheadLimit uint64
 }
 
 // With returns s counting one more outcome: ReasonNone is an acceptance. It
@@ -646,8 +650,8 @@ func (s InjectionStats) With(r RuntimeReason) (InjectionStats, bool) {
 		inc(&s.RateLimit)
 	case ReasonClippedRoom:
 		inc(&s.ClippedRoom)
-	case ReasonInsufficientCoverCredit:
-		inc(&s.InsufficientCoverCredit)
+	case ReasonInsufficientCredit:
+		inc(&s.InsufficientCredit)
 	case ReasonOverheadLimit:
 		inc(&s.OverheadLimit)
 	default:
@@ -666,8 +670,8 @@ func (s InjectionStats) ByReason(r RuntimeReason) uint64 {
 		return s.RateLimit
 	case ReasonClippedRoom:
 		return s.ClippedRoom
-	case ReasonInsufficientCoverCredit:
-		return s.InsufficientCoverCredit
+	case ReasonInsufficientCredit:
+		return s.InsufficientCredit
 	case ReasonOverheadLimit:
 		return s.OverheadLimit
 	default:
@@ -678,28 +682,19 @@ func (s InjectionStats) ByReason(r RuntimeReason) uint64 {
 // Stats are counters over a session.
 type Stats struct {
 	MaxAddedDelay          time.Duration
-	WireSpent              uint64        // cumulative cover account debits
 	StallSpent             time.Duration // waits applied
 	Clamped                uint64        // decisions reduced by a structural limit, MaxAddedDelay or a No switch
 	InjectionAcceptedBytes uint64
 	InjectionSentBytes     uint64
 	Injections             InjectionStats // outcomes of cover requests, over all pipes
 	RuntimeReasons         [runtimeReasons]uint64
-	Faults                 uint64     // calls that panicked
-	HandshakeUnplanned     uint64     // Join messages without a plan under a HandshakeShaper
-	RecordSplits           uint64     // MaxLen/Flush record boundaries admitted under a budget profile
-	Grants                 GrantStats // overhead grants (action grant, Budget.Grant), over all pipes
+	Faults                 uint64 // calls that panicked
+	HandshakeUnplanned     uint64 // Join messages without a plan under a HandshakeShaper
+	RecordSplits           uint64 // MaxLen/Flush record boundaries admitted
 	// RecordSplitsRejected counts MaxLen/Flush record boundaries the overhead
 	// allowance could not admit (record_split_rejected_overhead_limit): the
 	// record kept its unsplit layout.
 	RecordSplitsRejected uint64
-}
-
-// GrantStats count overhead grant bytes: taken from the grant account
-// (Granted), proved under grants (Used), expired unused (Expired), and the
-// ongoing shaping bytes proved under the window allowance (OngoingUsed).
-type GrantStats struct {
-	Granted, Used, Expired, OngoingUsed uint64
 }
 
 // RecordSplitStats are the outcomes of priced MaxLen/Flush record boundaries

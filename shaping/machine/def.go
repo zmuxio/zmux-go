@@ -39,15 +39,19 @@ const (
 	opStop
 	opRestart
 	opReset
-	opGrant
+	opRelease
+	opCredit
 )
 
 type action struct {
-	a, b   value // inject after,len|to; pause after; rate rate,burst; timer after; counter value; weight value
+	// inject after,len|to; pause after; rate rate,burst; timer after;
+	// counter value; weight value; release len,for; credit len|to
+	a, b   value
 	slot   int32 // into the machine's counters or timers
+	name   int32 // inject: its charge in names, 0: none; release, credit: its account
 	op     opcode
 	cancel bool
-	to     bool              // inject: b is the target volume, not PADDING bytes
+	to     bool              // inject: b is the target volume, not PADDING bytes; credit: a is the level to reach
 	place  shaping.Placement // inject
 }
 
@@ -62,14 +66,20 @@ const (
 	whatCounter quantity = iota
 	whatLen
 	whatSeq
-	whatWireLeft
-	whatStallLeft
-	whatWireSpent
+	whatStallLeft // from here on: CapBudget
 	whatEarnedBytes
-	whatWirePPM
 	whatWireOut
 	whatWindowOut
+	whatLeft // of the account the condition names
+	whatConsumed
+	whatPPM
 )
+
+var quantities = map[string]quantity{
+	"counter": whatCounter, "len": whatLen, "seq": whatSeq, "stall_left": whatStallLeft,
+	"earned_bytes": whatEarnedBytes, "wire_out": whatWireOut, "window_out": whatWindowOut,
+	"left": whatLeft, "consumed": whatConsumed, "ppm": whatPPM,
+}
 
 type comparison uint8
 
@@ -85,19 +95,21 @@ const (
 var comparisons = map[string]comparison{"lt": cmpLT, "le": cmpLE, "eq": cmpEQ, "ne": cmpNE, "ge": cmpGE, "gt": cmpGT}
 
 type transition struct {
-	val   value
-	prob  value
-	slot  int32
-	to    int32
-	cslot int32
-	on    trigger
-	cond  bool
-	what  quantity
-	cmp   comparison
+	val     value
+	prob    value
+	slot    int32
+	to      int32
+	cslot   int32
+	account int32 // whatLeft, whatConsumed, whatPPM: the account in names
+	on      trigger
+	cond    bool
+	what    quantity
+	cmp     comparison
 }
 
 type record struct {
 	target, maxLen, padTo, padMul, pad, delay value
+	charge                                    int32 // in names; 0: none
 	flush                                     bool
 }
 
@@ -242,7 +254,7 @@ func (m *machineDef) parseState(st *stateDef, x any, t *tables, n int) error {
 }
 
 func parseUnit(x any, t *tables, reliable bool) (*record, error) {
-	fields := []string{"target", "pad_to", "pad_multiple", "pad", "delay"}
+	fields := []string{"target", "pad_to", "pad_multiple", "pad", "delay", "charge"}
 	kind := "datagram"
 	if reliable {
 		kind = "record"
@@ -269,11 +281,14 @@ func parseUnit(x any, t *tables, reliable bool) (*record, error) {
 		}
 	}
 	if v := o.get("flush"); v != nil {
-		b, ok := v.(bool)
-		if !ok {
-			return nil, fail("type", "flush")
+		if r.flush, err = boolean(v, "flush"); err != nil {
+			return nil, err
 		}
-		r.flush = b
+	}
+	if v := o.get("charge"); v != nil {
+		if r.charge, err = t.names.charge(v); err != nil {
+			return nil, err
+		}
 	}
 	return r, nil
 }
@@ -323,14 +338,14 @@ func (m *machineDef) parseAction(a *action, x any, t *tables) error {
 	switch name {
 	case "inject":
 		a.op = opInject
-		if o, err = members(x, name, "op", "cancel", "after", "len", "to", "place"); err != nil {
+		if o, err = members(x, name, "op", "cancel", "after", "len", "to", "place", "charge"); err != nil {
 			return err
 		}
 		if a.cancel, err = cancelOf(o); err != nil {
 			return err
 		}
 		if a.cancel {
-			if o.get("after") != nil || o.get("len") != nil || o.get("to") != nil || o.get("place") != nil {
+			if o.get("after") != nil || o.get("len") != nil || o.get("to") != nil || o.get("place") != nil || o.get("charge") != nil {
 				return fail("unknown_member", "inject cancel")
 			}
 			return nil
@@ -344,6 +359,11 @@ func (m *machineDef) parseAction(a *action, x any, t *tables) error {
 			var known bool
 			if a.place, known = placements[name]; !known {
 				return fail("type", "inject.place")
+			}
+		}
+		if v := o.get("charge"); v != nil {
+			if a.name, err = t.names.charge(v); err != nil {
+				return err
 			}
 		}
 		a.a = value{set: true} // after defaults to 0
@@ -417,12 +437,44 @@ func (m *machineDef) parseAction(a *action, x any, t *tables) error {
 		}
 		a.a, err = req("value", famWeight)
 		return err
-	case "grant":
-		a.op = opGrant
-		if o, err = members(x, name, "op", "len"); err != nil {
+	case "release":
+		a.op = opRelease
+		if o, err = members(x, name, "op", "account", "len", "for"); err != nil {
 			return err
 		}
-		a.a, err = req("len", famLength)
+		for _, k := range [...]string{"account", "len", "for"} {
+			if _, err = required(o, k, name); err != nil {
+				return err
+			}
+		}
+		if a.name, err = t.names.account(o.get("account"), useRelease); err != nil {
+			return err
+		}
+		if a.a, err = req("len", famCounter); err != nil {
+			return err
+		}
+		a.b, err = req("for", famTime)
+		return err
+	case "credit":
+		a.op = opCredit
+		if o, err = members(x, name, "op", "account", "len", "to"); err != nil {
+			return err
+		}
+		if _, err = required(o, "account", name); err != nil {
+			return err
+		}
+		if a.name, err = t.names.account(o.get("account"), useCredit); err != nil {
+			return err
+		}
+		a.to = o.get("to") != nil
+		if a.to == (o.get("len") != nil) {
+			return fail("conflict", "credit needs exactly one of len and to")
+		}
+		if a.to {
+			a.a, err = req("to", famCounter)
+		} else {
+			a.a, err = req("len", famCounter)
+		}
 		return err
 	case "stop", "restart":
 		a.op = opStop
@@ -480,39 +532,39 @@ func (m *machineDef) parseTransition(tr *transition, x any, t *tables, n int) er
 		return err
 	}
 	if v := o.get("if"); v != nil {
-		c, err := members(v, "if", "what", "slot", "cmp", "value")
+		c, err := members(v, "if", "what", "slot", "cmp", "value", "account")
 		if err != nil {
 			return err
 		}
-		w, err := required(c, "what", "if")
-		if err != nil {
-			return err
+		for _, k := range [...]string{"what", "cmp", "value"} {
+			if _, err := required(c, k, "if"); err != nil {
+				return err
+			}
 		}
 		tr.cond = true
-		switch w {
-		case "counter":
-			tr.what = whatCounter
+		w, _ := c.get("what").(string)
+		s, _ := c.get("cmp").(string)
+		var known, compares bool
+		tr.what, known = quantities[w]
+		if tr.cmp, compares = comparisons[s]; !known || !compares {
+			return fail("type", "if")
+		}
+		if tr.what >= whatLeft {
+			if _, err := required(c, "account", "if"); err != nil {
+				return err
+			}
+			if tr.account, err = t.names.account(c.get("account"), useRead); err != nil {
+				return err
+			}
+		} else if c.get("account") != nil {
+			return fail("unknown_member", "if.account")
+		}
+		if tr.what == whatCounter {
 			if tr.cslot, err = slotOf(c, m.counters, "if"); err != nil {
 				return err
 			}
-		case "len", "seq", "wire_left", "stall_left", "wire_spent", "earned_bytes", "wire_ppm", "wire_out", "window_out":
-			tr.what = map[any]quantity{"len": whatLen, "seq": whatSeq, "wire_left": whatWireLeft, "stall_left": whatStallLeft,
-				"wire_spent": whatWireSpent, "earned_bytes": whatEarnedBytes, "wire_ppm": whatWirePPM,
-				"wire_out": whatWireOut, "window_out": whatWindowOut}[w]
-			if c.get("slot") != nil {
-				return fail("unknown_member", "if.slot")
-			}
-		default:
-			return fail("type", "if.what")
-		}
-		cm, err := required(c, "cmp", "if")
-		if err != nil {
-			return err
-		}
-		s, _ := cm.(string)
-		var known bool
-		if tr.cmp, known = comparisons[s]; !known {
-			return fail("type", "if.cmp")
+		} else if c.get("slot") != nil {
+			return fail("unknown_member", "if.slot")
 		}
 		v, err := required(c, "value", "if")
 		if err != nil {

@@ -3,16 +3,17 @@ package core
 import (
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // nativePlan reserves the selected queue head in place. The pipe owns one
-// reservation shared by originals and copies.
+// reservation shared by originals and copies; it is kept through the hold.
 type nativePlan struct {
 	flow        *datagramFlow
 	unit        shaping.UnitPlan
-	reservation shapeDispatch
+	reservation shapeacct.Payment
 	ready       Time
 	replica     bool
 }
@@ -44,7 +45,7 @@ func (ps *pipeShape) clearNative() {
 			f.queue[0].reserved = nil
 		}
 		ps.settleNativeCopyDelay()
-		ps.s.settleShape(ps.native.reservation, 0, 0)
+		ps.s.book().Settle(&ps.native.reservation)
 		ps.s.wake(ps.p.chSig)
 	}
 	ps.native = nativePlan{}
@@ -83,9 +84,12 @@ func (ps *pipeShape) validateNative(ch ChannelUse) {
 	}
 }
 
-func (s *Session) nativePadding(ps *pipeShape, ch ChannelUse, n int, f *datagramFlow, c *datagramCopy, expiry Time) (pad int, ready bool) {
+// nativePadding is the padding of the selected native unit, reserved in
+// pm, and the padding its charge could not pay; ready is false while the
+// plan holds the unit.
+func (s *Session) nativePadding(ps *pipeShape, ch ChannelUse, n int, f *datagramFlow, c *datagramCopy, expiry Time, pm *shapeacct.Payment) (pad int, clipped uint64, ready bool) {
 	if ps == nil || ps.datagram == nil {
-		return 0, true
+		return 0, 0, true
 	}
 	base := wire.ChannelDatagramLen(ch.HasID, ch.ID, n)
 	room := min(ch.Room, wire.MaxRecordSize+base-n-1)
@@ -93,26 +97,28 @@ func (s *Session) nativePadding(ps *pipeShape, ch ChannelUse, n int, f *datagram
 	if ps.native.pending() {
 		if ps.native.flow != f || ps.native.replica != (c != nil) {
 			ps.clearNative()
-			return 0, true
+			return 0, 0, true
 		}
 		if s.now < ps.native.ready {
-			return 0, false
+			return 0, 0, false
 		}
+		// The held reservation returns to its accounts; the layout is
+		// admitted again at its release.
 		unit = ps.native.unit
 		ps.clearNative()
 	} else {
 		v := shaping.DatagramView{Pipe: ps.p.id, Now: time.Duration(s.now), Len: base, Limit: ch.Limit, Room: ch.Room,
-			Padding: s.feat.CarrierDatagramPadding && !s.shp.eff.NoPadding, Replica: c != nil}
+			Padding: s.feat.CarrierDatagramPadding && !s.noPadding(), Replica: c != nil}
 		if ps.caps&shaping.CapBudget != 0 {
-			v.Meters = s.shapeMeters()
+			v.Meters = ps.meters()
 		}
 		var plan shaping.DatagramPlan
 		if !ps.call(func() { ps.datagram.PlanDatagram(&v, &plan) }) {
-			return 0, true
+			return 0, 0, true
 		}
 		ps.apply(&plan.Effects, 0)
 		if ps.sh == nil {
-			return 0, true
+			return 0, 0, true
 		}
 		unit = plan.UnitPlan
 		// A datagram with a deadline can use all of its remaining wait, but
@@ -125,9 +131,9 @@ func (s *Session) nativePadding(ps *pipeShape, ch ChannelUse, n int, f *datagram
 		}
 		delay := s.shapePause(min(Duration(unit.Delay), expiry.Sub(s.now)), prior)
 		if delay > 0 {
-			pad, _ := s.nativePlanRoom(base, room, &unit)
-			ps.native = nativePlan{flow: f, unit: unit, reservation: s.reserveShape(ps.p, uint64(pad)),
-				ready: s.now.Add(delay), replica: c != nil}
+			// The plan's reservation is kept through the hold.
+			ps.native = nativePlan{flow: f, unit: unit, ready: s.now.Add(delay), replica: c != nil}
+			s.nativePlanRoom(ps, base, room, &unit, &ps.native.reservation)
 			ps.armDeadline(shapeNativeAt, ps.native.ready)
 			if f != nil {
 				f.queue[0].reserved = ps
@@ -136,36 +142,43 @@ func (s *Session) nativePadding(ps *pipeShape, ch ChannelUse, n int, f *datagram
 				ps.startNativeCopyDelay(ch)
 			}
 			if s.now < ps.native.ready {
-				return 0, false
+				return 0, 0, false
 			}
 			ps.clearNative()
 		}
 	}
-	pad, reason := s.nativePlanRoom(base, room, &unit)
+	pad, clipped, reason := s.nativePlanRoom(ps, base, room, &unit, pm)
 	if reason != shaping.ReasonNone {
 		s.shp.clip(reason)
 	}
-	return pad, true
+	return pad, clipped, true
 }
 
-func (s *Session) nativePlanRoom(base, room int, unit *shaping.UnitPlan) (int, shaping.RuntimeReason) {
+// nativePlanRoom reserves in pm the padding of a native unit of base bytes
+// under plan unit: the channel's room cuts it first, then what its charge
+// admits. clipped is what the latter took off.
+func (s *Session) nativePlanRoom(ps *pipeShape, base, room int, unit *shaping.UnitPlan, pm *shapeacct.Payment) (pad int, clipped uint64, reason shaping.RuntimeReason) {
 	target := shaping.PadFor(base, unit)
-	if !s.feat.CarrierDatagramPadding || s.shp.eff.NoPadding {
+	if !s.feat.CarrierDatagramPadding || s.noPadding() {
 		room = base
 	}
 	room = max(room, base)
-	limit := base + int(min(uint64(room-base), s.shapeRoom()))
-	reason := shaping.ReasonNone
+	b := s.book()
+	c := s.payCharge(shaping.ClassDatagram, unit.Charge)
+	limit := base + int(min(uint64(room-base), b.Room(scopeOf(ps.p), c)))
 	if target > limit {
 		reason = shaping.ReasonClippedRoom
 		switch {
 		case !s.feat.CarrierDatagramPadding:
 			reason = shaping.ReasonUnsupportedCapability
-		case s.shp.eff.NoPadding:
+		case s.noPadding():
 			reason = shaping.ReasonDisabled
 		case limit < room:
-			reason = shaping.ReasonOverheadLimit
+			reason = b.Refusal(scopeOf(ps.p), c, uint64(min(target, room)-base))
+			clipped = uint64(min(target, room) - limit)
 		}
 	}
-	return min(target, limit) - base, reason
+	pad = min(target, limit) - base
+	b.Pay(pm, scopeOf(ps.p), c, uint64(pad))
+	return pad, clipped, reason
 }

@@ -173,13 +173,10 @@ func (s *Session) probeHold(p *Pipe) Duration {
 		return 0
 	}
 	ps := p.sh
-	if s.shp == nil || ps == nil || ps.sh == nil || ps.caps&shaping.CapPlan == 0 || s.shp.eff.NoPause {
+	if s.shp == nil || ps == nil || ps.sh == nil || ps.caps&shaping.CapPlan == 0 {
 		return 0
 	}
-	if p := s.shp.eff.Profile; p != nil {
-		return Duration(p.MaxAddedDelay)
-	}
-	return 0
+	return s.delayLimit()
 }
 
 // probeWait is the current wait of p's idle-pipe probe: k_eff = max(1 s,
@@ -347,7 +344,7 @@ func (s *Session) maxPTO() Duration {
 }
 
 func (s *Session) srttMaxOut() Duration {
-	if at := s.mp.clock.rtts.Next(); at != Never && at < 0 {
+	if at := s.mp.clock.rtts.Next(); at != Never {
 		return -Duration(at)
 	}
 	return 333 * Millisecond
@@ -364,7 +361,7 @@ func (s *Session) suspend(cause error) {
 	s.state = StateSuspended
 	s.joinHoldChanged()
 	s.suspendedAt = s.now
-	s.stats.Suspensions++
+	s.pathStats().Suspensions++
 	grace := s.graceDur()
 	s.timers.grace = s.now.Add(grace)
 	s.emit(Event{Kind: EvSuspended, At: s.now, Wait: grace})
@@ -418,6 +415,13 @@ func (s *Session) checkResumed() {
 		return
 	}
 	s.endSuspension()
+	// A replacement path cannot validate a sample from the lost one.
+	s.tn = tuneState{}
+	s.releaseTuner(&s.conn.tune)
+	for _, st := range s.streams {
+		s.releaseTuner(&st.rcv.tune)
+		st.snd.forgetDemand()
+	}
 	s.state = s.preSuspend
 	if s.ga.sent || s.ga.received {
 		s.state = StateDraining

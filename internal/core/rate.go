@@ -95,15 +95,23 @@ func (e *rateEst) advance(cum, so uint64) bool {
 	return false
 }
 
-// sample feeds one delivery-rate sample; proven marks a queue-proven
+// recordRate feeds one delivery-rate sample; proven marks a queue-proven
 // range, a bottleneck sample whatever the bubble and the epoch say.
 // It returns the sample's value when it is a bottleneck sample, else 0.
-func (e *rateEst) sample(r float64, bubble, proven bool, epoch uint64, now Time, q *pathQuality) float64 {
+func (e *rateEst) recordRate(s *Session, r float64, bubble, proven bool, epoch uint64, now Time, q *pathQuality) float64 {
 	bottleneck := proven || !bubble && (epoch != e.blockEpoch || e.blockedNow)
 	if q != nil {
 		q.sampleRate(e, r, bottleneck, now)
 	}
 	if !bottleneck && r <= e.value() {
+		return 0
+	}
+	// Rejected observations need no window at all. Expire first so
+	// a new round never needs a temporary twelfth entry.
+	e.expire(now)
+	n := len(e.samples)
+	if (n == 0 || e.samples[n-1].round != e.round) && n == cap(e.samples) &&
+		!observationRoom(s, &e.samples, min(rateRounds+1, max(1, n*2))) {
 		return 0
 	}
 	e.hasSample = true
@@ -113,13 +121,21 @@ func (e *rateEst) sample(r float64, bubble, proven bool, epoch uint64, now Time,
 	// One entry per round trip, its largest sample: R_p is a maximum, so
 	// the smaller samples of a round never matter, and the window holds at
 	// most rateRounds+1 entries without any cap that could shorten it.
-	if n := len(e.samples); n > 0 && e.samples[n-1].round == e.round && now.Sub(e.samples[n-1].at) <= rateWindow {
+	if n > 0 && e.samples[n-1].round == e.round {
 		if r > e.samples[n-1].r {
 			e.samples[n-1].r, e.samples[n-1].at = r, now
 		}
 	} else {
 		e.samples = append(e.samples, rateSmp{r: r, round: e.round, at: now})
 	}
+	e.expire(now)
+	if bottleneck {
+		return r
+	}
+	return 0
+}
+
+func (e *rateEst) expire(now Time) {
 	cut := 0
 	for cut < len(e.samples) {
 		x := e.samples[cut]
@@ -142,8 +158,33 @@ func (e *rateEst) sample(r float64, bubble, proven bool, epoch uint64, now Time,
 	if m > 0 {
 		e.r = m
 	}
-	if bottleneck {
-		return r
+}
+
+func (r *rttEst) inflated() bool {
+	return r.has && r.min > 0 && r.smoothed/r.min >= 5
+}
+
+// Expire before comparing to the previous maximum. A delayed probe
+// establishes no service rate. Only an adjusted data ACK can invalidate
+// a stale maximum, and never as a limiter bottleneck observation.
+func (e *rateEst) delivery(s *Session, p *Pipe, x *sample, now Time, rate float64, adjusted Duration, known, onTime bool, q *pathQuality) float64 {
+	e.expire(now)
+	r := p.rtt()
+	prior := e.value()
+	proven := known && r.has && r.min > 0 && adjusted/r.min >= 5 &&
+		float64(x.backlog) >= prior*(4*float64(r.min)/1e9)
+	if !proven && !p.sampleOK(x.sent) {
+		return 0
 	}
-	return 0
+	if p.mp != nil && !proven && (x.bubble || x.epoch == e.blockEpoch && !e.blockedNow) && r.inflated() {
+		if x.stream && known && onTime && float64(adjusted-r.min)-float64(x.ahead.bytes)*1e9/prior >= 4*float64(r.min) {
+			e.samples = e.samples[:0]
+			e.r = min(prior, rate)
+			if q != nil {
+				q.rate, q.rateAt = e.r, now
+			}
+		}
+		return 0
+	}
+	return e.recordRate(s, rate, x.bubble, proven, x.epoch, now, q)
 }

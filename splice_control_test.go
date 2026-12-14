@@ -290,10 +290,7 @@ func TestSpliceControlDatagramReordering(t *testing.T) {
 func TestSpliceTransformedAndInjectedDatagramsUseRecordShaping(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const pad = 32
-		cfg := &Config{EnableDatagrams: true, ClockDomain: NewClockDomain(timeshim.NewFake(time.Unix(1, 0))),
-			ShapingLimits: shaping.Limits{Profile: &shaping.ProfileLimits{
-				WindowSeconds: 10, ExtraBytesPPM: 1000000, FloorBytes: 1 << 20, MaxAddedDelay: 2 * time.Millisecond,
-			}}}
+		cfg := &Config{EnableDatagrams: true, ClockDomain: NewClockDomain(timeshim.NewFake(time.Unix(1, 0)))}
 		a, b := net.Pipe()
 		client, in := spliceTestPair(t, a, b, cfg)
 		a, b = net.Pipe()
@@ -301,7 +298,7 @@ func TestSpliceTransformedAndInjectedDatagramsUseRecordShaping(t *testing.T) {
 		out, server := spliceTestPair(t, carrier, b, cfg)
 		cs, receive := openSpliceTestPair(t, client, in)
 		send, ss := openSpliceTestPair(t, out, server)
-		mustSetShaper(t, out, planShaper(func(p *shaping.RecordPlan) { p.Pad = pad }), nil)
+		mustSetShaper(t, out, planShaper(func(p *shaping.RecordPlan) { p.Pad = pad }), fundedBudget)
 		synctest.Wait()
 		carrier.start()
 		hook := func(_ context.Context, u SpliceUnit) (SpliceDecision, error) {

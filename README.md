@@ -470,7 +470,7 @@ can expose the connection through `PhysicalCarrier` when their lane keys
 identify a narrower transport session.
 
 `Config.Liveness` holds the keep-alive period and the failure-detection
-and probe settings; `Conn.SetLiveness` replaces them as a whole while the
+and probe settings; `Conn.SetLiveness` sets them anew as a whole while the
 session runs (zero fields are the defaults, negative ones off, and
 `Conn.Liveness` returns the values in effect). A pipe's own `PipeLiveness`
 is set with `PipeOptions.Liveness`, or later with
@@ -1065,11 +1065,19 @@ forwarder uses it as its MTU.
 
 ## Splice controls and limits
 
-`Splice` relays stream bytes and stream datagrams. `SplicePackets` relays
-reliable capsules, including unknown types, and can encode a datagram as
-a capsule when the next hop lacks stream datagrams or has a smaller
-negotiated limit. Configure the two legs for packet mode before splicing.
-Both calls reserve the stream halves for the duration of the relay.
+`Splice` relays stream bytes and stream datagrams. `SplicePackets` also
+relays reliable capsules, including unknown types. Configure the two
+legs for packet mode before splicing. Both calls reserve the stream
+halves for the duration of the relay.
+
+`SpliceOptions.PacketPolicyAtoB` and `PacketPolicyBtoA` control how
+`SplicePackets` forwards incoming datagrams in each direction. The
+default, `PacketPreferDatagram`, forwards a datagram if it fits the next
+hop's current limit and uses a DATAGRAM capsule otherwise.
+`PacketDatagramOnly` drops datagrams the next hop cannot carry.
+`PacketStreamOnly` forwards datagrams as DATAGRAM capsules. After the
+source sends FIN, the relay can forward only datagrams that fit the next
+hop. Both fields must be zero for a byte-stream splice.
 
 `SpliceOptions.HooksAtoB` and `HooksBtoA` set ordered chains for byte
 chunks, complete capsules or datagrams. The first hook sees a group of
@@ -1139,10 +1147,12 @@ named no attached pipe.
   enables them; a connection that carries pipes leaves its datagrams to
   zmux.
 - WebTransport: the session's datagrams, named the same way.
-  `zmuxh3.NewServer` enables them (`zmuxh3.HTTP3Handler` wraps the handler
-  of any other HTTP/3 server); both take the `zmuxhttp.Options` of the zmux
-  handler. Pipes opened with an `http.Client`, as `zmuxh3.HTTP3Candidate`
-  does, keep datagrams in records.
+  The HTTP Datagram identifies the session's CONNECT request. See
+  [WebTransport setup](zmuxh3/README.md#serve-webtransport).
+
+Ordinary HTTP/3 requests, including `zmuxh3.HTTP3Candidate` pipes, carry
+datagrams in zmux records. Retransmissions on the reliable stream can
+delay later datagrams even when HTTP Datagram SETTINGS are enabled.
 
 A carrier of another kind offers its own channel by implementing
 `zmux.DatagramChannel` on a half of its `PipeIO`; `carrier.ChannelDemux`

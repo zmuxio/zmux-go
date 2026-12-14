@@ -66,25 +66,25 @@ func (c *countingCarrier) checkOnce(t *testing.T) {
 // The first-record timeout closes the carrier to end the read, and the
 // rejection that follows does not close it again.
 func TestFirstRecordTimeoutClosesCarrierOnce(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := timeshim.NewFake(time.Unix(1, 0))
-		cfg := mpConfig()
-		cfg.ClockDomain = NewClockDomain(clk)
-		lst := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 10 * time.Millisecond})
-		defer func() { _ = lst.Close() }()
-		cc := newCountingCarrier()
-		result := make(chan error, 1)
-		go func() { result <- lst.HandlePipe(t.Context(), cc.pipe(), PipeHint{}) }()
-		advanceClock(clk, 10*time.Millisecond-time.Nanosecond)
-		if cc.closes.Load() != 0 {
-			t.Fatal("closed before the first-record timeout")
-		}
-		advanceClock(clk, time.Nanosecond)
-		if err := <-result; err == nil {
-			t.Fatal("a silent carrier was taken")
-		}
-		cc.checkOnce(t)
-	})
+	clk := timeshim.NewFake(time.Unix(1, 0))
+	cfg := mpConfig()
+	cfg.ClockDomain = NewClockDomain(clk)
+	lst := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 10 * time.Millisecond})
+	defer func() { _ = lst.Close() }()
+	cc := newCountingCarrier()
+	result := make(chan error, 1)
+	go func() { result <- lst.HandlePipe(t.Context(), cc.pipe(), PipeHint{}) }()
+	waitClockDeadline(t, clk, clk.Now().Add(10*time.Millisecond))
+	clk.Advance(10*time.Millisecond - time.Nanosecond)
+	if cc.closes.Load() != 0 {
+		t.Fatal("closed before the first-record timeout")
+	}
+	clk.Advance(time.Nanosecond)
+	advancePresentationDrain(t, clk)
+	if err := <-result; err == nil {
+		t.Fatal("a silent carrier was taken")
+	}
+	cc.checkOnce(t)
 }
 
 // TestHandlePipeClosesOnEveryFailure: HandlePipe owns the carrier from the
@@ -339,7 +339,15 @@ func TestServeCancelAfterHandoff(t *testing.T) {
 		}
 		// The carrier got the listener's parameters (SPEC.md Section 13.2
 		// rule 7), then CONNECTION_CLOSE(NO_ERROR), then its end.
-		got, err := io.ReadAll(pending)
+		var got []byte
+		read := make(chan struct{})
+		go func() {
+			defer close(read)
+			got, err = io.ReadAll(pending)
+		}()
+		synctest.Wait()
+		advancePresentationDrain(t, clk)
+		<-read
 		if err != nil {
 			t.Fatalf("pending setup: %v", err)
 		}

@@ -39,7 +39,7 @@ func (s *Session) traceStreamGap(st *Stream, f *wire.Frame) {
 	if f.DataLen() == 0 && !f.Fin {
 		return // empty non-FIN frames cannot expose a hole
 	}
-	if (r.arrived.len() == 0 || r.arrived.q.last().hi <= off) && (!r.finKnown || r.final <= off) {
+	if r.arrived.highest() <= off && (!r.finKnown || r.final <= off) {
 		return
 	}
 	if trace == nil {

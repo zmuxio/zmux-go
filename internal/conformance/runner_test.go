@@ -211,6 +211,8 @@ type rcarrier struct {
 }
 
 type runner struct {
+	initial core.Config // peer input and parameters for pre-handshake restarts
+
 	ep           runnerEpochs
 	pairing      core.SplitPairing
 	stepNo       any
@@ -403,6 +405,7 @@ func newRunner(t *testing.T, h header, profiles map[string]profile) *runner {
 	}
 	r := &runner{t: t, h: h, streams: map[string]*core.Stream{}, pipes: map[uint64]*rpipe{}, evSeen: map[string]int{},
 		carriers: map[string]*rcarrier{}, modes: modes}
+	r.initial = cfg
 	r.s = core.New(cfg, 0)
 	r.enc.sent = func(pipe, lane uint64) uint64 {
 		if p := r.pipes[pipe]; p != nil {
@@ -439,7 +442,7 @@ func (r *runner) step(st map[string]any) error {
 			return nil
 		}
 		if getB(st, "carrier_early") {
-			r.s.CarrierEarlyIn()
+			r.s.CarrierEarlyIn(st["early_context"] == "plain_qmux")
 			defer r.s.CarrierHandshakeDone()
 		}
 		return r.peerSend(st)
@@ -518,9 +521,20 @@ func (r *runner) pipeUp(st map[string]any) error {
 	r.pipes[id] = p
 	ci := core.CarrierInfo{LowWater: true, Framing: p.framing, MinRTT: true, Lanes: conn != "", Channel: p.channel}
 	if raw, ok := st["remembered_plain"].(map[string]any); ok {
-		cfg := *r.s.Config()
+		cfg := r.initial
+		cfg.Local = *r.s.LocalParams()
 		remembered := paramsFromMap(raw)
 		cfg.EarlyCarrier, cfg.EarlyPlainQMux, cfg.EarlyRemembered = true, true, &remembered
+		r.initial = cfg
+		r.s = core.New(cfg, r.now)
+	}
+	if st["handshake"] == "seal" {
+		// The first pipe runs over the secure carrier, which supplies the
+		// join secret (secure-carrier/SPEC.md Section 5).
+		cfg := r.initial
+		cfg.Local = *r.s.LocalParams()
+		cfg.SecureFirstPipe = true
+		r.initial = cfg
 		r.s = core.New(cfg, r.now)
 	}
 	local := r.s.LocalParams()
@@ -1231,8 +1245,6 @@ func errorObj(e *core.SessionError) map[string]any {
 		o["space"], o["code"] = "local", "HANDSHAKE_TIMEOUT"
 	case core.CloseHandshakeFailed:
 		o["space"], o["code"] = "local", "HANDSHAKE_FAILED"
-	case core.CloseEarlyRejected:
-		o["space"], o["code"] = "local", "EARLY_DATA_REJECTED"
 	case core.ClosePipesLost:
 		o["space"], o["code"] = "local", "PIPES_LOST"
 	case core.CloseResumeTimeout:

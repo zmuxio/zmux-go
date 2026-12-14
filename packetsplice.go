@@ -12,7 +12,8 @@ import (
 // SplicePackets forwards two streams whose endpoints use packet mode.
 // It checks bounds and preserves capsule order and unknown types. Hooks
 // for reliable capsules see the complete value before any is forwarded.
-// Eligible stream datagrams can be converted to DATAGRAM capsules.
+// SpliceOptions.PacketPolicyAtoB and PacketPolicyBtoA control whether
+// incoming datagrams are forwarded as datagrams or DATAGRAM capsules.
 func SplicePackets(ctx context.Context, a, b *Stream, opts *SpliceOptions) (SpliceResult, error) {
 	relay, err := startSplice(ctx, a, b, opts, true, false)
 	if err != nil {

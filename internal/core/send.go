@@ -69,7 +69,7 @@ func (sp *sendPart) sendEnd() uint64 {
 // that was reset, stopped, cancelled or discarded has its error state set
 // or its FIN written, so these four cover them.
 func (s *Session) writable(st *Stream) bool {
-	return st.hasS && st.snd.errState == nil && s.err == nil && !st.snd.finWr
+	return st.hasS && st.snd.errState == nil && s.err == nil && !st.snd.finWr && (st.optional().pkt == nil || !st.optional().pkt.fin)
 }
 
 // writeErr returns the error a write gets now, nil when it may proceed
@@ -118,38 +118,45 @@ func (s *Session) write(st *Stream, p []byte, buf *Buf, fin bool, report func(se
 	if err := s.admitWrite(st); err != nil {
 		return 0, err
 	}
-	n := len(p)
-	if room := s.sendRoom(st); uint64(n) > room {
-		n = int(room)
+	offer := s.offerWrite(st, uint64(len(p)), buf, false)
+	if offer.root != nil && !st.snd.q.reserveIndex(offer.root) {
+		offer = s.offerWrite(st, uint64(len(p)), nil, false)
 	}
-	return s.writeAdmitted(st, p[:n], buf, fin, n == len(p), report)
+	if offer.err != nil {
+		s.endWaitWrite(st)
+		return 0, offer.err
+	}
+	room := offer.room
+	if offer.root == nil {
+		// The copy transaction owns the backing decision. A preceding
+		// advisory quote cannot cap a grant after a concurrent refund.
+		room = min(uint64(len(p)), s.queueRoom(st))
+	}
+	taken := s.writeAdmitted(st, p[:room], offer.root, fin, room == uint64(len(p)), false, report)
+	st.snd.pending = uint64(len(p) - taken)
+	s.noteWrite(st, taken)
+	return taken, nil
 }
 
 // writeAdmitted uses a room decision already made under this session's lock.
 // Physical backing is acquired here unless the caller supplied it.
-func (s *Session) writeAdmitted(st *Stream, p []byte, buf *Buf, fin, complete bool, report func(sent, unsent int)) (int, error) {
+func (s *Session) writeAdmitted(st *Stream, p []byte, buf *Buf, fin, complete, all bool, report func(sent, unsent int)) int {
 	sp := &st.snd
 	n := len(p)
-	h := s.heldEnter(st)
-	var failure error
+
 	if n > 0 {
 		if st.unsent() == 0 {
 			sp.waitAt = s.now
 		}
 		switch {
-		case buf == nil && report == nil:
-			if used := sp.q.write(p[:n]); used != n {
-				n, failure = used, ErrMemoryBudget
-			}
 		case buf == nil:
-			if owned := copyBacking(s.sendMemory, p[:n]); owned != nil {
-				sp.q.writeAccounted(owned.B, owned, s.newHandoff(n, report))
-				owned.Unref()
-			} else {
-				n, failure = 0, ErrMemoryBudget
+			start := sp.q.end
+			n = sp.q.writeBlocks(p, all)
+			if report != nil && n != 0 {
+				sp.q.handoffs = append(sp.q.handoffs, queueHandoff{start: start, end: sp.q.end, receipt: s.newHandoff(n, report)})
 			}
 		case !buf.charge(s.sendMemory):
-			n, failure = 0, ErrMemoryBudget
+			n = 0
 		case report != nil:
 			sp.q.writeAccounted(p[:n], buf, s.newHandoff(n, report))
 		default:
@@ -161,13 +168,14 @@ func (s *Session) writeAdmitted(st *Stream, p []byte, buf *Buf, fin, complete bo
 	if complete && n == len(p) {
 		sp.finWr = sp.finWr || fin
 		sp.wwait = false
+		sp.pending = 0
 		sp.writeDone = s.now
 	}
-	s.heldLeave(st, h)
+	s.syncUnsent(st)
 	if n > 0 || sp.finWr {
 		s.becomeSend(st)
 	}
-	return n, failure
+	return n
 }
 
 // TryWriteAll queues an owned copy only if the whole write can be admitted.
@@ -176,57 +184,103 @@ func (s *Session) TryWriteAll(st *Stream, p []byte) (bool, error) {
 	if err := s.admitWrite(st); err != nil {
 		return false, err
 	}
-	if uint64(len(p)) > s.sendRoom(st) {
-		return false, nil
+	if offer := s.offerWrite(st, uint64(len(p)), nil, true); offer.state != grantReady {
+		return false, offer.err
 	}
 	if len(p) == 0 {
 		return true, nil
 	}
-	buf := copyBacking(s.sendMemory, p)
-	if buf == nil {
-		return false, ErrMemoryBudget
-	}
-	defer buf.Unref()
-	n, err := s.writeAdmitted(st, buf.B, buf, false, true, nil)
-	return n == len(p), err
+	return s.writeAdmitted(st, p, nil, false, true, true, nil) == len(p), nil
 }
 
-// WriteSpace lends the caller the free tail of the part's send block, at
-// most limit bytes and no more than the send buffer admits, to fill in
-// place; CommitWrite then takes the bytes written into it. An empty slice
-// with a nil error means wait (WaitWrite). Until CommitWrite the part takes
-// no other write and the caller may fill the slice without the session
-// lock: the bytes lie above the block's filled length, which nothing else
-// reads or writes.
+// WritePrefix is a writable scatter view of reserved send backing. The
+// caller may fill it outside the session lock until CommitWrite.
+type WritePrefix struct {
+	first *block
+	size  int
+}
+
+func (p WritePrefix) Len() int { return p.size }
+
+// Buffers visits the writable ranges in stream order. Nothing beyond the
+// reservation is addressable through any of the returned slices.
+func (p WritePrefix) Buffers(yield func([]byte) bool) {
+	left := p.size
+	for b := p.first; b != nil; b = b.next {
+		n := min(left, int(b.budget.blockPlan().width)-b.n)
+		if !yield(b.b[b.n : b.n+n : b.n+n]) {
+			return
+		}
+		left -= n
+	}
+}
+
+// WriteSpace lends one contiguous slice for io.Reader callers. The
+// scatter form below can reserve beyond the end of that slice.
 func (s *Session) WriteSpace(st *Stream, limit int) ([]byte, error) {
-	s.pickInput()
-	if err := s.admitWrite(st); err != nil {
+	p, err := s.reserveWritePrefix(st, limit, 1, true)
+	if err != nil || p.first == nil {
 		return nil, err
 	}
-	sp := &st.snd
-	if sp.res != nil {
-		panic("zmux: WriteSpace without CommitWrite")
-	}
-	room := s.sendRoom(st)
-	if room == 0 || limit <= 0 {
-		return nil, nil
-	}
-	blk := sp.q.lendTail()
-	if blk == nil {
-		return nil, ErrMemoryBudget
-	}
-	n := min(blockSize-blk.n, limit)
-	if uint64(n) > room {
-		n = int(room)
-	}
-	sp.res = blk
-	s.endWaitWrite(st) // room found: the writer fills it, it no longer waits
-	return blk.b[blk.n : blk.n+n : blk.n+n], nil
+	at := p.first.n
+	return p.first.b[at : at+p.size : at+p.size], nil
 }
 
-// CommitWrite takes the first n bytes of the slice WriteSpace lent (n may be
+// ReserveWritePrefix atomically funds as much of the ordinary copy
+// prefix as possible. A grant below minimum changes neither the logical
+// queue accounting nor the backing ledger.
+func (s *Session) ReserveWritePrefix(st *Stream, maximum, minimum int) (WritePrefix, error) {
+	return s.reserveWritePrefix(st, maximum, minimum, false)
+}
+
+func (s *Session) reserveWritePrefix(st *Stream, maximum, minimum int, contiguous bool) (WritePrefix, error) {
+	s.pickInput()
+	if err := s.admitWrite(st); err != nil {
+		return WritePrefix{}, err
+	}
+	if maximum <= 0 || minimum > maximum {
+		return WritePrefix{}, nil
+	}
+	sp := &st.snd
+	b, tail := sp.q.writableTail()
+	if contiguous {
+		width := tail
+		if width == 0 {
+			width = int(sp.q.budget.blockPlan().width)
+		}
+		maximum = min(maximum, width)
+	}
+	maximum = int(min(uint64(maximum), s.queueRoom(st)))
+	n := sp.q.reserveBlocks(maximum, max(1, minimum), tail)
+	if n == 0 {
+		return WritePrefix{}, s.offerWrite(st, 1, nil, false).err
+	}
+	var first *block
+	next := &first
+	left := n
+	if b != nil {
+		b.ref()
+		first, next = b, &b.next
+		left -= min(left, tail)
+	}
+	for left > 0 {
+		b := getReservedBlock(sp.q.budget)
+		*next, next = b, &b.next
+		left -= min(left, int(b.budget.blockPlan().width))
+	}
+	if sp.q.sendSegments != nil && len(sp.q.arr) > inlineSegments {
+		sp.q.leased = true
+	}
+	sp.res, sp.lease = first, n
+	s.conn.leased += uint64(n)
+	s.syncUnsent(st)
+	s.endWaitWrite(st)
+	return WritePrefix{first: first, size: n}, nil
+}
+
+// CommitWrite takes the first n bytes of the backing a write reservation lent (n may be
 // 0) and ends the loan. The bytes are taken even when the send buffer
-// shrank meanwhile, so it may run over by less than one block. A part
+// shrank meanwhile, because the reservation already paid for them. A part
 // reset or closed meanwhile discards them and returns its error.
 func (s *Session) CommitWrite(st *Stream, n int) error {
 	sp := &st.snd
@@ -234,22 +288,48 @@ func (s *Session) CommitWrite(st *Stream, n int) error {
 	if blk == nil {
 		panic("zmux: CommitWrite without WriteSpace")
 	}
+	if n < 0 || n > sp.lease {
+		panic("zmux: commit outside WriteSpace")
+	}
+	s.conn.leased -= uint64(sp.lease)
+	sp.lease = 0
 	sp.res = nil
 	s.pickInput()
-	if err := s.admitWrite(st); err != nil || n == 0 {
-		blk.unref()
-		return err
+	err := s.admitWrite(st)
+	left := n
+	if err != nil {
+		left = 0
 	}
-	h := s.heldEnter(st)
-	if st.unsent() == 0 {
+	if left > 0 && st.unsent() == 0 {
 		sp.waitAt = s.now
 	}
-	sp.q.commitTail(blk, n)
+	for blk != nil {
+		next := blk.next
+		blk.next = nil
+		if left == 0 {
+			blk.unref()
+		} else {
+			taken := min(left, int(blk.budget.blockPlan().width)-blk.n)
+			sp.q.commitTail(blk, taken)
+			left -= taken
+		}
+		blk = next
+	}
+	if sp.q.sendSegments != nil && sp.q.leased {
+		sp.q.leased = false
+		sp.q.trimIndex()
+	}
+	if err != nil || n == 0 {
+		s.syncUnsent(st)
+		return err
+	}
 	s.stats.AppBytesWritten += uint64(n)
 	sp.appWritten += uint64(n)
+	s.noteWrite(st, n)
 	sp.wwait = false
+	sp.pending = 0
 	sp.writeDone = s.now
-	s.heldLeave(st, h)
+	s.syncUnsent(st)
 	s.becomeSend(st)
 	return nil
 }
@@ -301,94 +381,42 @@ type heldClass struct {
 
 func classOf(st *Stream) heldClass {
 	sp := &st.snd
-	h := sp.q.end - sp.q.base
+	h := st.unsentPayload() + uint64(sp.lease)
+	if st.sess != nil && st.sess.holdSends() && st.local {
+		from := max(sp.q.base, sp.preLen)
+		h += min(sp.sent, sp.sendEnd()) - min(sp.sent, sp.sendEnd(), from)
+	}
 	small := h <= smallHeld && !sp.wwait
 	return heldClass{held: h, small: small && h > 0, big: !small}
 }
 
-// heldEnter and heldLeave bracket every change of a direction's held bytes
-// or waiting state: the single authority of the send-buffer sums (the
-// session total, the small directions' bytes and the count of the others).
-func (s *Session) heldEnter(st *Stream) heldClass { return classOf(st) }
-
-func (s *Session) heldLeave(st *Stream, before heldClass) {
-	s.syncUnsent(st)
-	after := classOf(st)
-	if st.discarded || st.cancelled {
-		after = heldClass{}
-	}
-	c := &s.conn
-	c.sendHeld = c.sendHeld - min64(c.sendHeld, before.held) + after.held
-	if before.small {
-		c.smallHeld -= min64(c.smallHeld, before.held)
-	}
-	if after.small {
-		c.smallHeld += after.held
-	}
-	if before.big {
-		c.bigCount--
-	}
-	if after.big {
-		c.bigCount++
-	}
-}
-
-// sendBufferLimit is the absolute maximum: a fixed value, or the 64 MiB
-// floor and what the original memory account can grant. sendHeld is already
-// charged, so adding it back avoids charging unsent/retained data twice.
-func (s *Session) sendBufferLimit() uint64 {
-	if n := s.cfg.SendBufferMax; n > 0 {
-		return max64(n, s.cfg.SendBuffer)
-	}
-	left := ^uint64(0)
-	if b := s.cfg.Budget; b != nil {
-		if limit := b.Limit(); limit > 0 {
-			// A fresh payload block needs room for its backing and
-			// descriptor. A sub-block remainder cannot admit it.
-			left = (limit - min64(limit, b.Used())) / sendBlockCharge * blockSize
-		}
-	} else if b := s.cfg.MemoryBudget; b > 0 {
-		left = b - min64(b, s.unsharedUsage())
-	}
-	limit := ^uint64(0)
-	if left < limit-s.conn.sendHeld {
-		limit = s.conn.sendHeld + left
-	}
-	return max64(max64(64<<20, limit), s.cfg.SendBuffer)
-}
-
-// sessionSendBuffer is the one buffer divided by writers and affinity load.
-func (s *Session) sessionSendBuffer() uint64 {
-	if s.mp == nil {
-		return s.cfg.SendBuffer
-	}
-	return max64(s.cfg.SendBuffer, s.retransmitBudget())
-}
-
-// sendRoom applies the session send buffer by water-filling: small directions
+// queueRoom applies the session send buffer by water-filling: small directions
 // come off first, every other direction may hold max(64 KiB, (send_buffer -
 // small bytes) / n); each direction may always hold 64 KiB.
-func (s *Session) sendRoom(st *Stream) uint64 {
+func (s *Session) queueRoom(st *Stream) uint64 {
+	if st.optional().pkt != nil && st.optional().pkt.suffix != nil {
+		return 0
+	}
+	return s.directionRoom(st)
+}
+
+func (s *Session) directionRoom(st *Stream) uint64 {
 	cl := classOf(st)
 	c := &s.conn
 	n := c.bigCount
-	total := s.sessionSendBuffer()
-	pool := total - min64(total, c.smallHeld)
+	total := s.cfg.SendBuffer
+	small := c.smallHeld
 	if !cl.big {
-		n++ // it competes once it holds more
-		if cl.small {
-			pool += min64(cl.held, total-pool)
-		}
+		n++
+		small -= min(small, cl.held)
 	}
-	share := max64(smallHeld, pool/uint64(max(n, 1)))
-	if st.snd.bufLimit > 0 {
-		share = min64(share, st.snd.bufLimit)
-	}
+	pool := total - min(total, small)
+	share := min(s.SendBuffer(st), max(uint64(smallHeld), pool/uint64(max(n, 1))))
 	if cl.held >= share {
 		return 0
 	}
 	room := share - cl.held
-	totalRoom := total - min64(total, c.sendHeld)
+	totalRoom := total - min64(total, s.unsent)
 	floor := uint64(smallHeld)
 	if st.snd.bufLimit > 0 {
 		floor = min64(floor, st.snd.bufLimit)
@@ -397,7 +425,32 @@ func (s *Session) sendRoom(st *Stream) uint64 {
 	return min64(room, max64(totalRoom, floorRoom))
 }
 
-// SendBuffer returns the bound of the part's written-but-unreleased bytes:
+// sendBackingRoom quotes additional whole blocks after using the send
+// workspace. Blocks already in the queue transfer to flight at no cost.
+func (s *Session) sendBackingRoom() uint64 {
+	if s.cfg.Budget == nil {
+		return ^uint64(0)
+	}
+	if a := s.sendMemory; a != nil {
+		return a.room() / uint64(a.blocks.charge) * uint64(a.blocks.width)
+	}
+	return s.cfg.Budget.room() / sendBlockCharge * blockSize
+}
+func (s *Session) copyRoom(st *Stream, room uint64) uint64 {
+	if room == 0 || s.sendMemory == nil {
+		return room
+	}
+	tail := uint64(st.snd.q.tailRoom())
+	if room <= tail {
+		return room
+	}
+	width := uint64(s.sendMemory.blocks.width)
+	blocks := st.snd.q.fitBlocks(1+(room-tail-1)/width, s.sendMemory.room())
+	return min(room, tail+blocks*width)
+}
+func (s *Session) sendRoom(st *Stream) uint64 { return s.copyRoom(st, s.queueRoom(st)) }
+
+// SendBuffer returns the bound of the part's unsent bytes:
 // the one SetSendBuffer set, else the session's configured send buffer.
 func (s *Session) SendBuffer(st *Stream) uint64 {
 	if st.snd.bufLimit > 0 {
@@ -406,7 +459,7 @@ func (s *Session) SendBuffer(st *Stream) uint64 {
 	return s.cfg.SendBuffer
 }
 
-// SetSendBuffer bounds the part's written-but-unreleased bytes.
+// SetSendBuffer bounds the part's unsent bytes.
 func (s *Session) SetSendBuffer(st *Stream, n uint64) {
 	st.snd.bufLimit = max64(n, 16<<10)
 	s.sendChanged(st)
@@ -423,10 +476,59 @@ func (s *Session) WaitWrite(st *Stream) {
 		if !sp.wwaitSet || s.now.Sub(sp.writeDone) > Millisecond {
 			sp.wwaitAt = s.now
 		}
-		h := s.heldEnter(st)
+
 		sp.wwait, sp.wwaitSet = true, true
-		s.heldLeave(st, h)
+		s.syncUnsent(st)
 	}
+}
+
+// WaitWriteRoom registers a blocked write after its local signal is armed.
+// Only a write with logical room can benefit from returned backing.
+func (s *Session) WaitWriteRoom(st *Stream, buf *Buf) *BudgetWait {
+	// Exclusive transfer requires room for the entire remaining view.
+	// Quoting one byte here could repeatedly wake a writer that only
+	// has room for a copy and cannot fund the minimum copy block.
+	offer := s.offerWrite(st, max(1, st.snd.pending), buf, false)
+	if offer.state != grantShort {
+		if offer.room != 0 && s.sendMemory != nil {
+			// The refund won the race with registration.
+			return s.sendMemory.subscribe(offer.need, s.fixedBeside(s.sendMemory))
+		}
+		s.sendChanged(st)
+		return nil
+	}
+	s.WaitWrite(st)
+	if offer.need == 0 {
+		// The part's own progress and changes to its limit signal it
+		// directly. Only the shared pool can depend on other streams.
+		held := st.snd.unsentC
+		if held >= smallHeld && held < min(s.SendBuffer(st), s.cfg.SendBuffer) {
+			s.ensureStreamQueues()
+			if !slices.Contains(s.roomWaiters, st) {
+				s.roomWaiters = append(s.roomWaiters, st)
+			}
+		}
+		return nil
+	}
+	return s.sendMemory.subscribe(offer.need, s.fixedBeside(s.sendMemory))
+}
+
+// A transfer into flight or a departing competitor can free a share
+// without returning a single physical byte to the budget.
+func (s *Session) wakeRoomWaiters() {
+	keep := s.roomWaiters[:0]
+	for _, st := range s.roomWaiters {
+		if !st.snd.wwait {
+			continue
+		}
+		if s.queueRoom(st) > 0 {
+			s.sendChanged(st)
+		} else {
+			keep = append(keep, st)
+		}
+	}
+	clear(s.roomWaiters[len(keep):])
+	s.roomWaiters = shrinkSlice(keep)
 }
 
 // EndWaitWrite ends the wait WaitWrite began: the stream no longer counts as
@@ -438,13 +540,15 @@ func (s *Session) WaitWrite(st *Stream) {
 func (s *Session) EndWaitWrite(st *Stream) { s.endWaitWrite(st) }
 
 func (s *Session) endWaitWrite(st *Stream) {
+	st.snd.forgetDemand()
 	sp := &st.snd
+	sp.pending = 0
 	if !sp.wwait {
 		return
 	}
-	h := s.heldEnter(st)
+
 	sp.wwait = false
-	s.heldLeave(st, h)
+	s.syncUnsent(st)
 }
 
 // Finish queues FIN after the buffered data (Close of a SendStream). It
@@ -456,7 +560,14 @@ func (s *Session) Finish(st *Stream) error {
 	if err := s.writeErr(st); err != nil {
 		return err
 	}
-	st.snd.finWr = true
+	if pq := st.optional().pkt; pq != nil && pq.suffix != nil {
+		pq.fin = true
+		for len(pq.q) > 0 {
+			s.dropCapsule(pq, len(pq.q)-1, DatagramDropFlowClosed, s.writeErr(st))
+		}
+	} else {
+		st.snd.finWr = true
+	}
 	s.endWaitWrite(st)
 	s.sendChanged(st)
 	s.becomeSend(st)
@@ -561,10 +672,11 @@ func (s *Session) cancelUnopened(st *Stream) {
 	s.unlinkCtl(st)
 	st.ctl = 0
 	s.dropProvisional(st)
-	h := s.heldEnter(st)
-	st.snd.wwait = false
+
+	st.snd.wwait, st.snd.pending = false, 0
 	st.snd.q.drop()
-	s.heldLeave(st, h)
+	st.releaseIndex()
+	s.syncUnsent(st)
 	s.sched.remove(st)
 	s.wakeOpeners()
 }
@@ -611,13 +723,12 @@ func (s *Session) sendTerminal(st *Stream, state sendState) {
 		s.clearPrefixRepair(sp.mps)
 		s.untrackPrefix(st)
 	}
-	if sp.sent > sp.q.base {
-		s.mp.release(sp.sent - sp.q.base)
-	}
-	h := s.heldEnter(st)
+	s.releaseRetention(st)
+
 	sp.wwait = false
+	sp.pending = 0
 	sp.q.drop()
-	s.heldLeave(st, h)
+	s.syncUnsent(st)
 	s.sched.remove(st)
 	s.sendChanged(st)
 	s.maybeDiscard(st)
@@ -638,6 +749,7 @@ func (s *Session) WaitSendCapacity(st *Stream, n uint64) bool {
 	}
 	if x := st.x(); !x.capWait {
 		x.capWait = true
+		s.ensureStreamQueues()
 		s.capWaiters = append(s.capWaiters, st)
 	}
 	return false
@@ -666,6 +778,9 @@ func (s *Session) capReady(st *Stream, n uint64) bool {
 // session's credit or parameters changed, the one input of SendCapacity
 // that is not the stream's own.
 func (s *Session) wakeCapacityWaiters() {
+	if s.streamQueues == nil {
+		return
+	}
 	for _, st := range s.capWaiters {
 		s.sendChanged(st)
 	}
@@ -694,11 +809,11 @@ func (s *Session) WritableRoom(st *Stream) (uint64, error) {
 	if err := s.admitWrite(st); err != nil {
 		return 0, err
 	}
-	room := s.sendRoom(st)
-	if room > 0 {
+	offer := s.offerWrite(st, ^uint64(0), nil, false)
+	if offer.room > 0 || offer.err != nil {
 		s.endWaitWrite(st)
 	}
-	return room, nil
+	return offer.room, offer.err
 }
 
 // SendRoom returns what the send buffer admits for the part now.
@@ -715,10 +830,9 @@ func (s *Session) WriteBatch(st *Stream, b *Batch, skip int) (int, error) {
 		return 0, err
 	}
 	sp := &st.snd
-	room := s.sendRoom(st)
-	h := s.heldEnter(st)
+	room := s.queueRoom(st)
 	start, taken := skip, 0
-	var failure error
+
 	for _, sg := range b.segs {
 		if room == 0 {
 			break
@@ -736,12 +850,15 @@ func (s *Session) WriteBatch(st *Stream, b *Batch, skip int) (int, error) {
 		if st.unsent() == 0 {
 			sp.waitAt = s.now
 		}
-		if sg.ext != nil && !sg.pin.none() {
+		if src := sg.pin.owner(); sg.ext != nil && !sg.pin.none() && (src != nil || s.sendMemory == nil) && sameDomain(src, s.sendMemory) && sp.q.reserveIndex(nil) {
 			sp.q.writePin(d, sg.pin)
 		} else {
-			if n := sp.q.write(d); n != len(d) {
+			offer := s.offerWrite(st, uint64(len(d)), nil, false)
+			if offer.err != nil && taken == 0 {
+				return 0, offer.err
+			}
+			if n := sp.q.write(d[:offer.room]); n != len(d) {
 				taken += n
-				failure = ErrMemoryBudget
 				break
 			}
 		}
@@ -750,15 +867,18 @@ func (s *Session) WriteBatch(st *Stream, b *Batch, skip int) (int, error) {
 	}
 	s.stats.AppBytesWritten += uint64(taken)
 	sp.appWritten += uint64(taken)
+	sp.pending = uint64(b.n - start - taken)
+	s.noteWrite(st, taken)
 	if start+taken == b.n {
 		sp.wwait = false
+		sp.pending = 0
 		sp.writeDone = s.now
 	}
-	s.heldLeave(st, h)
+	s.syncUnsent(st)
 	if taken > 0 {
 		s.becomeSend(st)
 	}
-	return taken, failure
+	return taken, nil
 }
 
 // Flushable reports whether a stream holds written data, a FIN or a
@@ -778,7 +898,7 @@ func (s *Session) Flushable() bool {
 			return true
 		}
 	}
-	for _, st := range s.provisional { // written before their first frame
+	for _, st := range s.provisionalStreams() { // written before their first frame
 		if st.flushable() {
 			return true
 		}
@@ -800,4 +920,20 @@ func (st *Stream) flushable() bool {
 		return false
 	}
 	return st.unsent() > 0 || sp.finWr && !sp.finSent
+}
+
+// Unassigned roots obtain a charge on first publication. A retained
+// reference can share a funded root only within its original domain.
+func sameDomain(src, dst *budgetAllowance) bool {
+	return src == nil || src == dst || dst != nil && src.b.budgetLedger == dst.b.budgetLedger
+}
+
+func (p pin) owner() *budgetAllowance {
+	if p.blk != nil {
+		return p.blk.budget
+	}
+	if p.rb != nil {
+		return p.rb.memory.Load()
+	}
+	return nil
 }

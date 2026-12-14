@@ -152,8 +152,8 @@ func TestRecvBufModel(t *testing.T) {
 				t.Fatalf("step %d: insert [%d,%d) = %d, want %d", step, off, end, got, want)
 			}
 		}
-		if rb.bytes != uint64(len(have)) {
-			t.Fatalf("step %d: %d bytes, have %d", step, rb.bytes, len(have))
+		if rb.buffered() != uint64(len(have)) {
+			t.Fatalf("step %d: %d bytes, have %d", step, rb.buffered(), len(have))
 		}
 		c := readOff
 		for {
@@ -167,7 +167,7 @@ func TestRecvBufModel(t *testing.T) {
 		}
 	}
 	rb.clear()
-	if memory.queued != 0 || memory.live != 0 || rb.ps.len() != 0 {
-		t.Fatalf("after clear: %d bytes queued, %d live, %d pieces", memory.queued, memory.live, rb.ps.len())
+	if memory.queued != 0 || memory.live != 0 || rb.ps != nil {
+		t.Fatalf("after clear: %d bytes queued, %d live, pieces %v", memory.queued, memory.live, rb.ps)
 	}
 }

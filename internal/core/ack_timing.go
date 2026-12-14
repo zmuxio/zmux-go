@@ -1,9 +1,6 @@
 package core
 
-import (
-	"slices"
-	"sort"
-)
+import "unsafe"
 
 // ACK Time is a 62-bit count of microseconds in the peer's clock. The
 // difference fits in int64 in microseconds even if the peer's origin is far
@@ -15,14 +12,23 @@ type ackTimingPoint struct {
 	measured bool
 }
 
+// A bootstrap ACK can be the only timestamp on an idle lane. The
+// minimum and its expiry need no storage until a second timestamp.
 type ackTiming struct {
-	minima     []ackTimingPoint // monotone deque, in increasing order of X
+	*timingWindow
 	last       ackTimingPoint
-	previous   Time
 	timestamp  uint64
 	generation uint64
-	head       int
 	compared   bool
+}
+
+type timingWindow struct {
+	// Last is the implicit tail of the monotone deque. Only strictly
+	// smaller, earlier candidates need storage.
+	first, tail  *timingNode
+	timer        Deadline[*ackTiming]
+	missingUntil Time
+	previous     Time
 }
 
 type queueEstimate struct {
@@ -41,17 +47,23 @@ func (s *Session) queueWindow() Duration {
 }
 
 func (s *Session) observeAckTiming(p *Pipe, il *inLane, timestamp uint64) {
+	if s.state >= StateClosing {
+		return
+	}
 	x := ackTimingPoint{at: s.now, x: s.now.Sub(s.start)/Microsecond - int64(timestamp)}
 	if p.out != nil && p.rtt().has {
 		x.rtt, x.measured = p.rtt().smoothed, true
 	}
 	q := il.timing
 	if q == nil {
-		il.timing = &ackTiming{minima: []ackTimingPoint{x}, last: x, timestamp: timestamp}
+		il.timing = &ackTiming{last: x, timestamp: timestamp}
 		return
 	}
 	if timestamp == q.timestamp {
 		return
+	}
+	if q.timingWindow == nil {
+		q.timingWindow = new(timingWindow)
 	}
 	delta := s.now.Sub(q.last.at)
 	drift := delta / (2000 * Microsecond)
@@ -61,37 +73,160 @@ func (s *Session) observeAckTiming(p *Pipe, il *inLane, timestamp uint64) {
 	base := max(Second, MulD(x.rtt, 4))
 	maxAdvance := base/Microsecond + delta/Microsecond + drift + (base%Microsecond+delta%Microsecond)/Microsecond
 	if timestamp < q.timestamp || int64(timestamp-q.timestamp) > maxAdvance {
-		q.minima = append(q.minima[:0], x)
-		q.head, q.compared = 0, false
+		s.clearTiming(q)
+		q.missingUntil = 0
+		q.compared = false
 		q.generation++
 	} else {
 		q.previous, q.compared = q.last.at, true
-		q.pushMinimum(x, s.queueWindow())
+		s.pushMinimum(q, x)
 	}
 	q.last, q.timestamp = x, timestamp
 	s.publishDirection(p, DirectionReceive, QueueDelayEvidence, il.lane)
 	s.NotifyCapacity()
 }
 
-func (q *ackTiming) pushMinimum(x ackTimingPoint, window Duration) {
+// An exact minimum can require every observation in the window. Keep the
+// newest inline, and pay for each surviving predecessor before linking it.
+// Nodes leave from either end; no high-water capacity survives a reset.
+type timingNode struct {
+	ackTimingPoint
+	prev, next *timingNode
+}
+
+const timingCost = uint64(unsafe.Sizeof(timingNode{}))
+
+// Fund the entire replacement while its predecessor is still reachable.
+// Only use this for optional evidence, never for protocol progress.
+func observationRoom[T any](s *Session, values *[]T, capacity int) bool {
+	if cap(*values) >= capacity {
+		return true
+	}
+	var element T
+	size := uint64(unsafe.Sizeof(element))
+	if !s.fundObservation(size * uint64(capacity)) {
+		return false
+	}
+	old := cap(*values)
+	dst := make([]T, len(*values), capacity)
+	copy(dst, *values)
+	*values = dst
+	s.refundObservation(size * uint64(old))
+	return true
+}
+
+func releaseObservations[T any](s *Session, values *[]T) {
+	var element T
+	cost := uint64(unsafe.Sizeof(element)) * uint64(cap(*values))
+	*values = nil
+	s.refundObservation(cost)
+}
+
+func (s *Session) fundObservation(cost uint64) bool {
+	if b := s.cfg.Budget; b != nil {
+		b.mu.Lock()
+		// Optional evidence must not consume the next receive turn or writer grant.
+		spare := satAdd(b.writerReserve(), b.turns.peak()+1)
+		_, ok := b.reserveLocked(cost, 1, 0, 0, spare)
+		b.unlock()
+		if !ok {
+			return false
+		}
+		s.observationBytes += cost
+	}
+	return true
+}
+
+func (s *Session) unlinkTiming(q *ackTiming, node *timingNode) {
+	if node.prev == nil {
+		q.first = node.next
+	} else {
+		node.prev.next = node.next
+	}
+	if node.next == nil {
+		q.tail = node.prev
+	} else {
+		node.next.prev = node.prev
+	}
+	s.refundObservation(timingCost)
+}
+
+func (s *Session) refundObservation(cost uint64) {
+	if b := s.cfg.Budget; b != nil && cost != 0 {
+		s.observationBytes -= cost
+		b.Release(cost)
+	}
+}
+
+func (s *Session) clearTiming(q *ackTiming) {
+	s.timingTimers.Cancel(&q.timer)
+	for q.first != nil {
+		s.unlinkTiming(q, q.first)
+	}
+}
+
+func (s *Session) releaseTiming(p *Pipe) {
+	if p.in != nil {
+		for _, l := range p.in.lanes {
+			if l.timing != nil && l.timing.timingWindow != nil {
+				s.clearTiming(l.timing)
+			}
+			l.timing = nil
+		}
+	}
+}
+
+func (s *Session) scheduleTiming(q *ackTiming) {
+	if q.first == nil {
+		s.timingTimers.Cancel(&q.timer)
+		return
+	}
+	q.timer.Value = q
+	s.timingTimers.Set(&q.timer, q.first.at.Add(s.queueWindow()))
+}
+
+func (s *Session) expireMinima(q *ackTiming, cutoff Time) {
+	for q.first != nil && q.first.at <= cutoff {
+		s.unlinkTiming(q, q.first)
+	}
+}
+
+func (s *Session) expireTiming(now Time) {
+	for d := s.timingTimers.PopDue(now); d != nil; d = s.timingTimers.PopDue(now) {
+		s.expireMinima(d.Value, now.Add(-s.queueWindow()))
+		s.scheduleTiming(d.Value)
+	}
+}
+
+func (s *Session) pushMinimum(q *ackTiming, x ackTimingPoint) {
+	window := s.queueWindow()
 	cutoff := x.at.Add(-window)
-	for q.head < len(q.minima) && q.minima[q.head].at <= cutoff {
-		q.head++
+	s.expireMinima(q, cutoff)
+	for q.tail != nil && q.tail.x >= x.x {
+		s.unlinkTiming(q, q.tail)
 	}
-	// Prefer the newest minimum in a tie.
-	for len(q.minima) > q.head && q.minima[len(q.minima)-1].x >= x.x {
-		q.minima = q.minima[:len(q.minima)-1]
+	if q.last.at > cutoff && q.last.x < x.x {
+		if !s.fundObservation(timingCost) {
+			// Do not publish a partial minimum. Keep accepting ACKs and
+			// rebuilding the suffix until the omitted sample has expired.
+			s.clearTiming(q)
+			q.missingUntil = q.last.at.Add(window)
+			return
+		}
+		n := &timingNode{ackTimingPoint: q.last, prev: q.tail}
+		if q.tail == nil {
+			q.first = n
+		} else {
+			q.tail.next = n
+		}
+		q.tail = n
 	}
-	if q.head > 0 && q.head*2 >= len(q.minima) {
-		q.minima = slices.Delete(q.minima, 0, q.head)
-		q.head = 0
-	}
-	q.minima = append(q.minima, x)
+	s.scheduleTiming(q)
 }
 
 func (s *Session) queueOnLane(il *inLane) queueEstimate {
 	q := il.timing
-	if q == nil || !q.compared {
+	if q == nil || !q.compared || s.now < q.missingUntil {
 		return queueEstimate{}
 	}
 	window := s.queueWindow()
@@ -100,9 +235,12 @@ func (s *Session) queueOnLane(il *inLane) queueEstimate {
 		return queueEstimate{}
 	}
 	// Expiring a minimum changes the estimate even with no new ACKs.
-	live := q.minima[q.head:]
-	i := sort.Search(len(live), func(i int) bool { return live[i].at > cutoff })
-	minimum := live[i]
+	s.expireMinima(q, cutoff)
+	s.scheduleTiming(q)
+	minimum := &q.last
+	if q.first != nil {
+		minimum = &q.first.ackTimingPoint
+	}
 	delay := MulD(q.last.x-minimum.x, Microsecond)
 	expiry := min(q.previous, minimum.at).Add(window)
 	return queueEstimate{at: q.last.at, until: expiry, valid: true, delay: delay,

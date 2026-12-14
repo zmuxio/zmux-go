@@ -205,9 +205,9 @@ func addrPort(a net.Addr) netip.AddrPort {
 // streamPipe adapts a bidirectional QUIC stream the peer opened to a pipe
 // input. A stream of a connection whose handshake is still running is read
 // from now on into its early bytes (earlyIn).
-func streamPipe(qc *quic.Conn, s *quic.Stream) zmux.PipeIO {
+func streamPipe(qc *quic.Conn, s *quic.Stream, budget *zmux.ListenerAdapter) zmux.PipeIO {
 	q := &qStream{qc: qc, s: s}
-	q.in = readEarlyIn(qc, s)
+	q.in = readEarlyIn(qc, s, budget)
 	return q.pipe()
 }
 
@@ -313,7 +313,7 @@ func (q *qStream) Abort(_ error) {
 	_, s := q.cur()
 	q.send.Abort(func() { s.CancelWrite(carrierFailed) })
 	q.wEnd.Do(q.halfEnded)
-	q.rOnce.Do(func() { s.CancelRead(carrierFailed); q.halfEnded() })
+	q.rOnce.Do(func() { s.CancelRead(carrierFailed); q.in.discard(); q.halfEnded() })
 }
 
 // CarrierConn is the QUIC connection (lanes are its streams).
@@ -392,10 +392,11 @@ func (q *qStream) RestartEarly(ctx context.Context) (zmux.PipeIO, error) {
 	return zmux.PipeIO{R: r, W: r}, nil
 }
 
-// UsedEarlyData reports a server stream that arrived in 0-RTT.
+// UsedEarlyData reports whether this stream read ahead peer bytes during
+// the handshake. Connection resumption also describes the client's send
+// direction and says nothing about early bytes received on this stream.
 func (q *qStream) UsedEarlyData() bool {
-	qc, _ := q.cur()
-	return qc.ConnectionState().Used0RTT
+	return q.in != nil && q.in.received.Load()
 }
 
 // HandshakeComplete is closed once the connection's handshake completed.
@@ -462,6 +463,7 @@ func (r *qReader) Close() error {
 	q.rOnce.Do(func() {
 		_, s := q.cur()
 		s.CancelRead(carrierFailed)
+		q.in.discard()
 		q.halfEnded()
 	})
 	return nil
@@ -496,12 +498,15 @@ func (l *laneWriter) CarrierSampler() *carrierstats.Sampler   { return Connectio
 
 // laneReader is an inbound lane (or a stream to be classified).
 type laneReader struct {
-	s    *quic.ReceiveStream
-	qc   *quic.Conn
-	once sync.Once
+	complete, failed <-chan struct{}
+	s                *quic.ReceiveStream
+	qc               *quic.Conn
+	once             sync.Once
 }
 
-func (l *laneReader) Read(p []byte) (int, error) { return l.s.Read(p) }
+func (l *laneReader) HandshakeComplete() <-chan struct{} { return l.complete }
+func (l *laneReader) HandshakeFailed() <-chan struct{}   { return l.failed }
+func (l *laneReader) Read(p []byte) (int, error)         { return l.s.Read(p) }
 func (l *laneReader) Close() error {
 	l.once.Do(func() { l.s.CancelRead(carrierFailed) })
 	return nil

@@ -181,13 +181,21 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 				c = reg.candidate(c.ID)
 				after := ctl.opts.DialAfter[c.ID]
 				if now.Before(after) {
-					ctl.suppressStart(&demand, candKey(c.CacheKey, c), after, ErrControllerDialAfter)
-					next = earliest(next, after)
+					retry, err := ctl.admissible(c, AttemptBootstrap, &demand, 1, time.Time{})
+					if errors.Is(err, net.ErrClosed) {
+						return nil, err
+					}
+					if !retryGate(err) {
+						err = ErrControllerDialAfter
+					}
+					wake := latest(retry, after)
+					ctl.suppressStart(&demand, candKey(c.CacheKey, c), time.Time{}, err)
+					next = earliest(next, wake)
 					continue
 				}
 				work, at, err := ctl.acquire(c, AttemptBootstrap, &demand, 1, time.Time{})
 				if err != nil {
-					ctl.suppressStart(&demand, candKey(c.CacheKey, c), at, err)
+					ctl.suppressStart(&demand, candKey(c.CacheKey, c), time.Time{}, err)
 					next = earliest(next, at)
 					if sharedControllerBlock(err) {
 						blocked = err
@@ -299,7 +307,7 @@ func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Confi
 	req := OpenRequest{Cause: AttemptBootstrap, Need: Both, Stage: OpenBootstrap,
 		Layout: []AttachmentSpec{{Directions: Both}}, Credential: cfg.CarrierCredential, Lifetime: life}
 	started := false
-	ps, panicked, err := invokeOpener(attempt, cfg, func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
+	ps, panicked, err := invokeOpener(attempt, cfg.Logger, func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 		id, err := starts.start(attempt, cfg.ClockDomain, work.key)
 		if err != nil {
 			return nil, err
@@ -358,7 +366,7 @@ func (ctl *SessionController) bootstrap(cfg *Config, resource bootstrapResource,
 		_ = ctl.cache.update(key, CacheUsable, CarrierObservation{})
 		ctl.cache.confirmRecovery(key)
 		var pd *pipeDrv
-		c.peek(func() { pd = c.pipes[0] })
+		c.peek(func() { pd = c.pipes.get(0) })
 		if pd == nil {
 			resource.endLife()
 		} else {

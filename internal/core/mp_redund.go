@@ -56,7 +56,7 @@ func (s *Session) pipeIdle(p *Pipe) bool {
 
 // copyBound is max(spread_chunk, retransmit budget / 64).
 func (s *Session) copyBound() uint64 {
-	return max64(uint64(s.cfg.SpreadChunk), s.retransmitBudget()/64)
+	return max64(uint64(s.cfg.SpreadChunk), s.retransmitTarget()/64)
 }
 
 // copyLeft is the part of a copy still owed and unacknowledged.
@@ -222,15 +222,22 @@ func (s *Session) writeCopies(d *decision, w *recWriter, q *[]*copyRec) {
 			cq = cq[1:]
 			continue
 		}
+		slot, ackOK := st.planAck(w, start, n)
+		if !ackOK {
+			return
+		}
 		if !w.stream(st.id, start, data, blk, fin, -1) {
 			return
 		}
 		s.replicaBytes(charged, true)
 		sp.q.markHandoffs(w.b, start, start+n)
-		w.logFrame(frameDesc{kind: dStream, id: st.id, off: start, n: n, fin: fin})
+		if slot {
+			sp.mps.pending++
+		}
+		w.logFrame(frameDesc{kind: dStream, id: st.id, off: start, n: n, fin: fin, ackSlot: slot})
 		w.spendData(n)
 		st.countFrame(start, n)
-		s.stats.BytesRedundant += n
+		s.pathStats().BytesRedundant += n
 		p.mp.redundantBytes += n
 		if start+n >= end {
 			c.queued = false

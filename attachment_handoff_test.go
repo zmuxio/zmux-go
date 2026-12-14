@@ -361,7 +361,7 @@ func TestTakeWaitsForLaneCloseAndPendingOpen(t *testing.T) {
 		command := func() {
 			var action pendingAct
 			e.server.locked(func() {
-				pd := e.server.pipes[uint64(p.ID())]
+				pd := e.server.pipes.get(uint64(p.ID()))
 				pd.opener = opener
 				action = e.server.resolveActionLocked(core.Action{Kind: core.ActOpenLane, Pipe: pd.id})
 			})
@@ -467,7 +467,7 @@ func (w *gatedAbort) Abort(error)                 { close(w.abortStarted); <-w.a
 func TestAttachmentWaitsForGraceAbort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := &gatedAbort{make(chan struct{}), make(chan struct{}), make(chan struct{})}
-		c := &Conn{cfg: &Config{}}
+		c := &Conn{cfg: &defaultDriverConfig}
 		pd := &pipeDrv{c: c, hc: newHalfCloser(PipeIO{W: w})}
 		owner := newAttachment(nil, true)
 		owner.attach(pd)
@@ -741,7 +741,7 @@ func TestLaneAbortInterruptsClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := &gatedAbort{make(chan struct{}), make(chan struct{}), make(chan struct{})}
 		lo := &laneOut{w: w}
-		pd := &pipeDrv{c: &Conn{cfg: &Config{}}, hc: newHalfCloser(PipeIO{}), lanes: map[uint64]*laneOut{1: lo}}
+		pd := &pipeDrv{c: &Conn{cfg: &defaultDriverConfig}, hc: newHalfCloser(PipeIO{}), lanes: map[uint64]*laneOut{1: lo}}
 		owner := newAttachment(nil, true)
 		owner.attach(pd)
 		owner.release()

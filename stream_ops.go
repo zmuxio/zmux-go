@@ -182,7 +182,7 @@ func (h *handle) waitSendCapacity(ctx context.Context, n uint64) (uint64, error)
 	c := h.c
 	var cp uint64
 	waiting := false
-	err := h.awaitWrite(ctx, false, func() (bool, error) {
+	err := h.awaitWrite(ctx, false, nil, func() (bool, error) {
 		if err := c.s.WriteErrOf(h.st); err != nil {
 			return false, err
 		}
@@ -218,7 +218,7 @@ func (h *handle) readLoan(ctx context.Context, limit int) (view core.Span, err e
 		limit = 1 << 20
 	}
 	eof := false
-	err = h.awaitRead(ctx, false, func() (bool, error) {
+	err = h.awaitRead(ctx, waitRead, func() (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -254,7 +254,7 @@ func (h *handle) writeChunkProgress(ctx context.Context, ch Chunk) (int, error) 
 	if len(p) == 0 {
 		return 0, nil
 	}
-	err := h.awaitWrite(ctx, true, func() (bool, error) {
+	err := h.awaitWrite(ctx, true, buf, func() (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -288,7 +288,7 @@ func (h *handle) waitWritable(ctx context.Context) (uint64, error) {
 	defer h.wmu.Unlock()
 	c := h.c
 	var room uint64
-	err := h.awaitWrite(ctx, true, func() (bool, error) {
+	err := h.awaitWrite(ctx, true, nil, func() (bool, error) {
 		var err error
 		room, err = c.s.WritableRoom(h.st)
 		return room > 0, err
@@ -310,6 +310,7 @@ func (h *handle) tryWrite(p []byte) (int, error) {
 	return lockedResult(c, func() (int, error) {
 		c.s.SetNow(c.clk.now())
 		n, err := c.s.Write(h.st, p, false)
+		c.s.EndTryWrite(h.st)
 		return n, apiErr(err)
 	})
 }
@@ -337,7 +338,7 @@ func (h *handle) waitDatagram(ctx context.Context, read func() bool) error {
 	defer h.dmu.Unlock()
 	c := h.c
 	end := false
-	_, err := h.waitOn(ctx, &h.dsig, nil, h.rwait, func() (bool, error) {
+	_, err := h.waitOn(ctx, waitDatagram, func() (bool, error) {
 		c.s.SetNow(c.clk.now())
 		if read() {
 			return true, nil
@@ -395,7 +396,7 @@ func (h *handle) readFrom(r io.Reader) (int64, error) {
 	var n int64
 	for {
 		var buf []byte
-		err := h.awaitWrite(context.Background(), true, func() (bool, error) {
+		err := h.awaitWrite(context.Background(), true, nil, func() (bool, error) {
 			var err error
 			buf, err = c.s.WriteSpace(h.st, 1<<30)
 			return len(buf) > 0, err
@@ -543,15 +544,15 @@ func (s *Stream) Replayable() bool {
 // initial is advertised at once when it is above the window in force; credit
 // already advertised is never withdrawn, so a lower initial only changes what
 // ReceiveWindow reads back. limit caps auto-tuning, 0 making the cap
-// automatic (whatever the session's configuration says). An initial below
-// 4 KiB or a nonzero limit below initial is ErrInvalidConfig and changes
+// automatic (whatever the session's configuration says). An initial of
+// 0 or a nonzero limit below initial is ErrInvalidConfig and changes
 // nothing.
 func (s *Stream) SetReceiveWindow(initial, limit uint64) error {
 	defer runtime.KeepAlive(s)
 	return s.h.do(func(c *core.Session) error { return c.SetReceiveWindow(s.h.st, initial, limit) })
 }
 
-// SetSendBuffer bounds the stream's written-but-unreleased bytes.
+// SetSendBuffer bounds the stream's unsent bytes.
 func (s *Stream) SetSendBuffer(n uint64) {
 	defer runtime.KeepAlive(s)
 	_ = s.h.do(func(c *core.Session) error { c.SetSendBuffer(s.h.st, n); return nil })
@@ -573,7 +574,7 @@ func (s *Stream) Scheduler() Scheduler {
 	return s.h.scheduler()
 }
 
-// SendBuffer returns the bound of the stream's written-but-unreleased
+// SendBuffer returns the bound of the stream's unsent
 // bytes: the value SetSendBuffer set, else the one the session's
 // configuration gave it. It does not fail or wait.
 func (s *Stream) SendBuffer() int {
@@ -629,6 +630,9 @@ func (s *Stream) Reject() { defer runtime.KeepAlive(s); s.h.reject() }
 // room for it.
 func (s *Stream) TryWriteAll(p []byte) (bool, error) {
 	defer runtime.KeepAlive(s)
+	if s == nil || s.h == nil {
+		return false, net.ErrClosed
+	}
 	return s.h.tryWriteAll(p)
 }
 
@@ -639,6 +643,9 @@ func (s *Stream) TryWriteAll(p []byte) (bool, error) {
 // while it waits.
 func (s *Stream) TryWrite(p []byte) (int, error) {
 	defer runtime.KeepAlive(s)
+	if s == nil || s.h == nil {
+		return 0, net.ErrClosed
+	}
 	return s.h.tryWrite(p)
 }
 
@@ -656,6 +663,9 @@ func (s *Stream) TryWrite(p []byte) (int, error) {
 // the two in one goroutine, WaitWritable then TryWrite.
 func (s *Stream) WaitWritable(ctx context.Context) (uint64, error) {
 	defer runtime.KeepAlive(s)
+	if s == nil || s.h == nil {
+		return 0, net.ErrClosed
+	}
 	return s.h.waitWritable(ctx)
 }
 
@@ -819,7 +829,7 @@ func (s *SendStream) WaitSendCapacity(ctx context.Context, n uint64) (uint64, er
 	return s.h.waitSendCapacity(ctx, n)
 }
 
-// SetSendBuffer bounds the stream's written-but-unreleased bytes.
+// SetSendBuffer bounds the stream's unsent bytes.
 func (s *SendStream) SetSendBuffer(n uint64) {
 	defer runtime.KeepAlive(s)
 	_ = s.h.do(func(c *core.Session) error { c.SetSendBuffer(s.h.st, n); return nil })
@@ -838,7 +848,7 @@ func (s *SendStream) Scheduler() Scheduler {
 	return s.h.scheduler()
 }
 
-// SendBuffer returns the bound of the stream's written-but-unreleased
+// SendBuffer returns the bound of the stream's unsent
 // bytes, as Stream.SendBuffer.
 func (s *SendStream) SendBuffer() int {
 	defer runtime.KeepAlive(s)
@@ -866,18 +876,27 @@ func (s *SendStream) SetReliableBoundary() {
 // TryWriteAll writes all of p now, or nothing.
 func (s *SendStream) TryWriteAll(p []byte) (bool, error) {
 	defer runtime.KeepAlive(s)
+	if s == nil || s.h == nil {
+		return false, net.ErrClosed
+	}
 	return s.h.tryWriteAll(p)
 }
 
 // TryWrite writes the prefix of p that fits now, as Stream.TryWrite.
 func (s *SendStream) TryWrite(p []byte) (int, error) {
 	defer runtime.KeepAlive(s)
+	if s == nil || s.h == nil {
+		return 0, net.ErrClosed
+	}
 	return s.h.tryWrite(p)
 }
 
 // WaitWritable waits for room for a write (see Stream.WaitWritable).
 func (s *SendStream) WaitWritable(ctx context.Context) (uint64, error) {
 	defer runtime.KeepAlive(s)
+	if s == nil || s.h == nil {
+		return 0, net.ErrClosed
+	}
 	return s.h.waitWritable(ctx)
 }
 

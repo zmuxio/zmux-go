@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/seal"
@@ -145,11 +146,16 @@ func TestCommitPastDeadlineAccepted(t *testing.T) {
 }
 
 // lateCommit commits well after the handshake deadline.
-type lateCommit struct{ gate }
+type lateCommit struct {
+	gate
+	clk *timeshim.Fake
+}
 
 func (g *lateCommit) Commit(ctx context.Context, _ seal.CommitRequest) (any, error) {
-	<-ctx.Done()
-	time.Sleep(600 * time.Millisecond)
+	g.clk.Advance(1100 * time.Millisecond)
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, errors.New("commit did not see the carrier deadline")
+	}
 	return "late", nil
 }
 
@@ -160,8 +166,16 @@ func TestSessionHandshakeStartsAtCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	f := newFixture(t)
-	f.server.Gate = &lateCommit{gate: gate{handle: f.handle, psk: f.psk}} //nolint:modernize // embedlit: the go1.27 compiler rejects the elided form
-	lc := &zmux.ListenerConfig{WrapPipe: &f.server, Config: &zmux.Config{HandshakeTimeout: 500 * time.Millisecond}}
+	clk := timeshim.NewFake(time.Unix(1, 0))
+	g := &lateCommit{clk: clk}
+	g.handle, g.psk = f.handle, f.psk
+	f.server.Gate = g
+	// Commit also outlasts the entire first-record interval. Both
+	// clocks must still have their full interval when Seal returns.
+	lc := &zmux.ListenerConfig{
+		WrapPipe: &f.server, FirstRecordTimeout: 250 * time.Millisecond,
+		Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk), HandshakeTimeout: 500 * time.Millisecond},
+	}
 	l, addr := listen(t, ctx, lc)
 	p, err := seal.Establish(ctx, zmux.NetPipe(dial(t, addr)), &f.client)
 	if err != nil {

@@ -112,8 +112,11 @@ func TestWriteMessages(t *testing.T) {
 	r := srv.R.(zmux.MessageReader)
 	for _, m := range msgs {
 		got, err := r.ReadMessage(zmux.MaxRecordSize)
-		if err != nil || !bytes.Equal(got.Bytes(), m) {
-			t.Fatalf("read %d bytes, %v", got.Len(), err)
+		if err != nil {
+			t.Fatalf("read message: %v", err)
+		}
+		if !bytes.Equal(got.Bytes(), m) {
+			t.Fatalf("read %d bytes", got.Len())
 		}
 		got.Release()
 	}

@@ -76,7 +76,7 @@ func (p *Pipe) feedback() *datagramFeedback {
 }
 
 func (s *Session) datagramArrival(p *Pipe, channel bool, seq uint64) {
-	if p == nil || p.in == nil || p.in.ended || !s.feat.DatagramFamily || s.gates.MaxDatagram == 0 {
+	if p == nil || p.in == nil || p.in.ended || !s.feat.Family || s.gates.MaxDatagram == 0 {
 		return
 	}
 	s.dgState()
@@ -100,7 +100,7 @@ func (s *Session) datagramDispatch(p *Pipe, channel bool, seq uint64) {
 }
 
 func (s *Session) datagramDispatchAt(p *Pipe, channel bool, seq uint64, at Time) {
-	if !s.feat.DatagramFamily || !s.gates.DatagramAck {
+	if !s.feat.Family || !s.gates.DatagramAck {
 		return
 	}
 	h := &p.feedback().sent[b2i(channel)]
@@ -108,7 +108,7 @@ func (s *Session) datagramDispatchAt(p *Pipe, channel bool, seq uint64, at Time)
 }
 
 func (s *Session) datagramDispatchPending(p *Pipe, seq uint64) {
-	if s.feat.DatagramFamily && s.gates.DatagramAck {
+	if s.feat.Family && s.gates.DatagramAck {
 		p.feedback().sent[1].add(datagramDispatch{seq: seq, at: s.now, pending: true, earlyAck: Never})
 	}
 }
@@ -196,7 +196,7 @@ func (h *datagramDispatches) observe(e *datagramDispatch, at, now Time, largest 
 	}
 	e.acknowledged = true
 	h.acknowledged++
-	if !largest || delay >= uint64(elapsed/Microsecond) {
+	if !largest || elapsed < 0 || delay > uint64(elapsed/Microsecond) {
 		return
 	}
 	sample := elapsed/Microsecond - Duration(delay)
@@ -325,7 +325,7 @@ func (s *Session) resetReportWake() {
 
 func (s *Session) nextDatagramReport() Time {
 	d := s.dg
-	if d == nil || s.state >= StateClosing || !s.feat.DatagramFamily {
+	if d == nil || s.state >= StateClosing || !s.feat.Family {
 		return Never
 	}
 	next := d.reportTimers.Next()

@@ -75,8 +75,7 @@ type PipeOptions struct {
 	Direction Direction
 	// Hold joins the attachment held (MULTIPATH.md Section 9.1): it stays
 	// joined and probed but carries no traffic in either direction until
-	// PipeUpdate.Hold releases it. AddPipe fails with ErrNotNegotiated when
-	// the peer does not support holding.
+	// PipeUpdate.Hold releases it.
 	Hold bool
 	// ReturnOnReply makes AddPipe return at the verified Reply instead of
 	// once the peer has attached the pipe. The caller then keeps the
@@ -169,7 +168,7 @@ func (p *Pipe) admittedValue() any {
 		return p.c.admitted
 	}
 	return lockedValue(p.c, func() any {
-		if pd := p.c.pipes[p.id]; pd != nil {
+		if pd := p.c.pipes.get(p.id); pd != nil {
 			return pd.admitted
 		}
 		return nil
@@ -376,7 +375,7 @@ func (c *Conn) addPipe(p PipeIO, o PipeOptions, j core.JoinOptions, out *joinOut
 		}
 		info.Framing, info.WriteOverhead, info.MaxRecord = core.FramingRecords, overhead, maxRec
 		info.Channel, info.Lanes, info.TLS = false, false, false
-		pd.opener, pd.ch = nil, nil
+		pd.opener, pd.channel = nil, nil
 	}
 	j.In, j.Out, j.OutSig, j.Kind = info, info, &pd.writer.poll, uint8(p.Carrier)
 	var driver *pipeDrv
@@ -428,9 +427,9 @@ func (c *Conn) addPipe(p PipeIO, o PipeOptions, j core.JoinOptions, out *joinOut
 		c.bindCarrierLocked(pd)
 		out.holdLocked(id, pd.end)
 		pd.id = id
-		c.pipes[id] = pd
+		c.pipes.set(id, pd)
 		o.RecordMode = Set(RecordMode(j.Mode))
-		pd.end.opts = o
+		*pd.end.mutableOptions() = o
 		driver = pd
 		return &Pipe{c: c, id: id, end: pd.end}, nil
 	})
@@ -512,8 +511,7 @@ type PipeUpdate struct {
 	// hold: a hold the peer placed (PipeStats.HeldBy) stays until the
 	// peer releases it, and a hold never ends by itself. Holding the last
 	// pipe that is not held suspends the session when it resumes, and
-	// otherwise closes it with NO_VIABLE_PATH. ErrNotNegotiated when the
-	// peer does not support holding; nothing changes then.
+	// otherwise closes it with NO_VIABLE_PATH.
 	Hold Change[bool]
 }
 
@@ -635,7 +633,7 @@ func (p *Pipe) held() *PipeOptions {
 	if p.end == goneEnd {
 		return new(PipeOptions)
 	}
-	return &p.end.opts
+	return p.end.mutableOptions()
 }
 
 // change applies one Change of an update to the option it names: Set takes
@@ -685,7 +683,7 @@ func (p *Pipe) Options() PipeOptions {
 	}
 	c := p.c
 	return lockedValue(c, func() PipeOptions {
-		o := p.end.opts
+		o := p.end.options()
 		if pi, ok := c.s.PipeInfo(p.id); ok {
 			switch {
 			case pi.HasOut && !pi.HasIn:
@@ -720,19 +718,23 @@ func (p *Pipe) Done() <-chan struct{} {
 // and the session's error when the session ended first. Wait does not
 // remove the pipe: it waits for Close, Abort or the pipe's own end.
 func (p *Pipe) Wait() error {
+	if p == nil || p.c == nil {
+		return net.ErrClosed
+	}
 	e, c := p.end, p.c
 	<-p.Done()
 	if e == goneEnd {
 		return nil
 	}
-	select {
-	case <-e.retired:
-	default:
-		return c.closedErr()
-	}
-	return lockedError(c, func() error {
-		return e.err
+	var err error
+	c.peek(func() {
+		if e.retired {
+			err = e.err
+		} else {
+			err = c.errLocked()
+		}
 	})
+	return err
 }
 
 // Revalidate probes an outbound pipe with PIPE_PING and holds back new stream
@@ -981,11 +983,12 @@ type PipeStats struct {
 	// its shaping instances; ShapingStats sums them over all pipes.
 	Injections shaping.InjectionStats
 	// RecordSplits counts the MaxLen/Flush record boundaries priced on the
-	// pipe under a budget profile.
+	// pipe.
 	RecordSplits shaping.RecordSplitStats
-	// Grants counts the overhead grants of the pipe's shaping instances and
-	// the ongoing shaping bytes of its output (shaping.Stats.Grants sums them).
-	Grants shaping.GrantStats
+	// Shaping are the account readings of the pipe's outbound attachment:
+	// its pipe accounts in full, and of each direction account what the
+	// pipe's own units paid (Conn.ShapingReadings sums the session).
+	Shaping shaping.Readings
 	// ReplaceBy is the scheduled make-before-break replacement time.
 	// It is zero when no replacement time is scheduled.
 	ReplaceBy time.Time
@@ -1029,8 +1032,8 @@ type PipeStats struct {
 	Weight          uint64        // gauge: outbound weight
 	SmoothedRTT     time.Duration // estimate
 	MinRTT          time.Duration // estimate
-	LatestRTT       time.Duration // most recent RTT sample of this pipe; 0: none yet
-	SinceLastRTT    time.Duration // age of that sample on the session clock; 0 when LatestRTT is 0
+	LatestRTT       time.Duration // most recent protocol RTT sample, when HasRTT
+	SinceLastRTT    time.Duration // age of that sample on the session clock
 	RTTVar          time.Duration // estimate
 	OneWayDelay     time.Duration // estimate; needs acknowledgements
 	DeliveryRate    uint64        // R_p in bytes per second, estimate; needs acknowledgements
@@ -1077,6 +1080,7 @@ type PipeStats struct {
 	// 0 included; LanesRefused counts own outbound lanes refused.
 	LanesOut, LanesIn uint64
 	LanesRefused      uint64
+	HasRTT            bool       // the protocol completed an RTT measurement
 	RecordMode        RecordMode // who protects its records
 	Local             bool       // this endpoint joined the attachment
 	// PeerAttached reports that the peer has attached the pipe
@@ -1167,7 +1171,7 @@ type outboundSample struct {
 
 func (c *Conn) outboundSampleLocked(st PipeStats) outboundSample {
 	if st.Outbound != OutboundNone {
-		if pd := c.pipes[uint64(st.PipeID)]; pd != nil {
+		if pd := c.pipes.get(uint64(st.PipeID)); pd != nil {
 			return outboundSample{sampler: pd.sampler, writer: pd.hc.io.W}
 		}
 	}
@@ -1189,7 +1193,7 @@ func (st *PipeStats) attachCarrierObservation(source outboundSample, refresh boo
 
 // endLocked is the end record of attachment id (under the lock).
 func (c *Conn) endLocked(id uint64) *pipeEnd {
-	if pd := c.pipes[id]; pd != nil {
+	if pd := c.pipes.get(id); pd != nil {
 		return pd.end
 	}
 	return goneEnd
@@ -1262,7 +1266,7 @@ func (c *Conn) datagramQuality(q core.DatagramPathQuality) *DatagramPathQuality 
 }
 
 func (c *Conn) pipeStats(pi core.PipeInfo) PipeStats {
-	st := PipeStats{Epoch: pi.Epoch, EpochKnown: pi.EpochKnown, PipeID: PipeID(pi.ID), RecordMode: c.pipeModeLocked(pi.ID), Local: pi.Local, PeerAttached: pi.PeerAttached, FateGroup: pi.FateGroup, Label: c.endLocked(pi.ID).opts.Label,
+	st := PipeStats{Epoch: pi.Epoch, EpochKnown: pi.EpochKnown, PipeID: PipeID(pi.ID), RecordMode: c.pipeModeLocked(pi.ID), Local: pi.Local, PeerAttached: pi.PeerAttached, FateGroup: pi.FateGroup, Label: c.endLocked(pi.ID).options().Label,
 		Carrier: CarrierKind(pi.Carrier), Variant: c.variantLocked(pi.ID), Outbound: OutboundState(pi.OutState), Inbound: InboundState(pi.InState),
 		AttachedFor: time.Duration(pi.AttachedFor), SuspectCount: pi.SuspectCount, FailureCount: pi.FailureCount,
 		Failure: pi.Failure, SendPriority: pi.SendPriority, SendPrioritySource: pi.PrioritySource,
@@ -1270,7 +1274,7 @@ func (c *Conn) pipeStats(pi core.PipeInfo) PipeStats {
 		MemberID: c.s.MemberOf(pi.ID), ReceivePriority: pi.ReceivePriority,
 		ReceiveStandby: pi.ReceiveStandby, RequestSeq: pi.StatusSeq, Weight: pi.Weight,
 		InProbation: pi.InProbation, Revalidating: pi.Revalidating, Eligible: pi.Eligible,
-		Writable: pi.Writable, Saturated: pi.Saturated, RTTSource: pi.RTTSource,
+		Writable: pi.Writable, Saturated: pi.Saturated, RTTSource: pi.RTTSource, HasRTT: pi.HasRTT,
 		SmoothedRTT: time.Duration(pi.SmoothedRTT), MinRTT: time.Duration(pi.MinRTT),
 		LatestRTT: time.Duration(pi.LatestRTT), SinceLastRTT: time.Duration(pi.SinceLastRTT),
 		RTTVar: time.Duration(pi.RTTVar), OneWayDelay: time.Duration(pi.OWD),
@@ -1282,7 +1286,7 @@ func (c *Conn) pipeStats(pi core.PipeInfo) PipeStats {
 		BytesDuplicateReceived: pi.BytesDuplicateRecv, PingsSent: pi.PingsSent, PingsAnswered: pi.PingsAnswered,
 		SinceLastAck: time.Duration(pi.SinceLastAck), SinceLastReceive: time.Duration(pi.SinceLastReceive),
 		SinceLastTraffic: time.Duration(pi.SinceLastTraffic), LanesOut: pi.LanesOut, LanesIn: pi.LanesIn,
-		LanesRefused: pi.LanesRefused, Injections: pi.Injections, RecordSplits: pi.RecordSplits, Grants: pi.Grants}
+		LanesRefused: pi.LanesRefused, Injections: pi.Injections, RecordSplits: pi.RecordSplits, Shaping: pi.Shaping}
 	if a := c.endLocked(pi.ID).accounting; a != nil {
 		acct := a.Snapshot()
 		st.Accounting = &acct
@@ -1333,7 +1337,7 @@ func (st *PipeStats) clearOutbound() {
 	st.ProbationUntil, st.InProbation, st.Revalidating = time.Time{}, false, false
 	st.Eligible, st.Writable, st.Saturated = false, false, false
 	st.RTTSource, st.SmoothedRTT, st.MinRTT, st.RTTVar, st.OneWayDelay, st.DeliveryRate = "", 0, 0, 0, 0, 0
-	st.LatestRTT, st.SinceLastRTT = 0, 0
+	st.LatestRTT, st.SinceLastRTT, st.HasRTT = 0, 0, false
 	st.QueuedBytes, st.QueueDelay, st.BytesInFlight = 0, 0, 0
 	st.BytesSent, st.BytesAcked, st.RecordsSent = 0, 0, 0
 	st.BytesReinjected, st.BytesOpportunistic, st.BytesRedundant = 0, 0, 0

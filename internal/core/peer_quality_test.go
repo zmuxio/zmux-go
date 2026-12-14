@@ -136,7 +136,7 @@ func TestPeerReceiveQualityDoesNotScheduleIdleMultipathACK(t *testing.T) {
 }
 
 // A client that only downloads sends ACK-only records, which elicit no
-// PIPE_ACK: the server's reports ride its data records (MULTIPATH.md §6.7).
+// PIPE_ACK: the server's reports ride its data records (MULTIPATH.md Section 6.7).
 func TestPeerReceiveQualityRidesDownloadDataRecords(t *testing.T) {
 	cfg := cwConfigs()
 	for i := range cfg {

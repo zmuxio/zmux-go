@@ -37,8 +37,11 @@ func TestPacketEgressReplacementAndControl(t *testing.T) {
 				t.Fatalf("write %d: %v, %v", id, form, err)
 			}
 			p, err := r.ReadPacket(ctx, nil)
-			if err != nil || p.Datagram != (f == PacketFormDatagram) || p.ContextID != id || len(p.Data) != n {
-				t.Fatalf("read %d: got context=%d len=%d datagram=%v, %v", id, p.ContextID, len(p.Data), p.Datagram, err)
+			if err != nil {
+				t.Fatalf("read packet: %v", err)
+			}
+			if p.Datagram != (f == PacketFormDatagram) || p.ContextID != id || len(p.Data) != n {
+				t.Fatalf("read %d: got context=%d len=%d datagram=%v", id, p.ContextID, len(p.Data), p.Datagram)
 			}
 		}
 		set()

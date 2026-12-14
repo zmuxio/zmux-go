@@ -145,7 +145,7 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 	})
 }
 
-// A report needs no PIPE_ACK in its record (MULTIPATH.md §6.7): one that
+// A report needs no PIPE_ACK in its record (MULTIPATH.md Section 6.7): one that
 // rides a record without one is accepted and projected, its time mapped
 // with the SRTT/2 fallback when no ACK Time estimate exists.
 func TestPeerReceiveQualityWithoutACKIsProjected(t *testing.T) {

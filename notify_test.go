@@ -450,11 +450,11 @@ func TestRelayStreamIdleNoGoroutine(t *testing.T) {
 		}()
 		// The stream side is idle once it has parked on a fresh notification
 		// and its last copy task has exited. The relay caller waits on the other side.
-		waitIdle := func(previous *readNote) *readNote {
+		waitIdle := func(previous *func()) *func() {
 			t.Helper()
 			synctest.Wait()
-			armed := ss.h.rnote.Load()
-			if armed == nil || armed == previous || armed.done.Load() || ss.h.readableNow() {
+			armed := ss.h.rsig.Hook.Load()
+			if armed == nil || armed == previous || ss.h.readableNow() {
 				t.Fatal("idle relay did not park on a fresh notification")
 			}
 			if got := relayStreamReaders(); got != "" {

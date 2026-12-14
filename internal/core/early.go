@@ -30,9 +30,7 @@ type earlyHold struct {
 // sends are final.
 func (s *Session) CarrierEarlyAccepted() {
 	s.earlyHold, s.earlyAccepted = nil, true
-	s.shapingEarn(s.earlyEarn)
 	s.finishEarlyShape(true)
-	s.earlyEarn = 0
 	if s.early != nil {
 		s.early.carrier = false
 	}
@@ -49,9 +47,8 @@ func (s *Session) releaseProvisional() {
 			continue
 		}
 		sp := &st.snd
-		h := s.heldEnter(st)
 		sp.q.release(min64(sp.sent, sp.q.end))
-		s.heldLeave(st, h)
+		s.syncUnsent(st)
 		s.sendChanged(st)
 		if sp.finSent && sp.state == sendDataSent && !sp.reset {
 			s.sendTerminal(st, sendDataRecvd)
@@ -65,7 +62,6 @@ func (s *Session) releaseProvisional() {
 // one the peer can read. Nothing changes once the peer's parameters
 // arrived (the peer saw the flight).
 func (s *Session) EarlyDiscarded() {
-	s.earlyEarn = 0
 	s.finishEarlyShape(false)
 	p := s.pipe(0)
 	if p == nil || s.peerSeen || p.out == nil {
@@ -101,10 +97,11 @@ func (s *Session) RestartEarly(info CarrierInfo, sig *WriteSignal, replaced bool
 			}
 		}
 	}
+	// The restart continues the attachment's accounts: what the rejected
+	// flight spent is not restored.
 	p.out = &outDir{lanes: []*outLane{{info: info, confirmed: true}}, sig: sig}
-	p.out.lo.offered = info.Lanes
-	p.in = &inDir{lanes: []*inLane{{info: info, expectTP: true}}}
-	s.earlyEarn = 0
+	p.out.offerLanes(info.Lanes)
+	p.in = &inDir{lanes: []*inLane{{info: info.inbound(), expectTP: true}}}
 	s.finishEarlyShape(false)
 	s.conn.sent = 0
 	// The early sends are re-issued after the peer's parameters, with the
@@ -257,8 +254,27 @@ func (s *Session) earlyAdopt() {
 
 // CarrierEarlyIn marks a server whose bootstrap carrier accepted carrier
 // early data: streams the peer opens are replayable until the carrier's
-// handshake completes (CarrierHandshakeDone).
-func (s *Session) CarrierEarlyIn() { s.carrierEarlyIn = true }
+// handshake completes (CarrierHandshakeDone). plainQMux is the carrier's
+// evidence that it bound that early data to a plain QMux resumption
+// context (SPEC.md Section 6.1.2); without it the context is unknown.
+func (s *Session) CarrierEarlyIn(plainQMux bool) {
+	s.carrierEarlyIn, s.earlyPlainContext = true, plainQMux
+}
+
+// earlyFrameAllowed is the one rule for every frame of carrier early data
+// (SPEC.md Section 6.1.2): the handshake frames go as usual; an application
+// frame needs the carrier's plain QMux evidence, a plain QMux peer, and
+// must be STREAM.
+func (s *Session) earlyFrameAllowed(k wire.Kind) bool {
+	switch k {
+	case wire.KindTransportParams, wire.KindPadding, wire.KindPing, wire.KindClose:
+		return true
+	case wire.KindStream:
+		return s.earlyPlainContext && !s.peerZmux
+	default:
+		return false
+	}
+}
 
 // CarrierHandshakeDone ends the replayable period: streams opened later
 // are not replayable, while a stream that arrived in early data stays so

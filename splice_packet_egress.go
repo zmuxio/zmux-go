@@ -27,6 +27,9 @@ func (d *spliceRelay) prepareDatagramCapsules(g *spliceGroup) error {
 func (d *spliceRelay) writeGuardedCapsules(ctx context.Context, g *spliceGroup) bool {
 	if g.converted == nil {
 		if err := d.stageGuardedCapsules(ctx, g); err != nil {
+			if d.waitBudget != nil {
+				return false
+			}
 			d.dropFallback(spliceDropFor(err))
 			return true
 		}
@@ -39,6 +42,7 @@ func (d *spliceRelay) stageGuardedCapsules(ctx context.Context, g *spliceGroup) 
 	members := make([]core.SpliceCapsuleMember, len(g.parts))
 	var err error
 	h.c.locked(func() {
+		defer claimFunding(&d.waitBudget).Recycle()
 		if err = ctx.Err(); err != nil {
 			return
 		}
@@ -64,7 +68,8 @@ func (d *spliceRelay) stageGuardedCapsules(ctx context.Context, g *spliceGroup) 
 			o.DeadlineMode, o.Deadline = core.DatagramDeadlineAt, deadline
 		}
 		r := core.DatagramRequest{Stream: h.st, Context: g.meta.ContextID, Options: o, At: g.targetAt,
-			Representation: core.DatagramOrCapsule, PacketMax: d.sizes.packet}
+			Representation: d.packetPolicy.representation(), PacketMax: d.sizes.packet}
+		r.Funding = &d.waitBudget
 		err = s.StageSpliceCapsules(r, g.egress, deadline, members)
 	})
 	if err == nil {

@@ -34,7 +34,7 @@ func channelSession(t testing.TB, ch *testChannel, negotiated bool) (*Session, *
 
 func channelSessionWithConfig(t testing.TB, cfg Config, ch *testChannel, negotiated bool) (*Session, *Pipe) {
 	t.Helper()
-	cfg.Local.Has |= wire.HasDatagram | wire.HasDatagramFamily
+	cfg.Local.Has |= wire.HasDatagram | wire.HasFamily
 	cfg.Local.MaxDatagramFrameSize = 65535
 	s := New(cfg, 0)
 	info := CarrierInfo{Channel: ch != nil}
@@ -48,7 +48,7 @@ func channelSessionWithConfig(t testing.TB, cfg Config, ch *testChannel, negotia
 	s.state = StateActive
 	s.peerMaxDgram = 65535
 	s.peerMaxRecord = 65535
-	s.feat = Features{DatagramFamily: true, CarrierDatagrams: negotiated}
+	s.feat = Features{Family: true, CarrierDatagrams: negotiated}
 	s.gates.MaxDatagram = 65535
 	return s, p
 }
@@ -264,8 +264,8 @@ func TestHeldStreamDatagrams(t *testing.T) {
 		if st := s.SessionStats(); st.DatagramsReceived != 2 || st.DatagramsReceivedChannel != 2 {
 			t.Fatalf("delivered: %+v", st)
 		}
-		if len(s.dg.held) != 1 || s.dg.recvSize != uint64(len("other")+heldCost) {
-			t.Fatalf("held %d, %d bytes", len(s.dg.held), s.dg.recvSize)
+		if s.dg.held.Len() != 1 || s.dg.recvSize != uint64(len("other")) {
+			t.Fatalf("held %d, %d bytes", s.dg.held.Len(), s.dg.recvSize)
 		}
 	})
 	t.Run("in a record too", func(t *testing.T) {
@@ -288,7 +288,7 @@ func TestHeldStreamDatagrams(t *testing.T) {
 			t.Fatalf("deadline %v", at)
 		}
 		s.HandleTimeout(at)
-		if st := s.SessionStats(); st.DatagramsDroppedRecv != 1 || s.dg.recvSize != 0 || len(s.dg.held) != 0 ||
+		if st := s.SessionStats(); st.DatagramsDroppedRecv != 1 || s.dg.recvSize != 0 || s.dg.held.Len() != 0 ||
 			st.DatagramsReceived != 0 || st.DatagramsReceivedChannel != 0 {
 			t.Fatalf("not dropped once: %+v", st)
 		}
@@ -299,7 +299,7 @@ func TestHeldStreamDatagrams(t *testing.T) {
 	})
 	t.Run("byte limit drops the oldest", func(t *testing.T) {
 		s, p := channelSession(t, &testChannel{hasID: true, max: 1200}, true)
-		s.cfg.DgramRecvSize = 2 * (41 + heldCost) // two of 40 bytes and a context ID
+		s.cfg.DgramRecvSize = 2 * 40 // two payloads of 40 bytes
 		for seq, x := range []string{"1", "2", "3"} {
 			s.ReceiveChannelDatagram(p.id, streamFrame(uint64(seq), peerStream, x+string(make([]byte, 39))), 0)
 		}
@@ -319,11 +319,11 @@ func TestHeldStreamDatagrams(t *testing.T) {
 		for seq := range n {
 			s.ReceiveChannelDatagram(p.id, streamFrame(uint64(seq), peerStream, "x"), 0)
 		}
-		if bound := int(s.cfg.DgramRecvSize / heldCost); len(s.dg.held) > bound {
-			t.Fatalf("%d held, more than %d", len(s.dg.held), bound)
+		if bound := s.cfg.DgramStreamQ; s.dg.held.Len() > bound {
+			t.Fatalf("%d held, more than %d", s.dg.held.Len(), bound)
 		}
-		if st := s.SessionStats(); st.DatagramsDroppedRecv != uint64(n-len(s.dg.held)) {
-			t.Fatalf("%+v with %d held", st, len(s.dg.held))
+		if st := s.SessionStats(); st.DatagramsDroppedRecv != uint64(n-s.dg.held.Len()) {
+			t.Fatalf("%+v with %d held", st, s.dg.held.Len())
 		}
 	})
 	t.Run("above the limit", func(t *testing.T) {
@@ -339,7 +339,7 @@ func TestHeldStreamDatagrams(t *testing.T) {
 		st, _ := s.lookupStream(peerStream, true)
 		delete(s.streams, st.id) // its state discarded
 		s.ReceiveChannelDatagram(p.id, streamFrame(0, peerStream, "x"), 0)
-		if len(s.dg.held) != 0 || s.SessionStats().DatagramsDroppedRecv != 1 {
+		if s.dg.held.Len() != 0 || s.SessionStats().DatagramsDroppedRecv != 1 {
 			t.Fatal("datagram of a discarded stream held")
 		}
 		if st := s.SessionStats(); st.DatagramsReceivedChannel > st.DatagramsReceived {

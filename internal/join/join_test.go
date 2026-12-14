@@ -69,7 +69,7 @@ func TestOtherHashLength(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		a, _, err := Accept(h, Stream, psk, nil, anyGroup, false)
+		a, _, err := Accept(h, Stream, psk, nil, anyGroup)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -169,7 +169,7 @@ func TestSuite1Vectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			a, _, err := Accept(h, f, psk, binding, anyGroup, false)
+			a, _, err := Accept(h, f, psk, binding, anyGroup)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -269,7 +269,7 @@ func TestStateMisuseAndIncomplete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, p, err := Accept(h, Stream, psk, nil, anyGroup, false)
+	a, p, err := Accept(h, Stream, psk, nil, anyGroup)
 	if err != nil || p.Pipe.ID != 2 {
 		t.Fatal(err)
 	}
@@ -330,7 +330,7 @@ func testBoundHello(t *testing.T) (Hello, []byte, []byte) {
 
 func TestBoundIsConfirmedAtAccept(t *testing.T) {
 	h, psk, b := testBoundHello(t)
-	a, _, err := Accept(h, Message, psk, b, anyGroup, false)
+	a, _, err := Accept(h, Message, psk, b, anyGroup)
 	if err != nil || !a.Confirmed() {
 		t.Fatal(err)
 	}
@@ -372,8 +372,8 @@ func TestReservedTypeFourSkipped(t *testing.T) {
 func TestAcceptBindingLength(t *testing.T) {
 	h, psk, b := testBoundHello(t)
 	for _, n := range []int{1, BindingLen - 1, BindingLen + 1} {
-		if _, _, err := Accept(h, Message, psk, b[:min(n, BindingLen)], anyGroup, false); n > BindingLen {
-			_, _, err = Accept(h, Message, psk, append(bytes.Clone(b), 0), anyGroup, false)
+		if _, _, err := Accept(h, Message, psk, b[:min(n, BindingLen)], anyGroup); n > BindingLen {
+			_, _, err = Accept(h, Message, psk, append(bytes.Clone(b), 0), anyGroup)
 			if !errors.Is(err, ErrInvalidConfig) {
 				t.Fatalf("binding of %d bytes: %v", n, err)
 			}
@@ -381,20 +381,19 @@ func TestAcceptBindingLength(t *testing.T) {
 			t.Fatalf("binding of %d bytes: %v", n, err)
 		}
 	}
-	if _, _, err := Accept(h, Message, psk, nil, anyGroup, false); !errors.Is(err, ErrAuth) {
+	if _, _, err := Accept(h, Message, psk, nil, anyGroup); !errors.Is(err, ErrAuth) {
 		t.Fatalf("no binding: %v", err)
 	}
 }
 
-// V-H5..V-H7: Status 2 is accepted only when holding is negotiated, and
-// then only with an empty first batch.
+// V-H5..V-H7: Status 2 is accepted only with an empty first batch.
 func TestAcceptHeldStatus(t *testing.T) {
 	su, _ := LookupSuite(SuiteAES)
 	psk := make([]byte, 32)
 	for _, c := range []struct {
-		hold, batch bool
-		err         error
-	}{{true, false, nil}, {false, false, ErrBadField}, {true, true, ErrBadField}} {
+		batch bool
+		err   error
+	}{{false, nil}, {true, ErrBadField}} {
 		j, err := NewJoiner(JoinerConfig{Suite: su, Group: testGroup, Mode: Trusted, Framing: Stream, Locator: []byte("L"), PSK: psk})
 		if err != nil {
 			t.Fatal(err)
@@ -411,9 +410,9 @@ func TestAcceptHeldStatus(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, p, err := Accept(h, Stream, psk, nil, anyGroup, c.hold)
+		_, p, err := Accept(h, Stream, psk, nil, anyGroup)
 		if (c.err == nil) != (err == nil) || !errors.Is(err, c.err) {
-			t.Fatalf("hold %v batch %v: %v", c.hold, c.batch, err)
+			t.Fatalf("batch %v: %v", c.batch, err)
 		}
 		if err == nil && p.Pipe.Status != StatusHeld {
 			t.Fatal("status lost")

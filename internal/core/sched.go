@@ -14,7 +14,7 @@ type schedLink struct {
 }
 
 type scheduler struct {
-	head     [8]*Stream
+	head     *[8]*Stream
 	connWait *Stream
 	mask     uint8
 }
@@ -49,6 +49,9 @@ func (sc *scheduler) ensure(st *Stream) {
 	st.sch.level = l
 	st.sch.in = true
 	st.sch.deficit = 0
+	if sc.head == nil {
+		sc.head = new([8]*Stream)
+	}
 	if sc.head[l] == nil {
 		sc.mask |= 1 << l
 	}

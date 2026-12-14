@@ -1,59 +1,36 @@
 package bundle
 
 import (
-	"context"
-	"net"
+	"fmt"
 	"testing"
-	"time"
 
 	"github.com/zmuxio/zmux-go"
-	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/shaping/machine"
 )
 
-// A bundle's policy without an explicit budget gives a session the
-// session_budget of the direction its role sends: a client up (23), a
-// server down (29). An explicit budget (41) wins at both ends.
-func TestBundleWithoutBudgetTakesTheDirectionOfTheRole(t *testing.T) {
-	raw := `{"session_budget":{"up":{"wire":{"ceiling":23,"initial":23}},` +
-		`"down":{"wire":{"ceiling":29,"initial":29}}},"kinds":{"default":[{}]}}`
+// A bundle's policy gives a session the session_budget of the direction its
+// role sends: a client up (23), a server down (29).
+func TestBundlePolicyGivesTheDirectionOfTheRole(t *testing.T) {
+	direction := func(ceiling int) string {
+		return fmt.Sprintf(`{"max_added_delay":2000,"accounts":{"cover":{"scope":"direction","kind":"balance","ceiling":%d,"initial":%d}},`+
+			`"charges":{"cover":[["cover"]]},"defaults":{"cover":"cover"}}`, ceiling, ceiling)
+	}
+	raw := `{"session_budget":{"up":` + direction(23) + `,"down":` + direction(29) + `},"kinds":{"default":[{}]}}`
 	b, err := Parse([]byte(raw), ParseOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	implied := b.Policy(machine.Options{})
-	explicit := b.Policy(machine.Options{})
-	explicit.Budget = func() shaping.Budget { return shaping.Budget{Wire: &shaping.Account{Ceiling: 41, Initial: 41}} }
-	for _, c := range []struct {
-		policy       *zmux.ShapingPolicy
-		client, serv uint64
-	}{{implied, 23, 29}, {explicit, 41, 41}} {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		a, s := net.Pipe()
-		done := make(chan *zmux.Conn, 1)
-		go func() {
-			sc, err := zmux.Server(ctx, s, &zmux.Config{Shaping: c.policy})
-			if err != nil {
-				t.Error(err)
-			}
-			done <- sc
-		}()
-		cc, err := zmux.Client(ctx, a, &zmux.Config{Shaping: c.policy})
-		if err != nil {
-			t.Fatal(err)
+	p := b.Policy(machine.Options{})
+	for role, want := range map[zmux.Role]uint64{zmux.RoleClient: 23, zmux.RoleServer: 29} {
+		draw := p.DirectionBudget(role)
+		if draw == nil {
+			t.Fatalf("role %v: no budget", role)
 		}
-		sc := <-done
-		if sc == nil {
-			t.FailNow()
+		if got := draw(); got.Accounts["cover"].Initial != want || got.Validate() != nil {
+			t.Errorf("role %v: budget %+v, want a cover balance of %d", role, got, want)
 		}
-		if got := cc.ShapingMeters().WireLeft; got != c.client {
-			t.Errorf("client (up) wire left %d, want %d", got, c.client)
-		}
-		if got := sc.ShapingMeters().WireLeft; got != c.serv {
-			t.Errorf("server (down) wire left %d, want %d", got, c.serv)
-		}
-		_ = cc.Close()
-		_ = sc.Close()
-		cancel()
+	}
+	if p.DirectionBudget(zmux.RoleAuto) != nil {
+		t.Error("a budget without a role")
 	}
 }

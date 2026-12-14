@@ -380,7 +380,7 @@ func genHandshakes(t testing.TB) []handshakeVector {
 	}
 	cred := testPayload(Payload{Padding: 5, Credential: &Credential{Type: 77, Data: []byte("opaque credential")}})
 	firstBytes := func(p Profile) handshakeVector {
-		return genHandshake(t, fmt.Sprintf("profile%d-sealed-first-bytes", p), defaults(p, Sealed), [][]byte{testPayload(Payload{AcceptsFirstBytes: true}),
+		return genHandshake(t, fmt.Sprintf("profile%d-sealed-first-bytes", p), defaults(p, Sealed), [][]byte{nil,
 			testPayload(Payload{Credential: &Credential{Type: 1}, FirstBytes: []byte("server first record")}),
 			testPayload(Payload{FirstBytes: []byte("client first record")})})
 	}
@@ -1214,7 +1214,32 @@ func genDispatch() []dispatchVector {
 		out = append(out,
 			dispatchVector{Framing: "message", Bytes: hexb{lead}, Record: lead != 0x9a},
 			dispatchVector{Framing: "stream", Bytes: hexb{9, lead}, Record: lead != 0x9a},
-			dispatchVector{Framing: "stream", Bytes: hexb{0x40, 0x40, lead}, Record: lead != 0x9a})
+			dispatchVector{Framing: "stream", Bytes: hexb{0x40, 0x40, lead}, Record: lead != 0x9a},
+			dispatchVector{Framing: "stream", Bytes: hexb{0x80, 0, 0, 9, lead}, Record: lead != 0x9a},
+			dispatchVector{Framing: "stream", Bytes: hexb{0xc0, 0, 0, 0, 0, 0, 0, 9, lead}, Record: lead != 0x9a})
+	}
+	// The inputs of the shared first_bytes vectors (fixtures/wire): a
+	// session or lane first record is a record here, a Size out of bounds
+	// or a TLS header other.
+	for _, v := range []struct {
+		h      string
+		record bool
+	}{
+		{"0dff5153300d0a0d0a0404024400", true},
+		{"400dff5153300d0a0d0a0404024400", true},
+		{"8000000dff5153300d0a0d0a0404024400", true},
+		{"c00000000000000dff5153300d0a0d0a0404024400", true},
+		{"16ba05a1c98d2f6a01c7e4b35a90f1d26e4b7c0a390001", true},
+		{"c000000000000016ba05a1c98d2f6a01c7e4b35a90f1d26e4b7c0a390001", true},
+		{"c000000000000008ff5153300d0a0d0a", false},
+		{"c000000000010000ff5153300d0a0d0a", false},
+		{"160301", false},
+	} {
+		b, err := hex.DecodeString(v.h)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, dispatchVector{Framing: "stream", Bytes: b, Record: v.record})
 	}
 	out = append(out,
 		dispatchVector{Framing: "stream", Bytes: hexb{0, 0xff}},
@@ -1227,6 +1252,9 @@ func genDispatch() []dispatchVector {
 		dispatchVector{Framing: "stream", Bytes: hexb{0x40}},
 		dispatchVector{Framing: "stream", Bytes: hexb{0x40, 0x40}},
 		dispatchVector{Framing: "stream", Bytes: hexb{0x80, 0}},
+		dispatchVector{Framing: "stream", Bytes: hexb{0xc0, 0, 0, 0, 0, 0, 0}},
+		dispatchVector{Framing: "stream", Bytes: hexb{0xc0, 0, 0, 0, 0, 0, 0, 9}},
+		dispatchVector{Framing: "stream", Bytes: hexb{0xc0, 0, 0, 0, 1}},
 		dispatchVector{Framing: "stream", Bytes: hexb{0x16, 0x03, 0x01}})
 	for i := range out {
 		out[i].Class, out[i].Need = dispatchClass(out[i].Bytes, framingOf(out[i].Framing))

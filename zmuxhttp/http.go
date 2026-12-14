@@ -1438,10 +1438,9 @@ func (r *httpReqBody) Close() error {
 }
 
 // DatagramProvider is an optional capability of an http.ResponseWriter,
-// found through Unwrap: the datagram channel of the request's stream, for
-// HTTP versions that have one, such as HTTP/3 with HTTP Datagrams (RFC
-// 9297; zmuxh3 provides it). The handler of NewHandler uses it for
-// bidirectional carriers.
+// found through Unwrap. NewHandler uses it for bidirectional carriers
+// with a request-specific datagram channel. Ordinary zmuxh3 POST requests
+// carry datagrams in records and do not implement this interface.
 type DatagramProvider interface {
 	// DatagramChannel returns the request stream's datagram channel. The
 	// handler calls it once, after the response header was written, while

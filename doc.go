@@ -90,16 +90,14 @@
 //
 // A session's end is one of *ApplicationError, *TransportError,
 // *IdleTimeoutError, *HandshakeTimeoutError, *HandshakeFailedError,
-// *EarlyDataRejectedError, *ResumeTimeoutError or *PipesLostError. Every one
-// matches net.ErrClosed with errors.Is; the last six also match their sentinel
-// (ErrIdleTimeout, ErrHandshakeTimeout, ErrHandshakeFailed, ErrEarlyDataRejected,
-// ErrResumeTimeout, ErrPipesLost), and the two that a lost pipe caused
+// *ResumeTimeoutError or *PipesLostError. Every one matches net.ErrClosed
+// with errors.Is; the last five also match their sentinel (ErrIdleTimeout,
+// ErrHandshakeTimeout, ErrHandshakeFailed, ErrResumeTimeout, ErrPipesLost), and the two that a lost pipe caused
 // unwrap to that pipe's error. A session's end is never a timeout of the
 // call that observed it: none of these matches os.ErrDeadlineExceeded, and
 // none has a Timeout method; only a call's own deadline or context does. A stream the peer reset or stopped gives a
 // *StreamError. IsRetryable reports streams the peer did not process
-// (ErrRejected, ErrGoingAway, ErrEarlyDataRejected), which can be sent
-// again. Calls fail with ErrStreamClosed, ErrNotNegotiated,
+// (ErrRejected, ErrGoingAway), which can be sent again. Calls fail with ErrStreamClosed, ErrNotNegotiated,
 // ErrNotEstablished, ErrTooLate, ErrInvalidConfig, ErrPipeGone or
 // ErrDuplicateUndecided where their documentation says so.
 //
@@ -125,8 +123,8 @@
 // field has one, following the standard library (net.Dialer.KeepAlive,
 // http.Server.IdleTimeout): Liveness.KeepAlivePeriod, StandbyProbe and
 // ProbeInterval turn keep-alive and probes off, a negative ProbeJitter is
-// a jitter of 0, a negative MaxIncomingStreams grants no stream, a negative
-// MemoryBudget is unlimited, a negative DatagramStreamBytes leaves a
+// a jitter of 0, a negative MaxIncomingStreams grants no stream, a budget created with
+// NewMemoryBudget(-1) is unlimited, a negative DatagramStreamBytes leaves a
 // stream's datagram queue without a byte bound, a negative
 // SchedulerParams.Probation turns
 // probation off and a negative zmuxhttp.Exchange.Coalesce sends at once.
@@ -152,13 +150,15 @@
 //
 // # Time
 //
-// Config.ClockDomain (nil is the process default) is the
-// session's time source: its timers, deadlines, RTT and rate estimates, and
-// the session controller waits run on it, so a timeshim.Fake drives a
-// session deterministically. Carrier read and write deadlines of
-// net.Conn, Listener and endpoint timers (first record, pairing, carrier
-// upgrade, the exchange carrier), the bounds of a carrier's dial and of its
-// graceful close, and the transports of the QUIC adapters
-// (zmuxquic, zmuxh3: quic-go's loss recovery, idle and handshake timers)
-// stay on the host clock.
+// Config.ClockDomain (nil is the process default) supplies session time,
+// including deadlines, RTT, rate estimates, controller waits and protocol
+// linger. The listener uses it for admission, carrier setup, split pairing,
+// the first record and Join. SessionConfig may inherit the listener's
+// domain or return the same one. A timeshim.Fake can drive these timers.
+//
+// Host time bounds physical I/O, including net.Conn deadlines, dial,
+// CloseWithError's one-second call limit and forced cleanup of a carrier
+// after graceful retirement. Those guards must work even with a frozen
+// protocol clock. QUIC, WebTransport and HTTP exchange transports also
+// keep their own internal timers.
 package zmux

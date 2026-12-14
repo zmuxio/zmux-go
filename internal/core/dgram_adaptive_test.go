@@ -15,6 +15,21 @@ func reportDatagramLoss(t *testing.T, s *Session, p *Pipe, channel bool, generat
 	}
 }
 
+func TestDatagramFeedbackPreservesZeroRTTRemainder(t *testing.T) {
+	s, p := channelSession(t, &testChannel{max: 1200}, true)
+	s.gates.DatagramAck = true
+	s.datagramDispatch(p, false, 1)
+	s.datagramDispatch(p, false, 2)
+	s.SetNow(s.now.Add(7 * Microsecond))
+
+	s.onDatagramAck(&wire.DatagramAck{PipeID: p.id, Largest: 1, Delay: 8})
+	s.onDatagramAck(&wire.DatagramAck{PipeID: p.id, Largest: 2, Delay: 7})
+	q, ok := s.DatagramQuality(p.id, false)
+	if !ok || q.Arrived != 2 || q.Samples != 1 || q.RoundTrip != 0 {
+		t.Fatalf("datagram feedback = %+v, present = %v", q, ok)
+	}
+}
+
 func TestDatagramEvidenceGenerationsByRepresentation(t *testing.T) {
 	s, p := channelSession(t, &testChannel{max: 1200}, true)
 	s.gates.DatagramAck = true

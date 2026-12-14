@@ -40,7 +40,7 @@ func (c *Conn) endFirstRTTLocked() {
 		e.Code == wire.NoError && e.Reason == "" {
 		cause = nil
 	}
-	for _, pd := range c.pipes {
+	for _, pd := range c.pipes.all {
 		pd.end.firstRTT.end(cause)
 	}
 }
@@ -64,7 +64,7 @@ func (p *Pipe) WaitFirstRTT(ctx context.Context) error {
 		f := p.c.s.Features()
 		acked := f.Acked()
 		switch {
-		case p.end.opts.Direction == DirectionReceiveOnly:
+		case p.end.options().Direction == DirectionReceiveOnly:
 			err = ErrPipeDirection
 		case r.set:
 			err = r.err

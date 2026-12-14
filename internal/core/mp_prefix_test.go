@@ -396,7 +396,7 @@ func TestPrefixRepairWaitsForInputInsteadOfPolling(t *testing.T) {
 func TestPrefixAndTraceOffAtGeneration(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
-	s.cfg.Test.NoPrefixRepair, s.cfg.TraceStreams = true, false
+	s.editTestHooks().NoPrefixRepair, s.cfg.TraceStreams = true, false
 	x.put(x.source, []byte("one ordinary STREAM"))
 	if s.mp.prefixScheduler != nil || x.source.out.lanes[0].prefixCount != 0 || s.mp.gapTrace != nil {
 		t.Fatal("disabled instrumentation allocated tracking or armed a timer")
@@ -554,29 +554,29 @@ func TestPrefixRepairChecksConstantEntriesPerACK(t *testing.T) {
 	// Model one stream spread over many handed-off records, so the fixture
 	// controls frame size and ACK progression independently of coalescing.
 	for i := 1; i < count; i++ {
-		prev := ol.log[len(ol.log)-1]
+		prev := ol.log.at(ol.log.n - 1)
 		off := st.snd.sent
 		r := retained{
-			end: prev.end + size, confirm: expired, serial: prev.serial + 1,
+			end: prev.end + size, confirm: expired,
 			d: frameDesc{kind: dStream, id: st.id, off: off, n: size, fresh: true},
 		}
 		st.snd.sent += size
 		s.mp.retain(size)
 		ol.prefixCount++
-		ol.log = append(ol.log, r)
-		s.trackPrefix(st, x.source, ol, &r)
+		ol.log.seed(r)
+		s.trackPrefix(st, x.source, ol.log.at(ol.log.n-1))
 	}
-	ol.pos = ol.log[len(ol.log)-1].end
+	ol.pos = ol.log.at(ol.log.n - 1).end
 	// Keep the known prefix blocked on a route so every ACK can cause a
 	// retry, including ACKs unrelated to the missing prefix.
 	x.alt.mp.rtt.has = false
 	s.SetNow(expired)
 	s.prefixTimersExamined(expired, true, nil)
 	for i := range count {
-		if len(ol.log) == 0 {
+		if ol.log.n == 0 {
 			t.Fatalf("retention log emptied at ACK %d", i)
 		}
-		pos := ol.log[0].end
+		pos := ol.log.at(0).end
 		ol.acked = pos
 		s.ackLog(ol, pos)
 		s.mpLaneAdvanced(x.source, ol)
@@ -586,7 +586,7 @@ func TestPrefixRepairChecksConstantEntriesPerACK(t *testing.T) {
 			t.Fatalf("ACK %d examined %d retained originals, want at most 3", i, examined)
 		}
 	}
-	if ol.prefixCount != 0 || len(s.mp.prefixStreams) != 0 {
+	if ol.prefixCount != 0 || s.mp.prefixFirst != nil || s.mp.prefixLast != nil {
 		t.Fatal("draining the original log left indexed candidates")
 	}
 }

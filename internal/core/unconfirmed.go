@@ -35,6 +35,7 @@ func (s *Session) DropPeerJoin(pj *PeerJoin) bool {
 	}
 	pj.accepted = false
 	pj.handoff = nil
+	s.endJoinAccounts(pj)
 	if pj.Mode != join.Bound {
 		i := slices.Index(s.pendingPeers, pj)
 		s.pendingPeers = slices.Delete(s.pendingPeers, i, i+1)

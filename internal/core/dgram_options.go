@@ -85,17 +85,19 @@ func (s *Session) SetDatagramOptions(st *Stream, o DatagramOptions) error {
 		return &StreamError{Kind: StreamClosedLocally, StreamID: st.id}
 	}
 	if o == (DatagramOptions{}) {
-		st.dgOptions = nil
+		if st.ext != nil {
+			st.ext.dgOptions = nil
+		}
 	} else {
-		st.dgOptions = &o
+		st.x().dgOptions = &o
 	}
 	return nil
 }
 
 func (s *Session) DatagramOptions(st *Stream, o DatagramOptions) DatagramOptions {
 	d := s.cfg.DatagramOptions
-	if st != nil && st.dgOptions != nil {
-		d = d.with(*st.dgOptions)
+	if st != nil && st.optional().dgOptions != nil {
+		d = d.with(*st.optional().dgOptions)
 	}
 	return d.with(o)
 }
@@ -104,7 +106,7 @@ func (s *Session) DatagramPath(st *Stream, context uint64) (admission, path, nat
 	h := 1
 	if st != nil {
 		admission = s.StreamMaxDatagramPayload(st, context)
-		if !s.peerSeen || !s.feat.DatagramFamily || !st.bidi || context > varint.MaxVarint {
+		if !s.peerSeen || !s.feat.Family || !st.bidi || context > varint.MaxVarint {
 			return 0, 0, 0, false
 		}
 		h = streamDgramPrefixLen(st, context)
@@ -113,7 +115,7 @@ func (s *Session) DatagramPath(st *Stream, context uint64) (admission, path, nat
 	}
 	record, _, channel := s.datagramCapacity(st)
 	nativeAvailable = s.peerSeen && s.peerMaxDgram > 0 && !s.datagramExhausted() && channel >= 0
-	if nativeAvailable && s.feat.DatagramFamily {
+	if nativeAvailable && s.feat.Family {
 		nativeAvailable = min(channel, int(s.peerMaxDgram-1)) >= h+s.datagramSequenceWidth()
 	}
 	return admission, s.datagramPayload(h, record, channel), s.datagramPayload(h, 0, channel), nativeAvailable

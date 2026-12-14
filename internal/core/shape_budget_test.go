@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/recordtest"
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
@@ -62,7 +63,9 @@ func budgetSession(t *testing.T, l shaping.Limits, b shaping.Budget, f *fixedPla
 	t.Helper()
 	s, p := channelSession(t, nil, false)
 	s.peerZmux = true
-	s.cfg.ShapeLimits, s.cfg.ShapeBudget = l, b
+	if !s.setShapeLimits(l, &b) {
+		t.Fatal("budget refused")
+	}
 	s.peer.MaxStreamDataBidiRem = 1 << 40
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 40
@@ -74,12 +77,12 @@ func budgetSession(t *testing.T, l shaping.Limits, b shaping.Budget, f *fixedPla
 	return s, p, st
 }
 
-// Padding, splits and delays go in full however empty the account is; they
-// meter WireSpent and leave the account alone.
+// Accompanying padding and splits pay from the record charge alone: an
+// empty cover balance neither refuses them nor is drawn on.
 func TestAccompanyingNeverRefused(t *testing.T) {
 	f := &fixedPlan{plan: shaping.RecordPlan{MaxLen: 200}}
 	f.plan.PadTo = 200
-	s, p, st := budgetSession(t, shaping.Limits{}, shaping.Budget{Wire: &shaping.Account{Ceiling: 1, Initial: 1}}, f)
+	s, p, st := budgetSession(t, shaping.Limits{}, withCover(openBudget(), shaping.Account{Ceiling: 1, Initial: 1}), f)
 	if _, err := s.Write(st, make([]byte, 50), false); err != nil {
 		t.Fatal(err)
 	}
@@ -89,38 +92,41 @@ func TestAccompanyingNeverRefused(t *testing.T) {
 	if len(sizes) == 0 || sizes[0] < 190 {
 		t.Fatalf("sizes %v", sizes)
 	}
-	if got := s.ShapingStats(); got.WireSpent != 0 || s.ShapeMeters().ConsumedBytes == 0 || got.Injections.Rejected != 0 {
+	if got := s.ShapingStats(); account(s, "open").ConsumedBytes == 0 || got.Injections.Rejected != 0 {
 		t.Fatalf("stats %+v", got)
 	}
-	if l := s.shp.acct.left(); l != 1 {
-		t.Fatalf("account drawn on by padding: %d left", l)
+	if c := account(s, "cover"); c.Left != 1 || c.ConsumedBytes != 0 {
+		t.Fatalf("cover drawn on by padding: %+v", c)
 	}
 }
 
-// An injection over the account is dropped at once, on both paths, and comes
-// back to the machine; one within it goes and draws on it.
+// A len injection over what its charge admits is refused whole, standalone
+// or merged, and comes back to the machine; one within it goes and pays.
 func TestInjectionCharged(t *testing.T) {
 	now := Time(Second)
+	cover := func(n uint64) shaping.Budget {
+		return withCover(openBudget(), shaping.Account{Ceiling: n, Initial: n})
+	}
 	// a record of PADDING only
 	f := &fixedPlan{inject: 500}
-	s, p, _ := budgetSession(t, shaping.Limits{}, shaping.Budget{Wire: &shaping.Account{Ceiling: 100, Initial: 100}}, f)
+	s, p, _ := budgetSession(t, shaping.Limits{}, cover(100), f)
 	s.SetNow(now)
 	s.shapeTimeout(now)
 	poll(t, s, p, DefaultBatch, now)
-	if f.dropped != 1 || f.injected != 0 || s.shp.acct.left() != 100 || s.ShapingStats().WireSpent != 0 {
-		t.Fatalf("dropped %d injected %d left %d", f.dropped, f.injected, s.shp.acct.left())
+	if c := account(s, "cover"); f.dropped != 1 || f.injected != 0 || c.Left != 100 || c.ConsumedBytes != 0 {
+		t.Fatalf("dropped %d injected %d cover %+v", f.dropped, f.injected, c)
 	}
 	f = &fixedPlan{inject: 500}
-	s, p, _ = budgetSession(t, shaping.Limits{}, shaping.Budget{Wire: &shaping.Account{Ceiling: 600, Initial: 600}}, f)
+	s, p, _ = budgetSession(t, shaping.Limits{}, cover(600), f)
 	s.SetNow(now)
 	s.shapeTimeout(now)
 	poll(t, s, p, DefaultBatch, now)
-	if f.injected != 1 || s.shp.acct.left() >= 600 || s.ShapingStats().Injections.Accepted != 1 {
-		t.Fatalf("injected %d left %d", f.injected, s.shp.acct.left())
+	if c := account(s, "cover"); f.injected != 1 || c.Left >= 600 || c.ConsumedBytes != 600-c.Left || s.ShapingStats().Injections.Accepted != 1 {
+		t.Fatalf("injected %d cover %+v", f.injected, c)
 	}
 	// merged into the open record: refused before anything changes
 	f = &fixedPlan{inject: 500}
-	s, p, st := budgetSession(t, shaping.Limits{}, shaping.Budget{Wire: &shaping.Account{Ceiling: 100, Initial: 100}}, f)
+	s, p, st := budgetSession(t, shaping.Limits{}, cover(100), f)
 	if _, err := s.Write(st, make([]byte, 50), false); err != nil {
 		t.Fatal(err)
 	}
@@ -130,17 +136,17 @@ func TestInjectionCharged(t *testing.T) {
 	if f.dropped != 1 || len(sizes) != 1 || sizes[0] > 200 {
 		t.Fatalf("dropped %d sizes %v", f.dropped, sizes)
 	}
-	// merged and paid for: metered once
+	// merged and paid for: its padding and the Size growth, proved once
 	f = &fixedPlan{inject: 500}
-	s, p, st = budgetSession(t, shaping.Limits{}, shaping.Budget{Wire: &shaping.Account{Ceiling: 1000, Initial: 1000}}, f)
+	s, p, st = budgetSession(t, shaping.Limits{}, cover(1000), f)
 	if _, err := s.Write(st, make([]byte, 50), false); err != nil {
 		t.Fatal(err)
 	}
 	s.SetNow(now)
 	s.shapeTimeout(now)
 	poll(t, s, p, DefaultBatch, now)
-	if f.injected != 1 || s.shp.acct.left() != 499 || s.ShapingStats().WireSpent != 501 {
-		t.Fatalf("injected %d left %d spent %d", f.injected, s.shp.acct.left(), s.ShapingStats().WireSpent)
+	if c := account(s, "cover"); f.injected != 1 || c.Left != 499 || c.ConsumedBytes != 501 || c.ReservedBytes != 0 {
+		t.Fatalf("injected %d cover %+v", f.injected, c)
 	}
 }
 
@@ -192,7 +198,12 @@ func TestShapeExtremes(t *testing.T) {
 		f.plan.Delay = math.MaxInt64
 		f.plan.Pad, f.plan.PadTo, f.plan.PadMultiple, f.plan.MaxLen = math.MaxInt32, math.MaxInt32, math.MaxInt32, 1
 		f.plan.Effects = shaping.Effects{Set: shaping.EffectGate, PauseUntil: math.MaxInt64, Rate: 1, Burst: math.MaxUint64}
-		s, p, st := budgetSession(t, shaping.Limits{Profile: &shaping.ProfileLimits{WindowSeconds: 10, MaxAddedDelay: md}}, shaping.Budget{Wire: &shaping.Account{Ceiling: math.MaxUint64, Initial: math.MaxUint64, PerSec: math.MaxUint64}}, f)
+		lim := shaping.Limits{MaxAddedDelay: md}
+		if md == 0 {
+			lim.MaxAddedDelay = -1
+		}
+		big := shaping.Account{Ceiling: shaping.MaxAccountInitial, Initial: shaping.MaxAccountInitial, PerSec: shaping.MaxAccountRate}
+		s, p, st := budgetSession(t, lim, withCover(windowBudget(10, 1_000_000, shaping.MaxAccountInitial, time.Hour), big), f)
 		if _, err := s.Write(st, make([]byte, 5000), false); err != nil {
 			t.Fatal(err)
 		}
@@ -208,7 +219,8 @@ func TestShapeExtremes(t *testing.T) {
 		if s.shp.stats.StallSpent != math.MaxInt64 {
 			t.Fatal("stall wrapped")
 		}
-		s.SetShapeLimits(shaping.Limits{Wire: &shaping.Account{Ceiling: 0, PerSec: shaping.MaxAccountRate}})
+		s.SetShapeLimits(shaping.Limits{Accounts: map[string]shaping.Account{"zero": {Kind: shaping.KindBalance, PerSec: shaping.MaxAccountRate}},
+			Require: []shaping.Requirement{{Account: "zero"}}})
 	}
 	b := tokenBucket{rate: 1, burst: 1 << 53}
 	b.reset(0)
@@ -216,30 +228,30 @@ func TestShapeExtremes(t *testing.T) {
 	if _, ok := b.release(); ok {
 		t.Log("release in range")
 	}
-	var a wireAccount
-	a.set(0, &shaping.Account{Ceiling: shaping.MaxAccountInitial, Initial: shaping.MaxAccountInitial, PerMB: shaping.MaxAccountRate, PerSec: shaping.MaxAccountRate})
-	a.accrue(math.MaxUint64, math.MaxUint64)
-	if a.level != shaping.MaxAccountInitial {
-		t.Fatalf("level %d", a.level)
-	}
 }
 
-// An unshaped session has no shaping state, and a shaped one with no limit
-// allocates nothing per record for its meters.
+// A shaped pipe reads its meters, and an increment is paid and settled,
+// without allocating.
 func TestMetersNoAllocs(t *testing.T) {
 	f := &fixedPlan{caps: shaping.CapBudget}
 	f.plan.Pad = 10
-	s, _, _ := budgetSession(t, shaping.Limits{}, shaping.Budget{}, f)
+	s, p, _ := budgetSession(t, shaping.Limits{}, shaping.Budget{}, f)
+	ps := mustShape(t, s, p)
+	ps.meters()
 	var sink shaping.Meters
 	n := testing.AllocsPerRun(100, func() {
-		sink = s.shapeMeters()
-		s.shp.acct.spend(10)
-		_ = s.shp.acct.charge(1, 1)
+		sink = ps.meters()
+		var pm shapeacct.Payment
+		b := s.book()
+		b.Pay(&pm, scopeOf(p), s.payCharge(shaping.ClassRecord, 0), 1)
+		b.Commit(&pm)
+		b.Prove(&pm, 1)
+		b.Settle(&pm)
 	})
 	if n != 0 {
 		t.Fatalf("%v allocations", n)
 	}
-	if sink.WireLeft != 0 || sink.StallLeft != math.MaxUint64 {
+	if len(sink.Accounts) != 2 || sink.StallLeft != math.MaxUint64 {
 		t.Fatalf("%+v", sink)
 	}
 }
@@ -276,36 +288,5 @@ func TestFirstBatchChargesCreditOnce(t *testing.T) {
 	s.firstBatch(8000)
 	if s.conn.sent != carried+10 {
 		t.Fatalf("beyond the credit: %d, limit %d", s.conn.sent, carried+10)
-	}
-}
-
-func TestWireAccountCeilingLifecycle(t *testing.T) {
-	var a wireAccount
-	p := shaping.Account{Ceiling: 100, Initial: 20, PerSec: 80, PerMB: 500_000}
-	a.set(0, &p)
-	snapshot := a
-	snapshot.accrue(10_000_000, 0)
-	if snapshot.left() != 100 || a.left() != 20 || !a.charge(10_000_000, 70) {
-		t.Fatalf("projected %+v, account %+v", snapshot, a)
-	}
-	a.accrue(10_250_000, 0)
-	if a.left() != 50 {
-		t.Fatalf("balance=%d", a.left())
-	}
-	p.Initial = 95
-	a.set(10_250_000, &p)
-	a.set(10_250_000, nil)
-	a.accrue(20_250_000, 1000)
-	a.set(20_250_000, &p)
-	if a.left() != 50 {
-		t.Fatalf("restored balance=%d", a.left())
-	}
-	zero := shaping.Account{}
-	a.set(20_250_000, &zero)
-	a.set(20_250_000, &p)
-	a.accrue(20_250_000, 1)
-	a.accrue(20_256_250, 0)
-	if a.left() != 1 || a.rem != 0 {
-		t.Fatalf("combined remainder: %+v", a)
 	}
 }

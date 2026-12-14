@@ -92,9 +92,10 @@ func shapeTrace(t *testing.T, d *diffShaper) string {
 	return out.String()
 }
 
-// With no limit set, record lengths and times follow the plans alone.
+// Under a budget that bounds nothing, record lengths and times follow the
+// plans alone; MaxLen and Flush boundaries are decided as ordinary groups.
 func TestShapeTrace(t *testing.T) {
-	want := map[string]uint64{"plain": 0x22fdc63a1772dd04, "gate": 0x7c0a81970eb02500}
+	want := map[string]uint64{"plain": 0xac449928d4983a08, "gate": 0xb0ddaa918be5b1eb}
 	for name, gate := range map[string]bool{"plain": false, "gate": true} {
 		tr := shapeTrace(t, &diffShaper{x: 42, gate: gate})
 		if f := os.Getenv("ZMUX_SHAPE_TRACE"); f != "" {

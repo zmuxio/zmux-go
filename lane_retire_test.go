@@ -61,7 +61,7 @@ func TestHandleLaneCancelSettlesGraceAbort(t *testing.T) {
 		// The server opens a lane over the client's pipe 0.
 		var open pendingAct
 		e.server.locked(func() {
-			pd := e.server.pipes[0]
+			pd := e.server.pipes.get(0)
 			pd.opener = &pipeLaneOpener{w: w}
 			open = e.server.resolveActionLocked(core.Action{Kind: core.ActOpenLane, Pipe: pd.id})
 		})
@@ -69,7 +69,7 @@ func TestHandleLaneCancelSettlesGraceAbort(t *testing.T) {
 		synctest.Wait()
 		var pd *pipeDrv
 		lanes := 0
-		e.client.peek(func() { pd = e.client.pipes[0]; lanes = len(pd.inLanes) })
+		e.client.peek(func() { pd = e.client.pipes.get(0); lanes = len(pd.inLanes) })
 		if lanes != 1 {
 			t.Fatalf("client inbound lanes = %d", lanes)
 		}

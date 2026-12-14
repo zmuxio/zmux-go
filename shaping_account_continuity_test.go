@@ -15,7 +15,7 @@ func TestConnWireAccountContinuity(t *testing.T) {
 		client.ResumeTimeout, server.ResumeTimeout = time.Minute, time.Minute
 		client.Shaping = &ShapingPolicy{
 			Budget: func() shaping.Budget {
-				return shaping.Budget{Wire: &shaping.Account{Ceiling: 512, Initial: initial}}
+				return withCover(shaping.Lightweight(), shaping.Account{Ceiling: 512, Initial: initial})
 			},
 			Factory: func(p ShapedPipe) shaping.Shaper {
 				requested := false
@@ -33,14 +33,14 @@ func TestConnWireAccountContinuity(t *testing.T) {
 		check := func(stage string, left, spent uint64) {
 			t.Helper()
 			synctest.Wait()
-			if m := c.ShapingMeters(); m.WireLeft != left || m.WireSpent != spent {
-				t.Fatalf("%s: balance/debits %d/%d, want %d/%d", stage, m.WireLeft, m.WireSpent, left, spent)
+			if m := shapingAccount(c, "cover"); m.Left != left || m.ConsumedBytes != spent {
+				t.Fatalf("%s: balance/debits %d/%d, want %d/%d", stage, m.Left, m.ConsumedBytes, left, spent)
 			}
 		}
 		check("dial A", initial, 0)
 		transfer(t, c, env.server, 1)
 		synctest.Wait()
-		spent := c.ShapingMeters().WireSpent
+		spent := shapingAccount(c, "cover").ConsumedBytes
 		if spent == 0 || spent >= initial {
 			t.Fatalf("expected a partial debit on A, got %d", spent)
 		}
@@ -69,7 +69,7 @@ func TestConnWireAccountContinuity(t *testing.T) {
 			t.Fatal("session did not resume")
 		}
 		policy := &ShapingPolicy{Budget: func() shaping.Budget {
-			return shaping.Budget{Wire: &shaping.Account{Ceiling: 512, Initial: 512}}
+			return withCover(shaping.Lightweight(), shaping.Account{Ceiling: 512, Initial: 512})
 		}}
 		if err := c.SetShaper(policy); err != nil {
 			t.Fatal(err)

@@ -32,8 +32,8 @@ func TestSendSegsInterleavedBounded(t *testing.T) {
 	if s.err != nil {
 		t.Fatalf("session failed: %v", s.err)
 	}
-	if len(ol0.segs) > ackKeepMany || len(ol1.segs) > ackKeepMany {
-		t.Fatalf("segments %d %d", len(ol0.segs), len(ol1.segs))
+	if ol0.segs.n > ackKeepMany || ol1.segs.n > ackKeepMany {
+		t.Fatalf("segments %d %d", ol0.segs.n, ol1.segs.n)
 	}
 	ol1.acked = ol1.pos
 	cumPoint(p.out, ol1)

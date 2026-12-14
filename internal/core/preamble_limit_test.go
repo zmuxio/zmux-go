@@ -43,8 +43,8 @@ func TestPreambleSetterLimit(t *testing.T) {
 	}
 	wantPreambleErr(t, s.SetOpenInfo(st, make([]byte, 100)), 100)
 	wantPreambleErr(t, s.AddPreambleTLV(st, 0x1000, make([]byte, 95)), 100)
-	if !bytes.Equal(st.pre.OpenInfo, []byte("small")) || len(st.pre.App) != 0 {
-		t.Fatalf("preamble changed: %+v", st.pre)
+	if !bytes.Equal(st.optional().pre.OpenInfo, []byte("small")) || len(st.optional().pre.App) != 0 {
+		t.Fatalf("preamble changed: %+v", st.optional().pre)
 	}
 	// Exactly at the limit fits.
 	v := 100

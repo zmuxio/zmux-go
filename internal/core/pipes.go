@@ -2,6 +2,7 @@ package core
 
 import (
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -72,19 +73,26 @@ type ChannelUse struct {
 	Limit int    // structural limit including the Pipe Stream ID; 0: absent, negative: pending
 	Room  int    // the largest channel datagram, Pipe Stream ID included; 0: none now
 	ID    uint64 // the Pipe Stream ID that starts the pipe's channel datagrams
-	HasID bool   // false where the channel names the pipe itself (HTTP/3)
+	HasID bool   // false where the channel names the pipe itself
+}
+
+// Accumulate across shaping instances, including disabled intervals.
+type pipeShapeCounters struct {
+	injections   shaping.InjectionStats // outcomes of cover requests on the pipe
+	recordSplits shaping.RecordSplitStats
 }
 
 // Pipe is one attachment.
 type Pipe struct {
-	injections         shaping.InjectionStats // outcomes of cover requests on the pipe
-	recordSplits       shaping.RecordSplitStats
-	grants             shaping.GrantStats
+	*pipeShapeCounters
+	// acct is the account scope of the pipe's outbound attachment, or of
+	// the last one it had.
+	acct               *shapeacct.Scope
 	handshakeOut       uint64 // proved handshake bytes before the first shaping instance
 	member             *Member
 	datagramFeedback   *datagramFeedback
 	datagramCopies     []datagramCopy
-	datagramCopyExpiry Deadline[datagramExpiry]
+	datagramCopyExpiry *Deadline[datagramExpiry]
 	datagramRecords    int     // flow heads registered on this record writer
 	conn               any     // carrier connection of lane 0 (lanes)
 	mp                 *attach // multipath side storage; nil outside multipath
@@ -102,6 +110,13 @@ type Pipe struct {
 	// carrier is the carrier's kind, opaque to the core: what the shaper
 	// factory, pipe events and statistics report (SetPipeKind).
 	carrier uint8
+}
+
+func (p *Pipe) shapeCounters() *pipeShapeCounters {
+	if p.pipeShapeCounters == nil {
+		p.pipeShapeCounters = new(pipeShapeCounters)
+	}
+	return p.pipeShapeCounters
 }
 
 // sinceTraffic is the time since a record with a traffic frame was sent
@@ -148,15 +163,17 @@ func (p *Pipe) liveOut() bool { return p.mp == nil || p.mp.liveOut() }
 func (p *Pipe) retired() bool { return p.mp != nil && p.mp.retired }
 
 type inDir struct {
-	lanes []*inLane
+	carrierMin Duration
+	lanes      []*inLane
 	// The last PIPE_ACK sent (acked: one was), for the
 	// immediate acknowledgement of an ack-eliciting record after
 	// zmux_max_ack_delay without one.
-	quality *peerQualityReceive
-	elicit  uint64 // ack-eliciting record bytes since the last snapshot
-	ackedAt Time
-	acked   bool
-	ended   bool
+	quality       *peerQualityReceive
+	elicit        uint64 // ack-eliciting record bytes since the last snapshot
+	ackedAt       Time
+	hasCarrierMin bool
+	acked         bool
+	ended         bool
 	// ccRead: the peer's CONNECTION_CLOSE was read on lane 0 (the peer sends
 	// nothing after it); closed: the pipe's carrier was closed on that
 	// account (SPEC.md Section 6.5 step 3).
@@ -164,8 +181,19 @@ type inDir struct {
 	closed bool
 }
 
+// The receive path has no use for send limits, queue sampling or
+// carrier scheduling attributes.
+type inboundInfo struct {
+	ReceiveCarrier        carrierstats.CarrierID
+	OwnFailure, HalfClose bool
+}
+
+func (c CarrierInfo) inbound() inboundInfo {
+	return inboundInfo{c.ReceiveCarrier, c.OwnFailure, c.HalfClose}
+}
+
 type inLane struct {
-	info CarrierInfo
+	info inboundInfo
 	lane uint64
 	pos  uint64
 	recs uint64
@@ -182,13 +210,10 @@ type inLane struct {
 type outDir struct {
 	wireOut     uint64 // proved outbound wire bytes of the attachment (shaping observation)
 	sig         *WriteSignal
-	lo          laneOut
+	lo          *laneOut // nil unless the carrier offers additional lanes
 	lanes       []*outLane
-	laneOf      map[*Stream]uint64 // the lane each bound stream direction is on
-	asm         *Batch             // the batch being assembled for asmLane (nil: none)
-	asmLane     *outLane
 	tierWaiters []*outLane
-	q           pipeQuality
+	q           *pipeQuality
 	snd         pipeSend
 	records     uint64 // records written
 	failed      bool
@@ -196,7 +221,6 @@ type outDir struct {
 
 type outLane struct {
 	frozen           *frozenWrites
-	confirmTimer     Deadline[*Pipe]
 	lane             uint64
 	pos              uint64 // bytes produced for the carrier (sender's position)
 	acked            uint64
@@ -205,31 +229,31 @@ type outLane struct {
 	handed           uint64 // bytes of the batch being written: produced, not yet taken by the carrier
 	unsent           uint64 // the carrier's own unsent count, as the adapter last reported it
 	stallAt          Time
+	tierWaitOwner    *Pipe
+	tierWaitOn       *Pipe
+	tierWaitIndex    int
 	tpSent           bool
 	closeSent        bool
 	closeDone        bool // the batch with CONNECTION_CLOSE was written (CloseHandedOff)
 	shut             bool
-	writing          bool // a write call is in progress (since stallAt)
-	placementWaiting bool // a different writer placed work here while this batch was in flight
-	tierWaitOwner    *Pipe
-	tierWaitOn       *Pipe
-	tierWaitIndex    int
-	unsentKnown      bool            // the adapter reports an unsent count for the lane
-	notWritable      bool            // SetWritable reported the carrier accepts no bytes (since stallAt)
-	waiting          bool            // was refused data for its turn
-	log              []retained      // multipath retention
-	segs             []sendSeg       // unacknowledged bytes in send order
-	activity         []uint64        // end positions of records with activity frames
-	answers          []epochAck      // records carrying a SESSION_EPOCH answer
-	boundSt          []laneBind      // stream directions bound to the lane, with their ends
-	bindIdx          map[*Stream]int // each bound direction's index in boundSt
-	sig              *WriteSignal    // wakes the lane's writer (lanes above 0; lane 0 uses the pipe's)
-	openedAt         Time
-	laneFirst        bool // the PIPE_LANE record is still to be written
+	writing          bool          // a write call is in progress (since stallAt)
+	placementWaiting bool          // a different writer placed work here while this batch was in flight
+	log              historyLog    // multipath retention
+	segs             fifo[sendSeg] // unacknowledged bytes in send order
+	activitySpace    ackSpace[uint64]
+	activityThrough  uint64         // newest activity when even the first cursor did not fit
+	activity         fifo[uint64]   // end positions of records with activity frames
+	answers          fifo[epochAck] // records carrying a SESSION_EPOCH answer
+	boundSt          []laneBind     // stream directions bound to the lane, with their ends
+	sig              *WriteSignal   // wakes the lane's writer (lanes above 0; lane 0 uses the pipe's)
+	unsentKnown      bool           // the adapter reports an unsent count for the lane
+	notWritable      bool           // SetWritable reported the carrier accepts no bytes (since stallAt)
+	waiting          bool           // was refused data for its turn
+	laneFirst        bool           // the PIPE_LANE record is still to be written
 	confirmed        bool
 	refused          bool
-	served           bool   // took a data batch this round
-	prefixCount      uint32 // retained originals eligible for prefix repair
+	served           bool // took a data batch this round
+	prefixCount      int  // retained originals eligible for prefix repair
 }
 
 // AttachBootstrap attaches pipe 0 (both directions) and returns it. The
@@ -237,9 +261,9 @@ type outLane struct {
 func (s *Session) AttachBootstrap(in, out CarrierInfo, writer *WriteSignal) *Pipe {
 	p := &Pipe{id: 0}
 	s.stats.PipesAdded++
-	p.in = &inDir{lanes: []*inLane{{info: in, expectTP: true}}}
-	p.out = &outDir{lanes: []*outLane{{info: out, confirmed: true}}, sig: writer}
-	p.out.lo.offered = out.Lanes
+	p.in = &inDir{lanes: []*inLane{{info: in.inbound(), expectTP: true}}}
+	p.out = s.newOut(p, nil, out, writer)
+	p.out.offerLanes(out.Lanes)
 	s.pipes = append(s.pipes, p)
 	s.addMemberPipe(nil, p, DirectionBoth)
 	s.updateDatagramReportLimit()
@@ -309,9 +333,8 @@ func (d *inDir) lane(l uint64) *inLane {
 // SetWritable records whether a carrier half accepts bytes now; a carrier
 // that accepts none for T_suspect makes the pipe suspect. It is the input of a
 // carrier that reports writability before a write: the package's drivers
-// write with blocking calls and report a full carrier through the write in
-// progress (PollTransmit to WriteDone), which the scheduler treats the same
-// way, so only the conformance runner calls it.
+// write with blocking calls, whose outstanding batches are counted from
+// PollTransmit to WriteDone without a separate full-buffer signal.
 func (s *Session) SetWritable(pipe, lane uint64, writable bool, now Time) {
 	s.SetNow(now)
 	p := s.pipe(pipe)
@@ -353,6 +376,9 @@ func (s *Session) SetWritable(pipe, lane uint64, writable bool, now Time) {
 		}
 	}
 	if p.mp != nil {
+		if writable {
+			s.tryRecoverPipe(p)
+		}
 		s.armPathDeadline(p, pathStall)
 	}
 	if s.mp != nil && s.sched.mask != 0 {

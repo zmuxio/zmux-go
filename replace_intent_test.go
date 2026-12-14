@@ -63,8 +63,11 @@ func TestReplaceIntentDoneStopsBlocking(t *testing.T) {
 			t.Fatalf("a satisfied intent's evidence: %v", check)
 		}
 		v, err := sc.Snapshot()
-		if err != nil || len(v.Capacity.Members) == 0 {
-			t.Fatalf("members %v %v", v.Capacity.Members, err)
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if len(v.Capacity.Members) == 0 {
+			t.Fatalf("members %v", v.Capacity.Members)
 		}
 		live := v.Capacity.Members[0].ID
 		pending := stale
@@ -94,7 +97,7 @@ func avoidRig(t *testing.T, env *mpEnv, ids ...CandidateID) (*SessionControl, ma
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
-	env.client.peek(func() { env.client.pipes[0].hc.io.Carrier = CarrierRaw })
+	env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
 	sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{BootstrapCandidate: ids[0]})
 	if err != nil {
 		t.Fatal(err)

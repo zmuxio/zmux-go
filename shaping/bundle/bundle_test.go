@@ -16,8 +16,16 @@ import (
 const (
 	defA    = `[{"start":0,"states":[{"record":{"pad":32}}]}]`
 	defB    = `[{"start":0,"states":[{"record":{"pad":{"t":[[1,0,64]]}}}]}]`
-	session = `{"wire":{"ceiling":2000,"initial":1000,"per_mb":100000},"profile":{"extra_bytes_ppm":50000,"floor_bytes":0,"window_seconds":10,"max_added_delay":5000}}`
-	pool    = `{"count":2,"dial_after":[1000000,5000000],"dial_jitter":100000,` +
+	session = `{"max_added_delay":5000,"accounts":{` +
+		`"ongoing":{"scope":"direction","kind":"window","window_seconds":10,"extra_bytes_ppm":50000,"floor_bytes":0},` +
+		`"handshake":{"scope":"direction","kind":"open"},` +
+		`"cover":{"scope":"direction","kind":"balance","ceiling":2000,"initial":1000,"per_mb":100000}},` +
+		`"charges":{"ongoing":[["ongoing"]],"handshake":[["handshake"]],"cover":[["cover"],["ongoing"]]},` +
+		`"defaults":{"record":"ongoing","datagram":"ongoing","handshake":"handshake","cover":"cover"}}`
+	// lean is a complete budget with a small delay bound and no cover.
+	lean = `{"max_added_delay":2000,"accounts":{"ongoing":{"scope":"direction","kind":"window","window_seconds":10,"extra_bytes_ppm":50000,"floor_bytes":540}},` +
+		`"charges":{"ongoing":[["ongoing"]]},"defaults":{"record":"ongoing"}}`
+	pool = `{"count":2,"dial_after":[1000000,5000000],"dial_jitter":100000,` +
 		`"retire":[{"metric":"age","above":600000000,"jitter":200000}],"probe_interval":15000000,"probe_jitter":250000}`
 )
 
@@ -26,11 +34,11 @@ func bundleJSON(next string) string {
 	if next != "" {
 		n = `"` + next + `"`
 	}
-	return fmt.Sprintf(`{"generated_at":"2026-01-01T00:00:00Z","next_change":%s,"session_budget":{"up":%s,"down":{"wire":{"ceiling":0}}},"kinds":{`+
+	return fmt.Sprintf(`{"generated_at":"2026-01-01T00:00:00Z","next_change":%s,"session_budget":{"up":%s,"down":%s},"kinds":{`+
 		`"websocket":[{"machines":%s,"pool":%s}],`+
 		`"quic":[{"machines":%s}],`+
 		`"split":[{}],`+
-		`"default":[{"machines":%s}]}}`, n, session, defA, pool, defB, defB)
+		`"default":[{"machines":%s}]}}`, n, session, lean, defA, pool, defB, defB)
 }
 
 func TestParseValid(t *testing.T) {
@@ -52,7 +60,8 @@ func TestParseValid(t *testing.T) {
 		t.Fatalf("websocket entry %+v", ws)
 	}
 	up := b.DirectionBudget("up", machine.Options{})()
-	if up.Wire == nil || up.Wire.Ceiling != 2000 || up.Wire.Initial != 1000 || up.Profile == nil || up.Profile.MaxAddedDelay != 5*time.Millisecond {
+	if cover := up.Accounts["cover"]; cover.Kind != shaping.KindBalance || cover.Ceiling != 2000 || cover.Initial != 1000 || cover.PerMB != 100000 ||
+		up.MaxAddedDelay != 5*time.Millisecond || up.Defaults[shaping.ClassCover] != "cover" || len(up.Charges["cover"]) != 2 || up.Validate() != nil {
 		t.Errorf("up budget %+v", up)
 	}
 	if e := b.Entry(zmux.CarrierSplit); e == nil || e.Candidate.HasMachines() || e.Candidate.HasPool() {
@@ -63,7 +72,7 @@ func TestParseValid(t *testing.T) {
 		t.Error("default fallback")
 	}
 	down := b.DirectionBudget("down", machine.Options{})()
-	if down.Wire == nil || down.Wire.Ceiling != 0 || down.Profile != nil {
+	if _, cover := down.Defaults[shaping.ClassCover]; cover || len(down.Accounts) != 1 || down.MaxAddedDelay != 2*time.Millisecond || down.Validate() != nil {
 		t.Errorf("down budget %+v", down)
 	}
 	if _, ok := b.Lookup(zmux.CarrierHTTP3); ok {
@@ -76,7 +85,7 @@ func TestParseValid(t *testing.T) {
 
 func TestDirectionGateBoundary(t *testing.T) {
 	const kinds = `"kinds":{"default":[{}],"quic":[{"machines":[{"start":0,"states":[{"enter":[{"op":"rate","rate":%d,"burst":64}]}]}]}]}`
-	for _, budget := range []string{"", `"session_budget":{"up":{}},`, `"session_budget":{"up":` + session + `,"down":{"wire":{"ceiling":0}}},`} {
+	for _, budget := range []string{"", `"session_budget":{"up":null},`, `"session_budget":{"up":` + session + `,"down":` + lean + `},`} {
 		for _, rate := range []int{4_080_000, 4_079_999} {
 			raw := fmt.Sprintf("{"+budget+kinds+"}", rate)
 			b, err := Parse([]byte(raw), ParseOptions{})
@@ -100,14 +109,14 @@ func TestDirectionGateBoundary(t *testing.T) {
 			}
 		}
 	}
-	// An explicit profile in both directions admits the same slow carrier.
+	// A larger delay bound in both directions admits the same slow carrier.
 	raw := fmt.Sprintf(`{"session_budget":{"up":%s,"down":%s},`+kinds+"}", session, session, 4_079_999)
 	b, err := Parse([]byte(raw), ParseOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	gate := b.DirectionBudget("down", machine.Options{})()
-	if gate.RequiredGateWait != 2001*time.Microsecond || gate.Fits(shaping.Limits{Profile: &shaping.ProfileLimits{MaxAddedDelay: 2 * time.Millisecond}}) {
+	if gate.RequiredGateWait != 2001*time.Microsecond || gate.Fits(shaping.Limits{MaxAddedDelay: 2 * time.Millisecond}) {
 		t.Fatalf("certificate passed to engine: %+v", gate)
 	}
 }

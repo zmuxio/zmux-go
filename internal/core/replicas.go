@@ -14,12 +14,19 @@ type replicaBucket struct {
 	original, extra uint64
 }
 
+func (m *multiPath) replicaWindow() *replicaBudget {
+	if m.replicaBudget == nil {
+		m.replicaBudget = new(replicaBudget)
+	}
+	return m.replicaBudget
+}
+
 func (s *Session) replicaBytes(n uint64, extra bool) {
 	if s.mp == nil || n == 0 {
 		return
 	}
 	sec := s.replicaSecond()
-	r := &s.mp.replicaBudget
+	r := s.mp.replicaWindow()
 	b := &r.buckets[sec%Time(len(r.buckets))]
 	if b.second != sec {
 		*b = replicaBucket{second: sec}
@@ -40,7 +47,7 @@ func (s *Session) replicaSecond() Time { return Time(s.now.Sub(s.start) / Second
 
 func (s *Session) replicaBalance() (original, extra, room uint64) {
 	sec := s.replicaSecond()
-	r := &s.mp.replicaBudget
+	r := s.mp.replicaWindow()
 	if !r.ready && s.peerSeen {
 		r.ready = true
 		frameCap := s.cfg.DatagramFrameCap
@@ -48,7 +55,7 @@ func (s *Session) replicaBalance() (original, extra, room uint64) {
 			frameCap = min(frameCap, s.peerMaxDgram)
 		}
 		header := uint64(1) // DATAGRAM type
-		if s.feat.DatagramFamily {
+		if s.feat.Family {
 			header += 2 // shortest sequence and session Flow
 		}
 		r.burst = frameCap - min(frameCap, header)

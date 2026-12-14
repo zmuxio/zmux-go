@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
@@ -25,7 +26,8 @@ const DefaultMaxPacket = 65535
 // packetChunk is the most a PacketStream reads from its stream at once.
 const packetChunk = 64 << 10
 
-// PacketPolicy chooses how a PacketStream sends a packet.
+// PacketPolicy chooses the outgoing representation for packets.
+// See PacketOptions and SpliceOptions for how each applies the policy.
 type PacketPolicy uint8
 
 const (
@@ -58,6 +60,17 @@ func (p PacketPolicy) String() string {
 		return "datagram only"
 	}
 	return "PacketPolicy(?)"
+}
+
+func (p PacketPolicy) representation() core.DatagramRepresentation {
+	switch p {
+	case PacketPreferDatagram:
+		return core.DatagramOrCapsule
+	case PacketStreamOnly:
+		return core.CapsuleOnly
+	default:
+		return core.DatagramOnly
+	}
 }
 
 // PacketForm is how TryWritePacket sent a packet.
@@ -161,9 +174,10 @@ var (
 //
 // Capsules wait in one queue of the session, shared by WritePacket and
 // TryWritePacket, and move whole into the stream as it drains; the stream
-// order is the queue order. The queue and the stream's queued datagrams
-// share the stream's DatagramStreamBytes budget: a packet that does not
-// fit drops the oldest queued datagrams and TryWritePacket capsules.
+// order is the queue order. Datagrams and capsules share the stream and
+// session queue limits. A packet that needs space evicts the oldest queued
+// datagrams and TryWritePacket capsules. If protected entries still leave
+// too little space, the new packet is admitted over the queue limits.
 //
 // A PacketStream owns its stream: once wrapped, the stream's bytes and
 // datagrams are read and written only through it. Its deadlines still
@@ -248,7 +262,7 @@ func (p *PacketStream) WritePacketWith(ctx context.Context, contextID uint64, b 
 	}
 	h := p.st.h
 	c := h.c
-	cut, err := h.waitOn(ctx, &h.wsig, nil, h.wwait, func() (bool, error) { return w.Done() }, nil)
+	cut, err := h.waitOn(ctx, waitWrite, func() (bool, error) { return w.Done() }, nil)
 	if cut {
 		c.locked(func() {
 			if !c.s.CancelCapsule(h.st, w) {
@@ -288,18 +302,45 @@ func (p *PacketStream) send(ctx context.Context, contextID uint64, b []byte, o D
 		return 0, nil, fmt.Errorf("%w: Context ID above 2^62-1", ErrInvalidConfig)
 	}
 	h := p.st.h
-	representation := core.DatagramOnly
-	switch p.policy {
-	case PacketStreamOnly:
-		representation = core.CapsuleOnly
-	case PacketPreferDatagram:
-		representation = core.DatagramOrCapsule
-	case PacketDatagramOnly:
-	}
-	return h.c.admitPacket(ctx, core.DatagramRequest{
+	req := core.DatagramRequest{
 		Stream: h.st, Context: contextID, Payload: b, Options: h.c.clk.datagramOptions(o), At: h.c.clk.now(),
-		Representation: representation, PacketMax: p.max,
-	}, wait)
+		Representation: p.policy.representation(), PacketMax: p.max,
+	}
+	if !wait {
+		return h.c.admitPacket(ctx, req, false)
+	}
+	var funding *core.BudgetWait
+	defer func() { funding.Recycle() }()
+	var deadline core.Time
+	req.Funding, req.WaitDeadline = &funding, &deadline
+	for {
+		if h.writeDeadlinePassed() {
+			return 0, nil, os.ErrDeadlineExceeded
+		}
+		h.c.locked(func() { h.wsig.Arm() })
+		form, w, err := h.c.admitPacket(ctx, req, true)
+		if funding == nil {
+			h.wsig.Leave()
+			return form, w, err
+		}
+		var timer timeshim.Timer
+		if deadline != core.Never {
+			timer = h.c.clk.afterFuncAt(deadline, h.wsig.Fire)
+		}
+		select {
+		case <-h.wsig.C:
+		case <-funding.Done():
+		case <-ctx.Done():
+		case <-h.c.done:
+		}
+		h.wsig.Leave()
+		if timer != nil {
+			timer.Stop()
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+	}
 }
 
 // ReadPacket returns the next packet, waiting until ctx ends or the read
@@ -512,7 +553,7 @@ func (h *handle) waitPacket(ctx context.Context) (uint64, []byte, bool, error) {
 	var cx uint64
 	var d []byte
 	var ok bool
-	err := h.awaitRead(ctx, true, func() (bool, error) {
+	err := h.awaitRead(ctx, waitPacket, func() (bool, error) {
 		c.s.SetNow(c.clk.now()) // sojourns are current (DatagramQueueDelay)
 		if cx, d, ok = c.s.RecvStreamDatagram(h.st); ok {
 			return true, nil

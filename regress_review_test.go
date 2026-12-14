@@ -241,8 +241,7 @@ func TestJoinPlanCancelIsNoReject(t *testing.T) {
 		gate := make(chan struct{})
 		entered := sync.OnceFunc(func() { close(gate) })
 		scfg := atkConfig()
-		scfg.ShapingLimits.Profile = &shaping.ProfileLimits{WindowSeconds: 10, MaxAddedDelay: time.Hour}
-		scfg.Shaping = &ShapingPolicy{Budget: func() shaping.Budget { return shaping.Budget{Profile: scfg.ShapingLimits.Profile} }}
+		scfg.Shaping = &ShapingPolicy{Budget: func() shaping.Budget { return windowBudget(0, 0, time.Hour) }}
 		scfg.Shaping.Handshake = func(_ *shaping.HandshakeView, p *shaping.UnitPlan) bool {
 			entered()
 			p.Delay = time.Hour

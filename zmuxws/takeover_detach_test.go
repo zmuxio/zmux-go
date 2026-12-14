@@ -96,8 +96,11 @@ func TestTakeoverDetachedWebSocket(t *testing.T) {
 	}
 	for _, want := range []string{"re:TAKE 1", "re:second"} {
 		got, err := cli.R.(zmux.MessageReader).ReadMessage(64)
-		if err != nil || string(got.Bytes()) != want {
-			t.Fatalf("reply %q, %v; want %q", got.Bytes(), err, want)
+		if err != nil {
+			t.Fatalf("read message: %v", err)
+		}
+		if string(got.Bytes()) != want {
+			t.Fatalf("reply %q; want %q", got.Bytes(), want)
 		}
 		got.Release()
 	}

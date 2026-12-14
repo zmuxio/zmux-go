@@ -4,19 +4,29 @@ import "github.com/zmuxio/zmux-go/internal/wire"
 
 // goawayState is the graceful shutdown by GOAWAY: the fence, then the final
 // GOAWAY and the close.
+type goawayExchange struct {
+	reason       []byte // of the final CONNECTION_CLOSE
+	sentWater    [2]uint64
+	code         uint64
+	phaseWritten int
+	phase        int // 1: phase 1 sent, fence pending; 2: final
+	recvWater    [2]uint64
+	recvCode     uint64
+}
 type goawayState struct {
-	reason        []byte // of the final CONNECTION_CLOSE
-	sentWater     [2]uint64
-	code          uint64
-	phaseWritten  int
-	phase         int // 1: phase 1 sent, fence pending; 2: final
-	recvWater     [2]uint64
-	recvCode      uint64
+	*goawayExchange
 	maxOffered    [2]uint64 // highest offered peer index + 1
 	recheck       bool      // a stream was discarded during a shutdown
 	sent          bool
 	received      bool
 	closeWhenDone bool
+}
+
+func (g *goawayState) exchange() *goawayState {
+	if g.goawayExchange == nil {
+		g.goawayExchange = new(goawayExchange)
+	}
+	return g
 }
 
 // Shutdown starts a graceful close: two-phase GOAWAY when it is in use,
@@ -25,14 +35,9 @@ func (s *Session) Shutdown(code uint64, reason []byte) {
 	if s.isClosing() {
 		return
 	}
-	g := &s.ga
+	g := s.ga.exchange()
 	g.closeWhenDone = true
-	for i := range s.openW {
-		for _, w := range s.openW[i] {
-			s.wake(w)
-		}
-		s.openW[i] = nil
-	}
+	s.releaseOpeners()
 	g.code, g.reason = code, reason
 	if !s.feat.GoAway || !s.peerSeen {
 		s.checkShutdownDone()
@@ -57,7 +62,7 @@ func (s *Session) Shutdown(code uint64, reason []byte) {
 func (s *Session) fenceDone() {
 	g := &s.ga
 	s.ping.fence = 0
-	if g.phase != 1 {
+	if !g.sent || g.phase != 1 {
 		return
 	}
 	// With multipath the wait would include SRTT as well; it is
@@ -99,7 +104,7 @@ func (s *Session) Settle() {
 
 // checkShutdownDone closes once no stream remains after Shutdown.
 func (s *Session) checkShutdownDone() {
-	if !s.ga.closeWhenDone || s.isClosing() || len(s.streams) > 0 || len(s.provisional) > 0 || s.ga.phase == 1 {
+	if !s.ga.closeWhenDone || s.isClosing() || len(s.streams) > 0 || len(s.provisionalStreams()) > 0 || s.ga.phase == 1 {
 		return
 	}
 	s.Close(s.ga.code, s.ga.reason)
@@ -107,7 +112,7 @@ func (s *Session) checkShutdownDone() {
 
 // onGoAway processes a received GOAWAY.
 func (s *Session) onGoAway(f *wire.Frame) {
-	g := &s.ga
+	g := s.ga.exchange()
 	lowered, first := false, !g.received
 	if !g.received {
 		g.received = true
@@ -168,12 +173,7 @@ func (s *Session) onGoAway(f *wire.Frame) {
 	if !first && rejected == 0 {
 		s.charge()
 	}
-	for t := range 2 {
-		for _, w := range s.openW[t] {
-			s.wake(w)
-		}
-		s.openW[t] = nil
-	}
+	s.releaseOpeners()
 	s.emit(Event{Kind: EvGoAwayReceived, MaxBidi: g.recvWater[0], MaxUni: g.recvWater[1], Code: f.Code})
 }
 
@@ -185,7 +185,7 @@ func (s *Session) allLocalStreams() []*Stream {
 			out = append(out, st)
 		}
 	}
-	out = append(out, s.provisional...)
+	out = append(out, s.provisionalStreams()...)
 	return out
 }
 
@@ -220,5 +220,8 @@ func (s *Session) onPriorityUpdate(f *wire.Frame) *wire.Error {
 // PeerGoAway returns the received GOAWAY watermarks.
 func (s *Session) PeerGoAway() (struct{ MaxBidi, MaxUni, Code uint64 }, bool) {
 	g := &s.ga
+	if !g.received {
+		return struct{ MaxBidi, MaxUni, Code uint64 }{}, false
+	}
 	return struct{ MaxBidi, MaxUni, Code uint64 }{g.recvWater[0], g.recvWater[1], g.recvCode}, g.received
 }

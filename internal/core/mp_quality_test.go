@@ -47,14 +47,14 @@ func TestPathQualityDegradesAndRecovers(t *testing.T) {
 	}
 
 	p.out.snd.so = 1024
-	p.out.lanes[0].log = append(p.out.lanes[0].log, retained{d: frameDesc{kind: dStream, n: 1024}})
+	p.out.lanes[0].log.seed(retained{d: frameDesc{kind: dStream, n: 1024}})
 	for _, at := range []Duration{2 * Second, 3 * Second} {
 		setPathTime(s, at)
 		observePath(s, p, Second, 12)
 		p.out.snd.cum++ // the slow pipe continues to make progress
 		observePath(s, sibling, 160*Millisecond, 1e6)
 		s.mpHandleTimeout(s.now)
-		if p.mp.out != OutActive || bestQualityPipe(s) != sibling || s.stats.Reinjections != 0 {
+		if p.mp.out != OutActive || bestQualityPipe(s) != sibling || s.SessionStats().Reinjections != 0 {
 			t.Fatal("performance deterioration entered native suspicion or retained placement preference")
 		}
 	}
@@ -143,8 +143,8 @@ func TestPathQualityMeasurementExpiry(t *testing.T) {
 	}
 	setPathTime(s, 32*Second)
 	observePath(s, sibling, 160*Millisecond, 1e6)
-	if bestQualityPipe(s) != sibling || s.recentRate(p) != initialRate {
-		t.Fatal("expired low RTT or high delivery rate still wins placement")
+	if bestQualityPipe(s) != p || s.rateOf(p) != 20e6 || s.recentRate(p) != initialRate {
+		t.Fatal("an idle interval changed the scheduler rate or retained stale advice")
 	}
 	if rtt := bornSlow.mp.currentRTT(s.now); rtt != unobservedRTT {
 		t.Fatalf("expired slow RTT was retained: %v", rtt)
@@ -205,7 +205,7 @@ func TestExpiredCarrierUnsentStillBoundsPlacementQueue(t *testing.T) {
 func TestPathQualityReasonRequiresConsecutiveObservations(t *testing.T) {
 	s, p, sibling := qualityTestSession()
 	p.out.snd.so = 1024
-	p.out.lanes[0].log = append(p.out.lanes[0].log, retained{d: frameDesc{kind: dStream, n: 1024}})
+	p.out.lanes[0].log.seed(retained{d: frameDesc{kind: dStream, n: 1024}})
 	tick := func(at Duration, freshSibling bool) {
 		t.Helper()
 		setPathTime(s, at)
@@ -253,7 +253,7 @@ func TestPathQualityReasonRequiresConsecutiveObservations(t *testing.T) {
 func TestPathQualityStaleSiblingCannotJustifyRedial(t *testing.T) {
 	s, p, _ := qualityTestSession()
 	p.out.snd.so = 1024
-	p.out.lanes[0].log = append(p.out.lanes[0].log, retained{d: frameDesc{kind: dStream, n: 1024}})
+	p.out.lanes[0].log.seed(retained{d: frameDesc{kind: dStream, n: 1024}})
 	for _, at := range []Duration{2 * Second, 3 * Second} {
 		setPathTime(s, at)
 		observePath(s, p, Second, 12)
@@ -276,7 +276,7 @@ func TestPathQualityWithoutLoadCannotAuthorizeReplacement(t *testing.T) {
 	if _, _, ok := s.ReplacementAdvice(p.id); ok {
 		t.Fatal("idle RTT change authorized a replacement")
 	}
-	if p.mp.out != OutActive || s.stats.Reinjections != 0 {
+	if p.mp.out != OutActive || s.SessionStats().Reinjections != 0 {
 		t.Fatal("idle RTT change triggered native liveness")
 	}
 }

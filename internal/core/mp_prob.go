@@ -247,6 +247,18 @@ func (s *Session) revalPingWritten(p *Pipe) {
 	a.revalEnd = p.out.snd.so
 }
 
+// When the next position cannot be funded, wait for the last ping
+// of the group. A partial ACK must never count as proof for it.
+func (s *Session) recordPing(a *attach, end uint64) {
+	n := len(a.pingEnds)
+	if a.combinedPings != 0 || n == cap(a.pingEnds) && !observationRoom(s, &a.pingEnds, max(1, 2*n)) {
+		a.combinedPings++
+		a.pingThrough = end
+		return
+	}
+	a.pingEnds = append(a.pingEnds, end)
+}
+
 // pingsAcked counts the PIPE_PINGs on p that the acknowledged position
 // now covers as answered.
 func (s *Session) pingsAcked(p *Pipe) {
@@ -255,14 +267,25 @@ func (s *Session) pingsAcked(p *Pipe) {
 	for n < len(a.pingEnds) && a.pingEnds[n] <= p.out.snd.cum {
 		n++
 	}
+	var position uint64
 	if n > 0 {
 		a.pingsAnswered += uint64(n)
-		position := a.pingEnds[n-1]
+		position = a.pingEnds[n-1]
+		a.pingEnds = append(a.pingEnds[:0], a.pingEnds[n:]...)
+		if len(a.pingEnds) == 0 {
+			releaseObservations(s, &a.pingEnds)
+		}
+	}
+	if a.combinedPings != 0 && a.pingThrough <= p.out.snd.cum {
+		position = a.pingThrough
+		a.pingsAnswered += a.combinedPings
+		a.pingThrough, a.combinedPings = 0, 0
+	}
+	if position != 0 {
 		if a.health.send.running && position > a.health.send.startPosition {
 			s.healthProof(p, DirOut)
 		}
 		a.health.proofAsked = false
-		a.pingEnds = append(a.pingEnds[:0], a.pingEnds[n:]...)
 	}
 }
 

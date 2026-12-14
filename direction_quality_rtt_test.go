@@ -41,7 +41,7 @@ func TestDirectionQualityRTTExpiry(t *testing.T) {
 			}
 			return p
 		}
-		const rtt = 7 * time.Millisecond
+		const rtt = time.Duration(0)
 		sampled := clk.Now()
 		c.locked(func() { c.s.RecordProtocolRTT(0, core.Duration(rtt), c.clk.now(), 0) })
 		got := path().Send.RTT

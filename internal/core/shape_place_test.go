@@ -1,6 +1,7 @@
 package core
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -44,7 +45,9 @@ func placeSession(t *testing.T, req shaping.Injection) (*Session, *Pipe, *placeS
 	s, p := channelSession(t, nil, false)
 	s.peerZmux = true
 	s.feat.Preamble = false
-	s.cfg.ShapeBudget = shaping.Budget{Wire: &shaping.Account{Ceiling: 1000, Initial: 1000}}
+	if !s.SetShapeBudget(withCover(openBudget(), shaping.Account{Ceiling: 1000, Initial: 1000})) {
+		t.Fatal("budget refused")
+	}
 	s.peer.MaxStreamDataBidiRem = 1 << 20
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
@@ -56,6 +59,13 @@ func placeSession(t *testing.T, req shaping.Injection) (*Session, *Pipe, *placeS
 		t.Fatal(err)
 	}
 	return s, p, sh, st
+}
+
+// placeCoverCap is local limits that make cover also pay from a constant
+// local balance "host" of n bytes.
+func placeCoverCap(n uint64) shaping.Limits {
+	return shaping.Limits{Accounts: map[string]shaping.Account{"host": {Kind: shaping.KindBalance, Ceiling: n, Initial: n}},
+		Require: []shaping.Requirement{{Account: "host", Classes: []shaping.UnitClass{shaping.ClassCover}}}}
 }
 
 func sendAll(t *testing.T, s *Session, p *Pipe) (recs [][]wire.Kind, bytes int) {
@@ -114,8 +124,8 @@ func TestCoverPlacement(t *testing.T) {
 		if alone != tc.alone || merged != tc.merged || s.ShapingStats().Injections.Accepted != uint64(tc.accepted) {
 			t.Errorf("%v data %v: alone %d merged %d stats %+v, records %v", tc.place, tc.data, alone, merged, s.ShapingStats(), recs)
 		}
-		if tc.left >= 0 && (s.shp.acct.left() != uint64(tc.left) || len(sh.events) != 0 || p.sh.req.ID != 1) {
-			t.Errorf("%v: left %d events %v pending %+v", tc.place, s.shp.acct.left(), sh.events, p.sh.req)
+		if left := account(s, "cover").Left; tc.left >= 0 && (left != uint64(tc.left) || len(sh.events) != 0 || p.sh.req.ID != 1) {
+			t.Errorf("%v: left %d events %v pending %+v", tc.place, left, sh.events, p.sh.req)
 		}
 	}
 }
@@ -137,7 +147,7 @@ func TestMergeCoverRespectsMaxLen(t *testing.T) {
 				req.PadBytes, req.Target, req.To = 0, true, 256
 			}
 			s, p, sh, st := placeSession(t, req)
-			if tc.target && !s.SetShapeLimits(shaping.Limits{Wire: &shaping.Account{}}) {
+			if tc.target && !s.SetShapeLimits(placeCoverCap(0)) {
 				t.Fatal("disable cover credit")
 			}
 			sh.maxLen, sh.padTo = 128, tc.padTo
@@ -202,7 +212,7 @@ func TestCoverTargetMet(t *testing.T) {
 	}
 	st2 := s.ShapingStats()
 	if len(sh.events) != 1 || sh.events[0].Reason != shaping.ReasonTargetMet || st2.Injections.TargetMet != 1 ||
-		st2.Injections.Rejected != 0 || st2.WireSpent != 0 {
+		st2.Injections.Rejected != 0 || account(s, "cover").ConsumedBytes != 0 {
 		t.Fatalf("events %v stats %+v", sh.events, st2)
 	}
 	if sh.lastMeta.WireOut != uint64(bytes) || len(sh.lastMeta.WindowOut) != 1 {
@@ -233,9 +243,9 @@ func TestCoverHandshakeWireOut(t *testing.T) {
 	if ps == nil {
 		t.Fatal("no shaping state")
 	}
-	consumed := s.shapeLedger.measured
+	readings := s.ShapeReadings()
 	s.observeHandshake(p.id, 30)
-	if ps.obs.wireOut() != 100 || ps.obs.window(0).out != 100 || p.handshakeOut != 0 || s.shapeLedger.measured != consumed {
+	if ps.obs.wireOut() != 100 || ps.obs.window(0).out != 100 || p.handshakeOut != 0 || !reflect.DeepEqual(s.ShapeReadings(), readings) {
 		t.Fatalf("wire_out %d window %d held %d", ps.obs.wireOut(), ps.obs.window(0).out, p.handshakeOut)
 	}
 }
@@ -251,8 +261,8 @@ func TestCoverRefusalOrder(t *testing.T) {
 	}
 	var r refusals
 	r.add(shaping.ReasonOverheadLimit, true)
-	r.add(shaping.ReasonInsufficientCoverCredit, true)
-	if r.first() != shaping.ReasonInsufficientCoverCredit {
+	r.add(shaping.ReasonInsufficientCredit, true)
+	if r.first() != shaping.ReasonInsufficientCredit {
 		t.Fatal(r.first())
 	}
 }
@@ -280,7 +290,7 @@ func TestCoverWireOutOutlivesInstance(t *testing.T) {
 func TestCoverFirstFrameEnds(t *testing.T) {
 	for _, hello := range []bool{false, true} {
 		o := &openInject{pad: 10}
-		s, _ := injectOpenSession(t, o, nil)
+		s, _ := injectOpenSession(t, o, openBudget())
 		st, err := s.OpenStream(true)
 		if err != nil {
 			t.Fatal(err)
@@ -311,7 +321,9 @@ func TestCoverFirstFrameEnds(t *testing.T) {
 func TestCoverFirstFrameOtherPipe(t *testing.T) {
 	s, active, held := heldPipes(t)
 	s.peerZmux = true
-	s.cfg.ShapeBudget = shaping.Budget{Wire: &shaping.Account{Ceiling: 1000, Initial: 1000}}
+	if !s.SetShapeBudget(withCover(openBudget(), shaping.Account{Ceiling: 1000, Initial: 1000})) {
+		t.Fatal("budget refused")
+	}
 	shapers := map[uint64]*openInject{}
 	s.SetShaper(func(pipe uint64, _ uint8, _ int) shaping.Shaper {
 		o := &openInject{pad: 10}
@@ -353,9 +365,10 @@ func TestCoverFirstFrameOtherPipe(t *testing.T) {
 func TestCoverTargetReservation(t *testing.T) {
 	s, p, _, st := placeSession(t, shaping.Injection{ID: 1, Target: true, To: 60, Place: shaping.PlaceMergeNext})
 	light := shaping.Lightweight()
-	s.cfg.ShapeBudget.Profile = &light
-	s.SetShapeLimits(s.cfg.ShapeLimits)
-	if r := s.shapeLedger.reserved; r != 0 {
+	if !s.SetShapeBudget(withCover(light, shaping.Account{Ceiling: 1000, Initial: 1000})) {
+		t.Fatal("budget refused")
+	}
+	if r := account(s, "ongoing").ReservedBytes; r != 0 {
 		t.Fatalf("reserved %d while waiting", r)
 	}
 	if _, err := s.Write(st, make([]byte, 40), false); err != nil {
@@ -366,18 +379,18 @@ func TestCoverTargetReservation(t *testing.T) {
 	if !s.PollTransmit(p.id, 0, b, DefaultBatch, s.now) || b.cover.n == 0 {
 		t.Fatal("no cover laid out")
 	}
-	reserved, second := s.shapeLedger.reserved, b.dispatch.second
-	if reserved == 0 || reserved != b.dispatch.extra {
-		t.Fatalf("reserved %d, dispatch %+v", reserved, b.dispatch)
+	reserved, second := account(s, "ongoing").ReservedBytes, b.second
+	if c := account(s, "cover"); reserved == 0 || len(b.incs) != 1 || reserved != b.incs[0].pay.Left() || c.ReservedBytes != reserved {
+		t.Fatalf("reserved %d, cover %+v, increments %d", reserved, c, len(b.incs))
 	}
 	// The baseline's window passes; the live reservation stays.
-	s.SetNow(s.now.Add(Duration(light.WindowSeconds+2) * Second))
-	s.pruneShape()
-	if s.shapeLedger.reserved != reserved {
-		t.Fatalf("reservation %d after expiry, want %d", s.shapeLedger.reserved, reserved)
+	s.SetNow(s.now.Add(Duration(light.Accounts["ongoing"].WindowSeconds+2) * Second))
+	if r := account(s, "ongoing").ReservedBytes; r != reserved {
+		t.Fatalf("reservation %d after expiry, want %d", r, reserved)
 	}
 	s.WriteDone(b, b.Len(), nil, s.now)
-	if s.shapeLedger.reserved != 0 || b.dispatch.second != second {
-		t.Fatalf("reserved %d after settlement, bin %d want %d", s.shapeLedger.reserved, b.dispatch.second, second)
+	// It settles in its dispatch bin, which has left the window.
+	if w := account(s, "ongoing"); w.ReservedBytes != 0 || w.ConsumedBytes != reserved || w.WindowBytes != 0 || b.second != second {
+		t.Fatalf("window %+v after settlement, bin %d want %d", w, b.second, second)
 	}
 }

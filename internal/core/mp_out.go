@@ -183,20 +183,20 @@ func (s *Session) controlRoutes() (*Pipe, *Pipe) {
 // ---- PIPE_PING rate limit ----
 
 func (m *multiPath) pingAllowed(now Time) bool {
-	return m.pingCount < 8 || now >= m.pingTimes[m.pingIdx].Add(Second)
+	return int(m.pingCount) < len(m.pingTimes) || now >= m.pingTimes[m.pingIdx].Add(Second)
 }
 
 func (m *multiPath) pingSent(now Time) {
 	m.pingTimes[m.pingIdx] = now
-	m.pingIdx = (m.pingIdx + 1) % len(m.pingTimes)
-	if m.pingCount < 8 {
+	m.pingIdx = (m.pingIdx + 1) % uint8(len(m.pingTimes))
+	if int(m.pingCount) < len(m.pingTimes) {
 		m.pingCount++
 	}
 }
 
 // pingNext returns when the next PIPE_PING may be sent.
 func (m *multiPath) pingNext() Time {
-	if m.pingCount < 8 {
+	if int(m.pingCount) < len(m.pingTimes) {
 		return 0
 	}
 	return m.pingTimes[m.pingIdx].Add(Second)
@@ -214,9 +214,17 @@ func (s *Session) oldestPingWaiter(p *Pipe) bool {
 
 // ---- pipe-level frames ----
 
+func (m *multiPath) writerDecision() *decision {
+	if m.dec == nil {
+		m.dec = new(decision)
+	}
+	return m.dec
+}
+
 // mpWrite builds a batch for one outbound lane of a multipath session.
 func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 	w.retain = true
+	w.history, w.funding = &ol.log, s.history
 	w.pipe = p
 	// A multipath write call holds max(4 KiB, R_p x 50 ms), so that
 	// a pipe's queue stays within what its failure detection assumes.
@@ -246,7 +254,7 @@ func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 		s.writeData(w, p, ol)
 		return
 	}
-	d := &s.mp.dec
+	d := s.mp.writerDecision()
 	s.newDecision(d, p)
 	if ol.lane == 0 {
 		s.refreshTiers(d.g)
@@ -254,7 +262,7 @@ func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 	}
 	if ol.lane == 0 {
 		s.writeCopies(d, w, &a.copyQ)
-	} else if ol == p.out.lo.copyLane {
+	} else if p.out.isCopy(ol) {
 		s.writeCopies(d, w, &a.selfCopyQ)
 	}
 	s.writeData(w, p, ol)
@@ -365,7 +373,7 @@ func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 		code := qa.abandonCode
 		id := q.id
 		n := varint.SizeVarint(wire.TypePipeAbandon) + varint.SizeVarint(id) + varint.SizeVarint(code)
-		if !w.controlFrame(n, true, qa.abandonSent, func(b []byte) []byte { return wire.AppendPipeAbandon(b, id, code) }) {
+		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(n, true, qa.abandonSent, func(b []byte) []byte { return wire.AppendPipeAbandon(b, id, code) }) {
 			return
 		}
 		w.logFrame(frameDesc{kind: dAbandon, id: id})
@@ -382,7 +390,7 @@ func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 		}
 		code := pending.code
 		n := varint.SizeVarint(wire.TypePipeAbandon) + varint.SizeVarint(id) + varint.SizeVarint(code)
-		if !w.controlFrame(n, true, pending.repeated, func(b []byte) []byte { return wire.AppendPipeAbandon(b, id, code) }) {
+		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(n, true, pending.repeated, func(b []byte) []byte { return wire.AppendPipeAbandon(b, id, code) }) {
 			return
 		}
 		w.logFrame(frameDesc{kind: dAbandonID, id: id, val: code})
@@ -503,7 +511,7 @@ func (s *Session) mpWantsWrite(p *Pipe, ol *outLane) bool {
 	if ol.lane == 0 && len(a.copyQ) > 0 && s.open(p) {
 		return true
 	}
-	if ol == p.out.lo.copyLane && len(a.selfCopyQ) > 0 && s.laneOpen(p, ol) {
+	if p.out.isCopy(ol) && len(a.selfCopyQ) > 0 && s.laneOpen(p, ol) {
 		return true
 	}
 	return s.dataPendingOn(p, ol) && s.anyStreamOn(p, ol) && (s.shp == nil || !s.shapeHeld(p))
@@ -523,7 +531,13 @@ func (s *Session) waitsFor(p *Pipe, ol *outLane) bool {
 // anyStreamOn reports whether some stream direction would put data on
 // lane ol of p now.
 func (s *Session) anyStreamOn(p *Pipe, ol *outLane) bool {
-	d := &s.mp.probe
+	if s.sched.mask == 0 {
+		return false
+	}
+	if s.mp.probe == nil {
+		s.mp.probe = new(decision)
+	}
+	d := s.mp.probe
 	s.newDecision(d, p)
 	d.probe = true
 	it := s.sched.iter()
@@ -531,7 +545,7 @@ func (s *Session) anyStreamOn(p *Pipe, ol *outLane) bool {
 		if !s.canSendNow(st) || !s.onPipe(d, st) {
 			continue
 		}
-		if p.out.lo.offered {
+		if p.out.lo != nil {
 			if s.laneFor(p, st) != ol {
 				continue
 			}
@@ -562,7 +576,7 @@ func (s *Session) mpAfterBatch(w *recWriter, p *Pipe, ol *outLane, start uint64,
 	if w.pingWritten {
 		// Answered once the batch's end is acknowledged (pingsAcked).
 		w.pingWritten, w.suspPing = false, false
-		a.pingEnds = append(a.pingEnds, p.out.snd.so)
+		s.recordPing(a, p.out.snd.so)
 		if d := &a.health.receive; d.running && d.proof == HealthProofNone && d.probeEnd == 0 {
 			d.probeLane, d.probeEnd = ol.lane, ol.pos
 		}
@@ -588,7 +602,8 @@ func (s *Session) abandonGoesOn(q, p, prim *Pipe) bool {
 // creditPending reports pending credit frames (a PIPE_ACK rides
 // along).
 func (s *Session) creditPending() bool {
-	return s.pend.maxData || s.creditStreams != 0
+	return s.pend.maxData || budgetReleased(s.conn.growWait.Done()) || s.creditStreams != 0 ||
+		s.peerStreamCreditPending(0) || s.peerStreamCreditPending(1)
 }
 
 // writeCreditCopies copies the latest limits that were sent while the
@@ -601,7 +616,7 @@ func (s *Session) writeCreditCopies(w *recWriter) {
 		}
 	}
 	for st := s.copyHead; st != nil; {
-		next := st.copyNext
+		next := st.ext.copyNext
 		id, v := st.id, st.rcv.adv
 		if w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(v), true, true, func(b []byte) []byte { return wire.AppendMaxStreamData(b, id, v) }) {
 			s.unlinkCopyMSD(st)

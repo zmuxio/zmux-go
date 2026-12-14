@@ -261,7 +261,7 @@ func (c joinCase) accept(b []byte, f Framing) (*join.Acceptor, join.HelloPayload
 	if err != nil {
 		return nil, join.HelloPayload{}, err
 	}
-	return join.Accept(h, f, c.acceptorPSK(h.Phase), c.Binding, c.usable, false)
+	return join.Accept(h, f, c.acceptorPSK(h.Phase), c.Binding, c.usable)
 }
 
 // run does one honest exchange and returns the wires and both schedules.
@@ -653,7 +653,7 @@ func genJoinNegatives(t testing.TB) []joinNegative {
 	payload("payload-only-padding", "missing_field", item(0, 3, 0, 0, 0))
 	payload("payload-key-share-missing", "missing_field", pipeItem)
 	payload("payload-pipe-direction", "bad_field", append(item(5, len(pipe), setByte(pipe, 1, 3)...), share...))
-	payload("payload-pipe-standby", "bad_field", append(item(5, len(pipe), setByte(pipe, len(pipe)-1, 2)...), share...))
+	payload("payload-pipe-standby", "bad_field", append(item(5, len(pipe), setByte(pipe, len(pipe)-1, 3)...), share...))
 	payload("payload-pipe-excess", "tlv_truncated", append(item(5, len(pipe)+1, append(bytes.Clone(pipe), 0)...), share...))
 	payload("payload-pipe-short", "tlv_truncated", append(item(5, len(pipe)-1, pipe[:len(pipe)-1]...), share...))
 	payload("payload-pipe-non-minimal", "tlv_non_minimal", append(item(5, len(pipe)+1, append([]byte{0x40}, pipe...)...), share...))

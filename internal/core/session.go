@@ -9,7 +9,9 @@ import (
 
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // State is the session state.
@@ -30,13 +32,7 @@ func (s State) String() string { return stateNames[s] }
 
 // Features are the features in use.
 type Features struct {
-	Role, GoAway, Preamble, Priority, DatagramFamily, Multipath, PipeAck, Resume bool
-	// Hold: zmux_pipe_hold negotiated (MULTIPATH.md Section 9.1).
-	Hold bool
-	// LegacyDatagrams: the peer is an earlier endpoint of the family
-	// (wire.Params.LegacyDatagrams); its datagrams are dropped and none
-	// is sent to it.
-	LegacyDatagrams bool
+	Role, GoAway, Preamble, Priority, Family, Multipath, PipeAck, Resume bool
 	// AckTime: PIPE_ACK carries ACK Time (both sent zmux_ack_time and
 	// PIPE_ACK is in use, MULTIPATH.md Section 6.2).
 	AckTime     bool
@@ -59,7 +55,20 @@ func (f *Features) Acked() bool { return f.Multipath || f.PipeAck }
 
 // workProbe is used by deterministic core work traces.
 type workProbe struct {
-	gates, pathScans int
+	gates, pathScans           int
+	ecfRejected, blestRejected int
+	etaFast, etaSlow, bleNeed  float64
+	bleRoom                    uint64
+}
+
+type packetQueues struct {
+	pkts   []*packetQueue // packet streams with an open capsule queue
+	pktDue []*packetQueue // queues to dispatch at the end of the turn
+}
+
+type feedbackQueues struct {
+	memberChanges  []MemberHealthChange
+	qualityUpdates []QualityObservation
 }
 
 // Session is the sans-IO state of one zmux session.
@@ -67,53 +76,56 @@ type Session struct {
 	directionObserver func(uint64, Directions, MeasurementField, uint64, *MeasuredQuality)
 	observedPeerLoss  map[carrierstats.CarrierID]uint64
 
-	writeLostErr     error // the write failure that armed timers.writeLost
-	carriers         map[any]int
-	capacityWatch    chan struct{}
-	workProbe        *workProbe
-	streams          map[uint64]*Stream
-	ctlHead          *Stream
-	ctlTail          *Stream
-	copyHead         *Stream // streams with copyMSD set
-	noEffect         *noEffectWindow
-	rng              *mrand.Rand // rand
-	dg               *dgramState
-	early            *earlyState
-	earlyHold        *earlyHold // provisional sends held after the early flight (holdSends)
-	mp               *multiPath // nil unless multipath is in use
-	ack              *ackState
-	err              *SessionError
-	bcast            *Signal // session-level broadcast for waits that watch state
-	rxPipe           *Pipe   // the pipe of the record being processed
-	sendMemory       *budgetAllowance
-	pkts             []*packetQueue // packet streams with an open capsule queue
-	pktDue           []*packetQueue // queues to dispatch at the end of the turn
-	flightMemory     *budgetAllowance
-	datagramMemory   *budgetAllowance
-	shp              *shapeSess // nil until a Shaper is set
-	sched            scheduler
-	q                sessQuality
-	acceptW          [2][]*Signal
-	openW            [2][]*Signal
-	handoffEvents    []HandoffEvent
-	pendingPeers     []*PeerJoin
-	members          []*Member
-	memberChanges    []MemberHealthChange
-	qualityUpdates   []QualityObservation
-	provisional      []*Stream // locally opened, not yet given an ID
-	pipes            []*Pipe   // pipe 0 first
+	writeLostErr   error // the write failure that armed timers.writeLost
+	carrierKey     any
+	carrierRefs    int
+	carriers       map[any]int
+	capacityWatch  chan struct{}
+	workProbe      *workProbe
+	streamCapacity int
+	streams        map[uint64]*Stream
+	ctlHead        *Stream
+	ctlTail        *Stream
+	copyHead       *Stream // streams with copyMSD set
+	noEffect       *noEffectWindow
+	rng            *mrand.Rand // rand
+	dg             *dgramState
+	early          *earlyState
+	earlyHold      *earlyHold // provisional sends held after the early flight (holdSends)
+	mp             *multiPath // nil unless multipath is in use
+	ack            *ackState
+	err            *SessionError
+	bcast          *Signal // session-level broadcast for waits that watch state
+	rxPipe         *Pipe   // the pipe of the record being processed
+	published      *logicalMemory
+	sendMemory     *budgetAllowance
+	*packetQueues
+	flightMemory    *budgetAllowance
+	externalReaders int64 // reader attribution, protected by flightMemory.mu
+	history         *historyFunding
+	datagramMemory  *budgetAllowance
+	shp             *shapeSess // nil until a Shaper is set
+	sched           scheduler
+	q               sessQuality
+	*streamQueues
+
+	pendingPeers []*PeerJoin
+	members      []*Member
+	*feedbackQueues
+
+	pipes            []*Pipe // pipe 0 first
 	laneTimers       DeadlineQueue[*Pipe]
 	qualityTimers    DeadlineQueue[*Pipe]
+	timingTimers     DeadlineQueue[*ackTiming]
+	observationBytes uint64
+	peerIndices      uint64
 	paceTimers       DeadlineQueue[*Pipe]
 	events           []Event
 	pollRequests     []PollRequest
 	wakes            []*Signal
 	actions          []Action
-	estW             []*Signal
-	keyW             []*Signal // joins held until the deferred PSK derives the join keys
-	retiredPipes     []uint64
-	capWaiters       []*Stream
-	acceptQ          [2]streamFIFO
+	estW             *[]*Signal
+
 	closeFr          closeFrame
 	policy           SessionPolicy
 	authGeneration   uint64
@@ -121,8 +133,9 @@ type Session struct {
 	ping             pingState
 	peer             wire.Params
 	conn             connFlow
-	cfg              Config
-	stats            sessionCounters
+	cfg              RuntimeConfig
+	envelope         int
+	stats            liveCounters
 	rem              [2]remoteCount
 	loc              [2]localCount // [bidi, uni]
 	timers           timers
@@ -138,24 +151,23 @@ type Session struct {
 	now              Time
 	start            Time
 	// Peer limits for sending.
-	peerMaxRecord     uint64
-	peerMaxDgram      uint64
-	dgPath, dgNative  int    // previous outgoing payload sizing snapshot
-	creditStreams     int    // queued MAX_STREAM_DATA controls
-	unsent            uint64 // sum of the streams' unsentPayload (syncUnsent): SessionGauges.SendBuffered
-	evHead            int
-	earnBytes         uint64 // own bytes confirmed by the carrier
-	shapeLedger       shapeLedger
-	earlyEarn         uint64 // confirmed provisional bytes awaiting the carrier verdict
-	openLocalBidiRecv uint64
-	initConnWin       uint64 // the initial session window
-	suspendedAt       Time   // when the current suspension began
-	feat              Features
-	pend              pendingCtl
-	memberFeedback    bool
-	state             State
-	role              Role // resolved role (initiator/responder)
-	roleKnown         bool
+	peerMaxRecord    uint64
+	peerMaxDgram     uint64
+	dgPath, dgNative int    // previous outgoing payload sizing snapshot
+	creditStreams    int    // queued MAX_STREAM_DATA controls
+	unsent           uint64 // sum of the streams' unsentPayload (syncUnsent): SessionGauges.SendBuffered
+	evHead           int
+	acct             shapeacct.Book // the direction's shaping accounts
+	localRecvLow     uint64
+	localRecvHigh    uint64
+	initConnWin      uint64 // the initial session window
+	suspendedAt      Time   // when the current suspension began
+	feat             Features
+	pend             pendingCtl
+
+	state     State
+	role      Role // resolved role (initiator/responder)
+	roleKnown bool
 	// Flags of the session, kept together.
 	dgNativeAvailable bool
 	secretSet         bool // SetJoinSecret supplied the deferred PSK
@@ -170,6 +182,7 @@ type Session struct {
 	bootPhase         holdState // the bootstrap activation hold (active_hold.go)
 	earlyAccepted     bool
 	carrierEarlyIn    bool // the bootstrap carrier delivers early data not yet confirmed by its handshake
+	earlyPlainContext bool // the carrier bound that early data to a plain QMux resumption context
 	copyMaxData       bool
 	peerSeen          bool
 	peerZmux          bool
@@ -177,34 +190,64 @@ type Session struct {
 
 // Stats are exact counters of the session.
 type Stats struct {
+	packetCounters
+	pathCounters
 	sessionCounters
 	StreamGapsStarted, StreamGapsFilled uint64   // with stream tracing enabled
 	StreamGapWait                       Duration // sum over filled gaps
 }
 
-// sessionCounters are the counters kept inline on every session.
+// Only counters usable before negotiation or on ordinary streams are
+// inline. Snapshots own their values even when a capability was never used.
+type liveCounters struct {
+	sessionCounters
+	*packetCounters
+	*pathCounters
+}
+
+func (s *Session) pathStats() *pathCounters {
+	if s.stats.pathCounters == nil {
+		s.stats.pathCounters = new(pathCounters)
+	}
+	return s.stats.pathCounters
+}
+
 type sessionCounters struct {
-	QualityDeliveryDiscarded                           uint64
-	BytesSent, BytesReceived                           uint64
-	RecordsSent, RecordsReceived                       uint64
-	StreamsOpenedLocal                                 uint64
-	StreamsOpenedRemote                                uint64
+	QualityDeliveryDiscarded     uint64
+	BytesSent, BytesReceived     uint64
+	RecordsSent, RecordsReceived uint64
+	StreamsOpenedLocal           uint64
+	StreamsOpenedRemote          uint64
+	AppBytesWritten              uint64
+	AppBytesRead                 uint64
+	// StreamCreditWaits counts opens that waited for stream-count credit.
+	StreamCreditWaits uint64
+	PipesAdded        uint64 // attachments, the bootstrap pair included
+}
+
+func (s *Session) packetStats() *packetCounters {
+	if s.stats.packetCounters == nil {
+		s.stats.packetCounters = new(packetCounters)
+	}
+	return s.stats.packetCounters
+}
+
+type packetCounters struct {
+	PacketResourceRefusals, DatagramsDroppedResource uint64
+	DatagramsDroppedSend                             uint64
+	CapsulesSent, CapsuleBytesSent                   uint64
+	CapsulesDroppedSend                              CapsuleDrops
+	DatagramsDroppedRecv                             uint64
+	DatagramSendDrops                                DatagramDrops
+
 	DatagramsSent                                      uint64
 	DatagramsReceived                                  uint64
-	DatagramsDroppedSend                               uint64
-	CapsulesSent, CapsuleBytesSent                     uint64
-	CapsulesDroppedSend                                CapsuleDrops
-	DatagramsDroppedRecv                               uint64
 	DatagramDuplicatesDropped                          uint64
 	DatagramStaleDropped                               uint64
-	DatagramSendDrops                                  DatagramDrops
+	DatagramReceiveDrops                               DatagramDrops
 	DatagramCopiesSent, DatagramCopyBytes              uint64
 	DatagramCopyBudgetDropped, DatagramCopyPathDropped uint64
 	DatagramCopyIndependenceDropped                    uint64
-	AppBytesWritten                                    uint64
-	AppBytesRead                                       uint64
-	BytesRedundant                                     uint64
-	BytesOpportunistic                                 uint64
 	DatagramsDroppedLimit                              uint64
 	// Datagrams sent and received on carrier datagram channels, also
 	// counted in DatagramsSent and DatagramsReceived.
@@ -214,8 +257,11 @@ type sessionCounters struct {
 	// those the application received.
 	DatagramBytesSent     uint64
 	DatagramBytesReceived uint64
-	// StreamCreditWaits counts opens that waited for stream-count credit.
-	StreamCreditWaits uint64
+}
+
+type pathCounters struct {
+	BytesRedundant     uint64
+	BytesOpportunistic uint64
 	// BytesReinjected counts stream bytes sent again after a pipe failed
 	// or became suspect, or opportunistically (BytesOpportunistic).
 	BytesReinjected uint64
@@ -223,7 +269,6 @@ type sessionCounters struct {
 	Reinjections    uint64 // reinjection episodes
 	// BytesDuplicateReceived counts stream bytes received again (multipath).
 	BytesDuplicateReceived uint64
-	PipesAdded             uint64 // attachments, the bootstrap pair included
 	PipeFailures           uint64
 	JoinAuthFailures       uint64
 	JoinReplays            uint64
@@ -248,9 +293,15 @@ type localCount struct {
 type remoteCount struct {
 	opened      uint64 // highest opened index + 1
 	limit       uint64 // advertised MAX_STREAMS
-	initial     uint64 // concurrency: the initial stream limit, which credit never lowers
+	initial     uint64 // concurrency funded for publication
 	discarded   uint64
-	staged      bool // uni credit not yet raised past the initial limit
+	target      uint64      // desired concurrency
+	floor       uint64      // slots retained when the direction drains
+	slots       uint64      // charged peer stream slots
+	wait        *BudgetWait // budget generation that could not fund a slot
+	staged      bool        // uni credit waits for the first accept
+	activating  bool        // first accept is still funding its target
+	resend      bool
 	blockedSeen uint64
 	reported    uint64 // last MAX_STREAMS encoded, plus one
 }
@@ -292,9 +343,18 @@ func New(cfg Config, now Time) *Session {
 	if cfg.DatagramCopyLimit < 1 {
 		panic("zmux: core requires a positive DatagramCopyLimit")
 	}
-	s := &Session{cfg: cfg, policy: cfg.SessionPolicy, now: now, start: now, streams: make(map[uint64]*Stream), declared: cfg.Declared}
-	if cfg.ShapeLimits.Wire != nil || cfg.ShapeBudget.Wire != nil || cfg.ShapeLimits.Profile != nil || cfg.ShapeBudget.Profile != nil {
-		s.shapeSess()
+	s := &Session{cfg: cfg.runtimeConfig(), envelope: cfg.SessionPolicy.Limits.Envelope(), policy: cfg.SessionPolicy, now: now, start: now, declared: cfg.Declared}
+	s.cfg.ShapeLimits = cfg.ShapeLimits.Clone()
+	if cfg.ShapeBudget == nil {
+		s.cfg.ShapeBudget = new(shaping.Budget) // unset resolves to Lightweight
+	} else if cfg.ShapeBudget != shapeacct.LightweightBudget() {
+		b := cfg.ShapeBudget.Clone()
+		s.cfg.ShapeBudget = &b
+	}
+	if (cfg.ShapeBudget == nil || cfg.ShapeBudget == shapeacct.LightweightBudget()) && len(cfg.ShapeLimits.Accounts) == 0 {
+		s.book().StartLightweight()
+	} else {
+		s.installAccounts()
 	}
 	if s.cfg.Local.MaxRecordSize == 0 {
 		s.cfg.Local.MaxRecordSize = wire.DefaultMaxRecordSize
@@ -303,6 +363,16 @@ func New(cfg Config, now Time) *Session {
 	l := &s.cfg.Local
 	s.rem[0] = remoteCount{limit: l.MaxStreamsBidi, initial: l.MaxStreamsBidi}
 	s.rem[1] = remoteCount{limit: l.MaxStreamsUni, initial: l.MaxStreamsUni, staged: cfg.StagedUni}
+	for i := range s.rem {
+		r := &s.rem[i]
+		r.target, r.floor = r.initial, r.initial
+		if r.staged {
+			r.target = max(r.target, cfg.UniTarget)
+		}
+		if cfg.receiveHold != 0 {
+			r.target, r.slots = cfg.receiveTargets[i], cfg.receiveSlots[i]
+		}
+	}
 	s.conn.initRecv(l.InitialMaxData)
 	loanCap := cfg.ReceiveLoanBudget
 	if loanCap == 0 {
@@ -310,11 +380,24 @@ func New(cfg Config, now Time) *Session {
 	}
 	s.conn.rx.account = &recvAccount{loanCap: loanCap}
 	if cfg.receiveHold != 0 {
-		s.conn.rx.account.memory = newBudgetAllowance(cfg.Budget, int64(cfg.receiveHold-cfg.joinHold-sendWorkingSpace), 0)
-		sendCache := min(cfg.SendBuffer, cfg.Local.InitialMaxData*4)
-		s.sendMemory = newBudgetAllowance(cfg.Budget, sendWorkingSpace, int64(sendCache))
-		s.flightMemory = newBudgetAllowance(cfg.Budget, int64(cfg.joinHold), 0)
-		s.datagramMemory = newBudgetAllowance(cfg.Budget, 0, 0)
+		rxFloor := int64(cfg.receiveHold - cfg.joinHold - sendWorkingSpace)
+		if cfg.joinHold != 0 {
+			rxFloor -= historyFloor
+			s.history = &historyFunding{newBudgetAllowance(cfg.Budget, historyFloor), newBudgetAllowance(cfg.Budget, 0)}
+		}
+		s.conn.rx.account.memory = newBudgetAllowance(cfg.Budget, rxFloor)
+
+		s.conn.rx.account.memory.credit = int64(l.InitialMaxData * receiveCreditCost)
+		s.sendMemory = newBudgetAllowance(cfg.Budget, sendWorkingSpace)
+		s.flightMemory = newBudgetAllowance(cfg.Budget, int64(cfg.joinHold))
+
+		s.flightMemory.kind = carrierAllowance
+
+		cfg.Budget.mu.Lock()
+		cfg.Budget.outstanding += l.InitialMaxData
+		s.registerReceiver()
+		cfg.Budget.generation++
+		cfg.Budget.unlock()
 	}
 	s.initConnWin = l.InitialMaxData
 	if cfg.Role != RoleAuto {
@@ -336,7 +419,7 @@ func New(cfg Config, now Time) *Session {
 	s.budget.last = now
 	s.timers = timers{handshake: now.Add(cfg.HandshakeTimeout), linger: Never, grace: Never, writeLost: Never}
 	if cfg.EarlyCarrier && cfg.EarlyPlainQMux && cfg.EarlyRemembered != nil &&
-		!cfg.EarlyRemembered.IsZmux() && s.earlyAllowed() {
+		!cfg.EarlyRemembered.HasZmuxEvidence() && s.earlyAllowed() {
 		s.startEarly(*cfg.EarlyRemembered)
 	}
 
@@ -369,6 +452,12 @@ func randUint64() uint64 {
 // SetNow advances the session clock for API calls; the driver calls it
 // with the current time before every API operation.
 func (s *Session) SetNow(now Time) {
+	if over := s.underPressure(); over != s.conn.rx.pressure {
+		s.conn.rx.pressure = over
+		if over {
+			s.trimPeak()
+		}
+	}
 	if now > s.now {
 		s.now = now
 	}
@@ -395,13 +484,19 @@ func (s *Session) PeerParams() (*wire.Params, bool) { return &s.peer, s.peerSeen
 // LocalParams returns what the endpoint sends.
 func (s *Session) LocalParams() *wire.Params { return &s.cfg.Local }
 
-// Config returns the configuration.
-func (s *Session) Config() *Config { return &s.cfg }
+// Config borrows the live settings. Callers must not mutate them.
+func (s *Session) Config() *RuntimeConfig { return &s.cfg }
 
 // SessionStats returns a copy of the counters, SuspendedTime including the
 // current suspension.
 func (s *Session) SessionStats() Stats {
-	st := Stats{sessionCounters: s.stats}
+	st := Stats{sessionCounters: s.stats.sessionCounters}
+	if c := s.stats.packetCounters; c != nil {
+		st.packetCounters = *c
+	}
+	if c := s.stats.pathCounters; c != nil {
+		st.pathCounters = *c
+	}
 	if s.mp != nil && s.mp.gapTrace != nil {
 		trace := s.mp.gapTrace
 		st.StreamGapsStarted, st.StreamGapsFilled, st.StreamGapWait = trace.started, trace.filled, trace.wait
@@ -416,7 +511,8 @@ func (s *Session) SessionStats() Stats {
 // called before the state leaves SUSPENDED.
 func (s *Session) endSuspension() {
 	if s.state == StateSuspended {
-		s.stats.SuspendedTime = Duration(Time(s.stats.SuspendedTime).Add(s.now.Sub(s.suspendedAt)))
+		stats := s.pathStats()
+		stats.SuspendedTime = Duration(Time(stats.SuspendedTime).Add(s.now.Sub(s.suspendedAt)))
 	}
 }
 
@@ -454,9 +550,21 @@ func (s *Session) transportLive() bool { return s.state < StateClosing || s.clos
 // decoded.
 func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	s.peer = *p
+
+	if !p.IsZmux() {
+		// A plain QMux peer (SPEC.md Section 5.5): its other zmux
+		// parameters, validated as sent, take part in nothing.
+		s.peer.Has &^= wire.HasAnyZmux
+		p = &s.peer
+	}
 	s.peerSeen = true
 	s.wakeCapacityWaiters() // an unopened stream's credit is the peer's initial window
 	s.peerZmux = p.IsZmux()
+	if s.peerZmux {
+		// The initial probe may have charged the plain QMux sliding window.
+		// A zmux peer never consults that window again.
+		s.noEffect = nil
+	}
 	l := &s.cfg.Local
 	s.feat = Features{}
 	f := &s.feat
@@ -498,9 +606,8 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	f.GoAway = both(wire.HasGoAway)
 	f.Preamble = both(wire.HasPreamble)
 	f.Priority = both(wire.HasPriority)
-	f.LegacyDatagrams = p.LegacyDatagrams
-	f.DatagramFamily = both(wire.HasDatagramFamily) && !f.LegacyDatagrams
-	f.CarrierDatagrams = both(wire.HasCarrierDatagrams) && l.Has&wire.HasDatagram != 0 && !f.LegacyDatagrams
+	f.Family = both(wire.HasFamily)
+	f.CarrierDatagrams = both(wire.HasCarrierDatagrams) && l.Has&wire.HasDatagram != 0
 	f.CarrierDatagramPadding = f.CarrierDatagrams && both(wire.HasCarrierDatagramPadding)
 	if both(wire.HasMultipath) {
 		const sources = wire.SecretExporter | wire.SecretPSK
@@ -519,7 +626,6 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 		}
 	}
 	f.PipeAck = both(wire.HasPipeAck) && !f.Multipath
-	f.Hold = f.Multipath && both(wire.HasPipeHold)
 	f.AckTime = both(wire.HasAckTime) && f.Acked()
 	f.PeerQuality = both(wire.HasPeerQuality) && f.Acked()
 	f.Resume = f.Multipath && both(wire.HasResume) && (len(l.Locator) > 0 || len(p.Locator) > 0)
@@ -530,13 +636,12 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	s.gates.Multipath = f.Multipath
 	s.gates.PipeAck = f.PipeAck
 	s.gates.PeerQuality = f.PeerQuality
-	s.gates.Hold = f.Hold
 	s.gates.Lanes = f.LanesIn
 	s.peerMaxRecord = p.MaxRecordSize
 	if p.Has&wire.HasDatagram != 0 {
 		s.peerMaxDgram = p.MaxDatagramFrameSize
 	}
-	s.gates.DatagramAck = f.DatagramFamily && s.peerMaxDgram > 0
+	s.gates.DatagramAck = f.Family && s.peerMaxDgram > 0
 	// Flow control from the peer.
 	s.conn.sendMax = p.InitialMaxData
 	s.sched.releaseConnectionCredit()
@@ -572,13 +677,21 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	s.timers.lastKeepRef = -1
 	s.emit(Event{Kind: EvEstablished, Features: *f, Role: s.role})
 	s.noteDatagramPath()
-	for _, w := range s.estW {
-		s.wake(w)
-	}
-	s.estW = nil
+	s.wakeEstablishment()
 	s.wakeAllWriters()
 	s.wakeOpeners()
 	return nil
+}
+
+// The establishment list has no use after negotiation.
+func (s *Session) wakeEstablishment() {
+	if s.estW == nil {
+		return
+	}
+	for _, w := range *s.estW {
+		s.wake(w)
+	}
+	s.estW = nil
 }
 
 // WaitEstablished registers sig until establishment or close.
@@ -586,7 +699,10 @@ func (s *Session) WaitEstablished(sig *Signal) bool {
 	if s.peerSeen || s.isClosing() {
 		return true
 	}
-	s.estW = append(s.estW, sig)
+	if s.estW == nil {
+		s.estW = new([]*Signal)
+	}
+	*s.estW = append(*s.estW, sig)
 	return false
 }
 
@@ -610,7 +726,7 @@ func (s *Session) srtt() Duration {
 		return s.cfg.Test.RTT
 	}
 	if s.ack != nil {
-		if r := s.ack.srttMax(); r > 0 {
+		if r, ok := s.ack.srttMax(); ok {
 			return r
 		}
 	}
@@ -639,6 +755,10 @@ func (s *Session) closeWith(e *SessionError, fr *closeFrame) {
 	s.err = e
 	s.endSuspension()
 	s.state = StateClosing
+	for _, p := range s.pipes {
+		s.releaseTiming(p)
+	}
+	s.cancelReceiveWaits()
 	s.cancelShaping()
 	s.failAllStreams()
 	s.wakeAll()
@@ -775,6 +895,10 @@ func (s *Session) closeSilently(e *SessionError, graceful bool) {
 	s.err = e
 	s.endSuspension()
 	s.state = StateClosing
+	for _, p := range s.pipes {
+		s.releaseTiming(p)
+	}
+	s.cancelReceiveWaits()
 	s.cancelShaping()
 	s.failAllStreams()
 	s.wakeAll()
@@ -807,10 +931,15 @@ func (s *Session) finishClose() {
 	}
 	s.endSuspension()
 	s.state = StateClosed
+	s.cancelReceiveWaits()
 	s.cancelShaping()
 	s.laneTimers.Clear()
 	s.paceTimers.Clear()
 	s.qualityTimers.Clear()
+	for _, p := range s.pipes {
+		s.releaseAckStorage(p)
+		s.releaseTiming(p)
+	}
 	if s.shp != nil {
 		s.shp.timers.Clear()
 		s.shp.delayed = 0
@@ -842,9 +971,29 @@ func (s *Session) finishClose() {
 	s.timers = timers{handshake: Never, linger: Never, grace: Never, writeLost: Never}
 	s.emitClosedEvent()
 	s.releaseAll()
+	if b := s.cfg.Budget; b != nil && s.cfg.receiveHold != 0 {
+		for i := range s.rem {
+			r := &s.rem[i]
+			s.releaseSlots(r.slots)
+			r.slots = 0
+		}
+	}
+	s.unregisterReceiver()
 	s.conn.rx.account.memory.close()
+	if s.history != nil {
+		for _, p := range s.pipes {
+			s.releaseHistory(p)
+		}
+		if s.mp != nil && s.mp.prefixScheduler != nil {
+			s.mp.prefixScheduler = nil
+			s.history.base.adjust(-historySchedulerCost)
+		}
+		s.history.base.close()
+		s.history.growth.close()
+	}
 	s.flightMemory.close()
 	s.sendMemory.close()
+	s.PublishMemory()
 	s.wakeAll()
 }
 
@@ -877,8 +1026,8 @@ func (s *Session) hasLiveOutbound() bool {
 // change of one part never wakes the other part's waiter.
 func (s *Session) sendChanged(st *Stream) {
 	s.wake(st.wsig)
-	if st.pkt != nil {
-		s.packetDue(st.pkt)
+	if st.optional().pkt != nil {
+		s.packetDue(st.optional().pkt)
 	}
 }
 
@@ -897,7 +1046,7 @@ func (s *Session) wakeStreams() {
 	for _, st := range s.streams {
 		s.streamChanged(st)
 	}
-	for _, st := range s.provisional {
+	for _, st := range s.provisionalStreams() {
 		s.streamChanged(st)
 	}
 }
@@ -905,20 +1054,16 @@ func (s *Session) wakeStreams() {
 // wakeAll queues every waiter of the session (close, GOAWAY).
 func (s *Session) wakeAll() {
 	s.wakeStreams()
-	for i := range 2 {
-		for _, w := range s.acceptW[i] {
-			s.wake(w)
+	if s.streamQueues != nil {
+		for i := range s.acceptW {
+			for _, w := range s.acceptW[i] {
+				s.wake(w)
+			}
+			s.acceptW[i] = nil
 		}
-		s.acceptW[i] = nil
-		for _, w := range s.openW[i] {
-			s.wake(w)
-		}
-		s.openW[i] = nil
+		s.releaseOpeners()
 	}
-	for _, w := range s.estW {
-		s.wake(w)
-	}
-	s.estW = nil
+	s.wakeEstablishment()
 	s.ping.wakeAll(s)
 	if s.dg != nil {
 		s.dg.wakeAll(s)

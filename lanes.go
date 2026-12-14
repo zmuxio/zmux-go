@@ -59,7 +59,7 @@ func HandleLane(ctx context.Context, p PipeIO) error {
 // handleLaneOn is HandleLane on clk.
 func handleLaneOn(ctx context.Context, clk timeshim.Clock, p PipeIO) error {
 	p = owned(p)
-	first, cls, err := readFirstWithin(ctx, context.Background(), clk, DefaultFirstRecordTimeout, p, nil)
+	first, cls, err := readFirstWithin(ctx, context.Background(), clk, clk.Now().Add(DefaultFirstRecordTimeout), p, nil)
 	if err != nil || cls != core.ClassLane {
 		closePipe(p)
 		if err == nil {
@@ -200,11 +200,11 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 	var endLane func()
 	var startRead func()
 	err = lockedError(c, func() error {
-		pd := c.pipes[pipe]
+		pd := c.pipes.get(pipe)
 		var account *accountHalf
 		source := p.ReceiveSource
 		if pd != nil && source == (CarrierHalfSource{}) && pd.hc.io.LanesShareSource {
-			source = pd.hc.io.ReceiveSource
+			source = pd.hc.io.receiveSource()
 		}
 		if pd != nil && pd.end.accounting != nil {
 			if err := pd.end.accounting.checkSources(source, CarrierHalfSource{}, true, false); err != nil {
@@ -264,7 +264,7 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 		held := flight
 		flight = receiveFlight{}
 		startRead = func() {
-			labels.Go(pd.lctx, "lane-read", func() {
+			labels.GoLabeled(pd.c.pipeTaskLabels(pd.id, "lane-read"), func() {
 				defer c.side.done()
 				defer pd.gs.done()
 				defer finished()

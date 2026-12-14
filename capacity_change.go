@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"slices"
 	"sync/atomic"
@@ -238,7 +239,8 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 			tx.generation = tx.owner.view.BindingGeneration
 			tx.targetRevision = tx.owner.target.Revision
 		}
-		c.changes = append(c.changes, tx)
+		queues := c.controlQueues()
+		queues.changes = append(queues.changes, tx)
 		tx.stopEnd = context.AfterFunc(c.ctx, func() { cancel(context.Canceled) })
 		tx.stop = context.AfterFunc(setup, func() { _ = tx.Cancel() })
 		if !deadline.IsZero() {
@@ -387,8 +389,8 @@ func (tx *CapacityChange) finishLocked() {
 	if sc := tx.owner; sc != nil && sc.batch == tx {
 		sc.batch = nil
 	}
-	if i := slices.Index(tx.c.changes, tx); i >= 0 {
-		tx.c.changes = slices.Delete(tx.c.changes, i, i+1)
+	if i := slices.Index(tx.c.controlWork.changes, tx); i >= 0 {
+		tx.c.controlWork.changes = slices.Delete(tx.c.controlWork.changes, i, i+1)
 	}
 	tx.stop()
 	tx.stopEnd()
@@ -694,7 +696,7 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expi
 	}
 	close(a.ready)
 	defer c.locked(a.releaseWorkLocked)
-	ps, panicked, err := invokeOpener(a.ctx, c.cfg, open, request)
+	ps, panicked, err := invokeOpener(a.ctx, c.cfg.Logger, open, request)
 	if err == nil {
 		err = validateOpened(ps, len(plan.Attachments))
 	}
@@ -741,8 +743,8 @@ var testHookOpenerEntry atomic.Pointer[func(*Conn)]
 // its opener's result.
 var testHookOpenerHandedOver atomic.Pointer[func(*Conn)]
 
-func invokeOpener(ctx context.Context, cfg *Config, open CarrierOpener, request OpenRequest) (ps []PipeIO, panicked bool, err error) {
-	panicked = !safeLog(cfg.Logger, "CarrierOpener", func() { ps, err = open(ctx, request) })
+func invokeOpener(ctx context.Context, logger *slog.Logger, open CarrierOpener, request OpenRequest) (ps []PipeIO, panicked bool, err error) {
+	panicked = !safeLog(logger, "CarrierOpener", func() { ps, err = open(ctx, request) })
 	if panicked {
 		err = errors.New("zmux: carrier opener panicked")
 	}

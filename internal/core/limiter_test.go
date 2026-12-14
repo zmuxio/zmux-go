@@ -70,7 +70,7 @@ func (p *pathSim) step() {
 		last := p.flight[j]
 		iv := maxD(now.Sub(last.ackAt), Millisecond)
 		rate := float64(ack-last.delivered) * 1e9 / float64(iv)
-		ev := limAck{rtt: adj, rttSentAt: sentAt, acked: ack, sent: p.sent}
+		ev := limAck{rtt: adj, hasRTT: true, rttSentAt: sentAt, acked: ack, sent: p.sent}
 		p.est.blockEpoch++ // the sender always has data: every range is a bottleneck sample
 		ev.rate = p.est.sample(rate, false, false, 0, now, nil)
 		p.lastAck = now

@@ -460,5 +460,5 @@ func DecodeFrameWith(p Parts, f *Frame, s Syntax) (int, *Error) {
 const (
 	PipeStatusAvailable uint64 = 0
 	PipeStatusStandby   uint64 = 1
-	PipeStatusHeld      uint64 = 2 // only once zmux_pipe_hold is negotiated
+	PipeStatusHeld      uint64 = 2 // MULTIPATH.md Section 9.1
 )

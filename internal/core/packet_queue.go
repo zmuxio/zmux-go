@@ -12,7 +12,7 @@ type PacketForm uint8
 const (
 	// PacketDatagram is a packet admitted as a datagram.
 	PacketDatagram PacketForm = iota + 1
-	// PacketCapsule is a packet committed whole to the stream's send buffer.
+	// PacketCapsule is a packet committed whole to reliable delivery.
 	PacketCapsule
 	// PacketCapsuleQueued is a packet in the stream's capsule queue.
 	PacketCapsuleQueued
@@ -63,21 +63,25 @@ type capsuleEntry struct {
 }
 
 type committedCapsule struct {
-	end uint64 // stream offset after the capsule
+	end uint64 // application offset after the capsule, independent of preamble insertion
 	n   int
 }
 
 // packetQueue is a packet stream's core-owned capsule FIFO: the try and
-// the blocking writes both enter it, and capsules move whole into the
-// stream's send buffer as it drains (dispatchCapsules).
+// the blocking writes both enter it. A committed packet keeps its root
+// while successive prefixes move into the stream send queue.
 type packetQueue struct {
 	st        *Stream
 	q         []capsuleEntry
 	committed []committedCapsule
+	suffix    *Buf
+	cursor    int
+	report    func(int, int)
 	stats     PacketSendStats
 	queued    int // payload bytes in q
 	capCap    int // encoded size of the stream's largest capsule
 	maxPacket int
+	fin       bool
 	due       bool
 	closed    bool
 }
@@ -85,16 +89,19 @@ type packetQueue struct {
 // EnablePacketStream makes st a packet stream whose packets carry at most
 // maxPacket payload bytes.
 func (s *Session) EnablePacketStream(st *Stream, maxPacket int) {
-	if st.pkt != nil {
+	if st.optional().pkt != nil {
 		return
 	}
-	st.pkt = &packetQueue{st: st, capCap: wire.MaxCapsuleLen(maxPacket), maxPacket: maxPacket}
-	s.pkts = append(s.pkts, st.pkt)
+	if s.packetQueues == nil {
+		s.packetQueues = new(packetQueues)
+	}
+	st.x().pkt = &packetQueue{st: st, capCap: wire.MaxCapsuleLen(maxPacket), maxPacket: maxPacket}
+	s.pkts = append(s.pkts, st.optional().pkt)
 }
 
 // PacketStats returns st's packet send counts.
 func (s *Session) PacketStats(st *Stream) PacketSendStats {
-	pq := st.pkt
+	pq := st.optional().pkt
 	if pq == nil {
 		return PacketSendStats{}
 	}
@@ -109,7 +116,7 @@ func (s *Session) PacketStats(st *Stream) PacketSendStats {
 // otherwise it queues an evictable one.
 func (s *Session) WritePacket(r DatagramRequest, wait bool) (PacketForm, *CapsuleWait, error) {
 	st := r.Stream
-	pq := st.pkt
+	pq := st.optional().pkt
 	if pq == nil {
 		return 0, nil, ErrInvalid
 	}
@@ -137,11 +144,11 @@ func (s *Session) queueCapsule(pq *packetQueue, r DatagramRequest, egress Packet
 		return 0, nil, err
 	}
 	n := len(r.Payload)
-	if egress.Guarded() && !s.capsuleQueueFits(pq, 1, n) {
-		return 0, nil, s.rejectCapsule(st, DatagramDropQueueOverflow)
-	}
-	buf := s.packetCapsule(r.Context, r.Payload)
+	buf := s.packetCapsule(r)
 	if buf == nil {
+		if r.Funding != nil && *r.Funding != nil {
+			*r.WaitDeadline, _ = s.DatagramOptions(st, r.Options).ResolveDeadline(r.At)
+		}
 		return 0, nil, ErrMemoryBudget
 	}
 	o := s.DatagramOptions(st, r.Options)
@@ -151,6 +158,7 @@ func (s *Session) queueCapsule(pq *packetQueue, r DatagramRequest, egress Packet
 		return 0, nil, err
 	}
 	d := s.dgState()
+	s.makePacketRoom(st, n)
 	d.nextAdmission++
 	e := capsuleEntry{buf: buf, admission: d.nextAdmission, deadline: deadline, n: n, egress: egress, blocking: wait}
 	if wait {
@@ -158,9 +166,8 @@ func (s *Session) queueCapsule(pq *packetQueue, r DatagramRequest, egress Packet
 	}
 	pq.q = append(pq.q, e)
 	pq.queued += n
-	if !egress.Guarded() {
-		s.fitStreamBudget(st, e.admission)
-	}
+	d.capsuleCount++
+	d.capsuleBytes += n
 	s.dispatchCapsules(pq)
 	if len(pq.q) == 0 || pq.q[len(pq.q)-1].admission != e.admission {
 		return PacketCapsule, nil, nil // committed: nothing drops a new entry
@@ -169,24 +176,31 @@ func (s *Session) queueCapsule(pq *packetQueue, r DatagramRequest, egress Packet
 	return PacketCapsuleQueued, e.wait, nil
 }
 
-func (s *Session) packetCapsule(context uint64, payload []byte) *Buf {
+func (s *Session) packetCapsule(r DatagramRequest) *Buf {
+	context, payload := r.Context, r.Payload
 	h := wire.CapsuleHeaderLen(wire.CapsuleDatagram, context, len(payload))
-	buf := newBacking(s.sendMemory, h+len(payload))
-	if buf != nil {
-		wire.AppendCapsuleHeader(buf.B[:0], wire.CapsuleDatagram, context, len(payload))
-		copy(buf.B[h:], payload)
+	buf := s.packetBacking(r, s.sendMemory, h+len(payload), true)
+	if buf == nil {
+		return nil
 	}
+	encodeCapsule(buf, context, payload)
 	return buf
 }
 
+func encodeCapsule(buf *Buf, context uint64, payload []byte) {
+	header := wire.AppendCapsuleHeader(buf.B[:0], wire.CapsuleDatagram, context, len(payload))
+	copy(buf.B[len(header):], payload)
+}
+
 func (s *Session) capsuleQueueFits(pq *packetQueue, entries, payload int) bool {
-	return entries <= s.streamSendSlots(pq.st) && payload <= s.streamSendRoom(pq.st)
+	s.dgState()
+	return entries <= s.datagramSendSlots() && payload <= s.datagramSendRoom() && entries <= s.streamSendSlots(pq.st) && payload <= s.streamSendRoom(pq.st)
 }
 
 // CancelCapsule removes a blocking entry that was not committed yet and
 // reports whether it did; false means it was settled already.
 func (s *Session) CancelCapsule(st *Stream, w *CapsuleWait) bool {
-	pq := st.pkt
+	pq := st.optional().pkt
 	if pq == nil || w.done {
 		return false
 	}
@@ -206,6 +220,7 @@ func (s *Session) removeCapsule(pq *packetQueue, i int) capsuleEntry {
 	pq.q[len(pq.q)-1] = capsuleEntry{}
 	pq.q = pq.q[:len(pq.q)-1]
 	pq.queued -= e.n
+	s.releaseCapsule(e.n)
 	e.buf.Unref()
 	return e
 }
@@ -226,7 +241,7 @@ func (s *Session) dropCapsule(pq *packetQueue, i int, reason DatagramDropReason,
 }
 
 func (s *Session) countCapsuleDrop(pq *packetQueue, reason DatagramDropReason) {
-	c := &s.stats.CapsulesDroppedSend
+	c := &s.packetStats().CapsulesDroppedSend
 	switch reason {
 	case DatagramDropQueueOverflow:
 		pq.stats.DroppedOverflow++
@@ -246,30 +261,30 @@ func (s *Session) countCapsuleDrop(pq *packetQueue, reason DatagramDropReason) {
 }
 
 // evictStreamOldest drops st's evictable entry (a queued datagram or try
-// capsule) with the lowest admission, never keep; false when none is left.
-func (s *Session) evictStreamOldest(st *Stream, keep uint64) bool {
+// capsule) with the lowest admission; false when none is left.
+func (s *Session) evictStreamOldest(st *Stream) bool {
 	var f *datagramFlow
 	if s.dg != nil {
 		f = s.dg.flows[st]
 	}
-	dg := uint64(0)
-	if f != nil && len(f.queue) != 0 && f.queue[0].admission != keep {
-		dg = f.queue[0].admission
+	if f != nil && len(f.queue) == 0 {
+		f = nil
 	}
 	ci := -1
-	if pq := st.pkt; pq != nil {
+	if st != nil && st.optional().pkt != nil {
+		pq := st.optional().pkt
 		for i := range pq.q {
-			if !pq.q[i].blocking && pq.q[i].admission != keep {
+			if !pq.q[i].blocking {
 				ci = i
 				break
 			}
 		}
-		if ci >= 0 && (dg == 0 || pq.q[ci].admission < dg) {
+		if ci >= 0 && (f == nil || pq.q[ci].admission < f.queue[0].admission) {
 			s.dropCapsule(pq, ci, DatagramDropQueueOverflow, nil)
 			return true
 		}
 	}
-	if dg == 0 || f == nil {
+	if f == nil {
 		return false
 	}
 	s.dropDatagram(f, DatagramDropQueueOverflow)
@@ -277,38 +292,15 @@ func (s *Session) evictStreamOldest(st *Stream, keep uint64) bool {
 	return true
 }
 
-// fitStreamBudget evicts st's oldest evictable entries other than keep
-// until its send charge fits DgramStreamSize or none is left.
-func (s *Session) fitStreamBudget(st *Stream, keep uint64) {
-	for (s.streamSendRoom(st) < 0 || s.streamSendSlots(st) < 0) && s.evictStreamOldest(st, keep) {
-		continue
-	}
-}
-
 // countPacketOverflow counts an evicted datagram of a packet stream.
 func (s *Session) countPacketOverflow(st *Stream) {
-	if st != nil && st.pkt != nil {
-		st.pkt.stats.DroppedOverflow++
+	if st != nil && st.optional().pkt != nil {
+		st.optional().pkt.stats.DroppedOverflow++
 	}
-}
-
-// committedUnsentCount is the number of committed capsules not yet written.
-func (pq *packetQueue) committedUnsentCount() int {
-	pq.committedUnsent() // drops the written ones
-	return len(pq.committed)
 }
 
 // committedUnsent is the payload of committed capsules not yet written.
 func (pq *packetQueue) committedUnsent() int {
-	sp := &pq.st.snd
-	from := max64(sp.sent, sp.q.base)
-	i := 0
-	for i < len(pq.committed) && pq.committed[i].end <= from {
-		i++
-	}
-	if i != 0 {
-		pq.committed = append(pq.committed[:0], pq.committed[i:]...)
-	}
 	n := 0
 	for _, c := range pq.committed {
 		n += c.n
@@ -319,7 +311,7 @@ func (pq *packetQueue) committedUnsent() int {
 // packetDue schedules a dispatch of st's capsule queue at the end of the
 // owner turn (DispatchCapsules).
 func (s *Session) packetDue(pq *packetQueue) {
-	if !pq.due && !pq.closed && len(pq.q) != 0 {
+	if !pq.due && !pq.closed && (len(pq.q) != 0 || pq.suffix != nil) {
 		pq.due = true
 		s.pktDue = append(s.pktDue, pq)
 	}
@@ -329,6 +321,9 @@ func (s *Session) packetDue(pq *packetQueue) {
 // stream's unsent bytes and send-buffer room allow. The driver calls it at
 // the end of every critical section.
 func (s *Session) DispatchCapsules() {
+	if s.packetQueues == nil {
+		return
+	}
 	for len(s.pktDue) != 0 {
 		pq := s.pktDue[0]
 		s.pktDue[0] = nil
@@ -339,8 +334,37 @@ func (s *Session) DispatchCapsules() {
 	s.pktDue = nil
 }
 
+// Only the FIFO owner may fill this room. A suffix is never eligible for
+// expiry, eviction or cancellation, even when the stream limit shrinks.
+func (s *Session) stageCapsule(pq *packetQueue) bool {
+	st, buf := pq.st, pq.suffix
+	room := s.directionRoom(st)
+	if room == 0 || st.snd.res != nil || !st.snd.q.reserveIndex(nil) {
+		return false
+	}
+	end := pq.cursor + int(min(room, uint64(len(buf.B)-pq.cursor)))
+	last := end == len(buf.B)
+	s.writeAdmitted(st, buf.B[pq.cursor:end], buf, last && pq.fin, last, true, pq.report)
+	pq.cursor = end
+	if last {
+		buf.Unref()
+		pq.suffix, pq.report, pq.cursor = nil, nil, 0
+		s.sendChanged(st)
+	}
+	return last
+}
+
 func (s *Session) dispatchCapsules(pq *packetQueue) {
 	st := pq.st
+	if pq.suffix != nil {
+		if st.snd.errState != nil || s.err != nil {
+			s.closePacketQueue(pq, s.writeErr(st))
+			return
+		}
+		if !s.stageCapsule(pq) {
+			return
+		}
+	}
 	for len(pq.q) != 0 {
 		if err := s.writeErr(st); err != nil {
 			s.closePacketQueue(pq, err)
@@ -356,7 +380,11 @@ func (s *Session) dispatchCapsules(pq *packetQueue) {
 			continue
 		}
 		need := uint64(len(e.buf.B))
-		if u := st.unsent(); u != 0 && (u+need > uint64(pq.capCap) || s.sendRoom(st) < need) {
+		room := s.queueRoom(st)
+		if u := st.unsent(); room == 0 || st.snd.res != nil || u != 0 && (u+need > uint64(pq.capCap) || room < need) {
+			return
+		}
+		if !st.snd.q.reserveIndex(nil) {
 			return
 		}
 		buf, n, w, report, commit := e.buf, e.n, e.wait, e.report, e.commit
@@ -364,26 +392,21 @@ func (s *Session) dispatchCapsules(pq *packetQueue) {
 		pq.q[len(pq.q)-1] = capsuleEntry{}
 		pq.q = pq.q[:len(pq.q)-1]
 		pq.queued -= n
-		_, err := s.writeAdmitted(st, buf.B, buf, false, true, report)
-		buf.Unref()
-		if err != nil {
-			if w != nil {
-				w.done, w.err = true, err
-				s.sendChanged(st)
-			}
-			s.closePacketQueue(pq, err)
-			return
-		}
-		pq.committed = append(pq.committed, committedCapsule{end: st.snd.q.end, n: n})
+		end := st.snd.appWritten + need
+		pq.suffix, pq.report = buf, report
+		pq.committed = append(pq.committed, committedCapsule{end: end, n: n})
 		pq.stats.SentCapsules++
-		s.stats.CapsulesSent++
-		s.stats.CapsuleBytesSent += uint64(n)
+		s.packetStats().CapsulesSent++
+		s.packetStats().CapsuleBytesSent += uint64(n)
 		if commit != nil {
-			commit(st.snd.appWritten)
+			commit(end)
 		}
 		if w != nil {
 			w.done = true
 			s.sendChanged(st)
+		}
+		if !s.stageCapsule(pq) {
+			return
 		}
 	}
 }
@@ -391,8 +414,18 @@ func (s *Session) dispatchCapsules(pq *packetQueue) {
 // closePacketQueue drops every queued entry: try entries count as
 // flow_closed, blocking writers get err.
 func (s *Session) closePacketQueue(pq *packetQueue, err error) {
+	if b := pq.suffix; b != nil {
+		if pq.report != nil {
+			s.newHandoff(len(b.B)-pq.cursor, pq.report).unref()
+		}
+		b.Unref()
+		pq.suffix, pq.report = nil, nil
+	}
 	for len(pq.q) != 0 {
 		s.dropCapsule(pq, len(pq.q)-1, DatagramDropFlowClosed, err)
+	}
+	for _, c := range pq.committed {
+		s.releaseCapsule(c.n)
 	}
 	pq.committed = nil
 	pq.closed = true
@@ -406,7 +439,7 @@ func (s *Session) closePacketQueue(pq *packetQueue, err error) {
 
 // closePacketQueues ends every packet stream's queue (session end).
 func (s *Session) closePacketQueues() {
-	for len(s.pkts) != 0 {
+	for s.packetQueues != nil && len(s.pkts) != 0 {
 		pq := s.pkts[0]
 		err := s.writeErr(pq.st)
 		if err == nil {
@@ -414,4 +447,111 @@ func (s *Session) closePacketQueues() {
 		}
 		s.closePacketQueue(pq, err)
 	}
+}
+
+func (s *Session) releaseCapsule(n int) {
+	s.dg.capsuleCount--
+	s.dg.capsuleBytes -= n
+	s.wakeSendRoom(1)
+}
+
+func (s *Session) releaseWrittenCapsules(pq *packetQueue) {
+	sp := &pq.st.snd
+	from := max(sp.sent, sp.q.base)
+	from -= min(from, sp.preLen)
+	for len(pq.committed) > 0 && pq.committed[0].end <= from {
+		s.releaseCapsule(pq.committed[0].n)
+		pq.committed = pq.committed[1:]
+	}
+	if len(pq.committed) != 0 {
+		c := &pq.committed[0]
+		if remain := c.end - from; remain < uint64(c.n) {
+			s.dg.capsuleBytes -= c.n - int(remain)
+			c.n = int(remain)
+			s.wakeSendRoom(1)
+		}
+	}
+}
+
+// Ordinary datagrams also run the protected-entry and eviction scans,
+// including on sessions that have never opened a packet stream.
+func (q *packetQueues) open() []*packetQueue {
+	if q == nil {
+		return nil
+	}
+	return q.pkts
+}
+
+// makePacketRoom refuses ordinary datagrams before eviction if protected
+// entries would prevent admission. A packet stream (Z3) always keeps the
+// new original after exhausting eligible entries, even at session scope.
+func (s *Session) makePacketRoom(st *Stream, n int) bool {
+	d := s.dg
+	packet := st != nil && st.optional().pkt != nil
+	oversized := n > s.cfg.DatagramSendBytes
+	fits := func() bool {
+		if oversized {
+			return s.datagramSendSlots() == s.cfg.DgramSendQ
+		}
+		return s.datagramSendSlots() > 0 && s.datagramSendRoom() >= n
+	}
+	if !packet && st != nil {
+		// Native submissions cannot be evicted. Reject before removing
+		// any queued entry if they alone make the stream limit impossible.
+		if f := d.flows[st]; f != nil && f.nativeCount != 0 {
+			if s.cfg.DgramStreamQ >= 0 && f.nativeCount >= s.cfg.DgramStreamQ ||
+				s.cfg.DgramStreamSize != 0 && uint64(f.nativeBytes+n) > s.cfg.DgramStreamSize {
+				return false
+			}
+		}
+	}
+	if !packet && !fits() {
+		slots, held := d.nativeCount+d.copyCount, d.nativeBytes+d.copyBytes
+		for _, pq := range s.packetQueues.open() {
+			slots += len(pq.committed)
+			held += pq.committedUnsent()
+			for i := range pq.q {
+				if e := &pq.q[i]; e.blocking {
+					slots++
+					held += e.n
+				}
+			}
+		}
+		if slots >= s.cfg.DgramSendQ || n > s.cfg.DatagramSendBytes-held && (!oversized || slots != 0) {
+			return false
+		}
+	}
+	if st != nil {
+		for s.streamSendSlots(st) <= 0 || s.streamSendRoom(st) < n {
+			if !s.evictStreamOldest(st) {
+				break
+			}
+		}
+	}
+	for !fits() {
+		var oldest uint64
+		var target *Stream
+		found := false
+		for _, f := range d.active {
+			if seq := f.queue[0].admission; !found || seq < oldest {
+				oldest, target, found = seq, f.stream, true
+			}
+		}
+		for _, pq := range s.packetQueues.open() {
+			for i := range pq.q {
+				e := &pq.q[i]
+				if e.blocking {
+					continue
+				}
+				if !found || e.admission < oldest {
+					oldest, target, found = e.admission, pq.st, true
+				}
+				break
+			}
+		}
+		if !found || !s.evictStreamOldest(target) {
+			return packet
+		}
+	}
+	return true
 }

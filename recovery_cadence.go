@@ -247,9 +247,9 @@ func (cc *CarrierCache) withdrawWaiter(key CarrierCacheKey, c *Conn) {
 // suppressStart counts a blocked start once per (key, demand owner,
 // opportunity): the one place of the once-per-opportunity rule. A
 // recovery start (recovery non-nil) counts only while recovery's demand is
-// live and its due time arrived: the later of its scheduled retry and its
-// race stagger.
-func (cc *CarrierCache) suppressStart(key CarrierCacheKey, opp startOpportunity, reason BlockReason, recovery *Conn, stagger time.Time) {
+// live and its due time arrived: the later of its effective recovery time
+// gate and its race stagger.
+func (cc *CarrierCache) suppressStart(key CarrierCacheKey, opp startOpportunity, reason BlockReason, recovery *Conn, cutoff, stagger time.Time) {
 	if reason == BlockNone {
 		return
 	}
@@ -259,7 +259,7 @@ func (cc *CarrierCache) suppressStart(key CarrierCacheKey, opp startOpportunity,
 	defer cc.evictLocked(e)
 	if recovery != nil {
 		now := cc.nowLocked()
-		if _, live := e.demands[recovery]; !live || now.Before(e.recovery.RetryAt) || now.Before(stagger) {
+		if _, live := e.demands[recovery]; !live || now.Before(latest(e.recovery.gate(cutoff), stagger)) {
 			return
 		}
 	}

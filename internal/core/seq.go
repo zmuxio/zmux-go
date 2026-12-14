@@ -9,8 +9,9 @@ package core
 // Appending and consuming from the front, the common uses, touch the last
 // or the first chunk only.
 type seq[T any] struct {
-	cs [][]T
-	n  int
+	cs    [][]T
+	n     int
+	fixed bool // prepaid chunks occupy the unused tail of cs
 }
 
 // seqChunk is the most elements of a chunk; a chunk inside the sequence
@@ -75,12 +76,19 @@ func (q *seq[T]) search(f func(*T) bool) seqPos {
 	return seqPos{lo, i}
 }
 
+func (q *seq[T]) chunk() []T {
+	if !q.fixed {
+		return nil
+	}
+	return q.cs[:cap(q.cs)][len(q.cs)][:0]
+}
+
 // push appends v.
 func (q *seq[T]) push(v T) {
 	if k := len(q.cs); k > 0 && len(q.cs[k-1]) < seqChunk {
 		q.cs[k-1] = append(q.cs[k-1], v)
 	} else {
-		q.cs = append(q.cs, []T{v})
+		q.cs = append(q.cs, append(q.chunk(), v))
 	}
 	q.n++
 }
@@ -101,8 +109,13 @@ func (q *seq[T]) insert(p seqPos, v T) {
 	if len(c) == seqChunk {
 		// Split the full chunk in halves.
 		h := seqChunk / 2
-		right := make([]T, seqChunk-h, seqChunk)
-		copy(right, c[h:])
+		var right []T
+		if q.fixed {
+			right = q.chunk()
+		} else {
+			right = make([]T, 0, seqChunk)
+		}
+		right = append(right, c[h:]...)
 		clear(c[h:])
 		q.cs = append(q.cs, nil)
 		copy(q.cs[p.c+2:], q.cs[p.c+1:])
@@ -182,10 +195,12 @@ func (q *seq[T]) remove(p seqPos, k int) {
 	}
 }
 
+const warmChunks = 4
+
 // emptied keeps a small chunk index for the next elements (a stream that
 // buffers and reads repeatedly), not a large one.
 func (q *seq[T]) emptied() {
-	if cap(q.cs) > 4 {
+	if cap(q.cs) > warmChunks {
 		q.cs = nil
 		return
 	}
@@ -194,8 +209,12 @@ func (q *seq[T]) emptied() {
 }
 
 func (q *seq[T]) dropChunk(c int) {
+	var spare []T
+	if q.fixed {
+		spare = q.cs[c][:0]
+	}
 	copy(q.cs[c:], q.cs[c+1:])
-	q.cs[len(q.cs)-1] = nil
+	q.cs[len(q.cs)-1] = spare
 	q.cs = q.cs[:len(q.cs)-1]
 }
 

@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"errors"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -85,6 +86,37 @@ func TestFakeClockKeepAliveAndProbes(t *testing.T) {
 		}
 		if n := pings() - base; n < 60 {
 			t.Fatalf("%d probes in 10 min of fake time", n)
+		}
+	})
+}
+
+func TestFakeClockZeroPingRTT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := timeshim.NewFake(time.Now())
+		cfg := &Config{ClockDomain: NewClockDomain(clk)}
+		a, b := net.Pipe()
+		client, server := startTestPair(t, a, b, cfg, cfg)
+		t.Cleanup(func() {
+			_ = a.Close()
+			_ = b.Close()
+			advanceClock(clk, time.Minute)
+			waitDone(t, client)
+			waitDone(t, server)
+		})
+		rtt, err := client.Ping(t.Context())
+		if err != nil || rtt != 0 {
+			t.Fatalf("ping RTT = %v, %v", rtt, err)
+		}
+		// The peer acknowledges the handshake's first ack-eliciting record
+		// at once or zmux_max_ack_delay later, as its reads interleave with
+		// its own handshake writes, so an ACK RTT sample may or may not be
+		// present. On the frozen clock both an ACK sample and the ping's
+		// are zero, and either one must count as a measured RTT.
+		stats := client.PipeStats()
+		if len(stats) != 1 || !stats[0].HasRTT || (stats[0].RTTSource != "ping" && stats[0].RTTSource != "ack") ||
+			stats[0].SmoothedRTT != 0 ||
+			stats[0].MinRTT != 0 || stats[0].LatestRTT != 0 {
+			t.Fatalf("zero ping RTT: %+v", stats)
 		}
 	})
 }

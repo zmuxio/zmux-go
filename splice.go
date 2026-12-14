@@ -153,7 +153,7 @@ func validSpliceBurst(lim SpliceLimiter, required int) (valid bool) {
 	return maximum == -1 || maximum >= int64(required)
 }
 
-// SpliceOptions configure Splice.
+// SpliceOptions configure byte-stream and packet splices.
 type SpliceOptions struct {
 	// AtoB and BtoA limit the two directions (nil: none).
 	AtoB, BtoA SpliceLimiter
@@ -183,6 +183,15 @@ type SpliceOptions struct {
 	HooksAtoB, HooksBtoA SpliceHooks
 	// DatagramAtoB and DatagramBtoA apply to their local forwarding hop.
 	DatagramAtoB, DatagramBtoA DatagramSendOptions
+	// PacketPolicyAtoB and PacketPolicyBtoA choose how packet splices
+	// forward incoming datagrams. PacketPreferDatagram (zero) uses a
+	// DATAGRAM capsule when the next hop lacks datagrams or its datagram
+	// limit is too small. PacketDatagramOnly drops instead:
+	// SpliceDropTooLarge above the limit, a path drop without datagrams.
+	// PacketStreamOnly forwards datagrams as DATAGRAM capsules.
+	// After source FIN, only datagram forwarding is possible.
+	// Byte-stream splices require both fields to be zero.
+	PacketPolicyAtoB, PacketPolicyBtoA PacketPolicy
 	// Limits bounds the controlled splice and packet assembly.
 	Limits SpliceLimits
 	// Chunk caps each reliable stream read and byte-stream output item.
@@ -234,8 +243,8 @@ const (
 	SpliceFinished       SpliceEndKind = iota // FIN read upstream and passed on
 	SpliceReset                               // the upstream stream was reset with Code
 	SpliceStopped                             // the downstream stream was stopped with Code
-	SpliceUpstreamLost                        // the upstream stream's session closed or was lost
-	SpliceDownstreamLost                      // the downstream stream's session closed or was lost
+	SpliceUpstreamLost                        // the upstream stream's session closed or was lost, with Code
+	SpliceDownstreamLost                      // the downstream stream's session closed or was lost, with Code
 	SpliceCancelled                           // ctx ended, with Code
 	SpliceLimiterFailed                       // the direction's Limiter failed in Acquire
 	SpliceHookReset
@@ -276,8 +285,12 @@ func (k SpliceEndKind) String() string {
 // SpliceEnd is how a direction of a splice ended; Code is the
 // application error code of SpliceReset and SpliceStopped, which travels
 // unchanged to the other side, that of the context's cause for
-// SpliceCancelled (ZMUX_CANCELLED for a plain cancel or deadline), or the
-// code for SpliceHookReset and SplicePacketError. Other kinds use zero. SpliceLimiterFailed resets the
+// SpliceCancelled (ZMUX_CANCELLED for a plain cancel or deadline), the
+// code for SpliceHookReset and SplicePacketError, or for SpliceUpstreamLost
+// and SpliceDownstreamLost the code the other side is ended with: the
+// session's CONNECTION_CLOSE application code when an application (either
+// end) closed it with a nonzero code, else ZMUX_CARRIER_FAILED
+// (EXTENSIONS.md Section 10.3). Other kinds use zero. SpliceLimiterFailed resets the
 // downstream and stops the upstream with ZMUX_CANCELLED; the other
 // direction goes on.
 type SpliceEnd struct {
@@ -295,7 +308,25 @@ func (e SpliceEnd) String() string {
 }
 
 func (e SpliceEnd) hasCode() bool {
-	return e.Kind == SpliceReset || e.Kind == SpliceStopped || e.Kind == SpliceCancelled || e.Kind == SpliceHookReset
+	switch e.Kind {
+	case SpliceReset, SpliceStopped, SpliceCancelled, SpliceHookReset, SpliceUpstreamLost, SpliceDownstreamLost:
+		return true
+	case SpliceFinished, SpliceLimiterFailed, SpliceHookFailed, SplicePacketError, SpliceWaitTimeout:
+		return false
+	}
+	return false
+}
+
+// spliceLostCode is the code a splice ends the other side with when err,
+// the end of a session of it, comes: the nonzero CONNECTION_CLOSE code of an
+// application close (local or remote), ZMUX_CARRIER_FAILED for any other end
+// (a close without error, a transport error, an idle timeout, the carrier's
+// loss): a reset with code 0 would hide that the stream was cut short.
+func spliceLostCode(err error) StreamErrorCode {
+	if ae, ok := errors.AsType[*ApplicationError](err); ok && ae.ErrorCode != 0 {
+		return StreamErrorCode(ae.ErrorCode)
+	}
+	return StreamCarrierFailed
 }
 
 // isCtxErr reports whether err is the end of a context.
@@ -316,9 +347,9 @@ func spliceEnd(ctx context.Context, err error, write bool) SpliceEnd {
 	case isCtxErr(err):
 		return SpliceEnd{Kind: SpliceCancelled, Code: spliceCode(context.Cause(ctx))}
 	case write:
-		return SpliceEnd{Kind: SpliceDownstreamLost}
+		return SpliceEnd{Kind: SpliceDownstreamLost, Code: spliceLostCode(err)}
 	}
-	return SpliceEnd{Kind: SpliceUpstreamLost}
+	return SpliceEnd{Kind: SpliceUpstreamLost, Code: spliceLostCode(err)}
 }
 
 // SpliceResult is the result of a bidirectional splice.
@@ -335,7 +366,8 @@ var errSpliceSelf = errors.New("zmux: cannot splice a stream into itself")
 // relay hop by hop. Ends travel across: FIN finishes the
 // other side, a reset resets it with its code after the bytes below its
 // Reliable Size, a stop stops the upstream, a lost session fails the other
-// side with ZMUX_CARRIER_FAILED, and cancelling ctx ends both with the code
+// side with the session's nonzero application close code (ZMUX_CARRIER_FAILED
+// when it ended without one), and cancelling ctx ends both with the code
 // of its cause (below), else ZMUX_CANCELLED.
 //
 // A ctx cancelled by context.WithCancelCause with a cause that is, or wraps,
@@ -363,7 +395,7 @@ func splice(ctx context.Context, a, b *Stream, opts *SpliceOptions) (SpliceResul
 	if a == nil || b == nil || a.h == nil || b.h == nil {
 		return SpliceResult{}, net.ErrClosed
 	}
-	o, err := normalizeSplice(a.h, b.h, opts)
+	o, err := normalizeSplice(a.h, b.h, opts, false)
 	if err != nil {
 		return SpliceResult{}, err
 	}
@@ -455,6 +487,11 @@ func spliceDir(ctx context.Context, r, w *Stream, chunk int, prog *spliceProgres
 		n, end, werr, err := r.h.waitReadable(ctx, w.h)
 		if werr == nil && err == nil && !end {
 			n, werr = w.h.waitSendCapacity(ctx, min(uint64(chunk), n, 16<<10))
+			if werr == nil {
+				var room uint64
+				room, werr = w.h.waitWritable(ctx)
+				n = min(n, room)
+			}
 		}
 		if werr != nil {
 			spliceWriteErr(ctx, r, w, werr)
@@ -524,13 +561,13 @@ func spliceWriteErr(ctx context.Context, r, w *Stream, err error) {
 }
 
 // spliceAbortCode is the code spliceAbort ends both sides with: the code of
-// ctx's cancellation cause (ZMUX_CANCELLED for a plain cancel), ZMUX_CARRIER_FAILED when a
-// session was closed or lost.
+// ctx's cancellation cause (ZMUX_CANCELLED for a plain cancel), else that of
+// the session's end (spliceLostCode).
 func spliceAbortCode(ctx context.Context, err error) StreamErrorCode {
 	if isCtxErr(err) {
 		return spliceCode(context.Cause(ctx))
 	}
-	return StreamCarrierFailed
+	return spliceLostCode(err)
 }
 
 // spliceAbort resets w with spliceAbortCode and stops r with it, except that
@@ -561,7 +598,7 @@ func (h *handle) waitReadable(ctx context.Context, w *handle) (uint64, bool, err
 		var end bool
 		c.locked(func() {
 			if n, end = c.s.ReadReady(h.st); n == 0 && !end {
-				h.rsig.Drain()
+				h.rsig.Arm()
 			}
 		})
 		if n > 0 || end {
@@ -571,17 +608,25 @@ func (h *handle) waitReadable(ctx context.Context, w *handle) (uint64, bool, err
 		// session; drained before the check, so neither is missed.
 		var e error
 		w.c.locked(func() {
-			w.wsig.Drain()
+			w.wsig.Arm()
 			e = w.c.s.WriteErrOf(w.st)
 		})
 		if e != nil {
+			h.rsig.Leave()
+			w.wsig.Leave()
 			return 0, false, apiErr(e), nil
 		}
+		var err error
 		select {
 		case <-h.rsig.C:
 		case <-w.wsig.C:
 		case <-ctx.Done():
-			return 0, false, nil, ctx.Err()
+			err = ctx.Err()
+		}
+		h.rsig.Leave()
+		w.wsig.Leave()
+		if err != nil {
+			return 0, false, nil, err
 		}
 	}
 }
@@ -626,4 +671,16 @@ func spliceDatagramDir(ctx context.Context, r, w *Stream, d *SpliceDirection, pr
 		}
 		d.countDrop(spliceDropFor(err))
 	}
+}
+
+// lostCode is spliceLostCode of h's session's end (ZMUX_CARRIER_FAILED when
+// none is recorded).
+func (h *handle) lostCode() StreamErrorCode {
+	var err error
+	h.c.peek(func() {
+		if e := h.c.s.Err(); e != nil {
+			err = apiErr(e)
+		}
+	})
+	return spliceLostCode(err)
 }

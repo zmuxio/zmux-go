@@ -118,7 +118,9 @@ func TestSuppressionNeedWideningKeepsOpportunity(t *testing.T) {
 	const id = "k"
 	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
 	var starts dueStarts
-	report := func() { cache.suppressStart(key, starts.opportunity(key), BlockDialAfter, nil, time.Time{}) }
+	report := func() {
+		cache.suppressStart(key, starts.opportunity(key), BlockDialAfter, nil, time.Time{}, time.Time{})
+	}
 	count := func() uint64 { return cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter] }
 	starts.prepare(reconcilePlan{revision: 1, need: Send})
 	report()
@@ -141,10 +143,10 @@ func TestSuppressionTakeoverCarriesRecoveryOpportunity(t *testing.T) {
 	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
 	var prev, next dueStarts
 	prev.prepare(reconcilePlan{revision: 1, need: Send})
-	cache.suppressStart(key, prev.opportunity(key), BlockDialAfter, nil, time.Time{})
+	cache.suppressStart(key, prev.opportunity(key), BlockDialAfter, nil, time.Time{}, time.Time{})
 	prev.transfer(&next, 2)
 	next.prepare(reconcilePlan{revision: 2, need: Send})
-	cache.suppressStart(key, next.opportunity(key), BlockDialAfter, nil, time.Time{})
+	cache.suppressStart(key, next.opportunity(key), BlockDialAfter, nil, time.Time{}, time.Time{})
 	if n := cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter]; n != 1 {
 		t.Fatalf("takeover counted the recovery start %d times", n)
 	}

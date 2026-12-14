@@ -9,16 +9,25 @@ import (
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
+// shapedMPConfig is mpConfig with shaping enabled under Lightweight, whose
+// open account "handshake" meters handshake padding; a session without
+// shaping has no accounts.
+func shapedMPConfig() *Config {
+	c := mpConfig()
+	c.Shaping = &ShapingPolicy{}
+	return c
+}
+
 // A handshake's padding is metered once by the session its carrier becomes part
 // of: at the start, and on either side of a join.
 func TestHandshakePaddingOnEveryAttachment(t *testing.T) {
 	const serverPad, clientPad = 700, 1000
-	e := newMPEnvOn(t, mpConfig(), &ListenerConfig{Config: mpConfig(), InstanceID: []byte("instance"),
+	e := newMPEnvOn(t, shapedMPConfig(), &ListenerConfig{Config: shapedMPConfig(), InstanceID: []byte("instance"),
 		WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
 			p.HandshakeWrites[0] = shaping.HandshakeWrite{At: time.Now(), Allowance: serverPad, Extra: serverPad}
 			return p, nil
 		})})
-	if got := e.server.ShapingMeters().Handshake.ConsumedBytes; got != serverPad {
+	if got := e.server.ShapingReadings().Accounts["handshake"].ConsumedBytes; got != serverPad {
 		t.Fatalf("server after start: %d", got)
 	}
 	nc, err := net.Dial("tcp", e.ln.Addr().String())
@@ -33,7 +42,7 @@ func TestHandshakePaddingOnEveryAttachment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := e.client.ShapingMeters().Handshake.ConsumedBytes; got != clientPad {
+	if got := e.client.ShapingReadings().Accounts["handshake"].ConsumedBytes; got != clientPad {
 		t.Fatalf("client after join: %d", got)
 	}
 	for {
@@ -45,7 +54,7 @@ func TestHandshakePaddingOnEveryAttachment(t *testing.T) {
 			break
 		}
 	}
-	if got := e.server.ShapingMeters().Handshake.ConsumedBytes; got != 2*serverPad {
+	if got := e.server.ShapingReadings().Accounts["handshake"].ConsumedBytes; got != 2*serverPad {
 		t.Fatalf("server after join: %d", got)
 	}
 }
@@ -53,8 +62,8 @@ func TestHandshakePaddingOnEveryAttachment(t *testing.T) {
 // A join that fails before its pipe starts spends none of its carrier's
 // handshake padding.
 func TestHandshakePaddingNotSpentOnFailedJoin(t *testing.T) {
-	e := newMPEnv(t, mpConfig(), mpConfig())
-	before := e.client.ShapingMeters().Handshake.ConsumedBytes
+	e := newMPEnv(t, shapedMPConfig(), shapedMPConfig())
+	before := e.client.ShapingReadings().Accounts["handshake"].ConsumedBytes
 	a, b := net.Pipe()
 	_ = b.Close() // the join's Hello fails
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -64,24 +73,27 @@ func TestHandshakePaddingNotSpentOnFailedJoin(t *testing.T) {
 	if _, err := e.client.AddPipe(ctx, p, PipeOptions{}); err == nil {
 		t.Fatal("join on a dead carrier succeeded")
 	}
-	if got := e.client.ShapingMeters().Handshake.ConsumedBytes; got != before {
+	if got := e.client.ShapingReadings().Accounts["handshake"].ConsumedBytes; got != before {
 		t.Fatalf("spent %d after a failed join, want %d", got, before)
 	}
 }
 
-// SetShaper without a budget function leaves no configuration budget; the
-// spending stays.
+// SetShaper without a budget function installs Lightweight: the cover
+// account of the previous budget is no longer in force, so it pays nothing.
 func TestSetShaperNilBudgetIsUnset(t *testing.T) {
 	e := newMPEnv(t, mpConfig(), mpConfig())
 	mustSetShaper(t, e.client, func(ShapedPipe) shaping.Shaper { return nil }, func() shaping.Budget {
-		return shaping.Budget{Wire: &shaping.Account{Ceiling: 5, Initial: 5}, NoInjection: true}
+		b := withCover(shaping.Lightweight(), shaping.Account{Ceiling: 5, Initial: 5})
+		b.NoInjection = true
+		return b
 	})
-	if got := e.client.ShapingMeters().WireLeft; got != 5 {
+	if got := shapingAccount(e.client, "cover").Left; got != 5 {
 		t.Fatalf("left %d with a budget", got)
 	}
 	mustSetShaper(t, e.client, func(ShapedPipe) shaping.Shaper { return nil }, nil)
 	eff := lockedValue(e.client, e.client.s.ShapeLimitsInForce)
-	if left := e.client.ShapingMeters().WireLeft; left != 0 || eff.Wire != nil || eff.NoInjection {
-		t.Fatalf("left %d, limits %+v", left, eff)
+	_, coverCharge := lockedValue(e.client, e.client.s.ShapeNames).Charge("cover")
+	if left := shapingAccount(e.client, "cover").Left; left != 0 || coverCharge || eff.NoInjection {
+		t.Fatalf("left %d, cover charge %v, limits %+v", left, coverCharge, eff)
 	}
 }

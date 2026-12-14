@@ -37,32 +37,33 @@ func (s *Session) activeStallDeadline(p *Pipe) Time {
 	return minT(s.ackStallDeadline(p), p.mp.writeDue)
 }
 
-func (a *attach) sentDeliveryRecords(pos uint64, records []recMark) {
+func (a *attach) sentDeliveryRecords(s *Session, pos uint64, records []recMark) {
 	for _, record := range records {
 		pos += uint64(recordPositionBytes(record.size))
 		if !record.eliciting {
 			continue
 		}
-		if n := len(a.deliveryEnds); n == ackKeepMany {
+		if n := a.deliveryEnds.n; n == ackKeepMany || !a.deliverySpace.push(s, &a.deliveryEnds, pos) {
 			// A coarser entry can delay evidence, but never credits an
 			// acknowledgement for an ack-eliciting record it did not cover.
-			a.deliveryEnds[n-1] = pos
-		} else {
-			a.deliveryEnds = append(a.deliveryEnds, pos)
+			if n != 0 {
+				*a.deliveryEnds.at(n - 1) = pos
+			}
 		}
 	}
 }
 
-func (a *attach) ackedDeliveryRecords(cum uint64) bool {
+func (a *attach) ackedDeliveryRecords(s *Session, cum uint64) bool {
 	i := 0
-	for i < len(a.deliveryEnds) && a.deliveryEnds[i] <= cum {
+	for i < a.deliveryEnds.n && *a.deliveryEnds.at(i) <= cum {
 		i++
 	}
 	if i == 0 {
 		return false
 	}
-	current := a.deliveryEnds[i-1] > a.health.send.startPosition
-	a.deliveryEnds = append(a.deliveryEnds[:0], a.deliveryEnds[i:]...)
+	current := *a.deliveryEnds.at(i - 1) > a.health.send.startPosition
+	a.deliveryEnds.drop(i)
+	a.deliverySpace.settle(s, &a.deliveryEnds)
 	return current
 }
 
@@ -117,7 +118,7 @@ func (s *Session) refreshRelativeStalls(now Time) {
 	for _, p := range c.stallOrder {
 		if p.mp.relativeDue != 0 {
 			p.mp.relativeDue = 0
-			if p.mp.deadlines[pathStall].index != 0 {
+			if t := p.mp.deadlines[pathStall]; t != nil && t.index != 0 {
 				s.indexPathDeadline(p, pathStall)
 			}
 		}

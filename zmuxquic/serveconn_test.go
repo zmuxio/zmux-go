@@ -228,3 +228,63 @@ func TestQUICFirstReservationEndsWithServeScope(t *testing.T) {
 		})
 	}
 }
+
+// Use the real lane handshake capabilities with a controllable stream.
+type pendingLane struct {
+	laneReader
+	r       net.Conn
+	reading chan struct{}
+}
+
+func (l *pendingLane) Read(b []byte) (int, error) { close(l.reading); return l.r.Read(b) }
+func (l *pendingLane) Close() error               { return l.r.Close() }
+
+func TestLaneFirstRecordAfterHandshake(t *testing.T) {
+	for _, end := range []string{"complete", "failed"} {
+		t.Run(end, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			clk := timeshim.NewFake(time.Unix(1, 0))
+			cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(clk), HandshakeTimeout: 10 * time.Second}
+			l := mustNewListener(&zmux.ListenerConfig{Config: cfg, FirstRecordTimeout: time.Second})
+			defer func() { _ = l.Close() }()
+			x, y := net.Pipe()
+			defer func() { _ = y.Close() }()
+			complete, failed := make(chan struct{}), make(chan struct{})
+			r := &pendingLane{r: x, reading: make(chan struct{})}
+			r.complete, r.failed = complete, failed
+			done := make(chan error, 1)
+			go func() { done <- l.HandlePipe(ctx, zmux.PipeIO{R: r, Carrier: zmux.CarrierQUIC}, zmux.PipeHint{}) }()
+			if err := clk.WaitDeadline(ctx, clk.Now().Add(cfg.HandshakeTimeout)); err != nil {
+				t.Fatal(err)
+			}
+			clk.Advance(3 * time.Second)
+			select {
+			case <-r.reading:
+				t.Fatal("lane read before handshake")
+			default:
+			}
+			if end == "failed" {
+				close(failed)
+				if err := <-done; !errors.Is(err, zmux.ErrHandshakeFailed) {
+					t.Fatal(err)
+				}
+				return
+			}
+			close(complete)
+			select {
+			case <-r.reading:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			due := clk.Now().Add(time.Second)
+			if err := clk.WaitDeadline(ctx, due); err != nil {
+				t.Fatal(err)
+			}
+			clk.AdvanceTo(due)
+			if err := <-done; err == nil || l.Stats().TimedOut != 1 {
+				t.Fatalf("lane error %v stats %+v", err, l.Stats())
+			}
+		})
+	}
+}

@@ -20,8 +20,8 @@ func TestShapingMaxLenFloor(t *testing.T) {
 	w.sh = ps
 	ps.prep(&w)
 	ps.prep(&w) // the same plan
-	if w.cut != shaping.MinMaxLen || s.ShapingStats().Clamped != 1 {
-		t.Fatalf("cut %d, clamped %d; want %d, 1", w.cut, s.ShapingStats().Clamped, shaping.MinMaxLen)
+	if ps.plan.MaxLen != shaping.MinMaxLen || s.ShapingStats().Clamped != 1 {
+		t.Fatalf("max len %d, clamped %d; want %d, 1", ps.plan.MaxLen, s.ShapingStats().Clamped, shaping.MinMaxLen)
 	}
 }
 

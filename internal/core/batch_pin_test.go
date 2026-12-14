@@ -41,3 +41,28 @@ func TestBatchPinsOnlyReferencedPieces(t *testing.T) {
 	}
 	s.WriteDone(b, b.Len(), nil, now)
 }
+
+func TestBatchBulkBoundaryPins(t *testing.T) {
+	var b Batch
+	defer b.Discard()
+	var w recWriter
+	w.init(&b, FramingRecords, blockSize, DefaultBatch)
+	var want []byte
+	for i, n := range []int{17, inlineSendLimit, 31} {
+		blk := getBlock(nil)
+		data := blk.b[:n]
+		for j := range data {
+			data[j] = byte(i + 1)
+		}
+		ok := w.stream(0, uint64(len(want)), data, pin{blk: blk}, false, n)
+		blk.unref()
+		if !ok {
+			t.Fatal("continuation did not fit")
+		}
+		want = append(want, data...)
+	}
+	w.end()
+	if len(b.pins) != 3 || b.RecordCount() != 1 || !bytes.HasSuffix(b.AppendMessage(nil, 0), want) {
+		t.Fatalf("bulk frame split or copied: %d pins, %d records", len(b.pins), b.RecordCount())
+	}
+}

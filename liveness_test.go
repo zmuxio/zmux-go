@@ -189,7 +189,8 @@ func TestRaiseIncomingStreams(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
 		domain := NewClockDomain(timeshim.Real)
-		c, s := pair(t, a, b, &Config{ClockDomain: domain}, &Config{ClockDomain: domain, MaxIncomingStreams: 8})
+		budget := NewMemoryBudget(1 << 30)
+		c, s := pair(t, a, b, &Config{ClockDomain: domain}, &Config{ClockDomain: domain, MaxIncomingStreams: 8, MemoryBudget: budget})
 		ctx := t.Context()
 		var streams [8]*Stream
 		for i := range streams {
@@ -226,6 +227,12 @@ func TestRaiseIncomingStreams(t *testing.T) {
 		}
 		// Keep the original streams alive until the ninth opens.
 		runtime.KeepAlive(streams)
+		if err := s.RaiseIncomingStreams(MaxStreamCredit, MaxStreamCredit); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("unfunded stream grant: %v", err)
+		}
+		if err := budget.SetLimit(-1); err != nil {
+			t.Fatal(err)
+		}
 		if err := s.RaiseIncomingStreams(MaxStreamCredit, MaxStreamCredit); err != nil {
 			t.Fatalf("a raise to MaxStreamCredit: %v", err)
 		}
@@ -235,9 +242,8 @@ func TestRaiseIncomingStreams(t *testing.T) {
 // MaxStreamCredit is 2^60: a constant index outside the array fails to compile.
 var _ = [1]struct{}{}[MaxStreamCredit-1<<60]
 
-// TestMaxStreamCredit (N19): MaxStreamCredit is 2^60, the stream count
-// options set to it advertise it, and one above it is the configuration
-// error.
+// TestMaxStreamCredit (N19) checks the maximum target separately from
+// the first funded batch of streams (SPEC.md Section 8.5).
 func TestMaxStreamCredit(t *testing.T) {
 	for _, cfg := range []*Config{{MaxIncomingStreams: MaxStreamCredit + 1}, {MaxIncomingUniStreams: MaxStreamCredit + 1}} {
 		a, b := net.Pipe()
@@ -248,13 +254,21 @@ func TestMaxStreamCredit(t *testing.T) {
 			t.Fatalf("%+v: %v", cfg, err)
 		}
 	}
-	a, b := tcpPair(t)
-	c, _ := pair(t, a, b, nil, &Config{MaxIncomingStreams: MaxStreamCredit, MaxIncomingUniStreams: MaxStreamCredit})
+	cfg := &Config{MaxIncomingStreams: MaxStreamCredit, MaxIncomingUniStreams: MaxStreamCredit, MemoryBudget: NewMemoryBudget(-1)}
+	cc, err := cfg.coreConfig(core.RoleResponder, core.RoleResponder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cc.Local.MaxStreamsBidi != 1<<60 || cc.Local.MaxStreamsUni != 1<<60 {
+		t.Fatalf("targets %d, %d", cc.Local.MaxStreamsBidi, cc.Local.MaxStreamsUni)
+	}
+	a, b := net.Pipe()
+	c, _ := pair(t, a, b, nil, cfg)
 	bidi, uni, ok := lockedTriple(c, func() (uint64, uint64, bool) {
 		p, ok := c.s.PeerParams()
 		return p.MaxStreamsBidi, p.MaxStreamsUni, ok
 	})
-	if !ok || bidi != 1<<60 || uni != 1<<60 {
+	if !ok || bidi != 128 || uni != 256 {
 		t.Fatalf("advertised %d, %d (%v)", bidi, uni, ok)
 	}
 }

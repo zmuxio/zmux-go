@@ -1,7 +1,6 @@
 package core
 
 import (
-	"errors"
 	"slices"
 	"testing"
 
@@ -10,13 +9,13 @@ import (
 	"github.com/zmuxio/zmux-go/varint"
 )
 
-// heldPipes is two quiet pipes with holding negotiated; held is the
+// heldPipes is two quiet multipath pipes; held is the
 // second.
 func heldPipes(t *testing.T) (s *Session, active, held *Pipe) {
 	t.Helper()
 	s, active, held = quietWriterPipes()
-	s.feat.Multipath, s.feat.Hold = true, true
-	s.gates.Multipath, s.gates.Hold = true, true
+	s.feat.Multipath = true
+	s.gates.Multipath = true
 	for _, p := range s.pipes {
 		p.in = &inDir{lanes: []*inLane{{}}}
 	}
@@ -192,23 +191,6 @@ func TestHoldLastServingPipe(t *testing.T) {
 		if k, _ := pollAll(t, s, p); !slices.Contains(k, wire.KindClose) {
 			t.Fatalf("held pipe got no CONNECTION_CLOSE: %v", k)
 		}
-	}
-}
-
-// U-H-notneg: without negotiation the hold fails and changes nothing.
-func TestHoldNotNegotiated(t *testing.T) {
-	s, _, p := heldPipes(t)
-	s.feat.Hold = false
-	seq := p.mp.statusSeq
-	on := true
-	if err := s.SetPipe(p.id, PipeSettings{Hold: &on}); !errors.Is(err, ErrNotNegotiated) {
-		t.Fatalf("err %v", err)
-	}
-	if p.mp.keepaliveOnly() || p.mp.statusSeq != seq || len(p.mp.statusQ) != 0 {
-		t.Fatal("a refused hold changed the attachment")
-	}
-	if _, _, err := s.AddPipe(JoinOptions{Hold: true}); !errors.Is(err, ErrNotNegotiated) {
-		t.Fatalf("AddPipe: %v", err)
 	}
 }
 
@@ -393,19 +375,17 @@ func TestHoldDisplacedAtCap(t *testing.T) {
 	}
 }
 
-// V-H5..V-H7: a held Hello is accepted only when holding is negotiated and
-// its first batch is empty; the acceptor's direction is then held.
+// V-H5..V-H7: a held Hello is accepted when its first batch is empty; the acceptor's direction is then held.
 func TestHoldHello(t *testing.T) {
 	for _, c := range []struct {
-		name       string
-		negotiated bool
-		batch      bool
-		ok         bool
-	}{{"negotiated", true, false, true}, {"not negotiated", false, false, false}, {"first batch", true, true, false}} {
+		name  string
+		batch bool
+		ok    bool
+	}{{"empty", false, true}, {"first batch", true, false}} {
 		s, _ := statsMP()
 		s.role, s.roleKnown = RoleInitiator, true
 		s.peerSeen, s.bootSetup, s.mp.cap = true, true, 16
-		s.feat.Multipath, s.feat.Hold = true, c.negotiated
+		s.feat.Multipath = true
 		su, _ := join.LookupSuite(join.SuiteAES)
 		psk := make([]byte, 32)
 		setTestKeys(s, su.ID, psk)
@@ -519,7 +499,7 @@ func TestHoldJoinEventFollowsActivation(t *testing.T) {
 		s, _ := statsMP()
 		s.role, s.roleKnown = RoleInitiator, true
 		s.peerSeen, s.bootSetup, s.mp.cap = true, true, 16
-		s.feat.Multipath, s.feat.Hold = true, true
+		s.feat.Multipath = true
 		su, _ := join.LookupSuite(join.SuiteAES)
 		psk := make([]byte, 32)
 		setTestKeys(s, su.ID, psk)

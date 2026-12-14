@@ -255,9 +255,9 @@ func closeByPeer(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.Pr
 	p.ExpectNext(t, "CLOSED")
 }
 
-// Reconnect to the peer server using the native early dialer. The peer
-// can accept or decline 0-RTT; compare exporters after establishment.
-func TestInteropQUICExporterEarlyToPeerServer(t *testing.T) {
+// Compare exporters after TLS resumption. A zmux peer's remembered
+// parameters do not authorize application data in carrier 0-RTT.
+func TestInteropQUICExporterResumedToPeerServer(t *testing.T) {
 	p := startPeer(t, "quic-server", "2", "exporter")
 	addr := p.ExpectNext(t, "LISTEN ")
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -271,7 +271,6 @@ func TestInteropQUICExporterEarlyToPeerServer(t *testing.T) {
 	if r := command(t, ctx, c, "early", []byte("first")); !strings.HasPrefix(r, "early=first;") {
 		t.Fatalf("first session: %q", r)
 	}
-	remembered := c.RememberedParameters()
 	exporterKeys(t, c, interopReports(t, p, "ESTABLISHED", "KEYS ")["KEYS "])
 	waitTicket(t, ctx, tc)
 	closeByPeer(t, ctx, c, p)
@@ -281,23 +280,15 @@ func TestInteropQUICExporterEarlyToPeerServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	s, err := qc.OpenStreamSync(ctx)
+	c2, err := Client(ctx, qc, exporterConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientLanes(qc)
-	c2, err := zmux.Start(ctx, (&qStream{qc: qc, s: s, early: true}).pipe(), zmux.RoleClient, exporterConfig(remembered))
-	if err != nil {
-		t.Fatal(err)
+	if !qc.ConnectionState().TLS.DidResume {
+		t.Fatal("QUIC handshake did not resume")
 	}
-	r := command(t, ctx, c2, "early", []byte("zero-rtt"))
-	if !strings.HasPrefix(r, "early=zero-rtt;replayable=") {
-		t.Fatalf("early: %q; session %v", r, context.Cause(c2.Context()))
-	}
-	if !qc.ConnectionState().Used0RTT {
-		// 0-RTT is optional (SPEC Section 6.1.2): a peer server may refuse it,
-		// and the stream then goes after the handshake.
-		t.Log("the peer's server refused 0-RTT")
+	if r := command(t, ctx, c2, "early", []byte("resumed")); r != "early=resumed;replayable=false" {
+		t.Fatalf("resumed stream: %q; session %v", r, context.Cause(c2.Context()))
 	}
 	exporterKeys(t, c2, interopReports(t, p, "ESTABLISHED", "KEYS ")["KEYS "])
 	closeByPeer(t, ctx, c2, p)

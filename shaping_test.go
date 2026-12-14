@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"reflect"
 	"strconv"
 	"sync"
 	"testing"
@@ -22,10 +23,6 @@ import (
 
 func mustSetShaper(t testing.TB, c *Conn, f ShaperFactory, budget func() shaping.Budget) {
 	t.Helper()
-	if budget == nil && c.ShapingLimits().Profile != nil {
-		profile := c.ShapingLimits().Profile
-		budget = func() shaping.Budget { return shaping.Budget{Profile: profile} }
-	}
 	var policy *ShapingPolicy
 	if f != nil || budget != nil {
 		policy = &ShapingPolicy{Factory: f, Budget: budget}
@@ -33,6 +30,54 @@ func mustSetShaper(t testing.TB, c *Conn, f ShaperFactory, budget func() shaping
 	if err := c.SetShaper(policy); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// windowBudget is a budget of a ten-second window account "ongoing" of ppm
+// and floor for records and native datagrams, an open account "handshake"
+// for handshake messages, and delay of added delay.
+func windowBudget(ppm uint32, floor uint64, delay time.Duration) shaping.Budget {
+	b := shaping.Lightweight()
+	b.MaxAddedDelay = delay
+	b.Accounts["ongoing"] = shaping.Account{Kind: shaping.KindWindow, WindowSeconds: 10, ExtraBytesPPM: ppm, FloorBytes: floor}
+	return b
+}
+
+// withCover adds to b a balance account "cover" of a, and the charge of
+// cover: that balance and, when b has one, the window "ongoing".
+func withCover(b shaping.Budget, a shaping.Account) shaping.Budget {
+	b = b.Clone()
+	a.Kind = shaping.KindBalance
+	b.Accounts["cover"] = a
+	b.Charges["cover"] = [][]string{{"cover"}}
+	if _, ok := b.Accounts["ongoing"]; ok {
+		b.Charges["cover"] = append(b.Charges["cover"], []string{"ongoing"})
+	}
+	b.Defaults[shaping.ClassCover] = "cover"
+	return b
+}
+
+// fundedBudget is the budget of fundedShapePair: a window whose floor and
+// rate leave room for any test padding.
+func fundedBudget() shaping.Budget {
+	return windowBudget(1_000_000, 1<<20, 2*time.Millisecond)
+}
+
+// coverLimits are local limits that make cover also pay from a constant
+// balance "cap" of a.
+func coverLimits(a shaping.Account) shaping.Limits {
+	return shaping.Limits{Accounts: map[string]shaping.Account{"cap": a},
+		Require: []shaping.Requirement{{Account: "cap", Classes: []shaping.UnitClass{shaping.ClassCover}}}}
+}
+
+// localLimits are local limits that make every unit also pay from the
+// local account name of a.
+func localLimits(name string, a shaping.Account) shaping.Limits {
+	return shaping.Limits{Accounts: map[string]shaping.Account{name: a}, Require: []shaping.Requirement{{Account: name}}}
+}
+
+// shapingAccount is the session's reading of the account name.
+func shapingAccount(c *Conn, name string) shaping.AccountMeters {
+	return c.ShapingReadings().Accounts[name]
 }
 
 // recConn captures writes from the beginning of the byte stream. A start mark
@@ -117,6 +162,14 @@ func (f *fnShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 	}
 }
 
+// bindShaper is an fnShaper that names accounts or charges of the budget.
+type bindShaper struct {
+	*fnShaper
+	bind func(*shaping.Installed) bool
+}
+
+func (b *bindShaper) Bind(i *shaping.Installed) bool { return b.bind(i) }
+
 // shapedPair returns the sender (client or server), its peer and a recorder.
 // Run it inside synctest so both sessions use the bubble's clock.
 func shapedPair(t *testing.T, cfg *Config, server bool) (*Conn, *Conn, *recConn) {
@@ -137,9 +190,10 @@ func shapedPair(t *testing.T, cfg *Config, server bool) (*Conn, *Conn, *recConn)
 	return c, s, rc
 }
 
+// fundedShapePair returns a shaped pair after baseline bytes; its shapers
+// are installed under fundedBudget.
 func fundedShapePair(t *testing.T, limits shaping.Limits, server bool, baseline int) (*Conn, *Conn, *recConn) {
 	t.Helper()
-	limits.Profile = &shaping.ProfileLimits{WindowSeconds: 10, ExtraBytesPPM: 1000000, FloorBytes: 1 << 20, MaxAddedDelay: 2 * time.Millisecond}
 	c, peer, rc := shapedPair(t, &Config{ShapingLimits: limits}, server)
 	transfer(t, c, peer, baseline)
 	synctest.Wait()
@@ -226,7 +280,7 @@ func TestShapingRecords(t *testing.T) {
 		{name: "pad_to", plan: shaping.UnitPlan{PadTo: 300}, send: 10, minLen: 300, padding: true},
 		{name: "pad_multiple_and_pad", plan: shaping.UnitPlan{PadMultiple: 100, Pad: 3}, send: 1000, mod: 100, rem: 3},
 		{name: "clamp_to_limit", plan: shaping.UnitPlan{PadTo: 1 << 20}, send: 10, wantMax: wireLen(65535), clamped: true},
-		{name: "account_does_not_bound_padding", limits: shaping.Limits{Wire: &shaping.Account{Ceiling: 1, Initial: 1}}, plan: shaping.UnitPlan{Pad: 300},
+		{name: "cover_limit_does_not_bound_padding", limits: coverLimits(shaping.Account{Ceiling: 1, Initial: 1}), plan: shaping.UnitPlan{Pad: 300},
 			send: 10, repeat: 2, minPad: 300, padding: true},
 		{name: "server_pad_each_record", server: true, plan: shaping.UnitPlan{Pad: 16}, send: 20000, minPad: 16},
 	} {
@@ -235,7 +289,7 @@ func TestShapingRecords(t *testing.T) {
 				c, s, rc := fundedShapePair(t, v.limits, v.server, 32<<10)
 				mustSetShaper(t, c, planShaper(func(p *shaping.RecordPlan) {
 					p.UnitPlan = v.plan
-				}), nil)
+				}), fundedBudget)
 				rc.start()
 				for range max(v.repeat, 1) {
 					transfer(t, c, s, v.send)
@@ -252,10 +306,11 @@ func TestShapingRecords(t *testing.T) {
 					}
 				}
 				st := c.ShapingStats()
-				if v.clamped && st.Clamped == 0 || v.padding && c.ShapingMeters().ConsumedBytes == 0 {
+				consumed := shapingAccount(c, "ongoing").ConsumedBytes
+				if v.clamped && st.Clamped == 0 || v.padding && consumed == 0 {
 					t.Fatalf("stats %+v", st)
 				}
-				if v.minPad > 0 && c.ShapingMeters().ConsumedBytes < uint64(len(sizes)*(v.minPad-1)) { // a larger Size field takes a byte
+				if v.minPad > 0 && consumed < uint64(len(sizes)*(v.minPad-1)) { // a larger Size field takes a byte
 					t.Fatalf("stats %+v", st)
 				}
 			})
@@ -267,8 +322,8 @@ func TestShapingInjectZmuxPeer(t *testing.T) {
 	// A zmux peer permits standalone cover beyond the plain QMux rate limit.
 	synctest.Test(t, func(t *testing.T) {
 		const count = 32
-		limits := shaping.Limits{Wire: &shaping.Account{Ceiling: 1024, Initial: 1024}}
-		c, _, rc := fundedShapePair(t, limits, false, 1024)
+		cover := shaping.Account{Ceiling: 1024, Initial: 1024}
+		c, _, rc := fundedShapePair(t, coverLimits(cover), false, 1024)
 		rc.start()
 		accepted := 0
 		done := make(chan struct{})
@@ -277,7 +332,7 @@ func TestShapingInjectZmuxPeer(t *testing.T) {
 			if accepted == count {
 				close(done)
 			}
-		}), func() shaping.Budget { return shaping.Budget{Wire: limits.Wire, Profile: c.ShapingLimits().Profile} })
+		}), func() shaping.Budget { return withCover(fundedBudget(), cover) })
 		waitTestSignal(t, done, "padding injections")
 		synctest.Wait()
 		st := c.ShapingStats()
@@ -400,7 +455,7 @@ func TestShapingExactSize(t *testing.T) {
 				c, s, rc := fundedShapePair(t, shaping.Limits{}, false, 256<<10)
 				mustSetShaper(t, c, planShaper(func(rp *shaping.RecordPlan) {
 					rp.MaxLen, rp.PadTo, rp.PadMultiple, rp.Pad = p.maxLen, p.padTo, p.mult, p.pad
-				}), nil)
+				}), fundedBudget)
 				rc.start()
 				for _, n := range []int{1, 60, 61, 62, 63, 195, 196, 197, 990, 995, 3000, 40000} {
 					transfer(t, c, s, n)
@@ -448,7 +503,7 @@ func multipleReaches(w, mult, pad int) bool {
 func TestShapingPadOnly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, s, rc := fundedShapePair(t, shaping.Limits{}, false, 256)
-		mustSetShaper(t, c, planShaper(func(p *shaping.RecordPlan) { p.Pad = 7 }), nil)
+		mustSetShaper(t, c, planShaper(func(p *shaping.RecordPlan) { p.Pad = 7 }), fundedBudget)
 		rc.start()
 		for _, n := range []int{1, 63, 64, 100, 5000} {
 			transfer(t, c, s, n)
@@ -477,7 +532,7 @@ func TestShapingHugePadding(t *testing.T) {
 			func(p *shaping.RecordPlan) { p.PadTo, p.Pad = 300, math.MaxInt },
 			func(p *shaping.RecordPlan) { p.PadTo, p.PadMultiple = 300, math.MaxInt },
 		} {
-			c, s, rc := shapedPair(t, &Config{ShapingLimits: shaping.Limits{Wire: &shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20}}}, false)
+			c, s, rc := shapedPair(t, &Config{ShapingLimits: coverLimits(shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20})}, false)
 			mustSetShaper(t, c, planShaper(f), nil)
 			rc.start()
 			transfer(t, c, s, 100)
@@ -499,17 +554,17 @@ func TestShapingHugePadding(t *testing.T) {
 func TestSetShapingLimits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, s, rc := shapedPair(t, nil, false)
-		if err := c.SetShapingLimits(shaping.Limits{Wire: &shaping.Account{Ceiling: 0, PerMB: shaping.MaxAccountRate + 1}}); !errors.Is(err, ErrInvalidConfig) {
+		if err := c.SetShapingLimits(coverLimits(shaping.Account{Ceiling: 0, PerMB: shaping.MaxAccountRate + 1})); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("ppm above 10^6: %v", err)
 		}
-		if c.ShapingLimits() != (shaping.Limits{}) {
+		if !reflect.DeepEqual(c.ShapingLimits(), shaping.Limits{}) {
 			t.Fatal("an invalid value changed the limits")
 		}
-		want := shaping.Limits{Wire: &shaping.Account{Ceiling: 4096, Initial: 4096}}
+		want := coverLimits(shaping.Account{Ceiling: 4096, Initial: 4096})
 		if err := c.SetShapingLimits(want); err != nil {
 			t.Fatal(err)
 		}
-		if got := c.ShapingLimits(); *got.Wire != *want.Wire {
+		if got := c.ShapingLimits(); !reflect.DeepEqual(got, want) {
 			t.Fatalf("limits %+v", c.ShapingLimits())
 		}
 		var wg sync.WaitGroup
@@ -526,8 +581,8 @@ func TestSetShapingLimits(t *testing.T) {
 		rc.start()
 		transfer(t, c, s, 100<<10)
 		wg.Wait()
-		if st := c.ShapingMeters(); st.ConsumedBytes == 0 {
-			t.Fatalf("stats %+v: padding is metered", st)
+		if st := shapingAccount(c, "ongoing"); st.ConsumedBytes == 0 {
+			t.Fatalf("readings %+v: padding is metered", st)
 		}
 	})
 }
@@ -557,33 +612,46 @@ func TestRecordCaptureStartsInsideRecord(t *testing.T) {
 	})
 }
 
-// An overhead grant admits the record split framing that the ongoing window
-// allowance refuses; without the grant the records stay whole.
-func TestGrantAdmitsSplit(t *testing.T) {
-	for _, granted := range []bool{false, true} {
-		t.Run(strconv.FormatBool(granted), func(t *testing.T) {
+// A release from a gated balance ahead of the window admits the record split
+// framing that the ongoing window allowance refuses; without it the records
+// stay whole.
+func TestReleaseAdmitsSplit(t *testing.T) {
+	for _, released := range []bool{false, true} {
+		t.Run(strconv.FormatBool(released), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				profile := &shaping.ProfileLimits{WindowSeconds: 10, FloorBytes: 1, MaxAddedDelay: 2 * time.Millisecond}
-				c, s, _ := shapedPair(t, &Config{ShapingLimits: shaping.Limits{Profile: profile}}, false)
-				budget := shaping.Budget{Profile: profile}
-				if granted {
-					budget.Grant = &shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20}
+				c, s, _ := shapedPair(t, nil, false)
+				budget := windowBudget(0, 1, 2*time.Millisecond)
+				var transfers []shaping.Transfer
+				if released {
+					budget.Accounts["burst"] = shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20, Gated: true}
+					budget.Charges["ongoing"] = [][]string{{"burst", "ongoing"}}
 				}
-				grants := []uint64{4096}
-				mustSetShaper(t, c, planShaper(func(rp *shaping.RecordPlan) {
-					rp.MaxLen = 600
-					rp.Effects.Set, rp.Effects.Grants = shaping.EffectGrant, grants
-				}), func() shaping.Budget { return budget })
+				mustSetShaper(t, c, func(ShapedPipe) shaping.Shaper {
+					x := &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, rp *shaping.RecordPlan) {
+						rp.MaxLen = 600
+						if transfers != nil {
+							rp.Effects.Set, rp.Effects.Transfers = shaping.EffectTransfer, transfers
+						}
+					}}
+					return &bindShaper{fnShaper: x, bind: func(i *shaping.Installed) bool {
+						if !released {
+							return true
+						}
+						ref, _, ok := i.Account("burst")
+						transfers = []shaping.Transfer{{Op: shaping.Release, Account: ref, Len: 4096, For: 10 * time.Second}}
+						return ok
+					}}
+				}, func() shaping.Budget { return budget })
 				transfer(t, c, s, 20000)
 				// The receiver can read FIN before the sender reports the
 				// carrier prefix that settles the grant.
 				synctest.Wait()
-				st := c.ShapingStats()
+				st, burst := c.ShapingStats(), shapingAccount(c, "burst")
 				switch {
-				case !granted && (st.RecordSplits != 0 || st.RecordSplitsRejected == 0 || st.Grants.Granted != 0):
-					t.Fatalf("without a grant: %+v", st)
-				case granted && (st.RecordSplits == 0 || st.Grants.Granted == 0 || st.Grants.Used == 0):
-					t.Fatalf("with a grant: %+v", st)
+				case !released && (st.RecordSplits != 0 || st.RecordSplitsRejected == 0):
+					t.Fatalf("without a release: %+v", st)
+				case released && (st.RecordSplits == 0 || burst.ReleasedBytes == 0 || burst.ConsumedBytes == 0):
+					t.Fatalf("with a release: %+v %+v", st, burst)
 				}
 			})
 		})
@@ -595,15 +663,14 @@ func TestGrantAdmitsSplit(t *testing.T) {
 // increment although the session keeps its shaping state.
 func TestClearedShapingChargesNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		profile := &shaping.ProfileLimits{WindowSeconds: 10, ExtraBytesPPM: 1000000, FloorBytes: 1 << 20, MaxAddedDelay: 2 * time.Millisecond}
 		ccfg, scfg := mpConfig(), mpConfig()
 		for _, x := range []*Config{ccfg, scfg} {
-			x.PeerQuality, x.ShapingLimits = true, shaping.Limits{Profile: profile}
+			x.PeerQuality = true
 		}
 		e := newMemMPEnv(t, ccfg, scfg)
 		c, s := e.client, e.server
 		for _, x := range []*Conn{c, s} {
-			mustSetShaper(t, x, planShaper(func(rp *shaping.RecordPlan) { rp.Pad = 16 }), nil)
+			mustSetShaper(t, x, planShaper(func(rp *shaping.RecordPlan) { rp.Pad = 16 }), fundedBudget)
 		}
 		transfer(t, c, s, 20000)
 		transfer(t, s, c, 20000)
@@ -614,14 +681,15 @@ func TestClearedShapingChargesNothing(t *testing.T) {
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
-		before := [2]uint64{c.ShapingMeters().ConsumedBytes, s.ShapingMeters().ConsumedBytes}
+		consumed := func(x *Conn) uint64 { return shapingAccount(x, "ongoing").ConsumedBytes }
+		before := [2]uint64{consumed(c), consumed(s)}
 		for range 20 { // reports go out on the pipes' own schedule
 			transfer(t, c, s, 20000)
 			transfer(t, s, c, 20000)
 			time.Sleep(time.Second)
 		}
 		synctest.Wait()
-		if after := [2]uint64{c.ShapingMeters().ConsumedBytes, s.ShapingMeters().ConsumedBytes}; after != before {
+		if after := [2]uint64{consumed(c), consumed(s)}; after != before {
 			t.Fatalf("charged after clearing: %v -> %v", before, after)
 		}
 	})

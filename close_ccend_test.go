@@ -13,6 +13,7 @@ import (
 
 	"github.com/djylb/timeshim"
 
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
@@ -82,7 +83,23 @@ func closeWithFrozenClock(t *testing.T, a, b net.Conn) (*Conn, *Conn) {
 	return client, server
 }
 
-const initialCloseLinger = 3 * 333 * time.Millisecond // no round-trip samples
+// settledLinger lets the handshake's acknowledgements complete inside a
+// synctest bubble and returns the linger timeout the session's RTT gives.
+// Without the settling the linger would depend on whether the peer's
+// PIPE_ACK happened to be read before the test acted (an RTT sample makes
+// it max(250 ms, 3 x SRTT), none 3 x 333 ms): the peer acknowledges the
+// first ack-eliciting record at once or zmux_max_ack_delay (25 ms) later,
+// as its reads interleave with its own handshake writes.
+func settledLinger(t *testing.T, c *Conn) time.Duration {
+	t.Helper()
+	time.Sleep(2 * 25 * time.Millisecond) // past the peer's zmux_max_ack_delay (bubble time)
+	synctest.Wait()
+	stats := c.PipeStats()
+	if len(stats) != 1 || !stats[0].HasRTT {
+		t.Fatalf("no RTT sample after the handshake settled: %+v", stats)
+	}
+	return carrierio.Linger(stats[0].SmoothedRTT)
+}
 
 // The peer's CONNECTION_CLOSE read on a pipe ends that pipe's linger at
 // once (SPEC.md Section 6.5 step 3), also on carriers without half-close:
@@ -129,6 +146,7 @@ func TestCloseLingerBoundsSilentPeer(t *testing.T) {
 		a, b, pa, pb := probes(t, "pipe")
 		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
 		client, _ := pair(t, a, b, cfg, cfg)
+		want := settledLinger(t, client)
 		pb.mute.Store(true)
 		defer pb.mute.Store(false)
 		start := time.Now()
@@ -140,8 +158,8 @@ func TestCloseLingerBoundsSilentPeer(t *testing.T) {
 		default:
 		}
 		waitTestSignal(t, pa.closed, "client carrier close")
-		if elapsed := time.Since(start); elapsed != initialCloseLinger {
-			t.Fatalf("the silent peer's linger = %v, want %v", elapsed, initialCloseLinger)
+		if elapsed := time.Since(start); elapsed != want {
+			t.Fatalf("the silent peer's linger = %v, want %v", elapsed, want)
 		}
 	})
 }
@@ -165,6 +183,7 @@ func TestCloseGracefulAbortBound(t *testing.T) {
 		pa := &abortProbe{probeConn: newProbe(x), aborted: make(chan struct{})}
 		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
 		client, _ := pair(t, pa, newProbe(y), cfg, cfg)
+		want := settledLinger(t, client)
 		start := time.Now()
 		_ = client.CloseWithError(7, "c")
 		waitTestSignal(t, pa.closed, "graceful carrier close")
@@ -172,8 +191,8 @@ func TestCloseGracefulAbortBound(t *testing.T) {
 			t.Fatalf("the graceful close waited %v", elapsed)
 		}
 		waitTestSignal(t, pa.aborted, "carrier abort")
-		if elapsed := time.Since(start); elapsed != initialCloseLinger {
-			t.Fatalf("the carrier aborted after %v, want %v", elapsed, initialCloseLinger)
+		if elapsed := time.Since(start); elapsed != want {
+			t.Fatalf("the carrier aborted after %v, want %v", elapsed, want)
 		}
 	})
 }

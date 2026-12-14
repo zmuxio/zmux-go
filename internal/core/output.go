@@ -79,7 +79,7 @@ func (s *Session) WantsWrite(pipe, lane uint64) bool {
 
 // dataPendingOn reports stream data that would go on the lane now.
 func (s *Session) dataPendingOn(p *Pipe, ol *outLane) bool {
-	if !p.out.lo.offered {
+	if p.out.lo == nil {
 		return s.dataPending(nil, nil)
 	}
 	return s.dataPending(p, ol)
@@ -121,7 +121,8 @@ func (s *Session) blockedDue() bool {
 }
 
 func (s *Session) controlPending() bool {
-	if s.pend.maxData || s.pend.maxStreams[0] || s.pend.maxStreams[1] || s.blockedDue() ||
+	if s.pend.maxData || budgetReleased(s.conn.growWait.Done()) ||
+		s.peerStreamCreditPending(0) || s.peerStreamCreditPending(1) || s.blockedDue() ||
 		s.pend.goaway || s.ctlHead != nil {
 		return true
 	}
@@ -355,7 +356,7 @@ func (s *Session) streamWorkOn(p *Pipe, ol *outLane) bool {
 		return true
 	}
 	return p.mp != nil && (ol.lane == 0 && len(p.mp.copyQ) != 0 ||
-		ol == p.out.lo.copyLane && len(p.mp.selfCopyQ) != 0)
+		p.out.isCopy(ol) && len(p.mp.selfCopyQ) != 0)
 }
 
 func (s *Session) pathControlOn(p *Pipe) bool {
@@ -398,6 +399,13 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		s.prefixTimers(s.now, true)
 	}
 	b.reset()
+	if s.conn.rx.pressure && !b.discardOnPut {
+		// Ownership is back with the session and no batch references
+		// or payments remain. Drop cached scratch under pressure.
+		*b = Batch{poolClass: b.poolClass, discardOnPut: true}
+	} else if !s.conn.rx.pressure {
+		b.discardOnPut = false
+	}
 	b.Pipe, b.Lane = pipe, lane
 	p := s.pipe(pipe)
 	if p == nil || p.out == nil || p.out.failed || s.state == StateClosed {
@@ -418,7 +426,9 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	w.quality, w.qualityOn = s.ack, p
 	b.owner, b.provisional = ol, s.holdSends() && !s.earlyAccepted
 	b.trackProgress = p.member != nil && p.member.rotation != nil
-	if s.ack != nil && s.peerSeen {
+	if s.ack != nil && s.peerSeen && (p.out.snd.lim != nil || backlogBound(p) ||
+		s.streamWorkOn(p, ol) || s.dg != nil && (s.dg.sendCount != 0 || s.dg.copyCount != 0) ||
+		s.mp != nil && s.mp.prefixScheduler != nil && s.mp.prefixPending != 0) {
 		w.dataRoom = s.paceRoom(p)
 		if w.dataRoom > 0 && !s.dataTurn(p, ol) {
 			w.dataRoom = 0
@@ -429,7 +439,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	// delayed like any other.
 	var ps *pipeShape
 	if s.shp != nil {
-		b.trackProgress = b.trackProgress || s.shp.eff.Wire != nil || s.shp.eff.Profile != nil
+		b.trackProgress = b.trackProgress || s.acct.Enabled()
 		if ps = s.shapeOf(p); ps != nil {
 			s.dispatchFeedback() // due work before new selections
 			if ps.sh == nil {
@@ -440,7 +450,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 			ps.shapeEventsDue(s.now)
 			ps.resumeRecordWait(ol)
 			w.sh, w.gate = ps, ps
-			w.exact = s.shp.eff.Profile != nil
+			w.exact = true
 			if ps.caps&shaping.CapOutbound != 0 {
 				b.shape = ps
 			}
@@ -492,11 +502,8 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	if w.oversize {
 		// The session fails: what the batch took is not handed to a carrier.
 		s.FailInternal("a frame exceeds the record limit")
-		for i := range b.layouts {
-			b.layouts[i].finish(s, 0)
-		}
-		w.b.Discard()
-		w.b.reset()
+		s.DiscardBatch(b)
+		b.reset()
 		return false
 	}
 	w.end()
@@ -504,13 +511,16 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	if w.dataSpent > 0 {
 		s.tookTurn(p, ol)
 	}
-	s.commitShape(&w)
 	if b.n == 0 {
+		if len(b.incs) != 0 {
+			s.DiscardBatch(b)
+		}
 		if s.ack != nil && !ol.notWritable {
 			s.rateMoment(p, ol)
 		}
 		return false
 	}
+	s.commitShape(&w)
 	if len(b.writes) > 0 {
 		s.freezeWrites(&w, p, ol)
 		return s.submitFrozen(p, ol, b)
@@ -726,9 +736,18 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 			}
 		}
 		if ol.notWritable {
-			ol.stallAt = s.now
+			// An explicit refusal can arrive during a write. Acceptance
+			// restores the same state as a writability notification.
+			if n > 0 && err == nil {
+				s.SetWritable(b.Pipe, b.Lane, true, now)
+			} else {
+				ol.stallAt = s.now
+			}
 		}
 		if p.mp != nil {
+			if err == nil {
+				s.tryRecoverPipe(p)
+			}
 			s.armPathDeadline(p, pathStall)
 		}
 		if ol.placementWaiting {
@@ -1006,6 +1025,9 @@ func (s *Session) drainRead(st *Stream) {
 // session closes (SPEC.md Section 6.5): their data is released and accept
 // fails.
 func (s *Session) discardAcceptQueues() {
+	if s.streamQueues == nil {
+		return
+	}
 	for t := range s.acceptQ {
 		for st := s.acceptQ[t].pop(); st != nil; st = s.acceptQ[t].pop() {
 			if st.hasR {
@@ -1025,11 +1047,15 @@ func (s *Session) writeControl(w *recWriter) {
 	}
 	s.writePingResponse(w)
 	s.writeDatagramReports(w)
+	if budgetReleased(s.conn.growWait.Done()) {
+		s.applyConnWindow(s.conn.growTo)
+	}
 	if s.pend.maxData {
+		s.reclaimReceiveWindow()
 		s.tuneConnUpdate()
 		v := s.nextReceiveCredit()
 		if v > s.conn.adv || s.conn.adv == 0 || s.pend.forceMaxData {
-			if !w.controlFrame(1+varint.SizeVarint(v), true, v <= s.conn.adv, func(b []byte) []byte { return wire.AppendMaxData(b, v) }) {
+			if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(v), true, v <= s.conn.adv, func(b []byte) []byte { return wire.AppendMaxData(b, v) }) {
 				return
 			}
 			w.logFrame(frameDesc{kind: dMaxData})
@@ -1038,7 +1064,8 @@ func (s *Session) writeControl(w *recWriter) {
 				s.copyMaxData = true
 			}
 			if t := s.conn.tune; t != nil && v > s.conn.adv {
-				t.sent(s.conn.adv, s.now, s.conn.recv == s.conn.adv)
+				s.refreshEvidence(t)
+				t.sent(s, s.conn.adv, v, s.now, s.conn.recv == s.conn.adv, s.conn.peerBlock)
 			}
 			s.conn.adv = v
 			s.conn.peerBlock = false
@@ -1046,14 +1073,25 @@ func (s *Session) writeControl(w *recWriter) {
 		s.pend.maxData = false
 	}
 	for t := range 2 {
-		if !s.pend.maxStreams[t] {
-			continue
+		if s.peerStreamGrowthReady(t) {
+			s.growPeerStreams(t)
 		}
-		v := s.rem[t].limit
-		if !w.streamCountControl(dMaxStreams, t == 0, v, &s.rem[t].reported, wire.AppendMaxStreams) {
-			return
+		r := &s.rem[t]
+		v := r.limit
+		if s.pend.maxStreams[t] && !s.ga.sent {
+			v = max(v, min(r.initial+r.discarded, maxStreamCount))
 		}
+		if v > r.limit || r.resend {
+			if !w.streamCountControl(dMaxStreams, t == 0, v, &r.reported, wire.AppendMaxStreams) {
+				return
+			}
+			r.limit = v
+		}
+		r.resend = false
 		s.pend.maxStreams[t] = false
+		if s.peerStreamGrowthReady(t) {
+			s.wakeAllWriters()
+		}
 	}
 	for st := s.ctlHead; st != nil; {
 		next := st.ctlNext
@@ -1064,7 +1102,7 @@ func (s *Session) writeControl(w *recWriter) {
 	}
 	if s.dataBlockedDue() {
 		v := s.conn.sendMax
-		if !w.controlFrame(1+varint.SizeVarint(v), true, s.conn.blockedReported == v+1, func(b []byte) []byte { return wire.AppendDataBlocked(b, v) }) {
+		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(v), true, s.conn.blockedReported == v+1, func(b []byte) []byte { return wire.AppendDataBlocked(b, v) }) {
 			return
 		}
 		s.conn.blockedReported = v + 1
@@ -1083,7 +1121,7 @@ func (s *Session) writeControl(w *recWriter) {
 	if s.pend.goaway {
 		g := &s.ga
 		n := 4 + varint.SizeVarint(g.sentWater[0]) + varint.SizeVarint(g.sentWater[1]) + varint.SizeVarint(g.code)
-		if !w.controlFrame(n, true, g.phaseWritten == g.phase, func(b []byte) []byte { return wire.AppendGoAway(b, g.sentWater[0], g.sentWater[1], g.code) }) {
+		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(n, true, g.phaseWritten == g.phase, func(b []byte) []byte { return wire.AppendGoAway(b, g.sentWater[0], g.sentWater[1], g.code) }) {
 			return
 		}
 		g.phaseWritten = g.phase
@@ -1094,7 +1132,7 @@ func (s *Session) writeControl(w *recWriter) {
 }
 
 func (w *recWriter) streamCountControl(kind descKind, bidi bool, count uint64, reported *uint64, appendFrame func([]byte, bool, uint64) []byte) bool {
-	if !w.controlFrame(1+varint.SizeVarint(count), true, *reported == count+1,
+	if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(count), true, *reported == count+1,
 		func(b []byte) []byte { return appendFrame(b, bidi, count) }) {
 		return false
 	}
@@ -1119,16 +1157,17 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 		s.tuneStreamUpdate(st)
 		v := r.readOff + r.window
 		if !r.finKnown && !r.stopped && (v > r.adv || st.forceMSD) {
-			if !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(v), true, v <= r.adv,
+			if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(v), true, v <= r.adv,
 				func(b []byte) []byte { return wire.AppendMaxStreamData(b, id, v) }) {
 				return false
 			}
 			w.logFrame(frameDesc{kind: dMaxStreamData, id: id})
-			if s.mp != nil && (r.highest >= r.adv || r.blockSeen == r.adv && r.blockSeen > 0) {
+			if s.mp != nil && (r.highest >= r.adv || r.blockedAtLimit()) {
 				s.markCopyMSD(st)
 			}
 			if r.tune != nil && v > r.adv {
-				r.tune.sent(r.adv, s.now, r.highest == r.adv)
+				s.refreshEvidence(r.tune)
+				r.tune.sent(s, r.adv, v, s.now, r.highest == r.adv, r.blockedAtLimit())
 			}
 			r.adv = max64(r.adv, v)
 			st.forceMSD = false
@@ -1137,8 +1176,8 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 	}
 	if st.ctl&ctlStop != 0 {
 		r := &st.rcv
-		c := r.stopCode
-		if !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(c), true, r.stopSent,
+		c := st.ext.stopCode
+		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(c), true, r.stopSent,
 			func(b []byte) []byte { return wire.AppendStopSending(b, id, c) }) {
 			return false
 		}
@@ -1159,7 +1198,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 			if at {
 				n += varint.SizeVarint(rel)
 			}
-			if !w.controlFrame(n, true, sp.resetSent, func(b []byte) []byte {
+			if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(n, true, sp.resetSent, func(b []byte) []byte {
 				if at {
 					return wire.AppendResetStreamAt(b, id, code, final, rel)
 				}
@@ -1187,7 +1226,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 		x := st.x()
 		seq, u, inc := x.reqSeq, x.reqUrgency, x.reqIncr
 		n := 4 + varint.SizeVarint(id) + varint.SizeVarint(seq) + 1
-		if !w.controlFrame(n, true, x.reqSent == seq, func(b []byte) []byte { return wire.AppendPriorityUpdate(b, id, seq, u, inc) }) {
+		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(n, true, x.reqSent == seq, func(b []byte) []byte { return wire.AppendPriorityUpdate(b, id, seq, u, inc) }) {
 			return false
 		}
 		w.logFrame(frameDesc{kind: dPrio, id: id, val: seq})
@@ -1196,7 +1235,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 	}
 	if st.ctl&ctlBlocked != 0 && st.snd.blocked == st.snd.maxData+1 {
 		v := st.snd.maxData
-		if !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(v), true, st.snd.blockedReported == v+1,
+		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(v), true, st.snd.blockedReported == v+1,
 			func(b []byte) []byte { return wire.AppendStreamDataBlocked(b, id, v) }) {
 			return false
 		}
@@ -1206,7 +1245,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 	st.ctl &^= ctlBlocked
 	if st.ctl == 0 {
 		s.unlinkCtl(st)
-		if st.rcv.stopSent && st.rcv.stopCode == wire.CodePacketError {
+		if st.rcv.stopSent && st.ext.stopCode == wire.CodePacketError {
 			s.maybeDiscard(st)
 		}
 	}
@@ -1217,12 +1256,12 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 // directions bound to ol.
 func (s *Session) writeData(w *recWriter, p *Pipe, ol *outLane) {
 	var lp *Pipe // the pipe whose lanes streams bind to; nil without lanes
-	if p.out.lo.offered {
+	if p.out.lo != nil {
 		lp = p
 	}
 	var d *decision
 	if p.mp != nil {
-		d = &s.mp.dec // prepared by mpWrite
+		d = s.mp.dec // prepared by mpWrite
 	}
 	var dgPipe *Pipe
 	if ol.lane == 0 && s.dg != nil {
@@ -1237,8 +1276,8 @@ func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *dec
 	if lp != nil {
 		// Placement counts the directions this batch carries as bound to
 		// its lane while it is assembled.
-		lp.out.asm, lp.out.asmLane = w.b, ol
-		defer func() { lp.out.asm, lp.out.asmLane = nil, nil }()
+		lp.out.lo.asm, lp.out.lo.asmLane = w.b, ol
+		defer func() { lp.out.lo.asm, lp.out.lo.asmLane = nil, nil }()
 	}
 	preferStream := false
 	for s.sched.mask != 0 || dgPipe != nil && s.recordDatagrams(dgPipe) {
@@ -1299,7 +1338,7 @@ func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *dec
 				if lp != nil {
 					// The direction binds to this lane once the batch is
 					// produced (bindBatch); it is listed once.
-					_, bound := lp.out.laneOf[st]
+					_, bound := lp.out.lo.laneOf[st]
 					w.b.touch(st, bound)
 				}
 				progressed, preferStream = true, false
@@ -1417,13 +1456,6 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	}
 	hdr := wire.StreamHeaderLen(st.id, off, int(n), true)
 	fits := w.room() - hdr // plans a record (shaping)
-	if off == 0 && uint64(max(fits, 0)) < sp.preLen && w.cut > 0 && w.recBytes+w.pendLen(false) == 0 &&
-		uint64(max(min(w.recMax, w.budget-w.sizeCost())-hdr, 0)) >= sp.preLen {
-		// The first frame carries the whole preamble (a record takes its first
-		// frame): the plan's largest record gives way, or the stream never opens.
-		fits = int(sp.preLen)
-		s.shp.stats.Clamped++
-	}
 	room := w.dataFit(fits)
 	if room <= 0 {
 		return chunkFull
@@ -1455,6 +1487,10 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 			fin = false
 		}
 	}
+	slot, ackOK := st.planAck(w, off, n)
+	if !ackOK {
+		return chunkFull
+	}
 	if !w.stream(st.id, off, data, blk, fin, own(off, n)) {
 		return chunkFull
 	}
@@ -1482,12 +1518,15 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 		n += uint64(len(more))
 		fin = f
 	}
-	w.logFrame(frameDesc{kind: dStream, id: st.id, off: off, n: n, fin: fin,
+	if slot {
+		sp.mps.pending++
+	}
+	w.logFrame(frameDesc{kind: dStream, id: st.id, off: off, n: n, fin: fin, ackSlot: slot,
 		fresh: d != nil && !s.cfg.Test.NoPrefixRepair && !p.resend && n > 0, repair: repair})
 	w.spendData(n)
 	st.countFrame(off, n)
 	if p.resend {
-		s.stats.BytesReinjected += n
+		s.pathStats().BytesReinjected += n
 		if d != nil {
 			d.p.mp.holdSent += n
 		}
@@ -1499,7 +1538,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 				(sp.sent >= sp.maxData || s.conn.sent >= s.conn.sendMax || m.bind.moving) {
 				s.penalize(source)
 			}
-			s.stats.BytesOpportunistic += n
+			s.pathStats().BytesOpportunistic += n
 			d.p.mp.oppBytes += n
 		}
 		if off == 0 && d != nil {
@@ -1534,10 +1573,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	}
 	newEnd := off + n
 	if newEnd > sp.sent {
-		s.conn.sent += newEnd - sp.sent
-		s.mp.retain(newEnd - sp.sent)
-		sp.sent = newEnd
-		s.syncUnsent(st)
+		s.advanceFlight(st, newEnd)
 	}
 	if fin {
 		sp.finSent = true
@@ -1551,9 +1587,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 		// Carrier early data: the bytes stay until the verdict.
 		s.sendChanged(st)
 	default:
-		h := s.heldEnter(st)
 		sp.q.release(sp.sent)
-		s.heldLeave(st, h)
 		s.sendChanged(st)
 		if fin {
 			s.sendTerminal(st, sendDataRecvd)

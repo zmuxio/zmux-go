@@ -16,6 +16,7 @@ func micros(x uint64) time.Duration { return time.Duration(x) * time.Microsecond
 // values given slots. They are read only.
 type compiledMachines struct {
 	o        *Options
+	names    *names // what the machines name; read only
 	ms       []machineDef
 	ncounter int
 	ntimer   int
@@ -24,8 +25,8 @@ type compiledMachines struct {
 	caps     shaping.Caps
 }
 
-func compileMachines(defs []machineDef, includeControl bool, src rand.Source, shared *[]uint64, o *Options) *compiledMachines {
-	c := &compiledMachines{caps: shaping.CapPlan, o: o, ms: make([]machineDef, len(defs))}
+func compileMachines(defs []machineDef, names *names, includeControl bool, src rand.Source, shared *[]uint64, o *Options) *compiledMachines {
+	c := &compiledMachines{caps: shaping.CapPlan, o: o, names: names, ms: make([]machineDef, len(defs))}
 	if includeControl {
 		c.caps |= shaping.CapIncludeControl
 	}
@@ -84,7 +85,7 @@ func compileMachines(defs []machineDef, includeControl bool, src rand.Source, sh
 					c.caps |= shaping.CapStreams
 				case onRecordPlan, onInjectionAccepted, onInjectionRejected, onEnter, onTimer, onZero:
 				}
-				if t.cond && t.what >= whatWireLeft {
+				if t.cond && t.what >= whatStallLeft {
 					c.caps |= shaping.CapBudget
 				}
 			}
@@ -156,9 +157,11 @@ type shaper struct {
 	m                         shaping.Meters
 	injection                 shaping.Injection // the current request; ID 0: none
 	resets                    []shaping.WindowReset
-	grants                    []uint64 // the grant actions of the current entry
-	stream                    uint64   // the entry's stream context
-	now                       int64    // microseconds on the session clock
+	transfers                 []shaping.Transfer // the release and credit actions of the current entry
+	charges                   []shaping.Charge   // the installed handles of c.names, by place
+	accounts                  []shaping.AccountRef
+	stream                    uint64 // the entry's stream context
+	now                       int64  // microseconds on the session clock
 	n                         uint64
 	seq                       uint64
 	pauseUntil                int64
@@ -193,7 +196,17 @@ func (c *compiledMachines) newShaper() *shaper {
 	s.resets = make([]shaping.WindowReset, 0, len(c.ms))
 	s.pk = make([]uint64, c.npipe)
 	s.pset = make([]bool, c.npipe)
+	s.charges = make([]shaping.Charge, len(c.names.charges))
+	s.accounts = make([]shaping.AccountRef, len(c.names.accounts))
 	return s
+}
+
+// Bind resolves the names the machines use to the handles of the installed
+// budget. Until it has, a plan or an injection names no charge, a condition
+// reads zero and release and credit do nothing.
+func (s *shaper) Bind(in *shaping.Installed) bool {
+	n := s.c.names
+	return n.resolve(in, nil, nil) && n.resolve(in, s.charges, s.accounts)
 }
 
 func (s *shaper) Capabilities() shaping.Caps { return s.c.caps }
@@ -214,6 +227,7 @@ func (s *shaper) val(v *value) uint64 {
 // Plan draws the record's fields and advances its planning entrance.
 func (s *shaper) drawRecord(v *shaping.RecordView, p *shaping.RecordPlan) {
 	s.begin(int64(v.Now/time.Microsecond), &v.Meters, nil)
+	var charge int32
 	for i := range s.ms {
 		r := s.c.ms[i].states[s.ms[i].cur].rec
 		if r == nil {
@@ -224,7 +238,12 @@ func (s *shaper) drawRecord(v *shaping.RecordView, p *shaping.RecordPlan) {
 			p.MaxLen = m
 		}
 		p.Flush = p.Flush || r.flush
+		// The first machine that names a charge decides.
+		if charge == 0 {
+			charge = r.charge
+		}
 	}
+	p.Charge = s.charge(charge)
 	s.fire(onRecordPlan, 0, 0, -1)
 	s.seq++
 	p.Stop = s.stopped
@@ -233,16 +252,37 @@ func (s *shaper) drawRecord(v *shaping.RecordView, p *shaping.RecordPlan) {
 
 func (s *shaper) PlanDatagram(v *shaping.DatagramView, p *shaping.DatagramPlan) {
 	s.begin(int64(v.Now/time.Microsecond), &v.Meters, nil)
+	var charge int32
 	for i := range s.ms {
 		if r := s.c.ms[i].states[s.ms[i].cur].datagram; r != nil {
 			s.drawUnit(r, &p.UnitPlan)
+			if charge == 0 {
+				charge = r.charge
+			}
 		}
 	}
+	p.Charge = s.charge(charge)
 	s.fire(onDatagramPlan, 0, uint64(v.Len), -1)
 	s.effects(&p.Effects)
 	if s.stopped {
 		p.Effects.Set |= shaping.EffectStop
 	}
+}
+
+// charge returns the handle of the charge at place; 0: none.
+func (s *shaper) charge(place int32) shaping.Charge {
+	if place == 0 {
+		return 0
+	}
+	return s.charges[place-1]
+}
+
+// reading returns what the entry's meters say of the account at place.
+func (s *shaper) reading(place int32) shaping.AccountReading {
+	if ref := int(s.accounts[place-1]); ref != 0 && ref <= len(s.m.Accounts) {
+		return s.m.Accounts[ref-1]
+	}
+	return shaping.AccountReading{}
 }
 
 func (s *shaper) drawUnit(r *record, p *shaping.UnitPlan) (target int) {
@@ -279,7 +319,7 @@ func (s *shaper) begin(now int64, m *shaping.Meters, e *shaping.Event) {
 	for i := range s.ms {
 		s.ms[i].reset = false
 	}
-	s.grants = s.grants[:0]
+	s.transfers = s.transfers[:0]
 }
 
 // OnEvent runs an event entrance. Exit notifications and carrier completion
@@ -410,16 +450,17 @@ func (s *shaper) cond(m int32, tr *transition) bool {
 		x = s.n
 	case whatSeq:
 		x = s.seq
-	case whatWireLeft:
-		x = s.m.WireLeft
 	case whatStallLeft:
 		x = s.m.StallLeft
-	case whatWireSpent:
-		x = s.m.WireSpent
 	case whatEarnedBytes:
 		x = s.m.EarnedBytes
-	case whatWirePPM:
-		x = shaping.WirePPM(s.m.WireSpent, s.m.EarnedBytes)
+	case whatLeft:
+		x = s.reading(tr.account).Left
+	case whatConsumed:
+		x = s.reading(tr.account).Consumed
+	case whatPPM:
+		r := s.reading(tr.account)
+		x = shaping.SpentPPM(r.Consumed, r.Earned)
 	case whatWireOut:
 		x = s.m.WireOut
 	case whatWindowOut:
@@ -481,7 +522,7 @@ func (s *shaper) act(m int32, a *action) {
 			return // no local first frame: no intent
 		}
 		s.requestSeq++
-		in := shaping.Injection{ID: s.requestSeq, NotBefore: micros(uint64(s.now) + after), Owner: uint32(m), Place: a.place}
+		in := shaping.Injection{ID: s.requestSeq, NotBefore: micros(uint64(s.now) + after), Owner: uint32(m), Place: a.place, Charge: s.charge(a.name)}
 		if a.to {
 			in.Target, in.To, in.Window = true, amount, ms.window
 		} else {
@@ -532,13 +573,28 @@ func (s *shaper) act(m int32, a *action) {
 		if w := s.val(&a.a); w != 0 {
 			ms.weight = uint32(w)
 		}
-	case opGrant:
+	case opRelease:
 		if n := s.val(&a.a); n > 0 {
-			s.grants = append(s.grants, n)
+			s.transfer(shaping.Transfer{Op: shaping.Release, Account: s.accounts[a.name-1], Len: n, For: micros(s.val(&a.b))})
+		}
+	case opCredit:
+		if n := s.val(&a.a); n > 0 {
+			t := shaping.Transfer{Op: shaping.Credit, Account: s.accounts[a.name-1], Len: n}
+			if a.to {
+				t.Len, t.To = 0, n
+			}
+			s.transfer(t)
 		}
 	case opStop:
 		s.stopped = true
 	case opRestart:
+	}
+}
+
+// transfer adds t to the entry's answer; an account not bound takes none.
+func (s *shaper) transfer(t shaping.Transfer) {
+	if t.Account != 0 {
+		s.transfers = append(s.transfers, t)
 	}
 }
 
@@ -559,9 +615,9 @@ func (s *shaper) effects(r *shaping.Effects) {
 		r.Set |= shaping.EffectReset
 		r.Resets = s.resets
 	}
-	if len(s.grants) > 0 {
-		r.Set |= shaping.EffectGrant
-		r.Grants = s.grants
+	if len(s.transfers) > 0 {
+		r.Set |= shaping.EffectTransfer
+		r.Transfers = s.transfers
 	}
 	wake := noTime
 	for i := range s.ms {

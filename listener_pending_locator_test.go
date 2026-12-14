@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -94,16 +95,17 @@ func TestJoinRefusedWhenPresentationDropped(t *testing.T) {
 	}
 }
 
-// A presentation never confirmed lets a waiting join fail at its handshake
-// timeout, on the listener's clock.
+// A pending Locator consumes the target's JoinTimeout, independent of
+// the much longer handshake timeout.
 func TestJoinPendingLocatorTimesOut(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
 	cfg := mpConfig()
 	cfg.ClockDomain = NewClockDomain(clk)
 	cfg.HandshakeTimeout = 30 * time.Second
+	cfg.JoinTimeout = 3 * time.Second
 	l, h, join := pendingEnv(t, cfg, false)
 	defer close(h.release)
-	due := clk.Now().Add(30 * time.Second) // the waiting join's deadline
+	due := clk.Now().Add(cfg.JoinTimeout) // the waiting join's deadline
 	res := make(chan error, 1)
 	go func() { _, err := join(); res <- err }()
 	waitPendingJoin(t, l)
@@ -113,7 +115,7 @@ func TestJoinPendingLocatorTimesOut(t *testing.T) {
 		t.Fatalf("the join's timer is not armed: %v", err)
 	}
 	armed := atDeadline(clk, due)
-	clk.Advance(30*time.Second - time.Nanosecond)
+	clk.Advance(cfg.JoinTimeout - time.Nanosecond)
 	// The tick is taken: the timers due by then ran within Advance (some
 	// re-arm to the same deadline), and the join's is still pending at its
 	// deadline, its wait not ended.
@@ -122,7 +124,7 @@ func TestJoinPendingLocatorTimesOut(t *testing.T) {
 	}
 	select {
 	case err := <-res:
-		t.Fatalf("join ended before its handshake timeout: %v", err)
+		t.Fatalf("join ended before its join timeout: %v", err)
 	default:
 	}
 	clk.Advance(time.Nanosecond)
@@ -132,7 +134,41 @@ func TestJoinPendingLocatorTimesOut(t *testing.T) {
 			t.Fatal("a join of an unconfirmed presentation succeeded")
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("join did not fail at its handshake timeout")
+		t.Fatal("join did not fail at its join timeout")
+	}
+}
+
+// A late publication leaves only the unspent Join budget for authorization.
+func TestJoinDeadlineSurvivesPublication(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(1, 0))
+	cfg := mpConfig()
+	cfg.ClockDomain = NewClockDomain(clk)
+	cfg.JoinTimeout = 3 * time.Second
+	authorized := make(chan time.Time, 1)
+	cfg.SessionPolicy.AuthorizeJoin = func(ctx context.Context, _ JoinAuthorization) (JoinVerdict, error) {
+		due, _ := ctx.Deadline()
+		authorized <- due
+		<-ctx.Done()
+		return JoinDeny, ctx.Err()
+	}
+	l, h, join := pendingEnv(t, cfg, false)
+	due := clk.Now().Add(cfg.JoinTimeout)
+	result := make(chan error, 1)
+	go func() { _, err := join(); result <- err }()
+	waitPendingJoin(t, l)
+	clk.Advance(2 * time.Second)
+	close(h.release)
+	select {
+	case got := <-authorized:
+		if !got.Equal(due) {
+			t.Errorf("authorization deadline %v, want %v", got, due)
+		}
+		clk.AdvanceTo(got)
+	case err := <-result:
+		t.Fatalf("join ended before authorization: %v", err)
+	}
+	if err := <-result; err == nil {
+		t.Fatal("join survived the deadline")
 	}
 }
 
@@ -144,7 +180,7 @@ func waitPendingJoin(t *testing.T, l *Listener) {
 		if time.Now().After(deadline) {
 			t.Fatal("no join waits for the presented Locator")
 		}
-		time.Sleep(time.Millisecond)
+		runtime.Gosched()
 	}
 }
 

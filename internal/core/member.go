@@ -253,7 +253,9 @@ type MemberHealthChange struct {
 }
 
 func (s *Session) EnableMemberFeedback() {
-	s.memberFeedback = true
+	if s.feedbackQueues == nil {
+		s.feedbackQueues = new(feedbackQueues)
+	}
 	for _, p := range s.pipes {
 		if p.mp != nil && p.out != nil {
 			s.enablePathQuality(p)
@@ -262,22 +264,23 @@ func (s *Session) EnableMemberFeedback() {
 }
 
 func (s *Session) DisableMemberFeedback() {
-	s.memberFeedback = false
-	s.memberChanges = nil
-	s.qualityUpdates = nil
+	s.feedbackQueues = nil
 	if !s.cfg.PathAdvice && len(s.pipes) == 1 && s.pipes[0].mp != nil {
 		s.pipes[0].mp.quality = nil
 	}
 }
 
 func (s *Session) TakeMemberChanges() []MemberHealthChange {
+	if s.feedbackQueues == nil {
+		return nil
+	}
 	q := s.memberChanges
 	s.memberChanges = nil
 	return q
 }
 
 func (s *Session) memberHealthChanged(m *Member, failed, retired bool, fault *PhysicalFault) {
-	if m == nil || !s.memberFeedback {
+	if m == nil || s.feedbackQueues == nil {
 		return
 	}
 	var covered, stable Directions

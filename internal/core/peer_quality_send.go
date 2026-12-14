@@ -88,8 +88,8 @@ func (q *qualityInterval) entry(id uint64, now Time) wire.QualityEntry {
 
 // qualityAdmits reports whether the open record, one the session writes
 // anyway on p, may carry a PIPE_QUALITY: not a setup record, the first
-// record of a pipe, a held direction, or a pipe the §11 state rules keep
-// for control only (MULTIPATH.md §6.7).
+// record of a pipe, a held direction, or a pipe the Section 11 state rules keep
+// for control only (MULTIPATH.md Section 6.7).
 func (a *ackState) qualityAdmits(w *recWriter, p *Pipe) bool {
 	s := a.s
 	return s.feat.PeerQuality && !w.setup && w.recBytes+w.pendLen(false) > 0 &&
@@ -97,7 +97,7 @@ func (a *ackState) qualityAdmits(w *recWriter, p *Pipe) bool {
 		p.out.records+uint64(w.recs) > 0 && (p.mp == nil || s.qualityPipeAdmits(p))
 }
 
-// qualityPipeAdmits applies MULTIPATH.md §11 S1 to a report: a DRAINING
+// qualityPipeAdmits applies MULTIPATH.md Section 11 S1 to a report: a DRAINING
 // direction whose PIPE_ABANDON exchange is complete carries only PIPE_ACK and
 // CONNECTION_CLOSE; a SUSPECT or earlier DRAINING one only as a last resort,
 // when it is the first of the control order (the same rule as control frames).
@@ -117,7 +117,7 @@ func (a *ackState) writeQuality(w *recWriter) {
 	if a.qualitySeq == varint.MaxVarint || a.qualitySeq != 0 && a.s.now.Sub(a.qualityAt) < Second {
 		return
 	}
-	room := w.qualityRoom(a.s)
+	room := w.qualityRoom()
 	sequence := a.qualitySeq + 1
 	header := varint.SizeVarint(wire.TypePipeQuality) + varint.SizeVarint(sequence)
 	if room <= header {
@@ -172,7 +172,7 @@ func (a *ackState) writeQuality(w *recWriter) {
 		w.baseFrames = w.recBytes
 		w.qualityStart, w.qualityLen = qualityStart, w.recBytes-qualityStart
 		w.qualityLengthStart, w.qualityLengthLen = lengthStart, lengthLen
-		w.added += uint64(w.recordWire(w.recBytes) - w.recordWire(base))
+		w.recAdded += uint64(w.recordWire(w.recBytes) - w.recordWire(base))
 	}
 	for _, sent := range pipes[:n] {
 		q := sent.out.snd.qualityPending
@@ -208,23 +208,13 @@ func qualityLossOverlaps(a, b *qualityInterval) bool {
 
 // qualityRoom is space in this record and existing shaping allowance,
 // including any framing needed to move a pending STREAM out of tail position.
-func (w *recWriter) qualityRoom(s *Session) int {
+func (w *recWriter) qualityRoom() int {
 	without, with := w.recBytes+w.pendLen(false), w.recBytes+w.pendLen(true)
 	hi := min(w.max()-with, w.budget-w.pendLen(true), wire.MaxPipeQualitySize)
 	limit := w.budget + w.recBytes
-	if s.shp != nil {
-		available := s.shapeRoom()
-		available -= min(available, w.added)
-		limit = min(limit, w.recordWire(without)+int(min(available, wire.MaxRecordSize+8)))
-		// A report that fills a planned cut would additionally fund the
-		// framing cost of that cut.
-		if w.cut > 0 && hi > 0 && with+hi == w.cut {
-			ps := w.sh
-			cutCost := wireOf(w.cut, ps.sizeField, ps.over) - w.cut
-			if w.recordWire(w.cut)+cutCost > limit {
-				hi--
-			}
-		}
+	if w.sh != nil {
+		// A shaped record's report is part of its increment.
+		limit = min(limit, w.recordWire(without)+int(min(w.shapeRoom(), wire.MaxRecordSize+8)))
 	}
 	for hi > 0 && w.recordWire(with+hi) > limit {
 		hi -= w.recordWire(with+hi) - limit

@@ -4,6 +4,7 @@ import (
 	"hash/maphash"
 	"slices"
 	"sync"
+	"time"
 )
 
 // Session IDs remain stable over locator rotations. Each locator has its
@@ -21,12 +22,17 @@ type liveShard struct {
 	mu       sync.Mutex
 }
 
+type pendingLocator struct {
+	done        chan struct{}
+	joinTimeout time.Duration
+}
+
 type locatorShard struct {
 	sessions map[string]*Conn // under mu
 	// pending: the Locators of sessions whose parameters went out before
 	// they were registered (Listener.present); closed once registered or
 	// dropped (under mu).
-	pending map[string]chan struct{}
+	pending map[string]pendingLocator
 	mu      sync.RWMutex
 }
 
@@ -35,7 +41,7 @@ type locatorShard struct {
 // session is registered, and its join waits (awaitPresented). The
 // returned end, called once the session is registered or dropped, ends
 // the wait; it is idempotent.
-func (r *sessionRegistry) presented(k string) func() {
+func (r *sessionRegistry) presented(k string, timeout time.Duration) func() {
 	if k == "" {
 		return func() {}
 	}
@@ -43,15 +49,15 @@ func (r *sessionRegistry) presented(k string) func() {
 	done := make(chan struct{})
 	sh.mu.Lock()
 	if sh.pending == nil {
-		sh.pending = make(map[string]chan struct{})
+		sh.pending = make(map[string]pendingLocator)
 	}
-	sh.pending[k] = done
+	sh.pending[k] = pendingLocator{done, timeout}
 	sh.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			sh.mu.Lock()
-			if sh.pending[k] == done {
+			if sh.pending[k].done == done {
 				delete(sh.pending, k)
 			}
 			sh.mu.Unlock()
@@ -60,13 +66,13 @@ func (r *sessionRegistry) presented(k string) func() {
 	}
 }
 
-// pendingLocator is the wait of a Locator presented but not registered
-// yet; nil when there is none.
-func (r *sessionRegistry) pendingLocator(k string) <-chan struct{} {
+// joinTarget snapshots the session and any pending registration together.
+// Even before publication the target's join timeout is already known.
+func (r *sessionRegistry) joinTarget(k string) (*Conn, pendingLocator) {
 	sh := r.index(k)
 	sh.mu.RLock()
 	defer sh.mu.RUnlock()
-	return sh.pending[k]
+	return sh.sessions[k], sh.pending[k]
 }
 
 func (r *sessionRegistry) owner(c *Conn) *liveShard {

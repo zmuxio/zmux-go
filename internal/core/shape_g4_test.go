@@ -18,11 +18,20 @@ func (sh *fallbackDelayShaper) PlanDatagram(_ *shaping.DatagramView, plan *shapi
 	plan.Delay = sh.delay
 }
 
+// lightweightLimits bound every unit locally as Lightweight does: its window
+// and its added delay.
+func lightweightLimits() shaping.Limits {
+	l := shaping.Lightweight()
+	return shaping.Limits{MaxAddedDelay: l.MaxAddedDelay, Accounts: map[string]shaping.Account{"local": l.Accounts["ongoing"]},
+		Require: []shaping.Requirement{{Account: "local"}}}
+}
+
 func TestReliableDatagramFlowDelay(t *testing.T) {
 	s, p := channelSession(t, nil, false)
 	p.out.lane(0).info.MaxRecord = 1200
-	profile := shaping.Lightweight()
-	s.SetShapeLimits(shaping.Limits{Profile: &profile})
+	if !s.SetShapeLimits(lightweightLimits()) {
+		t.Fatal("limits refused")
+	}
 	s.SetPipeShaper(p.id, &delayShaper{delay: 2 * time.Millisecond})
 	for range 2 {
 		if err := s.SendDatagram(nil, 0, make([]byte, 900)); err != nil {
@@ -46,8 +55,9 @@ func TestReliableDatagramFlowDelay(t *testing.T) {
 
 func TestDatagramFlowDelaySurvivesNativeFallback(t *testing.T) {
 	s, p := channelSession(t, &testChannel{max: 1200}, true)
-	profile := shaping.Lightweight()
-	s.SetShapeLimits(shaping.Limits{Profile: &profile})
+	if !s.SetShapeLimits(lightweightLimits()) {
+		t.Fatal("limits refused")
+	}
 	s.SetPipeShaper(p.id, &fallbackDelayShaper{delayShaper{delay: 2 * time.Millisecond}})
 	if err := s.SendDatagram(nil, 0, []byte("fallback")); err != nil {
 		t.Fatal(err)
@@ -98,8 +108,7 @@ func TestNativeInFlightKeepsDatagramQueueSlot(t *testing.T) {
 }
 
 func TestShapingGateExcludesUnwritableTime(t *testing.T) {
-	profile := shaping.Lightweight()
-	s, p, st := budgetSession(t, shaping.Limits{}, shaping.Budget{Profile: &profile}, &fixedPlan{})
+	s, p, st := budgetSession(t, shaping.Limits{}, shaping.Lightweight(), &fixedPlan{})
 	if _, err := s.Write(st, []byte("pending"), false); err != nil {
 		t.Fatal(err)
 	}
@@ -125,8 +134,7 @@ func TestPipeAckCreditsOnlyProfileBaseline(t *testing.T) {
 	s, p := channelSession(t, nil, false)
 	s.ack = newAckState(s)
 	p.in.lanes[0].pos = 1
-	profile := shaping.Lightweight()
-	if !s.SetShapeBudget(shaping.Budget{Profile: &profile, Wire: &shaping.Account{Ceiling: 100, PerMB: 1_000_000}}) {
+	if !s.SetShapeBudget(withCover(shaping.Lightweight(), shaping.Account{Ceiling: 100, PerMB: 1_000_000})) {
 		t.Fatal("install budget")
 	}
 	b := GetBatch()
@@ -140,8 +148,8 @@ func TestPipeAckCreditsOnlyProfileBaseline(t *testing.T) {
 		baseline += uint64(b.Len())
 		s.WriteDone(b, b.Len(), nil, s.now)
 	}
-	m := s.ShapeMeters()
-	if m.EarnedBytes != 0 || m.WireLeft != 0 || m.Profile.BaselineBytes != baseline {
-		t.Fatalf("ACK accounting: %+v, want baseline %d", m, baseline)
+	m, r := s.ShapeMeters(), s.ShapeReadings()
+	if m.EarnedBytes != 0 || r.Accounts["cover"].Left != 0 || r.Accounts["ongoing"].BaselineBytes != baseline {
+		t.Fatalf("ACK accounting: %+v %+v, want baseline %d", m, r, baseline)
 	}
 }

@@ -35,13 +35,13 @@ func TestStatsPenaltiesOncePerEpisode(t *testing.T) {
 func TestStatsReinjectionEpisodes(t *testing.T) {
 	s, p := statsMP()
 	ol := p.out.lanes[0]
-	ol.log = append(ol.log, retained{d: frameDesc{kind: dMaxData}})
+	ol.log.seed(retained{d: frameDesc{kind: dMaxData}})
 	s.reinjectPipe(p)
 	s.reinjectPipe(p) // nothing new to reinject: no episode
 	if got := s.SessionStats().Reinjections; got != 1 {
 		t.Fatalf("Reinjections = %d, want 1", got)
 	}
-	ol.log = append(ol.log, retained{d: frameDesc{kind: dMaxData}})
+	ol.log.seed(retained{d: frameDesc{kind: dMaxData}})
 	s.reinjectPipe(p)
 	if got := s.SessionStats().Reinjections; got != 2 {
 		t.Fatalf("Reinjections = %d, want 2", got)
@@ -139,6 +139,29 @@ func TestStatsSchedulerAnswers(t *testing.T) {
 	}
 }
 
+func TestStatsZeroMultipathRTT(t *testing.T) {
+	s, p := statsMP()
+	s.ack = newAckState(s)
+	s.enablePathQuality(p)
+	lane := p.out.lanes[0]
+	lane.pos, lane.acked = 1, 1
+	p.out.snd.so = 1
+	p.out.snd.samples.push(sample{end: 1, sent: s.now})
+	s.ack.advanced(p, lane, wire.AckEntry{PipeID: p.id, Position: 1}, s.now)
+
+	if pi, _ := s.PipeInfo(p.id); !pi.HasRTT || pi.RTTSource != "ack" || pi.LatestRTT != 0 ||
+		pi.SmoothedRTT != 0 || pi.MinRTT != 0 {
+		t.Fatalf("zero multipath RTT: %+v", pi)
+	}
+	q := p.mp.quality
+	if floor, ok := q.floor(s.now); !ok || floor != 0 || q.currentRTT(s.now, unobservedRTT) != 0 {
+		t.Fatalf("placement RTT %v, floor %v (%v)", q.rtt, floor, ok)
+	}
+	if m := s.DirectionQuality(p.id); !m.HasRTT || !m.HasMinimum || m.RTT != 0 || m.Minimum != 0 {
+		t.Fatalf("zero RTT evidence: %+v", m)
+	}
+}
+
 func TestStatsPingsAnswered(t *testing.T) {
 	s, p := statsMP()
 	a := p.mp
@@ -165,7 +188,7 @@ func TestStatsDuplicateReceived(t *testing.T) {
 	s.conn.adv = 1 << 20
 	s.streams[1] = st
 	r := &st.rcv
-	r.arrived.add(0, 100) // received already
+	r.arrived.add(0, 100, nil) // received already
 	r.highest = 100
 	if dup := r.arrived.covered(50, 150); dup != 50 {
 		t.Fatalf("covered = %d", dup)
@@ -222,7 +245,7 @@ func TestStatsGauges(t *testing.T) {
 	st.snd.preLen = 3
 	st.snd.q.write([]byte("pre-payload"))
 	st.snd.sent = 5
-	st.rcv.buf.bytes = 7
+	st.rcv.buf.ps = &recvPieces{bytes: 7}
 	s.streams[0] = st
 	s.syncUnsent(st)
 	s.conn.buffered = 7
@@ -255,8 +278,8 @@ func TestStatsStreamInfo(t *testing.T) {
 	// counts.
 	r := &st.rcv
 	r.preDone, r.preSize = true, 4
-	r.arrived.add(0, 10)
-	r.arrived.add(20, 30)
+	r.arrived.add(0, 10, nil)
+	r.arrived.add(20, 30, nil)
 	r.highest = 30
 	if in := s.StreamInfo(st); in.BytesReceived != 16 {
 		t.Fatalf("BytesReceived = %d, want 16", in.BytesReceived)
@@ -304,14 +327,14 @@ func TestAddPipeGroupNotUsable(t *testing.T) {
 
 // setTestKeys gives the session epoch 0 with one join key for both roles.
 func setTestKeys(s *Session, suite uint64, key []byte) {
-	e := &epoch{keys: map[uint64]*joinKeys{suite: {i: key, r: key}}, local: s.cfg.Local.Locator}
+	e := &epoch{keys: []joinKeys{{id: suite, i: key, r: key}}, local: s.cfg.Local.Locator}
 	s.mp.ep = epochs{list: []*epoch{e}, join: e, last: -1}
 }
 
 // TestStreamDatagramBytes (N18): a stream's datagram queue is bounded by
 // count and by payload bytes, the oldest dropped and counted one by one;
 // an unlimited byte bound leaves the count; a datagram above the byte
-// bound is kept alone; the session's byte bound is unaffected; the
+// bound is kept alone; the session total includes the stream; the
 // defaults keep 32 datagrams of 9000 bytes.
 func TestStreamDatagramBytes(t *testing.T) {
 	fill := func(q int, size uint64, n, each int) (*Session, *Stream) {
@@ -330,7 +353,7 @@ func TestStreamDatagramBytes(t *testing.T) {
 	if in := s.StreamInfo(st); len(st.dg.q) != 4 || in.DatagramsDroppedRecv != 6 || st.dg.size != 16<<10 {
 		t.Fatalf("16 KiB: %d kept, %d dropped, %d bytes", len(st.dg.q), in.DatagramsDroppedRecv, st.dg.size)
 	}
-	if s.dg.recvSize != 0 || s.stats.DatagramsDroppedRecv != 6 {
+	if s.dg.recvSize != st.dg.size || s.stats.DatagramsDroppedRecv != 6 {
 		t.Fatalf("session: %d bytes, %d dropped", s.dg.recvSize, s.stats.DatagramsDroppedRecv)
 	}
 	for i := 6; i < 10; i++ {
@@ -369,7 +392,7 @@ func TestBootstrapJoinStateAllocatedOnDemand(t *testing.T) {
 	if _, _, err := s.AddPipe(JoinOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if s.mp.additionalPipes == nil || ep.keys[wire.RequiredSuite] == nil {
+	if s.mp.additionalPipes == nil || ep.suiteKeys(wire.RequiredSuite) == nil {
 		t.Fatal("join did not materialize negotiated keys")
 	}
 }
@@ -465,4 +488,11 @@ func TestPipeReplacementDeadline(t *testing.T) {
 	if st, _ := s.PipeInfo(p.id); st.ReplaceBy != Never {
 		t.Fatalf("overflowing replacement deadline %d", st.ReplaceBy)
 	}
+}
+
+func (s *Session) editTestHooks() *TestHooks {
+	if s.cfg.Test == &noTestHooks {
+		s.cfg.Test = new(TestHooks)
+	}
+	return s.cfg.Test
 }

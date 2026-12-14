@@ -178,7 +178,7 @@ func TestRetirementSkipsFinishedLane(t *testing.T) {
 		c := e.client
 		var pd *pipeDrv
 		c.peek(func() {
-			pd = c.pipes[0]
+			pd = c.pipes.get(0)
 			pd.inLanes = map[*inboundLane]struct{}{
 				{owner: a, close: func() { t.Error("closed a finished lane") }}: {},
 			}

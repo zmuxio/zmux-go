@@ -15,7 +15,6 @@ const (
 	CloseTransport
 	CloseIdle
 	CloseHandshakeTimeout
-	CloseEarlyRejected
 	CloseResumeTimeout
 	ClosePipesLost
 	CloseHandshakeFailed
@@ -52,8 +51,6 @@ func (e *SessionError) Error() string {
 		return "zmux: handshake timeout"
 	case CloseHandshakeFailed:
 		return "zmux: carrier handshake failed"
-	case CloseEarlyRejected:
-		return "zmux: early data rejected"
 	case CloseResumeTimeout:
 		return "zmux: resume timeout"
 	case ClosePipesLost:

@@ -12,8 +12,8 @@ import (
 // is the session's, not a pipe's: a Join, losing a pipe, suspension and
 // Resume, and re-installing the policy with a larger Initial never re-grant
 // the budget, and two different shaping machines draw on one balance
-// (audit item 1). With PerMB zero, WireLeft + WireSpent − PerSec·t stays at
-// Initial through every step.
+// (audit item 1). With PerMB zero, cover.Left + cover.ConsumedBytes −
+// PerSec·t stays at Initial through every step.
 func TestShapeBudgetContinuousAcrossPipeLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(c *Config) {
@@ -26,7 +26,7 @@ func TestShapeBudgetContinuousAcrossPipeLifecycle(t *testing.T) {
 		const initial, perSec = 100_000, 1_000
 		budget := func(initial uint64) func() shaping.Budget {
 			return func() shaping.Budget {
-				return shaping.Budget{Wire: &shaping.Account{Ceiling: 1 << 40, Initial: initial, PerSec: perSec}}
+				return withCover(shaping.Lightweight(), shaping.Account{Ceiling: 1 << 40, Initial: initial, PerSec: perSec})
 			}
 		}
 		// Cover injections are what the account pays for. The bootstrap
@@ -55,15 +55,15 @@ func TestShapeBudgetContinuousAcrossPipeLifecycle(t *testing.T) {
 		check := func(step string, spends bool) {
 			t.Helper()
 			synctest.Wait()
-			m := c.ShapingMeters()
+			m := shapingAccount(c, "cover")
 			earned := uint64(clk.Now().Sub(origin) / time.Second * perSec)
-			if m.WireLeft+m.WireSpent != initial+earned {
-				t.Fatalf("%s: left %d + spent %d, want %d", step, m.WireLeft, m.WireSpent, initial+earned)
+			if m.Left+m.ConsumedBytes != initial+earned {
+				t.Fatalf("%s: left %d + spent %d, want %d (%+v)", step, m.Left, m.ConsumedBytes, initial+earned, m)
 			}
-			if spends && m.WireSpent <= spent {
-				t.Fatalf("%s: nothing drawn from the account (spent %d)", step, m.WireSpent)
+			if spends && m.ConsumedBytes <= spent {
+				t.Fatalf("%s: nothing drawn from the account (spent %d)", step, m.ConsumedBytes)
 			}
-			spent = m.WireSpent
+			spent = m.ConsumedBytes
 		}
 		check("installed", false)
 		advanceClock(clk, 3*time.Second)
@@ -95,9 +95,9 @@ func TestShapeBudgetContinuousAcrossPipeLifecycle(t *testing.T) {
 		check("resumed", false)
 		advanceClock(clk, 3*time.Second)
 		check("cover after resume", true)
-		before := c.ShapingMeters().WireLeft
+		before := shapingAccount(c, "cover").Left
 		mustSetShaper(t, c, factory, budget(4*initial))
-		if after := c.ShapingMeters().WireLeft; after > before {
+		if after := shapingAccount(c, "cover").Left; after > before {
 			t.Fatalf("SetShaper re-granted the budget: %d -> %d", before, after)
 		}
 		check("policy re-installed", false)

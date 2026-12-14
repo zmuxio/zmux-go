@@ -4,18 +4,22 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // Buf owns a receive allocation. The producer writes only unpublished
 // ranges. Consumers retain immutable views; Free returns the allocation
 // to its allocator and must perform only internal bookkeeping.
 type Buf struct {
-	Free     func(*Buf)
-	account  atomic.Pointer[recvAccount]
-	pool     *recvBin
-	poolNext *Buf
-	memory   atomic.Pointer[budgetAllowance]
-	B        []byte
+	descriptor uint16
+	capsule    bool
+	Free       func(*Buf)
+	account    atomic.Pointer[recvAccount]
+	pool       *recvBin
+	poolNext   *Buf
+	idleOwner  *cacheDomain
+	memory     atomic.Pointer[budgetAllowance]
+	B          []byte
 	// The low word counts driver and receive-queue references. The high
 	// word counts loans, including their references in forwarded writes.
 	// Keep this first for 64-bit atomic alignment on 32-bit hosts.
@@ -90,17 +94,18 @@ func (b *Buf) Refs() int32 {
 // charge assigns the physical storage to one ledger, even if the view
 // subsequently crosses a session or changes from a receive to a send.
 func (b *Buf) charge(memory *budgetAllowance) bool {
-	if memory == nil || b.memory.Load() != nil {
-		return true
+	if current := b.memory.Load(); current != nil || memory == nil {
+		return sameDomain(current, memory)
 	}
 	n := int64(cap(b.B))
-	if !memory.adjust(n) {
-		return b.memory.Load() != nil
-	}
-	if !b.memory.CompareAndSwap(nil, memory) {
+	if memory.adjust(n) {
+		if b.memory.CompareAndSwap(nil, memory) {
+			return true
+		}
 		memory.adjust(-n)
 	}
-	return true
+	current := b.memory.Load()
+	return current != nil && sameDomain(current, memory)
 }
 
 func (b *Buf) recycle() {
@@ -108,11 +113,21 @@ func (b *Buf) recycle() {
 	if a := b.account.Swap(nil); a != nil {
 		a.bytes.Add(-n)
 	}
-	if a := b.memory.Swap(nil); a != nil {
-		a.adjust(-n)
+	// Free may publish b to a different owner immediately. Capture every
+	// field before that call. Keep the commitment until the storage has
+	// returned and exclude snapshots across the cache/ledger handoff.
+	a := b.memory.Swap(nil)
+	meta, capsule := int64(b.descriptor), b.capsule
+	if a != nil && b.pool != nil {
+		a.b.returning.RLock()
+		defer a.b.returning.RUnlock()
+		b.idleOwner = a.b.cacheDomain
 	}
 	if b.Free != nil {
 		b.Free(b)
+	}
+	if a != nil {
+		a.adjustBacking(-n-meta, capsule, -meta)
 	}
 }
 
@@ -155,29 +170,51 @@ func (b *Buf) tryRefLoan() bool {
 func (b *Buf) refLoan() { atomic.AddUint64(&b.refs, loanRef) }
 
 // ReleaseLoan releases a borrowed view, including one taken by a write.
-func (b *Buf) ReleaseLoan() {
-	a, n := b.account.Load(), int64(cap(b.B))
-	switch refs := atomic.AddUint64(&b.refs, ^(loanRef - 1)); {
-	case refs>>32 == uint64(^uint32(0)):
-		panic("zmux: receive loan released twice")
-	case refs < loanRef:
-		a.releaseLoan(n)
-		if refs == 0 {
-			b.recycle()
-		}
-	}
-}
+func (b *Buf) ReleaseLoan() { b.returnLoan(false) }
 
 // ReturnView releases a lease issued by ReadChunk. Send queues and other
 // holders that retain that lease account for their own descriptors.
-func (b *Buf) ReturnView() {
-	b.account.Load().releaseView()
-	b.ReleaseLoan()
+func (b *Buf) ReturnView() { b.returnLoan(true) }
+
+func (b *Buf) returnLoan(view bool) {
+	a, n := b.account.Load(), int64(cap(b.B))
+	refs := atomic.AddUint64(&b.refs, ^(loanRef - 1))
+	if refs>>32 == uint64(^uint32(0)) {
+		panic("zmux: receive loan released twice")
+	}
+
+	// Publish the final loan, descriptor and locally owned capacity
+	// together. A foreign backing still has its own return path.
+	var change, refund int64
+	if view {
+		a.leases.Add(-1)
+		refund = pieceCost
+	}
+	if refs < loanRef {
+		change = -n
+	}
+	if refs == 0 && a.memory != nil && b.descriptor == 0 && !b.capsule && b.memory.CompareAndSwap(a.memory, nil) {
+		refund += n
+		if b.pool != nil {
+			a.memory.b.returning.RLock()
+			defer a.memory.b.returning.RUnlock()
+			b.idleOwner = a.memory.b.cacheDomain
+		}
+	}
+	if refs == 0 {
+		b.recycle()
+	}
+	if change != 0 || refund != 0 {
+		a.changeLoan(change, refund)
+	}
 }
 
 // recvAccount can outlive the session while an application or a forwarded
 // write still holds its input. Account for each root capacity until recycle.
 type recvAccount struct {
+	// Indexed under the shared ledger lock, detached at session close.
+	turn       uint64
+	turnIndex  int
 	spliceMu   sync.Mutex
 	splicePins map[*Buf]int
 	memory     *budgetAllowance
@@ -210,37 +247,36 @@ func (a *recvAccount) releaseView() {
 	a.memory.adjust(-pieceCost)
 }
 
-func (a *recvAccount) reserveLoan(n int64) bool { return a.changeLoan(n) }
+func (a *recvAccount) reserveLoan(n int64) bool { return a.changeLoan(n, 0) }
 
-func (a *recvAccount) releaseLoan(n int64) { a.changeLoan(-n) }
+func (a *recvAccount) releaseLoan(n int64) { a.changeLoan(-n, 0) }
 
-const loanCountLocked = -1
-
-func (a *recvAccount) changeLoan(d int64) bool {
-	for n := a.loaned.Load(); n >= 0; n = a.loaned.Load() {
-		if d > a.loanCap-n {
-			return false
-		}
-		next := n + d
-		if a.memory != nil && max(next, n) > receiveLoanFloor {
-			break
-		}
-		if a.loaned.CompareAndSwap(n, next) {
-			return true
-		}
-	}
+// A snapshot takes the same loan lock. Publish the loan and any change of
+// replacement credit together, including releases after the session closes.
+func (a *recvAccount) changeLoan(d, refund int64) bool {
 	a.loanMu.Lock()
 	defer a.loanMu.Unlock()
-	n := a.loaned.Swap(loanCountLocked)
+	n := a.loaned.Load()
 	if d > a.loanCap-n {
-		a.loaned.Store(n)
 		return false
 	}
 	next := n + d
-	change := max(next-receiveLoanFloor, 0) - max(n-receiveLoanFloor, 0)
-	if change != 0 && !a.memory.changeLoanFloor(change) {
-		a.loaned.Store(n)
-		return false
+	if w := a.memory; w != nil {
+		change := max(next-receiveLoanFloor, 0) - max(n-receiveLoanFloor, 0)
+		avail := w.lock()
+		defer w.mu.Unlock()
+		b := w.b
+		b.mu.Lock()
+		defer b.unlock()
+		if w.floor == 0 {
+			change = 0
+		}
+		delta := change + debt(avail+change+refund) - debt(avail)
+		if delta > 0 && uint64(delta) > b.room() {
+			return false
+		}
+		b.reserves.loaned += uint64(d)
+		w.replace(avail, avail+change+refund, w.floor+change, w.credit)
 	}
 	a.loaned.Store(next)
 	return true
@@ -254,37 +290,58 @@ type recvRoot struct {
 	first      *recvPiece
 	prev, next *recvRoot
 	live       uint64
+	appendAt   int // next unpublished byte of a private compact page, zero on input buffers
 	borrowed   bool
 	loan       bool
 }
 
+// Keep only the account and gauges on a session without stream data.
 type recvMemory struct {
-	account     *recvAccount
-	roots       map[*Buf]*recvRoot
-	first       *recvRoot
-	last        *recvRoot // the last backing seen by insert
-	compactNext *recvRoot
-	free        *recvPiece
-	rootFree    *recvRoot
-	live        uint64
-	queued      uint64 // capacities of local and forwarded backings in the queue
-	foreign     uint64 // forwarded capacity reserved in the originating ledger
-	compacted   uint64 // bytes moved to compact pages
-	nodes       uint64
-	nfree       int
-	nrootFree   int
-	refused     bool
+	*recvIndex
+	account           *recvAccount
+	queued            uint64 // capacities of local and forwarded backings in the queue
+	foreign           uint64 // forwarded capacity reserved in the originating ledger
+	pressure, refused bool
 }
 
-func (m *recvMemory) resident() uint64 {
-	if m.account == nil {
-		return 0
+func (m *recvMemory) ensureIndex() {
+	if m.recvIndex == nil {
+		m.recvIndex = new(recvIndex)
 	}
-	return uint64(m.account.bytes.Load()+m.account.leases.Load()*pieceCost) + m.foreign + m.metadata()
+}
+
+type recvIndex struct {
+	partial      *fragmentSlab
+	receiptSpare *receiptIndex
+	piecesBytes  uint64
+	spareCount   int
+	spare        *recvPieces // hot index for alternating insert/consume
+	roots        map[*Buf]*recvRoot
+	first        *recvRoot
+	last         *recvRoot // the last backing seen by insert
+	compactNext  *recvRoot
+	free         *recvPiece
+	rootFree     *recvRoot
+	live         uint64
+	compacted    uint64 // bytes moved to compact pages
+	pageMeta     uint64
+	nodes        uint64
+	nfree        int
+	nrootFree    int
 }
 
 func (m *recvMemory) metadata() uint64 {
-	return (m.nodes+uint64(m.nfree))*pieceCost + uint64(len(m.roots)+m.nrootFree)*rootCost
+	if m.recvIndex == nil {
+		return 0
+	}
+	return m.liveMetadata() + uint64(m.spareCount)*uint64(piecesCost) + uint64(m.nfree)*pieceCost + uint64(m.nrootFree)*rootCost
+}
+
+func (m *recvMemory) liveMetadata() uint64 {
+	if m.recvIndex == nil {
+		return 0
+	}
+	return m.pageMeta + m.piecesBytes - uint64(m.spareCount)*uint64(piecesCost) + m.nodes*pieceCost + uint64(len(m.roots))*rootCost
 }
 
 // accountFor charges each physical allocation in exactly one ledger.
@@ -305,6 +362,7 @@ func (m *recvMemory) accountFor(b *Buf) *recvAccount {
 }
 
 func (m *recvMemory) root(b *Buf) *recvRoot {
+	m.ensureIndex()
 	if m.last != nil && m.last.buf == b {
 		return m.last
 	}
@@ -452,7 +510,7 @@ func (m *recvMemory) put(p *recvPiece) {
 // more than twice the logical data. One pass copies at most one allocator
 // block and reuses the interval nodes. At least one slot must be reclaimed.
 func (m *recvMemory) compact(current *Buf) {
-	if m.first == nil || m.queued <= 2*m.live || m.queued-m.live < compactSlot ||
+	if m.recvIndex == nil || m.first == nil || m.queued <= receiveCreditCost*m.live || m.queued-m.live < compactSlot ||
 		m.first.next == nil && m.first.buf == current {
 		return
 	}
@@ -507,7 +565,7 @@ func (m *recvMemory) compact(current *Buf) {
 
 func (r *recvRoot) compactable(current *Buf) bool {
 	return r.buf != current && !r.borrowed && r.live > 0 &&
-		r.live < uint64(cap(r.buf.B))/2 && atomic.LoadUint64(&r.buf.refs) == 1
+		r.live < uint64(cap(r.buf.B))/receiveCreditCost && atomic.LoadUint64(&r.buf.refs) == 1
 }
 
 type recvPiece struct {
@@ -527,14 +585,65 @@ func (p *recvPiece) data() []byte {
 // recvBuf is the ordered set of unread intervals. The sequence moves
 // pointers, so the backing's reverse links stay valid during reassembly.
 type recvBuf struct {
-	memory *recvMemory
-	seed   []*recvPiece
-	ps     seq[*recvPiece]
-	bytes  uint64
+	slab             *fragmentSlab
+	cellNext         *recvBuf
+	pos, packedBytes int32
+	base, present    uint64
+	memory           *recvMemory
+	ps               *recvPieces
+}
+
+// Idle indexes share the same reuse horizon as their piece nodes. Avoid
+// depending on runtime pool eviction for steady-state receive cycles.
+func (rb *recvBuf) buffered() uint64 {
+	if rb.ps != nil {
+		return rb.ps.bytes
+	}
+	return uint64(rb.packedBytes)
+}
+
+type recvPieces struct {
+	bytes uint64
+	seq[*recvPiece]
+	pages     payloadPages
+	seed      [8]*recvPiece
+	directory [warmChunks][]*recvPiece
+	freeNext  *recvPieces
+}
+
+// The seed and warm directory stay paid while the index is reusable.
+const piecesCost = int64(unsafe.Sizeof(recvPieces{}))
+
+func (m *recvMemory) pricePieces(delta int64) bool {
+	if m.account != nil && !m.account.memory.adjust(delta) {
+		m.refused = true
+		return false
+	}
+	m.piecesBytes += uint64(delta)
+	return true
+}
+
+func (rb *recvBuf) recyclePieces() {
+	ps := rb.ps
+	rb.ps = nil
+	ps.pages = nil
+	ps.bytes = 0
+	clear(ps.seed[:])
+	ps.n = 0
+	// A short tail can still pin a large directory after front pops.
+	clear(ps.directory[:])
+	ps.cs = ps.directory[:0]
+	m := rb.memory
+	if m.spareCount < seqChunk && !m.pressure {
+		ps.freeNext, m.spare = m.spare, ps
+		m.spareCount++
+	} else {
+		m.pricePieces(-piecesCost)
+	}
 }
 
 func (rb *recvBuf) after(off uint64) seqPos {
-	q := &rb.ps
+	q := rb.ps
 	if q.n == 0 || (*q.first()).end() > off {
 		return q.begin()
 	}
@@ -544,16 +653,54 @@ func (rb *recvBuf) after(off uint64) seqPos {
 // insert saves the previously unseen parts of a range. start refers to
 // the validated bytes in buf; the producer never overwrites those bytes.
 func (rb *recvBuf) insert(off uint64, buf *Buf, start, n int) uint64 {
+	rb.memory.ensureIndex()
+	if rb.ps == nil && rb.memory.account != nil && rb.memory.account.memory != nil {
+		if n > 0 && (n <= pageSize || rb.slab != nil && n <= packedLimit) {
+			if added, ok := rb.pack(off, buf.B[start:start+n]); ok {
+				return added
+			}
+		}
+		if rb.slab != nil && !rb.promotePacked() {
+			rb.memory.refused = true
+			return 0
+		}
+	}
+	return rb.insertIntervals(off, buf, start, n)
+}
+func (rb *recvBuf) insertIntervals(off uint64, buf *Buf, start, n int) uint64 {
 	end := off + uint64(n)
-	q := &rb.ps
+	if rb.ps == nil {
+		if m := rb.memory; m.spare != nil {
+			rb.ps, m.spare = m.spare, m.spare.freeNext
+			rb.ps.freeNext = nil
+			m.spareCount--
+		} else {
+			if !m.pricePieces(piecesCost) {
+				return 0
+			}
+			rb.ps = new(recvPieces)
+			rb.ps.cs = rb.ps.directory[:0]
+		}
+	}
+	q := rb.ps
+	// A short contiguous list of zero-copy views can share roots
+	// with other readers. Holes trigger packing at the inline seed.
+	fragmented := q.n >= len(q.seed) && rb.ps.bytes < uint64(q.n*pageSize) &&
+		((*q.last()).end()-(*q.first()).off > rb.ps.bytes || q.n >= 2*len(q.seed))
+	if q.pages != nil || fragmented && rb.pageOut() {
+		added := q.pages.insert(rb.memory, off, buf.B[start:start+n])
+		rb.ps.bytes += added
+		return added
+	}
 	if q.n == 0 || off >= (*q.last()).end() {
 		if q.n != 0 {
 			last := *q.last()
-			if last.root.buf == buf && last.start+last.n == start && last.end() == off {
+			if last.end() == off && (last.root.buf == buf && last.start+last.n == start ||
+				rb.appendFragment(last, buf.B[start:start+n])) {
 				last.n += n
 				last.root.live += uint64(n)
 				rb.memory.live += uint64(n)
-				rb.bytes += uint64(n)
+				rb.ps.bytes += uint64(n)
 				return uint64(n)
 			}
 		}
@@ -583,6 +730,37 @@ func (rb *recvBuf) insert(off uint64, buf *Buf, start, n int) uint64 {
 	return added
 }
 
+// appendFragment keeps tiny consecutive frames from spending one interval
+// and one backing descriptor per byte of funded credit. A compact page
+// belongs to this queue. Only its unpublished suffix can ever be written,
+// even if a reader or a forwarded write still holds its prefix.
+func (rb *recvBuf) appendFragment(p *recvPiece, data []byte) bool {
+	r := p.root
+	if r.appendAt != 0 {
+		if p.start+p.n != r.appendAt || len(data) > len(r.buf.B)-r.appendAt {
+			return false
+		}
+		r.appendAt += copy(r.buf.B[r.appendAt:], data)
+		return true
+	}
+	m := rb.memory
+	if p.n+len(data) > compactSlot || m.account.memory == nil {
+		return false
+	}
+	b := GetRecvBuf(compactSlot)
+	dest := m.root(b)
+	b.Unref()
+	if dest == nil {
+		return false
+	}
+	dest.appendAt = copy(dest.buf.B, p.data())
+	dest.appendAt += copy(dest.buf.B[dest.appendAt:], data)
+	m.unlink(p)
+	p.start = 0
+	m.link(p, dest, uint64(p.n))
+	return true
+}
+
 func (rb *recvBuf) put(i seqPos, off uint64, buf *Buf, start, n int) bool {
 	m := rb.memory
 	if m.account == nil {
@@ -593,8 +771,11 @@ func (rb *recvBuf) put(i seqPos, off uint64, buf *Buf, start, n int) bool {
 		m.refused = true
 		return false
 	}
-	r := m.root(buf)
-	if r == nil && n < cap(buf.B) {
+	var r *recvRoot
+	if m.account == nil || sameDomain(buf.memory.Load(), m.account.memory) {
+		r = m.root(buf)
+	}
+	if r == nil {
 		// The input backing belongs to the transient reader reservation.
 		// Retain only what this new interval actually needs.
 		if packed := copyBacking(m.account.memory, buf.B[start:start+n]); packed != nil {
@@ -610,13 +791,10 @@ func (rb *recvBuf) put(i seqPos, off uint64, buf *Buf, start, n int) bool {
 	}
 	*p = recvPiece{off: off, start: start, n: n}
 	m.link(p, r, uint64(n))
-	rb.bytes += uint64(n)
+	rb.ps.bytes += uint64(n)
 	if rb.ps.n == 0 {
-		if rb.seed == nil {
-			rb.seed = make([]*recvPiece, 1, 8)
-		}
-		rb.seed[0] = p
-		rb.ps.cs = append(rb.ps.cs, rb.seed)
+		rb.ps.seed[0] = p
+		rb.ps.cs = append(rb.ps.cs, rb.ps.seed[:1])
 		rb.ps.n = 1
 	} else {
 		rb.ps.insert(i, p)
@@ -625,7 +803,31 @@ func (rb *recvBuf) put(i seqPos, off uint64, buf *Buf, start, n int) bool {
 }
 
 func (rb *recvBuf) contiguous(off uint64) uint64 {
-	q := &rb.ps
+	if rb.slab != nil {
+		if off < rb.base || off-rb.base >= uint64(rb.slab.width) {
+			return off
+		}
+		b := rb.packedBits()
+		return off + uint64(b.run(int(off-rb.base)))
+	}
+	q := rb.ps
+	if q == nil {
+		return off
+	}
+	if q.pages != nil {
+		for {
+			p := q.pages[off/pageSize]
+			if p == nil {
+				break
+			}
+			n := p.run(int(off % pageSize))
+			if n == 0 {
+				break
+			}
+			off += uint64(n)
+		}
+		return off
+	}
 	for i := rb.after(off); q.valid(i); i = q.next(i) {
 		p := *q.at(i)
 		if p.off > off {
@@ -642,31 +844,45 @@ var ErrReceiveLoanLimit = errors.New("zmux: receive chunk loan budget exhausted"
 // into that destination, otherwise it lends a single immutable view.
 func (rb *recvBuf) consume(off uint64, dst []byte, limit int, loan bool) (int, Span, error) {
 	n := 0
-	for rb.ps.n > 0 && n < limit {
-		p := *rb.ps.first()
-		if p.off != off+uint64(n) {
+	for n < limit {
+		pos := off + uint64(n)
+		v := rb.front(pos, limit-n)
+		take := v.Len()
+		if take == 0 {
 			break
 		}
-		take := min(p.n, limit-n)
 		if loan {
-			if !p.root.buf.borrow() {
-				return 0, Span{}, ErrReceiveLoanLimit
-			}
-			data := p.root.buf.Span(p.start, p.start+take)
-			rb.consumeFirst(p, take)
-			return take, data, nil
+			return rb.consumeLoan(pos, take, v)
 		}
-		copy(dst[n:], p.data()[:take])
-		rb.consumeFirst(p, take)
+		copy(dst[n:], v.Bytes())
+		rb.advance(pos, take)
 		n += take
 	}
 	return n, Span{}, nil
 }
 
+func (rb *recvBuf) consumeLoan(pos uint64, take int, v Span) (int, Span, error) {
+	if rb.slab != nil {
+		v = rb.loanSpan(v)
+		if v.Buf == nil {
+			return 0, Span{}, ErrReceiveLoanLimit
+		}
+		defer v.Buf.Unref()
+	}
+	if !v.Buf.borrow() {
+		return 0, Span{}, ErrReceiveLoanLimit
+	}
+	rb.advance(pos, take)
+	return take, v, nil
+}
+
 func (rb *recvBuf) consumeFirst(p *recvPiece, n int) {
-	rb.bytes -= uint64(n)
+	rb.ps.bytes -= uint64(n)
 	if n == p.n {
 		rb.ps.popFirst()
+		if rb.ps.n == 0 {
+			rb.recyclePieces()
+		}
 		rb.drop(p)
 		return
 	}
@@ -682,47 +898,124 @@ func (rb *recvBuf) drop(p *recvPiece) {
 }
 
 func (rb *recvBuf) discard(off uint64) uint64 {
-	before := rb.bytes
-	for rb.ps.n > 0 {
+	if rb.slab != nil {
+		return rb.removePacked(0, off)
+	}
+	before := rb.buffered()
+	if rb.ps != nil && rb.ps.pages != nil {
+		return rb.removePageRange(0, off)
+	}
+	for rb.ps != nil && rb.ps.n > 0 {
 		p := *rb.ps.first()
 		if p.off >= off {
 			break
 		}
 		rb.consumeFirst(p, int(min(off-p.off, uint64(p.n))))
 	}
-	return before - rb.bytes
+	return before - rb.buffered()
 }
 
 func (rb *recvBuf) discardFrom(off uint64) uint64 {
-	before := rb.bytes
-	for rb.ps.n > 0 {
+	if rb.slab != nil {
+		return rb.removePacked(off, ^uint64(0))
+	}
+	before := rb.buffered()
+	if rb.ps != nil && rb.ps.pages != nil {
+		return rb.removePageRange(off, ^uint64(0))
+	}
+	for rb.ps != nil && rb.ps.n > 0 {
 		p := *rb.ps.last()
 		if p.end() <= off {
 			break
 		}
 		if p.off >= off {
-			rb.bytes -= uint64(p.n)
+			rb.ps.bytes -= uint64(p.n)
 			rb.ps.popLast()
+			if rb.ps.n == 0 {
+				rb.recyclePieces()
+			}
 			rb.drop(p)
 			continue
 		}
 		n := p.end() - off
 		rb.memory.resize(p, n)
-		rb.bytes -= n
+		rb.ps.bytes -= n
 		p.n -= int(n)
 	}
-	return before - rb.bytes
+	return before - rb.buffered()
 }
 
 func (rb *recvBuf) clear() uint64 {
-	d := rb.bytes
+	if rb.slab != nil {
+		return rb.removePacked(0, ^uint64(0))
+	}
+	if rb.ps == nil {
+		return 0
+	}
+	if rb.ps.pages != nil {
+		return rb.removePageRange(0, ^uint64(0))
+	}
+	d := rb.ps.bytes
 	for _, c := range rb.ps.cs {
 		for _, p := range c {
 			rb.drop(p)
 		}
 	}
-	clear(rb.seed[:cap(rb.seed)])
-	rb.ps = seq[*recvPiece]{}
-	rb.seed, rb.bytes = nil, 0
+	rb.recyclePieces()
+
 	return d
+}
+
+func (rb *recvBuf) front(off uint64, limit int) Span {
+	if rb.slab != nil {
+		n := min(int(rb.contiguous(off)-off), limit)
+		if n == 0 {
+			return Span{}
+		}
+		i := int(rb.pos) + int(off-rb.base)
+		return rb.slab.Span(i, i+n)
+	}
+	if rb.ps == nil || limit == 0 {
+		return Span{}
+	}
+	if pages := rb.ps.pages; pages != nil {
+		p := pages[off/pageSize]
+		if p == nil {
+			return Span{}
+		}
+		i := int(off % pageSize)
+		return p.buf.Span(i, i+min(p.run(i), limit))
+	}
+	p := *rb.ps.first()
+	if p.off != off {
+		return Span{}
+	}
+	return p.root.buf.Span(p.start, p.start+min(p.n, limit))
+}
+func (rb *recvBuf) advance(off uint64, n int) {
+	if rb.slab != nil {
+		rb.removePacked(off, off+uint64(n))
+		return
+	}
+	pages := rb.ps.pages
+	if pages == nil {
+		rb.consumeFirst(*rb.ps.first(), n)
+		return
+	}
+	k := off / pageSize
+	p := pages[k]
+	p.n -= n
+	rb.ps.bytes -= uint64(n)
+	rb.memory.live -= uint64(n)
+	if p.n == 0 {
+		pages.drop(rb.memory, k)
+		if len(pages) == 0 {
+			rb.recyclePieces()
+		}
+	} else {
+		i := int(off % pageSize)
+		for j := i; j < i+n; j++ {
+			p.pageBits[j/64] &^= 1 << (j % 64)
+		}
+	}
 }

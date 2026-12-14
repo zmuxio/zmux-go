@@ -105,8 +105,8 @@ func (c *Conn) SetSessionPolicy(policy SessionPolicy) error {
 		if policy.RevokeJoinAuthorization {
 			cause = ErrJoinAuthorizationChanged
 		}
-		for len(c.changes) != 0 {
-			c.changes[0].cancelWithCauseLocked(cause)
+		for len(c.activeChanges()) != 0 {
+			c.activeChanges()[0].cancelWithCauseLocked(cause)
 		}
 		return nil
 	})

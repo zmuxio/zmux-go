@@ -72,8 +72,8 @@ func relayStreams(t *testing.T, ctx context.Context, client, rin, rout, server *
 	return cs, ss, done
 }
 
-// TestSplicePacketsConvertsDatagrams (lock 9: off, and tls = record-only,
-// which is dropped, never converted): datagrams that the second hop
+// TestSplicePacketsConvertsDatagrams (lock 9: off, and tls = above the
+// record bound only, converted like any datagram the hop cannot send): datagrams that the second hop
 // cannot carry arrive as capsules, those it can stay datagrams; capsules
 // and an unknown capsule type pass through unchanged.
 func TestSplicePacketsConvertsDatagrams(t *testing.T) {
@@ -119,11 +119,7 @@ func testSplicePacketsConverts(t *testing.T, hop2 string) {
 	if err := w.WritePacket(ctx, 4, dg); err != nil {
 		t.Fatal(err)
 	}
-	if hop2 == "tls" {
-		synctest.Wait() // The relay drops this datagram at the TLS bound.
-	} else {
-		read(4, bigFits, dg)
-	}
+	read(4, bigFits, dg) // over TLS: above the record bound, so a capsule (M03)
 	if err := w.WritePacket(ctx, 5, []byte("small")); err != nil {
 		t.Fatal(err)
 	}
@@ -153,12 +149,93 @@ func testSplicePacketsConverts(t *testing.T, hop2 string) {
 	case "off":
 		enc = 2
 	case "tls":
-		dropped, sent = 1, 5+7
+		enc = 1
 	}
 	if ab.End.Kind != SpliceFinished || res.BtoA.End.Kind != SpliceFinished || ab.DatagramsAsCapsules != enc ||
 		ab.DatagramBytes != sent || ab.Bytes != 3 || spliceTestDropCount(ab.Drops) != dropped {
 		t.Fatalf("result %+v", res)
 	}
+}
+
+func TestSplicePacketsDirectionalPolicies(t *testing.T) {
+	leakcheck.Check(t)
+	synctest.Test(t, func(t *testing.T) {
+		client, rin, rout, server := packetRelayOn(t, "tls", net.Pipe)
+		ctx := t.Context()
+		cs, ss, done := relayStreams(t, ctx, client, rin, rout, server,
+			func(ctx context.Context, a, b *Stream) (SpliceResult, error) {
+				return SplicePackets(ctx, a, b, &SpliceOptions{
+					PacketPolicyAtoB: PacketDatagramOnly,
+					PacketPolicyBtoA: PacketStreamOnly,
+				})
+			})
+		const id = 4
+		big := ss.MaxDatagramPayload(id) + 1
+		if big > cs.MaxDatagramPayload(id) {
+			t.Fatalf("oversized probe of %d bytes must fit the first hop", big)
+		}
+		if err := cs.SendDatagram(id, make([]byte, big)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		cr, sr := mustPackets(t, cs, nil), mustPackets(t, ss, nil)
+		check := func(src *Stream, dst *PacketStream, wantDatagram bool) {
+			t.Helper()
+			if err := src.SendDatagram(id, []byte("small")); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			p, err := dst.ReadPacket(ctx, nil)
+			if err != nil || p.ContextID != id || string(p.Data) != "small" || p.Datagram != wantDatagram {
+				t.Fatalf("packet context=%d size=%d datagram=%v, want %d/5/%v: %v",
+					p.ContextID, len(p.Data), p.Datagram, id, wantDatagram, err)
+			}
+		}
+		check(cs, sr, true)
+		check(ss, cr, false)
+		if err := ss.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cr.ReadPacket(ctx, nil); !errors.Is(err, io.EOF) {
+			t.Fatalf("reverse FIN: %v", err)
+		}
+		check(ss, cr, true)
+		if err := cs.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sr.ReadPacket(ctx, nil); !errors.Is(err, io.EOF) {
+			t.Fatalf("forward FIN: %v", err)
+		}
+		res := <-done
+		ab, ba := res.AtoB, res.BtoA
+		if ab.DatagramsAsCapsules != 0 || ab.Drops[SpliceDropTooLarge] != 1 || spliceTestDropCount(ab.Drops) != 1 ||
+			ab.DatagramBytes != 5 || ba.DatagramsAsCapsules != 1 || spliceTestDropCount(ba.Drops) != 0 || ba.DatagramBytes != 10 {
+			t.Fatalf("AtoB %+v; BtoA %+v", ab, ba)
+		}
+	})
+}
+
+func TestSpliceRejectsPacketPolicy(t *testing.T) {
+	leakcheck.Check(t)
+	synctest.Test(t, func(t *testing.T) {
+		client, rin, rout, server := packetRelayOn(t, "tcp", net.Pipe)
+		_, a := openSpliceTestPair(t, client, rin)
+		b, _ := openSpliceTestPair(t, rout, server)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, opts := range []SpliceOptions{
+			{PacketPolicyAtoB: PacketDatagramOnly},
+			{PacketPolicyBtoA: PacketStreamOnly, OnEventBtoA: func(SpliceEvent) {}},
+		} {
+			if _, err := Splice(ctx, a, b, &opts); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("Splice with packet policy: %v", err)
+			}
+		}
+		if _, err := SplicePackets(ctx, a, b, &SpliceOptions{PacketPolicyBtoA: PacketDatagramOnly + 1}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("SplicePackets with unknown policy: %v", err)
+		}
+	})
 }
 
 func TestSplicePacketFallbackYieldsToReliableSource(t *testing.T) {
@@ -413,8 +490,11 @@ func TestSplicePacketsPeerBoundConversionOrder(t *testing.T) {
 			cx   uint64
 		}{{[]byte("X"), 1}, {big, 2}, {[]byte("Y"), 3}} {
 			pk, err := r.ReadPacket(ctx, nil)
-			if err != nil || pk.ContextID != want.cx || pk.Datagram || !bytes.Equal(pk.Data, want.data) {
-				t.Fatalf("packet cx %d datagram %v %d bytes, %v; want cx %d", pk.ContextID, pk.Datagram, len(pk.Data), err, want.cx)
+			if err != nil {
+				t.Fatalf("read packet: %v", err)
+			}
+			if pk.ContextID != want.cx || pk.Datagram || !bytes.Equal(pk.Data, want.data) {
+				t.Fatalf("packet cx %d datagram %v %d bytes; want cx %d", pk.ContextID, pk.Datagram, len(pk.Data), want.cx)
 			}
 		}
 		_ = cs.Close()

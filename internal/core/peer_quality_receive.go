@@ -43,7 +43,7 @@ type ReceiveQuality struct {
 func (s *Session) receivePipeQuality(p *Pipe, il *inLane, f *wire.Frame, facts *recordFacts) {
 	seen := facts.quality
 	facts.quality = true
-	if seen || il.recs == 0 || s.carrierEarlyIn {
+	if seen || il.recs == 0 {
 		// A sender must not put one here (MULTIPATH.md Section 6.7); the
 		// receiver tolerates it and ignores the frame.
 		s.stats.QualityDeliveryDiscarded++

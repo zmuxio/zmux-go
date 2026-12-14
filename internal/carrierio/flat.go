@@ -5,6 +5,7 @@ package carrierio
 
 import (
 	"io"
+	"math/bits"
 	"sync"
 )
 
@@ -25,6 +26,11 @@ type FlatBuffer []byte
 func (f *FlatBuffer) Reserve(size int) []byte {
 	if cap(*f) >= size {
 		return (*f)[:0]
+	}
+	// Headers, ACKs and tags vary even when the payload is fixed.
+	// Leave room for the next batch without rounding past the cache cap.
+	if size <= flatKeep {
+		size = 1 << bits.Len(uint(size-1))
 	}
 	b := make([]byte, 0, size)
 	f.keep(b)

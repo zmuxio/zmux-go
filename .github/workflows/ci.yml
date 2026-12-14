@@ -17,13 +17,17 @@ jobs:
   test:
     name: ${{ matrix.module.name }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.module.path != '.' && 30 || (matrix.module.name == 'root-package' && 25 || 15) }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         module:
-          - name: root
+          - name: root-package
+            path: .
+          - name: root-core
+            path: .
+          - name: root-rest
             path: .
           - name: zmuxquic
             path: zmuxquic
@@ -46,7 +50,8 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: stable
+          check-latest: true
           cache-dependency-path: "**/go.sum"
 
       - name: Local workspace
@@ -65,11 +70,39 @@ jobs:
       - name: vet
         run: go vet ./...
 
+      - name: Verify and select root race shard
+        if: matrix.module.path == '.'
+        id: race-shard
+        env:
+          SHARD: ${{ matrix.module.name }}
+        run: |
+          all=$(go list ./...)
+          root=$(go list .)
+          core=$(go list ./internal/core)
+          rest=()
+          while IFS= read -r package; do
+            if [[ "$package" != "$root" && "$package" != "$core" ]]; then
+              rest+=("$package")
+            fi
+          done <<< "$all"
+
+          diff -u <(printf '%s\n' "$all" | LC_ALL=C sort) \
+            <(printf '%s\n' "$root" "$core" "${rest[@]}" | LC_ALL=C sort)
+
+          case "$SHARD" in
+            root-package) packages=("$root") ;;
+            root-core) packages=("$core") ;;
+            root-rest) packages=("${rest[@]}") ;;
+          esac
+          echo "packages=${packages[*]}" >> "$GITHUB_OUTPUT"
+
       - name: test
+        if: matrix.module.path != '.' || steps.race-shard.outputs.packages != ''
         # The JSON log keeps every test's output, also of a failure at the
         # end of a package (a leak check after its last test); the console
         # shows the results and what failed.
         env:
+          RACE_PACKAGES: ${{ steps.race-shard.outputs.packages }}
           # Keep Windows race binaries at a low, fixed image base for TSan.
           RACE_LDFLAGS: ${{ runner.os == 'Windows' && '-linkmode=external -extldflags=-Wl,--image-base,0x400000,--disable-dynamicbase,--disable-high-entropy-va' || '' }}
         run: |
@@ -77,8 +110,9 @@ jobs:
           if [[ -n "$RACE_LDFLAGS" ]]; then
             race_link+=("-ldflags=$RACE_LDFLAGS")
           fi
+          read -r -a packages <<< "${RACE_PACKAGES:-./...}"
           status=0
-          go test -race "${race_link[@]}" -count=1 -json ./... > "$RUNNER_TEMP/test.json" || status=$?
+          go test -race "${race_link[@]}" -count=1 -json "${packages[@]}" > "$RUNNER_TEMP/test.json" || status=$?
           jq -rj 'select(.Action == "output" and (.Test == null or (.Output | test("^(ok|FAIL|--- FAIL|panic:|    |\\t)")))) | .Output' "$RUNNER_TEMP/test.json"
           exit $status
 
@@ -104,7 +138,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: stable
+          check-latest: true
           cache-dependency-path: "**/go.sum"
       - name: Build and test without a workspace
         working-directory: ${{ matrix.module }}
@@ -123,7 +158,8 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: stable
+          check-latest: true
           cache-dependency-path: "**/go.sum"
 
       - name: Local workspace
@@ -158,7 +194,8 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: stable
+          check-latest: true
           cache-dependency-path: "**/go.sum"
 
       - name: Local workspace
@@ -190,7 +227,8 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: stable
+          check-latest: true
           cache-dependency-path: "**/go.sum"
 
       - name: Local workspace

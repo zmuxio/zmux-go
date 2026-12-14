@@ -307,7 +307,7 @@ func (m *machineDef) feedback(sharedSlot, sharedAccept bool, layout []trigger) e
 				intents[i] = a
 			case opReset:
 				resets[i] = true
-			case opPause, opRate, opSet, opAdd, opSub, opWeight, opGrant, opStop, opRestart:
+			case opPause, opRate, opSet, opAdd, opSub, opWeight, opRelease, opCredit, opStop, opRestart:
 			}
 		}
 	}

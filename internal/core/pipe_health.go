@@ -252,7 +252,7 @@ func (s *Session) commitPipeHealth(p *Pipe, receiveRecord bool) {
 		s.WithdrawMeasurement(p.id, DeliveryEvidence)
 	}
 	s.armPathDeadline(p, pathHealth)
-	if s.memberFeedback && (old.Send != next.Send || old.Receive != next.Receive) {
+	if s.feedbackQueues != nil && (old.Send != next.Send || old.Receive != next.Receive) {
 		failed := failedHealthEdge(old.Send, next.Send) || failedHealthEdge(old.Receive, next.Receive)
 		// A paired attachment's later failure also ends its receive side.
 		// That coverage change belongs to the already reported stall.

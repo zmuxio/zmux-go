@@ -48,10 +48,12 @@ func TestSpliceLeaseSharesReceivePin(t *testing.T) {
 func TestSpliceDatagramCopyReservesQueueAndReceiveMemory(t *testing.T) {
 	const rootBytes = 64
 	payload := []byte("data")
-	memory := NewBudget(rootBytes + uint64(len(payload)))
+	const queued = rootBytes + uint64(receiveEntryCost)
+	memory := NewBudget(queued + uint64(len(payload)))
+	defer memory.SetLimit(UnlimitedBudget)
 	s := New(DefaultConfig(), 0)
 	s.state = StateActive
-	s.datagramMemory = newBudgetAllowance(memory, 0, 0)
+	s.datagramMemory = newBudgetAllowance(memory, 0)
 	st := s.newStream(true, false)
 	b := NewBuf(make([]byte, rootBytes))
 	defer b.Unref()
@@ -61,7 +63,7 @@ func TestSpliceDatagramCopyReservesQueueAndReceiveMemory(t *testing.T) {
 		t.Fatal("failed to queue source datagram")
 	}
 	budget := SpliceReadBudget{Remaining: len(payload), ForQueue: true, QueueRemaining: len(payload) - 1}
-	if _, ok := s.TakeSpliceDatagram(st, len(payload), budget); ok || len(st.dg.q) != 1 || memory.Used() != rootBytes {
+	if _, ok := s.TakeSpliceDatagram(st, len(payload), budget); ok || len(st.dg.q) != 1 || memory.Used() != queued {
 		t.Fatal("copy consumed a datagram without queue room")
 	}
 	s.conn.rx.account.loanCap = 1
@@ -69,7 +71,7 @@ func TestSpliceDatagramCopyReservesQueueAndReceiveMemory(t *testing.T) {
 	if !s.datagramMemory.adjust(1) {
 		t.Fatal("failed to reserve the last byte needed for a copy")
 	}
-	if _, ok := s.TakeSpliceDatagram(st, len(payload), budget); ok || len(st.dg.q) != 1 || memory.Used() != rootBytes+1 {
+	if _, ok := s.TakeSpliceDatagram(st, len(payload), budget); ok || len(st.dg.q) != 1 || memory.Used() != queued+1 {
 		t.Fatal("copy consumed a datagram without receive memory")
 	}
 	s.datagramMemory.adjust(-1)
@@ -158,7 +160,7 @@ func TestOrdinaryDatagramReadSkipsDisarmedExpiry(t *testing.T) {
 
 func TestSpliceGroupCopiesCountOnlyAtCommit(t *testing.T) {
 	s, _, _ := quietWriterPipes()
-	s.feat.DatagramFamily = true
+	s.feat.Family = true
 	s.peerMaxDgram, s.gates.MaxDatagram = 100, 100
 	s.loc[0].limit = 1
 	st := s.newStream(true, true)
@@ -202,7 +204,7 @@ func TestSpliceGroupLateRoutePublishesNothing(t *testing.T) {
 
 func TestSpliceGroupUsesSharedReplicaBudgetAtDispatch(t *testing.T) {
 	s, primary, replica := quietWriterPipes()
-	s.feat.DatagramFamily = true
+	s.feat.Family = true
 	s.peerMaxDgram, s.gates.MaxDatagram = 65535, 65535
 	s.cfg.ReplicaPercent = 100
 	s.cfg.DatagramCopyLimit = 2
@@ -230,7 +232,7 @@ func TestSpliceGroupUsesSharedReplicaBudgetAtDispatch(t *testing.T) {
 // the class, including the whole remaining sequence space, before publication.
 func TestSpliceGroupRechecksClassAndSequence(t *testing.T) {
 	s, _, _ := quietWriterPipes()
-	s.feat.DatagramFamily = true
+	s.feat.Family = true
 	s.peerMaxDgram, s.gates.MaxDatagram = 7, 7
 	st := s.newStream(true, true)
 	req := DatagramRequest{Stream: st, At: s.now, Representation: DatagramOrCapsule}
@@ -254,5 +256,41 @@ func TestSpliceGroupRechecksClassAndSequence(t *testing.T) {
 	class, err = s.AdmitDatagramGroup(req, items)
 	if !errors.Is(err, DatagramDroppedError{Reason: DatagramDropSequenceExhausted}) || class != DatagramRefused || st.idSet || d.sendCount != 0 {
 		t.Fatalf("partial sequence space: %v %v", class, err)
+	}
+	req.Representation = CapsuleOnly
+	class, err = s.AdmitDatagramGroup(req, items)
+	if err != nil || class != DatagramCapsule || d.sendCount != 0 {
+		t.Fatalf("capsules use no datagram sequence numbers: %v %v", class, err)
+	}
+}
+
+// A splice converts a stream datagram to a capsule by the limit the carrier
+// can actually send (M03): over TLS a record holds at most 16382 bytes, so
+// a payload under max_datagram_frame_size but above the record bound is
+// converted rather than dropped.
+func TestSpliceCapsuleDecisionUsesCarrierLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tls  bool
+	}{{"tcp", false}, {"tls", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, p := channelSession(t, nil, false)
+			p.out.lanes[0].info.TLS = tc.tls
+			st := s.newStream(true, false)
+			limit, known := s.streamDatagramStructuralLimit(st, 0)
+			if want := s.StreamMaxDatagramPayload(st, 0); !known || limit <= 0 || limit > want+7 {
+				t.Fatalf("limit %d known=%v, stream max %d", limit, known, want)
+			}
+			if tc.tls && limit >= wire.DefaultMaxRecordSize {
+				t.Fatalf("TLS limit %d not below the record bound", limit)
+			}
+			size := wire.DefaultMaxRecordSize + 100 // < max_datagram_frame_size
+			if got := s.canUseCapsule(st, 0, size, false, s.now+1, s.now); got != tc.tls {
+				t.Fatalf("capsule for %d bytes: %v, want %v", size, got, tc.tls)
+			}
+			if s.canUseCapsule(st, 0, limit, false, s.now+1, s.now) {
+				t.Fatal("a datagram at the limit was converted")
+			}
+		})
 	}
 }

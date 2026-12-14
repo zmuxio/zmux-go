@@ -58,7 +58,7 @@ func BenchmarkLifecycle100k(b *testing.B) {
 		cs := make([]Conn, size)
 		for i := range cs {
 			c := &cs[i]
-			c.cfg, c.clk, c.timerAt = cfg, clk, core.Never
+			c.cfg, c.clk, c.timerAt = compileDriverConfig(cfg), clk, core.Never
 			c.s = core.New(cc, 0)
 			c.handles, c.sweepAt = 1, core.Time(3600*core.Second)
 			c.rearmLocked(core.Never)

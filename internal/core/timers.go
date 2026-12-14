@@ -22,7 +22,7 @@ type timers struct {
 // Keeping their individual values lets a same-instant dispatch recognize a
 // newly due cause even when the minimum stays the same.
 type deadlineSlots struct {
-	pathKey                                         *Deadline[pathDeadline]
+	pathKey                                         *Deadline[*Pipe]
 	shapeKey                                        *Deadline[*pipeShape]
 	handshake, linger, writeLost, laneWait, session Time
 	ack, epoch, advice, prefix, backoff, redundant  Time
@@ -61,6 +61,7 @@ func (s *Session) deadlines(withKeys bool) deadlineSlots {
 		d.ack = s.ack.nextTimeout()
 		d.pace, d.quality = s.paceDeadline(), s.qualityTimers.Next()
 	}
+	d.quality = min(d.quality, s.timingTimers.Next())
 	if s.mp != nil {
 		s.setMultipathDeadlines(&d, withKeys)
 	}
@@ -141,6 +142,7 @@ func (s *Session) handleDue(now Time) {
 	// The session's own deadlines end with CLOSING; the transport's run
 	// on while the close waits for PIPE_ACK coverage.
 	s.expireLanes(now)
+	s.expireTiming(now)
 	if s.state < StateClosing && !s.sessionTimers(now) {
 		return
 	}

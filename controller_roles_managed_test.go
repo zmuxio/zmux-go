@@ -28,7 +28,7 @@ func TestQuotaRolesManaged(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = ctl.Close(); synctest.Wait() }()
-		env.client.locked(func() { env.client.pipes[0].hc.io.Carrier = CarrierRaw })
+		env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		advanceClock(clk, time.Second)
 		target := func(revision uint64, percent int) SessionTarget {
 			return SessionTarget{Revision: revision, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q", Count: 3,

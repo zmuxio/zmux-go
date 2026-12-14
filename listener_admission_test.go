@@ -400,6 +400,7 @@ func TestAdmissionFakeClock(t *testing.T) {
 		// timer and the first-record timer are the two pending.
 		go func() { _, _ = io.Copy(io.Discard, e.peer) }()
 		e.advance(t, 2, 3*time.Second)
+		advancePresentationDrain(t, e.clk)
 		e.ended(t)
 		if st := e.lst.Stats(); st.TimedOut != 1 {
 			t.Fatalf("stats %+v", st)

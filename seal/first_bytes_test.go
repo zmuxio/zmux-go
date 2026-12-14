@@ -273,37 +273,6 @@ func TestFirstBytesFollowPerPeerConfig(t *testing.T) {
 	}
 }
 
-// A client from before the offer in message 1 parses item 3 of message 2
-// but drops its value. The server keeps the session's parameters for after
-// the handshake then, and the session runs.
-func TestFirstBytesNotSentToLegacyClient(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	f := newFixture(t)
-	r := newFirstBytesRun(t, ctx, f)
-	restore := seal.SetLegacyClient()
-	defer restore()
-	cc := f.client
-	p, err := seal.Establish(ctx, zmux.NetPipe(dial(t, r.addr)), &cc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sent := <-r.carried; sent != 0 {
-		t.Fatalf("message 2 carried %d first bytes to a client that did not offer", sent)
-	}
-	c, err := zmux.Start(ctx, p, zmux.RoleClient, &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close() }()
-	s, err := r.l.Accept(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close() }()
-	echo(t, ctx, c, s)
-}
-
 // The parameters a layer carries in message 2 are the record the session
 // takes as written: the server's positions then match what the client
 // received and acknowledges, so a close does not wait for bytes the client

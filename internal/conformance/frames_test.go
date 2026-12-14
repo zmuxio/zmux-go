@@ -22,16 +22,16 @@ var paramIDs = map[string]uint64{
 	"reset_stream_at": wire.ParamResetStreamAt, "max_datagram_frame_size": wire.ParamMaxDatagramFrameSize,
 	"max_record_size": wire.ParamMaxRecordSize, "zmux_role": wire.ParamRole, "zmux_goaway": wire.ParamGoAway,
 	"zmux_preamble": wire.ParamPreamble, "zmux_priority": wire.ParamPriority,
-	"zmux_datagram_family": wire.ParamDatagramFamily, "zmux_datagram_flows": wire.ParamRetiredDatagramFlows, "zmux_multipath": wire.ParamMultipath,
+	"zmux_family": wire.ParamFamily, "zmux_multipath": wire.ParamMultipath,
 	"zmux_ack_threshold": wire.ParamAckThreshold, "zmux_pipe_ack": wire.ParamPipeAck, "zmux_carrier_datagrams": wire.ParamCarrierDatagrams,
 	"zmux_carrier_datagram_padding": wire.ParamCarrierDatagramPadding, "zmux_ack_time": wire.ParamAckTime, "zmux_peer_quality": wire.ParamPeerQuality,
 	"zmux_max_ack_delay": wire.ParamMaxAckDelay, "zmux_max_lanes": wire.ParamMaxLanes,
-	"zmux_resume": wire.ParamResume, "zmux_pipe_hold": wire.ParamPipeHold, "zmux_session_crypto": wire.ParamSessionCrypto,
+	"zmux_resume": wire.ParamResume, "zmux_session_crypto": wire.ParamSessionCrypto,
 }
 
 var emptyParams = map[string]bool{"reset_stream_at": true, "zmux_goaway": true, "zmux_priority": true,
-	"zmux_datagram_flows": true, "zmux_datagram_family": true, "zmux_pipe_ack": true, "zmux_ack_time": true, "zmux_peer_quality": true, "zmux_carrier_datagrams": true,
-	"zmux_carrier_datagram_padding": true, "zmux_pipe_hold": true}
+	"zmux_family": true, "zmux_pipe_ack": true, "zmux_ack_time": true, "zmux_peer_quality": true, "zmux_carrier_datagrams": true,
+	"zmux_carrier_datagram_padding": true}
 
 func hexb(v any) []byte {
 	s, _ := v.(string)
@@ -158,8 +158,8 @@ func paramsFromMap(tp map[string]any) wire.Params {
 			p.Preamble = num(v)
 		case "zmux_priority":
 			p.Has |= wire.HasPriority
-		case "zmux_datagram_family":
-			p.Has |= wire.HasDatagramFamily
+		case "zmux_family":
+			p.Has |= wire.HasFamily
 		case "zmux_carrier_datagrams":
 			p.Has |= wire.HasCarrierDatagrams
 		case "zmux_carrier_datagram_padding":
@@ -184,8 +184,6 @@ func paramsFromMap(tp map[string]any) wire.Params {
 			p.AckThreshold = num(v)
 		case "zmux_pipe_ack":
 			p.Has |= wire.HasPipeAck
-		case "zmux_pipe_hold":
-			p.Has |= wire.HasPipeHold
 		case "zmux_peer_quality":
 			p.Has |= wire.HasPeerQuality
 		case "zmux_ack_time":

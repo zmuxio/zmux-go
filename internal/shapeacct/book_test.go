@@ -1,0 +1,384 @@
+package shapeacct
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/zmuxio/zmux-go/shaping"
+)
+
+func headBudget() shaping.Budget {
+	b := shaping.Lightweight()
+	b.Accounts["head"] = shaping.Account{Scope: shaping.ScopePipe, Kind: shaping.KindBalance, Ceiling: 100, Initial: 100}
+	b.Charges["head"] = [][]string{{"head"}}
+	b.Defaults[shaping.ClassHandshake] = "head"
+	return b
+}
+
+// An ended attachment leaves the book: its parts in flight still settle,
+// into void, and the session sums keep its readings.
+func TestEndedAttachmentLeavesTheBook(t *testing.T) {
+	var b Book
+	budget, l := headBudget(), shaping.Limits{}
+	sc := NewScope()
+	b.Attach(sc)
+	b.Install(&budget, &l)
+	var pm Payment
+	if paid := b.Pay(&pm, sc, b.Charge(shaping.ClassHandshake, 0), 30); paid != 30 {
+		t.Fatalf("paid %d", paid)
+	}
+	b.Commit(&pm)
+	b.End(sc)
+	if len(b.scopes) != 0 {
+		t.Fatalf("%d scopes after the end", len(b.scopes))
+	}
+	b.Prove(&pm, 10)
+	b.Settle(&pm)
+	head := b.Readings(nil).Accounts["head"]
+	if head.ConsumedBytes != 10 || head.VoidBytes != 90 || head.ReservedBytes != 0 {
+		t.Fatalf("head %+v", head)
+	}
+	// A replacement no longer installs on it.
+	b.Install(&budget, &l)
+	if got := b.Readings(sc).Accounts["head"]; got.Left != 0 || got.Balance != 0 {
+		t.Fatalf("ended instance %+v", got)
+	}
+}
+
+// What an Establish message may add is what its charge admits after the
+// messages before it, on the instances of a new attachment.
+func TestHandshakeAllowance(t *testing.T) {
+	budget := headBudget()
+	var h Handshake
+	if n := h.Allowance(budget, shaping.Limits{}, nil, 0); n != 100 {
+		t.Fatalf("first message: %d", n)
+	}
+	prior := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Baseline: 500, Extra: 60}}
+	if n := h.Allowance(budget, shaping.Limits{}, prior, 0); n != 40 {
+		t.Fatalf("after 60: %d", n)
+	}
+	// Asking again keeps the same reservation.
+	if n := h.Allowance(budget, shaping.Limits{}, prior, 0); n != 40 {
+		t.Fatalf("asked again: %d", n)
+	}
+	var light Handshake
+	if n := light.Allowance(shaping.Budget{}, shaping.Limits{}, prior, 0); n == 0 {
+		t.Fatal("Lightweight pays handshakes from an open account")
+	}
+	var over Handshake
+	if n := over.Allowance(budget, shaping.Limits{}, []shaping.HandshakeWrite{{At: time.Unix(1, 0), Extra: 101}}, 0); n != 0 {
+		t.Fatalf("after a message its charge refuses: %d", n)
+	}
+	window := shaping.Lightweight()
+	window.Defaults[shaping.ClassHandshake] = "ongoing"
+	var pending Handshake
+	// The first message's baseline cannot enlarge the allowance before
+	// the attachment transfers both messages.
+	funded := []shaping.HandshakeWrite{{At: prior[0].At, Baseline: 20_000, Extra: 60}}
+	if n := pending.Allowance(window, shaping.Limits{}, funded, 0); n != window.Accounts["ongoing"].FloorBytes-60 {
+		t.Fatalf("before the attachment: %d", n)
+	}
+}
+
+func balanceBudget(name string, a shaping.Account) shaping.Budget {
+	a.Kind = shaping.KindBalance
+	return shaping.Budget{
+		Accounts: map[string]shaping.Account{name: a},
+		Charges:  map[string][][]string{name: {{name}}},
+		Defaults: map[shaping.UnitClass]string{shaping.ClassRecord: name, shaping.ClassHandshake: name},
+	}
+}
+
+// Disabling shaping freezes the local accounts too: they accrue nothing
+// and pay nothing until it is enabled again, without a second initial.
+func TestDisableFreezesLocalAccounts(t *testing.T) {
+	var b Book
+	budget := shaping.Lightweight()
+	l := shaping.Limits{Accounts: map[string]shaping.Account{"cap": {Kind: shaping.KindBalance, Ceiling: 1000, PerSec: 100}},
+		Require: []shaping.Requirement{{Account: "cap"}}}
+	b.Install(&budget, &l)
+	b.At(2_000_000, 2)
+	if got := b.Readings(nil).Local["cap"]; got.Left != 200 || got.CreditedBytes != 200 {
+		t.Fatalf("enabled %+v", got)
+	}
+	b.Install(nil, &l)
+	b.At(7_000_000, 7)
+	if got := b.Readings(nil).Local["cap"]; got.Balance != 200 || got.Left != 0 || got.CreditedBytes != 200 {
+		t.Fatalf("disabled %+v", got)
+	}
+	b.Install(&budget, &l)
+	b.At(8_000_000, 8)
+	if got := b.Readings(nil).Local["cap"]; got.Balance != 300 || got.Left != 300 || got.CreditedBytes != 300 {
+		t.Fatalf("enabled again %+v", got)
+	}
+}
+
+// An account with a zero ceiling exists: raising the ceiling later does
+// not grant initial.
+func TestZeroCeilingGetsNoLaterInitial(t *testing.T) {
+	var b Book
+	zero := balanceBudget("head", shaping.Account{})
+	l := shaping.Limits{}
+	b.Install(&zero, &l)
+	raised := balanceBudget("head", shaping.Account{Ceiling: 32768, Initial: 32768})
+	b.Install(&raised, &l)
+	if got := b.Readings(nil).Accounts["head"]; got.Balance != 0 || got.CreditedBytes != 0 {
+		t.Fatalf("head %+v", got)
+	}
+}
+
+// release releases n bytes of the gated balance "burst" on scope sc.
+func release(t *testing.T, b *Book, sc *Scope, n uint64) {
+	t.Helper()
+	ref, _, ok := b.Names().Account("burst")
+	if !ok {
+		t.Fatal("no account burst")
+	}
+	b.Transfer(sc, &shaping.Transfer{Op: shaping.Release, Account: ref, Len: n, For: time.Hour})
+}
+
+// A settlement while frozen voids the unproved part; the unused part of
+// its tranche keeps its original expiry.
+func TestFrozenTrancheVoidsUnproved(t *testing.T) {
+	var b Book
+	budget, l := balanceBudget("burst", shaping.Account{Ceiling: 100, Initial: 100, Gated: true}), shaping.Limits{}
+	b.Install(&budget, &l)
+	release(t, &b, nil, 100)
+	var pm Payment
+	if paid := b.Pay(&pm, nil, b.Charge(shaping.ClassRecord, 0), 30); paid != 30 {
+		t.Fatalf("paid %d", paid)
+	}
+	b.Commit(&pm)
+	other := balanceBudget("other", shaping.Account{Ceiling: 1})
+	b.Install(&other, &l)
+	b.Settle(&pm)
+	if got := b.Readings(nil).Accounts["burst"]; got.Left != 0 || got.VoidBytes != 30 || got.ExpiredBytes != 0 || got.ReservedBytes != 0 {
+		t.Fatalf("frozen burst %+v", got)
+	}
+	b.Install(&budget, &l)
+	if got := b.Readings(nil).Accounts["burst"]; got.Left != 70 || got.VoidBytes != 30 || got.ExpiredBytes != 0 || got.ReservedBytes != 0 {
+		t.Fatalf("burst %+v", got)
+	}
+}
+
+// A settlement after thaw returns unproved bytes to the original tranche.
+func TestTrancheSettledAfterThaw(t *testing.T) {
+	var b Book
+	budget, l := balanceBudget("burst", shaping.Account{Ceiling: 100, Initial: 100, Gated: true}), shaping.Limits{}
+	b.Install(&budget, &l)
+	release(t, &b, nil, 100)
+	var pm Payment
+	b.Pay(&pm, nil, b.Charge(shaping.ClassRecord, 0), 30)
+	b.Commit(&pm)
+	other := balanceBudget("other", shaping.Account{Ceiling: 1})
+	b.Install(&other, &l)
+	b.Install(&budget, &l)
+	b.Settle(&pm)
+	if got := b.Readings(nil).Accounts["burst"]; got.Left != 100 || got.VoidBytes != 0 || got.ExpiredBytes != 0 || got.ReservedBytes != 0 {
+		t.Fatalf("burst %+v", got)
+	}
+}
+
+func TestWidenedWindowUsesOnlyKeptBaseline(t *testing.T) {
+	var b Book
+	budget, limits := shaping.Lightweight(), shaping.Limits{}
+	budget.Accounts["ongoing"] = shaping.Account{Kind: shaping.KindWindow, WindowSeconds: 2, ExtraBytesPPM: 1_000_000}
+	b.Install(&budget, &limits)
+	b.Ordinary(nil, 0, 1000, false)
+	b.At(5_000_000, 5)
+	budget.Accounts["ongoing"] = shaping.Account{Kind: shaping.KindWindow, WindowSeconds: 10, ExtraBytesPPM: 1_000_000}
+	b.Install(&budget, &limits)
+	b.Ordinary(nil, 0, 50, false) // a late completion of a discarded bin
+	b.Ordinary(nil, 4, 100, false)
+	if got := b.Readings(nil).Accounts["ongoing"]; got.BaselineBytes != 100 || got.Left != 100 {
+		t.Fatalf("widened window: %+v", got)
+	}
+}
+
+// A tranche counts against the bound until it expires, also when units
+// have reserved all of it.
+func TestUsedTranchesCountUntilExpiry(t *testing.T) {
+	var b Book
+	budget, l := balanceBudget("burst", shaping.Account{Ceiling: 1000, Initial: 1000, Gated: true}), shaping.Limits{}
+	b.Install(&budget, &l)
+	pms := make([]Payment, shaping.MaxTranches)
+	for i := range pms {
+		release(t, &b, nil, 10)
+		if paid := b.Pay(&pms[i], nil, b.Charge(shaping.ClassRecord, 0), 10); paid != 10 {
+			t.Fatalf("paid %d", paid)
+		}
+	}
+	release(t, &b, nil, 10)
+	if got := b.Readings(nil).Accounts["burst"]; got.ReleasedBytes != 10*shaping.MaxTranches || got.Balance != 1000-10*shaping.MaxTranches {
+		t.Fatalf("burst %+v", got)
+	}
+	for i := range pms {
+		b.Settle(&pms[i])
+	}
+}
+
+// Ending an attachment voids its balance and later unproved returns. An
+// unused release is dropped and cannot later expire in the retired scope.
+func TestEndVoidsBalanceAndUnprovedReturns(t *testing.T) {
+	var b Book
+	budget, l := balanceBudget("burst", shaping.Account{Scope: shaping.ScopePipe, Ceiling: 100, Initial: 100, Gated: true}), shaping.Limits{}
+	sc := NewScope()
+	b.Attach(sc)
+	b.Install(&budget, &l)
+	release(t, &b, sc, 50)
+	var pm Payment
+	if paid := b.Pay(&pm, sc, b.Charge(shaping.ClassRecord, 0), 30); paid != 30 {
+		t.Fatalf("paid %d", paid)
+	}
+	b.Commit(&pm)
+	b.End(sc)
+	if got := b.Readings(nil).Accounts["burst"]; got.VoidBytes != 50 || got.ExpiredBytes != 0 || got.ReservedBytes != 30 {
+		t.Fatalf("ended burst %+v", got)
+	}
+	b.At(uint64(time.Hour/time.Microsecond), int64(time.Hour/time.Second))
+	b.Settle(&pm)
+	if got := b.Readings(nil).Accounts["burst"]; got.VoidBytes != 80 || got.ExpiredBytes != 0 || got.ReservedBytes != 0 {
+		t.Fatalf("burst %+v", got)
+	}
+}
+
+// A direction account discarded among the frozen ones ends with what each
+// attachment paid from it: defined again, it is a new account.
+func TestEvictedAccountEndsAttachmentShares(t *testing.T) {
+	var b Book
+	l := shaping.Limits{}
+	sc := NewScope()
+	b.Attach(sc)
+	x := balanceBudget("x", shaping.Account{Ceiling: 100, Initial: 100})
+	b.Install(&x, &l)
+	var pm Payment
+	b.Pay(&pm, sc, b.Charge(shaping.ClassRecord, 0), 10)
+	b.Commit(&pm)
+	b.Prove(&pm, 10)
+	b.Settle(&pm)
+	for round := range 2 {
+		many := shaping.Budget{Accounts: map[string]shaping.Account{}, Charges: map[string][][]string{}}
+		for i := range shaping.MaxAccounts {
+			name := fmt.Sprintf("a%d-%d", round, i)
+			many.Accounts[name] = shaping.Account{Kind: shaping.KindOpen}
+			many.Charges[name] = [][]string{{name}}
+		}
+		b.Install(&many, &l)
+	}
+	b.Install(&x, &l)
+	if got := b.Readings(sc).Accounts["x"]; got.ConsumedBytes != 0 {
+		t.Fatalf("x of the attachment %+v", got)
+	}
+	if got := b.Readings(nil).Accounts["x"]; got.ConsumedBytes != 0 || got.Balance != 100 {
+		t.Fatalf("x %+v", got)
+	}
+}
+
+// Moving a prefix of a payment moves the shortfall those bytes passed
+// down the chain: it is counted when they are committed, not before.
+func TestTakeMovesShortfall(t *testing.T) {
+	var b Book
+	budget := shaping.Budget{
+		Accounts: map[string]shaping.Account{"a": {Kind: shaping.KindBalance, Ceiling: 10, Initial: 10},
+			"z": {Kind: shaping.KindBalance, Ceiling: 100, Initial: 100}},
+		Charges:  map[string][][]string{"az": {{"a", "z"}}},
+		Defaults: map[shaping.UnitClass]string{shaping.ClassRecord: "az"},
+	}
+	l := shaping.Limits{}
+	b.Install(&budget, &l)
+	var pm Payment
+	if paid := b.Pay(&pm, nil, b.Charge(shaping.ClassRecord, 0), 30); paid != 30 {
+		t.Fatalf("paid %d", paid)
+	}
+	part := b.Take(&pm, 15)
+	b.Commit(&part)
+	if got := b.Readings(nil).Accounts["a"]; got.ShortBytes != 5 {
+		t.Fatalf("a after the first part %+v", got)
+	}
+	b.Settle(&pm) // the rest is withdrawn before it is handed off
+	b.Prove(&part, 15)
+	b.Settle(&part)
+	if got := b.Readings(nil).Accounts["a"]; got.ShortBytes != 5 || got.ConsumedBytes != 10 {
+		t.Fatalf("a %+v", got)
+	}
+	if got := b.Readings(nil).Accounts["z"]; got.ConsumedBytes != 5 || got.Balance != 95 {
+		t.Fatalf("z %+v", got)
+	}
+}
+
+// The receipts of an Establish transfer together or not at all; the
+// attachment they would have started leaves nothing in the readings.
+func TestTransferHandshakeIsAtomic(t *testing.T) {
+	var b Book
+	budget := shaping.Lightweight()
+	budget.Accounts["entry"] = shaping.Account{Kind: shaping.KindBalance, Ceiling: 500, Initial: 500}
+	budget.Accounts["head"] = shaping.Account{Scope: shaping.ScopePipe, Kind: shaping.KindBalance, Ceiling: 50, Initial: 50}
+	budget.Charges["entry"] = [][]string{{"entry"}}
+	budget.Defaults[shaping.ClassHandshake] = "entry"
+	l := shaping.Limits{}
+	failed := NewScope()
+	b.Attach(failed)
+	b.Install(&budget, &l)
+	at := func(*shaping.HandshakeWrite) int64 { return 0 }
+	refused := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Baseline: 200, Extra: 300}, {At: time.Unix(1, 0), Baseline: 200, Extra: 300}}
+	if b.TransferHandshake(failed, refused, at) {
+		t.Fatal("600 optional bytes transferred from 500")
+	}
+	r := b.Readings(nil)
+	if got := r.Accounts["entry"]; got.Balance != 500 || got.ReservedBytes != 0 || got.ConsumedBytes != 0 || got.VoidBytes != 0 {
+		t.Fatalf("entry after the refusal %+v", got)
+	}
+	if got := r.Accounts["ongoing"]; got.BaselineBytes != 0 {
+		t.Fatalf("ongoing after the refusal %+v", got)
+	}
+	if got := r.Accounts["head"]; got.CreditedBytes != 0 || got.VoidBytes != 0 {
+		t.Fatalf("head after the refusal %+v", got)
+	}
+	if got := b.Readings(failed); got.Accounts != nil || got.Local != nil {
+		t.Fatalf("the failed attachment reads %+v", got.Accounts)
+	}
+	b.End(failed)
+	if got := b.Readings(nil).Accounts["head"]; got.CreditedBytes != 0 || got.VoidBytes != 0 {
+		t.Fatalf("head after the end %+v", got)
+	}
+	sc := NewScope()
+	b.Attach(sc)
+	accepted := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Baseline: 200, Extra: 300}, {At: time.Unix(1, 0), Baseline: 200, Extra: 200}}
+	if !b.TransferHandshake(sc, accepted, at) {
+		t.Fatal("500 optional bytes refused")
+	}
+	r = b.Readings(nil)
+	if got := r.Accounts["entry"]; got.Balance != 0 || got.ConsumedBytes != 500 {
+		t.Fatalf("entry %+v", got)
+	}
+	if got := r.Accounts["ongoing"]; got.BaselineBytes != 400 {
+		t.Fatalf("ongoing %+v", got)
+	}
+}
+
+// A replacement that leaves a charge's accounts as they were keeps the
+// charge: what was paid under it is not admitted again.
+func TestReplacementKeepsUnchangedCharge(t *testing.T) {
+	var b Book
+	budget, l := balanceBudget("head", shaping.Account{Ceiling: 100, Initial: 100}), shaping.Limits{}
+	b.Install(&budget, &l)
+	c := b.Charge(shaping.ClassRecord, 0)
+	more := balanceBudget("head", shaping.Account{Ceiling: 200})
+	more.Accounts["another"] = shaping.Account{Kind: shaping.KindOpen}
+	more.Charges["another"] = [][]string{{"another"}}
+	b.Install(&more, &l)
+	if b.Charge(shaping.ClassRecord, 0) != c {
+		t.Fatal("an unchanged charge became another one")
+	}
+	h, _ := b.Names().Charge("another")
+	if b.Charge(shaping.ClassRecord, h) == c {
+		t.Fatal("another charge took its place")
+	}
+	moved := balanceBudget("head", shaping.Account{Ceiling: 100})
+	moved.Accounts["head"] = shaping.Account{Kind: shaping.KindWindow, WindowSeconds: 1}
+	b.Install(&moved, &l)
+	if b.Charge(shaping.ClassRecord, 0) == c {
+		t.Fatal("a charge of another account kept its identity")
+	}
+}

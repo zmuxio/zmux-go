@@ -24,12 +24,11 @@ func (f *rateFeeder) ack(sent, now Time, n uint64) {
 	const iv = 100 * Millisecond
 	ol := f.p.out.lanes[0]
 	ps := &f.p.out.snd
-	start := f.end
 	f.end += n
 	ol.pos, ol.acked, ps.so = f.end, f.end, f.end
-	ol.segs = []sendSeg{{pos: start, end: f.end, so: start}}
-	ps.samples = []sample{{end: f.end, sent: sent, firstSentAt: sent, delivered: ps.delivered,
-		deliveredAt: now.Add(-iv), bubble: true, backlog: f.backlog}}
+	ps.samples = fifo[sample]{}
+	ps.samples.push(sample{end: f.end, sent: sent, firstSentAt: sent, delivered: ps.cum,
+		deliveredAt: now.Add(-iv), bubble: true, backlog: f.backlog})
 	ps.deliveredAt = now.Add(-iv)
 	f.a.advanced(f.p, ol, wire.AckEntry{Position: f.end}, now)
 }

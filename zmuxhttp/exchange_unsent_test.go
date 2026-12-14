@@ -1,6 +1,7 @@
 package zmuxhttp
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -26,10 +27,18 @@ func unsentOf(t *testing.T, w any) uint64 {
 // piece and the sealed pieces not handed to the transport. A held request
 // keeps its piece out of the count.
 func TestExchangeClientUnsent(t *testing.T) {
-	got := make(chan struct{}, 4)
+	got := make(chan error, 1)
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		got <- struct{}{}
+		var header [exAuthLen]byte
+		_, err := io.ReadFull(r.Body, header[:])
+		if err != nil || parseExAuth(&header).kind == exKindUp {
+			select {
+			case got <- err:
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}
 		select { // held until the carrier ends
 		case <-r.Context().Done():
 		case <-release:
@@ -55,7 +64,9 @@ func TestExchangeClientUnsent(t *testing.T) {
 	if _, err := p.W.Write(make([]byte, piece)); err != nil { // sealed at once
 		t.Fatal(err)
 	}
-	<-got // the request holds the piece: handed to the transport
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
 	if n := unsentOf(t, p.W); n != 0 {
 		t.Fatalf("handed off: %d", n)
 	}

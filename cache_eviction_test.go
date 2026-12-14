@@ -4,7 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"os"
+	"os/exec"
 	"strconv"
 	"testing"
 	"time"
@@ -381,22 +382,45 @@ func TestCacheBoundConfiguration(t *testing.T) {
 	wantEvicted(t, single, "A")
 }
 
-// E9: per-operation work does not grow with the table.
+const cacheEvictionAllocChild = "ZMUX_TEST_CACHE_EVICTION_ALLOC_CHILD"
+
+// E9: per-operation allocations do not grow with the table.
 func TestCacheEvictionAllocationsConstant(t *testing.T) {
+	if os.Getenv(cacheEvictionAllocChild) != "1" {
+		// AllocsPerRun counts allocations in the whole process. Run only
+		// this test, with automatic GC and the flight recorder disabled.
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCacheEvictionAllocationsConstant$", "-test.timeout=10s")
+		cmd.Env = append(cmd.Environ(), cacheEvictionAllocChild+"=1", "GOGC=off", "GOMEMLIMIT=off")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("allocation test subprocess: %v\n%s", err, out)
+		}
+		return
+	}
+
+	const runs = 200
 	allocs := func(size int) float64 {
 		cc := evictionCache(t, CarrierCacheOptions{MaxEntries: size})
+		// Reserve room for every distinct insertion, including the warm-up.
+		// This keeps map growth and tombstones out of the eviction measurement.
+		cc.m = make(map[CarrierCacheKey]*cacheEntry, size+runs+1)
 		for i := range size {
 			report(t, cc, ek(strconv.Itoa(i)), CacheUsable)
 		}
-		keys := make([]CarrierCacheKey, 300)
+		keys := make([]CarrierCacheKey, runs+1)
 		for j := range keys {
-			keys[j] = ek(fmt.Sprintf("new-%06d", j))
+			keys[j] = ek("new-" + strconv.Itoa(j))
 		}
 		i := 0
-		return testing.AllocsPerRun(200, func() {
-			_ = cc.update(keys[i], CacheUsable, CarrierObservation{})
+		n := testing.AllocsPerRun(runs, func() {
+			if err := cc.update(keys[i], CacheUsable, CarrierObservation{}); err != nil {
+				t.Fatal(err)
+			}
 			i++
 		})
+		if got := cc.Stats(); got != (CarrierCacheStats{Entries: size, Evictions: runs + 1}) {
+			t.Fatalf("cache after insertions at size %d: %+v", size, got)
+		}
+		return n
 	}
 	if small, large := allocs(16), allocs(DefaultCarrierCacheEntries); small != large {
 		t.Fatalf("allocations %v at 16 entries, %v at %d", small, large, DefaultCarrierCacheEntries)

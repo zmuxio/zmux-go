@@ -91,7 +91,9 @@ func TestControllerSuppressionFollowsActualCandidateStart(t *testing.T) {
 	key := CarrierCacheKey{Key: "first", Kind: CarrierRaw}
 	other := CarrierCacheKey{Key: "second", Kind: CarrierRaw}
 	starts := dueStarts{}
-	block := func() { cache.suppressStart(key, starts.opportunity(key), BlockDialAfter, nil, time.Time{}) }
+	block := func() {
+		cache.suppressStart(key, starts.opportunity(key), BlockDialAfter, nil, time.Time{}, time.Time{})
+	}
 	block()
 	starts.started(other)
 	block()

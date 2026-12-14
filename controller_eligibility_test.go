@@ -42,7 +42,7 @@ func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		started := make(chan OpenRequest, 1)
 		candidate := recoveryTestCandidate("bound", "bound", Both)
 		candidate.Open = func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
@@ -129,7 +129,7 @@ func TestCandidateEligibilityDirectionalSelectionAndFence(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		a, b := recoveryTestCandidate("a", "a", Both), recoveryTestCandidate("b", "b", Both)
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.ClockDomain})
 		for range 3 {
@@ -231,7 +231,7 @@ func TestCandidateEligibilityRetryAfterRetirement(t *testing.T) {
 				env := newMemMPEnv(t, cfg, server)
 				cleanupFakeMPEnv(t, env, clk)
 				c := env.client
-				c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+				c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 				spare := env.addPipe(t, PipeOptions{})
 				started := make(chan OpenRequest, 1)
 				candidate := recoveryTestCandidate("bound", "bound", Both)
@@ -320,6 +320,82 @@ func TestCandidateEligibilityRetryAfterRetirement(t *testing.T) {
 	}
 }
 
+// TestCandidateEligibilityExpiryCreatesNoDemand locks the S28 reading: an
+// end time that passes while no quota has a deficit starts nothing, and the
+// next ordinary demand starts the recovered candidate at once as growth. The
+// engine keeps no probation; a host that wants health windows first keeps
+// the candidate out of ordinary quotas until then.
+func TestCandidateEligibilityExpiryCreatesNoDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, cfg, server := fakeConfigs(func(c *Config) {
+			c.MaxIdleTimeout = -1
+			c.ResumeTimeout = time.Minute
+			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+		})
+		env := newMemMPEnv(t, cfg, server)
+		cleanupFakeMPEnv(t, env, clk)
+		c := env.client
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		env.addPipe(t, PipeOptions{})
+		started := make(chan OpenRequest, 1)
+		candidate := recoveryTestCandidate("old", "old", Both)
+		candidate.Open = func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
+			started <- r
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		ctl := newRecoveryTestController(t, ControllerOptions{
+			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{candidate},
+		})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := eligibilitySendReference(t, c, 4*time.Second)
+		retryAt := clk.Now().Add(6 * time.Second)
+		degraded := CandidateQualification{
+			Candidate: candidate.ID, Direction: Send, State: EligibilityDegraded, Reference: ref, RetryAt: retryAt,
+		}
+		err = sc.SetCandidateEligibility(EligibilityUpdate{Generation: 1, Sequence: 1, Qualifications: []CandidateQualification{degraded}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bootstrap, ok := c.Pipe(0)
+		if !ok {
+			t.Fatal("missing bootstrap")
+		}
+		if err := bootstrap.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// The end time passes with no deficit: nothing starts for 10 s.
+		advanceClock(clk, retryAt.Sub(clk.Now()))
+		advanceClock(clk, 10*time.Second)
+		select {
+		case r := <-started:
+			t.Fatalf("opener ran without demand: %+v", r)
+		default:
+		}
+		if v, err := sc.Snapshot(); err != nil || errors.Is(v.Block, ErrCandidateDegraded) {
+			t.Fatalf("snapshot after expiry = %+v, %v; want no degradation block", v, err)
+		}
+		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{
+			ID: "q", Count: 1, Directions: Send, Candidates: []TargetCandidate{{ID: candidate.ID}},
+		}}}}}
+		if err := sc.SetTarget(target); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case r := <-started:
+			if r.Cause != AttemptGrowth {
+				t.Fatalf("opener cause = %v, want %v", r.Cause, AttemptGrowth)
+			}
+		default:
+			t.Fatal("new demand did not start the recovered candidate")
+		}
+	})
+}
+
 func TestCandidateEligibilityRetryInvalidation(t *testing.T) {
 	for _, change := range []string{"generation", "binding", "policy", "authorization", "healthy"} {
 		t.Run(change, func(t *testing.T) {
@@ -331,7 +407,7 @@ func TestCandidateEligibilityRetryInvalidation(t *testing.T) {
 				env := newMemMPEnv(t, cfg, server)
 				cleanupFakeMPEnv(t, env, clk)
 				c := env.client
-				c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+				c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 				candidate := recoveryTestCandidate("bound", "bound", Both)
 				opts := ControllerOptions{Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{candidate}}
 				ctl := newRecoveryTestController(t, opts)
@@ -420,7 +496,7 @@ func TestCandidateEligibilityRanksWithinStageAndTier(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		a := recoveryTestCandidate("a", "a", Both)
 		worse := recoveryTestCandidate("worse", "worse", Both)
 		worse.Tier = 1
@@ -474,7 +550,7 @@ func TestCandidateDegradationGatesBeforePeerRetry(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		candidate := recoveryTestCandidate("bound", "bound", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{candidate},
@@ -506,8 +582,11 @@ func TestCandidateDegradationGatesBeforePeerRetry(t *testing.T) {
 		}
 		synctest.Wait()
 		v, err := sc.Snapshot()
-		if err != nil || v.Reason != BlockCooling || !errors.Is(v.Block, ErrCandidateDegraded) || !v.NextRetry.Equal(peerUntil) {
-			t.Fatalf("snapshot reason %v, block %v, next %v, want cooling, degraded, %v (%v)", v.Reason, v.Block, v.NextRetry, peerUntil, err)
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if v.Reason != BlockCooling || !errors.Is(v.Block, ErrCandidateDegraded) || !v.NextRetry.Equal(peerUntil) {
+			t.Fatalf("snapshot reason %v, block %v, next %v, want cooling, degraded, %v", v.Reason, v.Block, v.NextRetry, peerUntil)
 		}
 	})
 }
@@ -524,7 +603,7 @@ func TestOpenerFenceGateOrder(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		a := recoveryTestCandidate("a", "a", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{a},
@@ -572,7 +651,7 @@ func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes[0].hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		a := recoveryTestCandidate("a", "a", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{a},

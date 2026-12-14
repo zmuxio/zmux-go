@@ -33,7 +33,7 @@ func newFirstRTTHostWith(t *testing.T, cfg, server *Config, peerEdit func(*wire.
 	cc.Local.SessionNonce[0], sc.Local.SessionNonce[0] = 1, 2
 	c := newConn(cfg, cc, newClock(cfg.ClockDomain))
 	pd := c.newPipeDrv(0, PipeIO{})
-	c.pipes[0] = pd
+	c.pipes.set(0, pd)
 	scope := carrierstats.NewCarrierID()
 	info := core.CarrierInfo{Framing: core.FramingRecords, MinRTT: true, LowWater: true, ReceiveCarrier: scope}
 	c.s.AttachBootstrap(info, info, nil)
@@ -143,8 +143,8 @@ func (h firstRTTHost) joinWithOptions(t *testing.T, opts PipeOptions, complete b
 			return 0, err
 		}
 		pd := c.newPipeDrv(id, PipeIO{})
-		pd.end.opts = opts
-		c.pipes[id] = pd
+		pd.end.opts = &opts
+		c.pipes.set(id, pd)
 		if !complete {
 			return id, nil
 		}

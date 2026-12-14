@@ -26,30 +26,37 @@ const (
 )
 
 type frameDesc struct {
-	kind   descKind
-	bidi   bool
-	fin    bool
-	fresh  bool   // original STREAM range eligible for tracking
-	repair bool   // an anticipatory prefix copy on a different pipe
-	id     uint64 // stream ID, or pipe ID for PIPE_STATUS / PIPE_ABANDON
-	off    uint64
-	n      uint64
-	val    uint64
+	kind       descKind
+	bidi       bool
+	fin        bool
+	fresh      bool   // original STREAM range eligible for tracking
+	ackSlot    bool   // only the first part of a split STREAM can open an ACK interval
+	repair     bool   // an anticipatory prefix copy on a different pipe
+	reinjected bool   // this retained frame has already been scheduled again
+	id         uint64 // stream ID, or pipe ID for PIPE_STATUS / PIPE_ABANDON
+	off        uint64
+	n          uint64
+	val        uint64
 }
 
 type retained struct {
 	end        uint64 // lane position after the record carrying the frame
 	d          frameDesc
-	reinjected bool
-	sent       Time   // when the batch was handed to the carrier
-	confirm    Time   // frozen prefix repair deadline, 0 for other entries
-	serial     uint64 // stable lane-log index while its entries are retained
+	sent       Time // when the batch was handed to the carrier
+	confirm    Time // frozen prefix repair deadline, 0 for other entries
+	source     *Pipe
+	stream     *Stream
+	prev, next *retained
 }
 
 // mpSend is the multipath side storage of a sending part.
 type mpSend struct {
-	prefix       *prefixTrack
-	rr           []rrVal  // own round-robin values
+	demand      *demandEpisode
+	demandState demandEpisode
+	prefix      prefixTrack
+	rr          []rrVal // own round-robin values
+	gap         uint64  // acknowledged above the first hole, still pinned
+	ackStorage
 	acked        rangeSet // acknowledged byte ranges
 	resend       rangeSet // ranges to send again
 	oppSent      rangeSet // bytes handed off opportunistically (once each)
@@ -78,19 +85,21 @@ func (w *recWriter) logFrame(d frameDesc) {
 	if !w.retain {
 		return
 	}
-	w.descs = append(w.descs, recDesc{rec: w.recs, d: d})
+	entry := recDesc{rec: w.recs, d: d}
 	if g := w.group; g != nil {
 		frame := len(g.frames)
 		if !w.pend.on {
 			frame--
 		}
-		g.descFrames = append(g.descFrames, frame)
+		entry.frame = frame
 	}
+	w.descs = w.descs[:len(w.descs)+1]
+	w.descs[len(w.descs)-1] = entry
 }
 
 type recDesc struct {
-	rec int
-	d   frameDesc
+	rec, frame int
+	d          frameDesc
 }
 
 // retainBatch moves the logged frames of a batch into the lane's log.
@@ -99,39 +108,33 @@ func (s *Session) retainBatch(w *recWriter, ol *outLane, start, ahead uint64) {
 		return
 	}
 	m := s.mp
-	ends := m.endsBuf[:0]
-	pos := start
-	for _, r := range w.b.recs {
-		pos += uint64(recordPositionBytes(r.size))
-		ends = append(ends, pos)
-	}
-	m.endsBuf = ends
-	var serial uint64
-	if len(ol.log) > 0 {
-		serial = ol.log[len(ol.log)-1].serial + 1
-	}
+	// Descriptors follow wire order, including each rebased frozen part.
+	rec, pos := 0, start
 	var st *Stream
 	for _, rd := range w.descs {
-		e := pos
-		if rd.rec < len(ends) {
-			e = ends[rd.rec]
+		for rec <= rd.rec && rec < len(w.b.recs) {
+			pos += uint64(recordPositionBytes(w.b.recs[rec].size))
+			rec++
 		}
-		r := retained{end: e, d: rd.d, sent: s.now, serial: serial}
-		serial++
-		if rd.d.fresh && ol.prefixCount < ^uint32(0) {
+		r := ol.log.commit(retained{end: pos, d: rd.d, sent: s.now})
+		if rd.d.fresh {
 			if st == nil || st.id != rd.d.id {
 				st = s.sendOf(&rd.d)
 			}
 			if st != nil {
 				if m.prefixScheduler == nil {
+					// The scheduler has a separate, fixed share of the
+					// history floor. Neither lane growth nor scratch may use it.
+					if s.history != nil && !s.history.base.adjust(historySchedulerCost) {
+						panic("zmux: missing prepaid prefix scheduler")
+					}
 					m.prefixScheduler = &prefixScheduler{}
 				}
-				r.confirm = s.prefixDeadline(w.pipe, ahead, pos-start, rd.d.n)
+				r.confirm = s.prefixDeadline(w.pipe, ahead, rd.d.n)
 				ol.prefixCount++
-				s.trackPrefix(st, w.pipe, ol, &r)
+				s.trackPrefix(st, w.pipe, r)
 			}
 		}
-		ol.log = append(ol.log, r)
 	}
 	if s.cfg.TraceStreams {
 		for _, rd := range w.descs {
@@ -142,25 +145,21 @@ func (s *Session) retainBatch(w *recWriter, ol *outLane, start, ahead uint64) {
 		}
 	}
 	w.descs = w.descs[:0]
-	w.b.descs = w.descs
 }
 
 // ackLog pops the entries a lane acknowledgement covers.
 func (s *Session) ackLog(ol *outLane, pos uint64) {
 	i := 0
-	for i < len(ol.log) && ol.log[i].end <= pos {
-		if ol.log[i].confirm != 0 {
-			ol.log[i].confirm = 0
+	for i < ol.log.n && ol.log.at(i).end <= pos {
+		if ol.log.at(i).confirm != 0 {
+			s.unlinkOriginal(ol.log.at(i))
+			ol.log.at(i).confirm = 0
 			ol.prefixCount--
 		}
-		s.acked(&ol.log[i].d)
+		s.acked(&ol.log.at(i).d)
 		i++
 	}
-	if i > 0 {
-		n := copy(ol.log, ol.log[i:])
-		clear(ol.log[n:])
-		ol.log = ol.log[:n]
-	}
+	ol.log.drop(i)
 }
 
 // reinjectPipe marks the unacknowledged information of a pipe for sending
@@ -171,16 +170,17 @@ func (s *Session) reinjectPipe(p *Pipe) {
 	}
 	episode := false
 	for _, ol := range p.out.lanes {
-		for i := range ol.log {
-			e := &ol.log[i]
-			if e.reinjected {
+		for i := range ol.log.n {
+			e := ol.log.at(i)
+			if e.d.reinjected {
 				continue
 			}
-			e.reinjected, episode = true, true
+			e.d.reinjected, episode = true, true
 			if e.confirm != 0 {
 				e.confirm = 0
 				ol.prefixCount--
-				if st := s.sendOf(&e.d); st != nil && st.snd.mps.prefix != nil {
+				if e.stream != nil {
+					s.unlinkOriginal(e)
 					s.checkPrefixAt(maxT(1, s.now))
 				}
 			}
@@ -198,7 +198,7 @@ func (s *Session) reinjectPipe(p *Pipe) {
 		}
 	}
 	if episode {
-		s.stats.Reinjections++
+		s.pathStats().Reinjections++
 	}
 	s.checkKeepaliveSettled(p)
 	s.wakeAllWriters()
@@ -230,7 +230,19 @@ func (s *Session) acked(d *frameDesc) {
 		if d.n > 0 {
 			s.ackPrefixRepair(m, d.off, d.off+d.n)
 			s.releasePrefixCopy(m, d.off, d.off+d.n)
-			m.acked.add(d.off, d.off+d.n)
+			before := st.preFlight()
+			m.packAckIndex()
+			fresh := m.acked.add(d.off, d.off+d.n)
+			st.finishAckSlot(d)
+			if sp.state != sendDataRecvd && sp.state != sendResetRecvd {
+				s.mp.preFlight -= min(s.mp.preFlight, before-st.preFlight())
+				s.mp.release(fresh)
+				m.gap += fresh
+				s.mp.gap += fresh
+				if fresh > 0 && d.off > m.acked.prefix() {
+					s.mp.gaps.mark(&sp.q, d.off, d.off+d.n)
+				}
+			}
 			if m.resend.len() != 0 {
 				m.resend.remove(d.off, d.off+d.n)
 			}
@@ -285,10 +297,13 @@ func (s *Session) streamAckProgress(st *Stream) {
 	if pre > sp.q.base {
 		s.schedulePrefix(st, pre)
 		rel := sp.q.base
-		h := s.heldEnter(st)
+
+		s.mp.gaps.release(&sp.q, pre)
 		sp.q.release(min64(pre, sp.q.end))
-		s.heldLeave(st, h)
-		s.mp.release(min64(sp.q.base, sp.sent) - min64(rel, sp.sent))
+		s.syncUnsent(st)
+		released := min(m.gap, min64(sp.q.base, sp.sent)-min64(rel, sp.sent))
+		m.gap -= released
+		s.mp.gap -= released
 		s.sendChanged(st)
 	}
 	end := sp.q.end
@@ -348,8 +363,7 @@ func (s *Session) lost(d *frameDesc) {
 			s.queueCtl(st, ctlMaxStreamData)
 		}
 	case dMaxStreams:
-		t := typeIndex(d.bidi)
-		s.pend.maxStreams[t] = true
+		s.rem[typeIndex(d.bidi)].resend = true
 	case dDataBlocked:
 		if s.conn.blocked == s.conn.sendMax+1 {
 			s.pend.dataBlocked = true
@@ -392,11 +406,10 @@ func (s *Session) lost(d *frameDesc) {
 // dropResend removes [lo, hi) from the resend set.
 func (s *Session) dropResend(m *mpSend, lo, hi uint64) { m.resend.remove(lo, hi) }
 
-// retransmitBudget bounds the retained unacknowledged stream data: four
+// retransmitTarget bounds the retained unacknowledged stream data: four
 // times the summed delivery rate times (smoothed RTT + the peer's ack
-// delay) of the live outbound pipes, at least 1 MiB and at most the send
-// buffer.
-func (s *Session) retransmitBudget() uint64 {
+// delay) of the live outbound pipes. Already queued data needs no grant.
+func (s *Session) retransmitTarget() uint64 {
 	var sum float64
 	pd := 25 * Millisecond
 	if s.ack != nil {
@@ -411,7 +424,59 @@ func (s *Session) retransmitBudget() uint64 {
 		sum += r * float64(a.rtt.smoothed+pd) / 1e9
 	}
 	b := uint64(4 * sum)
-	return min64(max64(b, 1<<20), max64(s.sendBufferLimit(), 1<<20))
+	return max64(b, 1<<20)
+}
+
+func (st *Stream) preFlight() uint64 {
+	sp := &st.snd
+	n := min(sp.preLen, sp.sent)
+	if sp.mps != nil {
+		n -= sp.mps.acked.covered(0, n)
+	}
+	return min(n, st.retained())
+}
+
+// advanceFlight is shared by Join early data and normal handoff.
+// Every new byte already owns a funded backing.
+func (s *Session) advanceFlight(st *Stream, end uint64) {
+	sp := &st.snd
+	s.conn.sent += end - sp.sent
+	if s.mp != nil {
+		s.mp.preFlight += min(end, sp.preLen) - min(sp.sent, sp.preLen)
+		s.mp.retain(end - sp.sent)
+		if sp.mps != nil && sp.mps.demand != nil && end > max(sp.sent, sp.preLen) {
+			d := sp.mps.demand
+			d.handed += end - max(sp.sent, sp.preLen)
+			d.handoffs++
+			if end >= sp.sendEnd() {
+				sp.forgetDemand()
+			}
+		}
+	}
+	sp.sent = end
+	s.syncUnsent(st)
+}
+
+func (st *Stream) retained() uint64 {
+	sp := &st.snd
+	n := sp.sent - min(sp.q.base, sp.sent)
+	if sp.mps != nil {
+		n -= min(n, sp.mps.gap)
+	}
+	return n
+}
+
+func (s *Session) releaseRetention(st *Stream) {
+	if s.mp == nil {
+		return
+	}
+	s.mp.preFlight -= min(s.mp.preFlight, st.preFlight())
+	s.mp.release(st.retained())
+	if m := st.snd.mps; m != nil {
+		s.mp.gaps.release(&st.snd.q, ^uint64(0))
+		s.mp.gap -= m.gap
+		m.gap = 0
+	}
 }
 
 // Retention accounting (multipath only): stream bytes sent and not yet
@@ -432,20 +497,13 @@ func (m *multiPath) release(n uint64) {
 	}
 }
 
-// retainedBytes is the retained stream data.
-func (m *multiPath) retainedBytes() uint64 {
-	if m == nil {
-		return 0
-	}
-	return m.retained
-}
-
 // capRetained caps n new stream bytes to what the retransmit budget still
 // takes.
 func (s *Session) capRetained(n uint64) uint64 {
 	if s.mp == nil {
 		return n
 	}
-	b := s.retransmitBudget()
+	// All n bytes, including the preamble, already own their backing.
+	b := s.retransmitTarget()
 	return min64(n, b-min64(b, s.mp.retained))
 }

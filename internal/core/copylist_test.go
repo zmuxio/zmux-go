@@ -15,7 +15,7 @@ func TestStreamListsUnlink(t *testing.T) {
 	s.unlinkCopyMSD(st[1])
 	s.unlinkCtl(st[1])
 	var copies, ctl []uint64
-	for x := s.copyHead; x != nil; x = x.copyNext {
+	for x := s.copyHead; x != nil; x = x.ext.copyNext {
 		copies = append(copies, x.id)
 	}
 	for x := s.ctlHead; x != nil; x = x.ctlNext {
@@ -57,6 +57,7 @@ func BenchmarkGauges(b *testing.B) {
 		b.Run(map[int]string{1: "1", 10000: "10000"}[n], func(b *testing.B) {
 			s := capacitySession()
 			for i := range n {
+				s.ensureStreamIndex()
 				s.streams[uint64(4*i)] = &Stream{id: uint64(4 * i)}
 			}
 			b.ReportAllocs()

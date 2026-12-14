@@ -9,8 +9,10 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/israce"
+	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
@@ -22,7 +24,7 @@ func TestNextBatchFSealedRecordReferences(t *testing.T) {
 	frame := sealedTestFrame(1200)
 	frame[2] = 1
 	source := bytes.NewReader(frame)
-	r := &sealedReader{lower: PipeIO{R: readerOnly{source}}, o: tagOpener{}}
+	r := &sealedReader{lower: carrierHalves{R: readerOnly{source}}, o: tagOpener{}}
 	msg, err := r.ReadMessage(1200)
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +49,7 @@ func TestNextBatchFSealedRecordReferences(t *testing.T) {
 	if _, err := readMessage(r, 1200); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("short record returned %v", err)
 	}
-	r = &sealedReader{lower: PipeIO{R: readerOnly{source}}, o: rejectedRecord{}}
+	r = &sealedReader{lower: carrierHalves{R: readerOnly{source}}, o: rejectedRecord{}}
 	source.Reset(frame)
 	if _, err := readMessage(r, 1200); err == nil {
 		t.Fatal("authentication failure returned a record")
@@ -72,9 +74,39 @@ func (w *shortSealedWrite) Write(p []byte) (int, error) {
 }
 func (*shortSealedWrite) Close() error { return nil }
 
+func TestSealedGatherMatchesMessageWrite(t *testing.T) {
+	s := core.New(core.DefaultConfig(), 0)
+	info := core.CarrierInfo{Framing: core.FramingRecords}
+	s.AttachBootstrap(info, info, nil)
+	var b core.Batch
+	defer b.Discard()
+	if !s.PollTransmit(0, 0, &b, core.DefaultBatch, 0) || b.RecordCount() == 0 {
+		t.Fatal("missing initial record")
+	}
+	key := make([]byte, join.AESGCM{}.KeyLen())
+	independent := join.NewSealer(join.AESGCM{}, key)
+	w := sealedWriter{s: join.NewSealer(join.AESGCM{}, key)}
+	var scratch carrierio.FlatBuffer
+	for range 2 {
+		var want []byte
+		for _, m := range b.Messages() {
+			want = binary.BigEndian.AppendUint16(want, uint16(len(m)+independent.Overhead()))
+			var err error
+			want, err = independent.Seal(want, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := w.sealBatch(&b, &scratch)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("gathered ciphertext or nonce differs: %v", err)
+		}
+	}
+}
+
 func TestNextBatchFSealedShortWriteStopsNonceSequence(t *testing.T) {
 	w := &shortSealedWrite{}
-	out := &sealedWriter{lower: PipeIO{W: w}, s: tagSealer{}}
+	out := &sealedWriter{lower: carrierHalves{W: w}, s: tagSealer{}}
 	for range 2 {
 		if err := out.WriteMessage([]byte("data")); !errors.Is(err, io.ErrShortWrite) {
 			t.Fatalf("sealed write returned %v", err)
@@ -94,7 +126,7 @@ func BenchmarkNextBatchSealedRecord(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			source := new(bytes.Reader)
-			r := &sealedReader{lower: PipeIO{R: readerOnly{source}}, o: tagOpener{}}
+			r := &sealedReader{lower: carrierHalves{R: readerOnly{source}}, o: tagOpener{}}
 			b.SetBytes(1200)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -120,7 +152,7 @@ func TestSealedReceiveAllocations(t *testing.T) {
 	for _, size := range []int{0, 1, 4095, 4096, 4097, MaxRecordSize - 16} {
 		frame := sealedTestFrame(size)
 		source := new(bytes.Reader)
-		r := &sealedReader{lower: PipeIO{R: readerOnly{source}}, o: tagOpener{}}
+		r := &sealedReader{lower: carrierHalves{R: readerOnly{source}}, o: tagOpener{}}
 		n := testing.AllocsPerRun(100, func() {
 			source.Reset(frame)
 			msg, err := r.ReadMessage(size)
@@ -189,7 +221,7 @@ func TestSealedReceiveTerminalRecord(t *testing.T) {
 		if messages {
 			input.Reset(frame[2:])
 		}
-		r := &sealedReader{lower: PipeIO{R: input}, o: tagOpener{}, msgs: messages}
+		r := &sealedReader{lower: carrierHalves{R: input}, o: tagOpener{}, msgs: messages}
 		m, err := readMessage(r, 1)
 		if err != nil {
 			t.Fatal(err)
@@ -308,7 +340,7 @@ func (s *countingSealer) Seal(dst, pt []byte) ([]byte, error) {
 func TestSealedShortWritesKeepCiphertext(t *testing.T) {
 	s := new(countingSealer)
 	w := &suffixWriter{t: t}
-	out := &sealedWriter{lower: PipeIO{W: w}, s: s}
+	out := &sealedWriter{lower: carrierHalves{W: w}, s: s}
 	prev := 0
 	err := out.writeMessages([][]byte{[]byte("payload")}, func(n int) {
 		if n <= prev || n != w.at {

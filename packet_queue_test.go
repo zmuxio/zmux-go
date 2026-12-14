@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -89,7 +90,7 @@ func testPacketTryBounded(t *testing.T, name string) {
 
 // fillWindow writes until the peer's stream window is used up and the
 // queue holds packets, returning the next sequence number.
-// fillQueue is a stream queue bound above everything fillWindow and the
+// fillQueue sets both the session and stream queue bounds above everything fillWindow and the
 // tests after it queue, so none of their packets is evicted.
 const fillQueue = 1024
 
@@ -129,7 +130,7 @@ func TestPacketStreamBlockingWriteInQueue(t *testing.T) {
 func testPacketBlocking(t *testing.T, cancel bool) {
 	t.Helper()
 	a, b := net.Pipe()
-	cfg := &Config{EnableDatagrams: true, DatagramStreamQueue: fillQueue}
+	cfg := &Config{EnableDatagrams: true, DatagramSendQueue: fillQueue, DatagramStreamQueue: fillQueue}
 	client, server := pair(t, a, b, cfg, cfg)
 	ctx := t.Context()
 	cs, ss := openPackets(t, ctx, client, server)
@@ -198,6 +199,7 @@ func TestPacketStreamLargeCapsuleSmallBuffer(t *testing.T) {
 		cs, ss := openPackets(t, ctx, client, server)
 		cs.SetSendBuffer(16 << 10)
 		w := mustPackets(t, cs, &PacketOptions{Policy: PacketStreamOnly})
+		defer runtime.KeepAlive(w) // queued writes still need their owner while the peer reads
 		r := mustPackets(t, ss, nil)
 		for i := range 3 {
 			if _, err := w.TryWritePacket(0, seqPacket(i, DefaultMaxPacket)); err != nil {
@@ -206,8 +208,11 @@ func TestPacketStreamLargeCapsuleSmallBuffer(t *testing.T) {
 		}
 		for i := range 3 {
 			pk, err := r.ReadPacket(ctx, nil)
-			if err != nil || len(pk.Data) != DefaultMaxPacket || int(binary.BigEndian.Uint32(pk.Data)) != i {
-				t.Fatalf("packet %d: %d bytes, %v", i, len(pk.Data), err)
+			if err != nil {
+				t.Fatalf("read packet: %v", err)
+			}
+			if len(pk.Data) != DefaultMaxPacket || int(binary.BigEndian.Uint32(pk.Data)) != i {
+				t.Fatalf("packet %d: %d bytes", i, len(pk.Data))
 			}
 		}
 	})
@@ -218,7 +223,7 @@ func TestPacketStreamQueuedDeadline(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		cfg := &Config{EnableDatagrams: true, DatagramStreamQueue: fillQueue}
+		cfg := &Config{EnableDatagrams: true, DatagramSendQueue: fillQueue, DatagramStreamQueue: fillQueue}
 		client, server := pair(t, a, b, cfg, cfg)
 		ctx := t.Context()
 		cs, ss := openPackets(t, ctx, client, server)
@@ -252,9 +257,9 @@ func TestPacketStreamQueuedDeadline(t *testing.T) {
 	})
 }
 
-// Z3-T13: under PreferDatagram a packet above the TLS record bound but
-// within the structural datagram limit is refused as too large, never
-// sent as a capsule.
+// Z3-T13 (Z17): under PreferDatagram a packet above the TLS record bound
+// but within max_datagram_frame_size cannot be sent as a datagram, so it
+// is sent as a capsule.
 func TestPacketStreamPreferDatagramRecordLimit(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -263,17 +268,20 @@ func TestPacketStreamPreferDatagramRecordLimit(t *testing.T) {
 		cfg := &Config{EnableDatagrams: true}
 		client, server := pair(t, tls.Client(a, cli), tls.Server(b, srv), cfg, cfg)
 		ctx := t.Context()
-		cs, _ := openPackets(t, ctx, client, server)
+		cs, ss := openPackets(t, ctx, client, server)
 		w := mustPackets(t, cs, nil)
 		size := cs.MaxDatagramPayload(0) + 1
 		if size > 60000 {
 			t.Fatalf("record bound %d not below the structural limit", size)
 		}
-		var tl *DatagramTooLargeError
-		if f, err := w.TryWritePacket(0, make([]byte, size)); !errors.As(err, &tl) || f != 0 {
-			t.Fatalf("%v, %v", f, err)
+		if err := w.WritePacket(ctx, 0, make([]byte, size)); err != nil {
+			t.Fatal(err)
 		}
-		if st := w.Stats(); st.DroppedTooLarge != 1 || st.SentCapsules != 0 || st.QueuedCapsules != 0 {
+		pk, err := mustPackets(t, ss, nil).ReadPacket(ctx, nil)
+		if err != nil || pk.Datagram || len(pk.Data) != size {
+			t.Fatalf("%+v, %v", pk, err)
+		}
+		if st := w.Stats(); st.DroppedTooLarge != 0 || st.SentCapsules != 1 {
 			t.Fatalf("stats %+v", st)
 		}
 	})

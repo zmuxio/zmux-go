@@ -213,33 +213,7 @@ func (f *datagramFlow) urgency(s *Session) uint8 {
 func (s *Session) enqueueDatagram(o outDgram) {
 	d := s.dgState()
 	f := d.appendDatagram(o)
-	// Copies and native submissions are never evicted. A datagram that
-	// cannot fit beside them even with every queued original gone is
-	// refused at once, and no queued original is dropped for it.
-	if held := d.copyBytes + d.nativeBytes; held > 0 && o.n > s.cfg.DatagramSendBytes-held {
-		s.dropDatagramAt(f, len(f.queue)-1, DatagramDropQueueOverflow)
-		s.countPacketOverflow(f.stream)
-		return
-	}
-	if f.stream != nil {
-		s.fitStreamBudget(f.stream, o.admission)
-	}
-	// An original that does not fit either session bound drops the oldest
-	// queued originals, never a copy. One larger than send_bytes stays
-	// once it is the only datagram holding send bytes.
-	for len(d.active) != 0 && (s.datagramSendSlots() < 0 || s.datagramSendRoom() < 0 && (d.sendCount > 1 || d.copyBytes+d.nativeBytes > 0)) {
-		oldest := d.active[0]
-		for _, q := range d.active[1:] {
-			if q.queue[0].at < oldest.queue[0].at {
-				oldest = q
-			}
-		}
-		s.dropDatagram(oldest, DatagramDropQueueOverflow)
-		s.countPacketOverflow(oldest.stream)
-	}
-	if len(f.queue) != 0 {
-		s.routeEnqueuedDatagrams(f, len(f.queue)-1)
-	}
+	s.routeEnqueuedDatagrams(f, len(f.queue)-1)
 }
 
 // appendDatagram records a reservation. Group admission reserves all capacity
@@ -360,7 +334,7 @@ func (s *Session) streamSendRoom(st *Stream) int {
 // queued and committed unsent capsules.
 func (s *Session) streamSendCharge(st *Stream) int {
 	n := 0
-	if pq := st.pkt; pq != nil {
+	if pq := st.optional().pkt; pq != nil {
 		n += pq.queued + pq.committedUnsent()
 	}
 	if s.dg != nil {
@@ -376,8 +350,8 @@ func (s *Session) streamSendCharge(st *Stream) int {
 // one each. DgramStreamQ bounds it.
 func (s *Session) streamSendEntries(st *Stream) int {
 	n := 0
-	if pq := st.pkt; pq != nil {
-		n += len(pq.q) + pq.committedUnsentCount()
+	if pq := st.optional().pkt; pq != nil {
+		n += len(pq.q) + len(pq.committed)
 	}
 	if s.dg != nil {
 		if f := s.dg.flows[st]; f != nil {

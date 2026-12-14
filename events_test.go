@@ -28,7 +28,7 @@ func drainEvents(q *eventQueue) []Event {
 func (e *eventQueue) snapshot() []Event {
 	var out []Event
 	for n := e.head; n != nil; n = n.next {
-		out = append(out, n.ev)
+		out = append(out, n.event())
 	}
 	return out
 }
@@ -113,8 +113,8 @@ func TestEventQueueRetireRemovesEveryPipeKey(t *testing.T) {
 			want++
 		}
 	}
-	if other != want || len(q.idx) != want+1 {
-		t.Fatalf("%d events of the other pipe, want %d (%d keys)", other, want, len(q.idx))
+	if other != want || q.len() != want+1 {
+		t.Fatalf("%d events of the other pipe, want %d (%d keys)", other, want, q.len())
 	}
 }
 
@@ -522,5 +522,45 @@ func TestEventQueueFrozenAtEnd(t *testing.T) {
 	}
 	if _, err := e.client.NextEvent(ctx); err == nil || ctx.Err() != nil {
 		t.Fatalf("after the events: %v", err)
+	}
+}
+
+func TestEventQueueSmallIndex(t *testing.T) {
+	var q eventQueue
+	for id := range smallEventQueue {
+		q.push(Event{Kind: EventPipeAdded, PipeID: PipeID(id)})
+	}
+	if q.idx != nil {
+		t.Fatal("indexed a short list")
+	}
+	q.push(Event{Kind: EventEpochCommitted, Epoch: 1})
+	if q.idx == nil {
+		t.Fatal("no index after promotion")
+	}
+	for id := range smallEventQueue {
+		ev, ok := q.pop()
+		if !ok || ev.Kind != EventPipeAdded || ev.PipeID != PipeID(id) {
+			t.Fatalf("event %d: %+v", id, ev)
+		}
+	}
+	q.push(Event{Kind: EventEpochCommitted, Epoch: 2})
+	if q.idx != nil || q.len() != 1 {
+		t.Fatal("failed to coalesce after demotion")
+	}
+	if ev, ok := q.pop(); !ok || ev.Epoch != 2 {
+		t.Fatalf("latest epoch: %+v", ev)
+	}
+}
+
+func TestEventQueueHeldPipeAndTierShareNumber(t *testing.T) {
+	var hold joinEventHold
+	q := eventQueue{held: map[uint64]*joinEventHold{7: &hold}}
+	q.push(Event{Kind: EventPipeAdded, PipeID: 7})
+	q.push(Event{Kind: EventTierSaturation, Priority: 7})
+	if ev, ok := q.pop(); !ok || ev.Kind != EventTierSaturation || ev.Priority != 7 {
+		t.Fatalf("tier event held for unrelated pipe: %+v", ev)
+	}
+	if ev, ok := hold.queue.pop(); !ok || ev.Kind != EventPipeAdded || ev.PipeID != 7 {
+		t.Fatalf("lost held pipe event: %+v", ev)
 	}
 }

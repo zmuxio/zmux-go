@@ -63,28 +63,19 @@ func (s *Session) ackBeyondSent(e wire.AckEntry) *wire.Error {
 func (s *Session) mpAdvanced(p *Pipe, ol *outLane, ps *pipeSend, now Time, delivered bool) {
 	a := p.mp
 	a.lastAdvance = now
-	if len(ps.samples) == 0 {
+	if ps.samples.n == 0 && ps.cum >= ps.elicitEnd {
 		a.unacked = false
 		s.setAhead(p, aheadSnap{})
-	} else {
-		a.unacked, a.oldestAt = true, ps.samples[0].sent
-		s.setAhead(p, ps.samples[0].ahead)
+	} else if ps.samples.n != 0 {
+		a.unacked, a.oldestAt = true, ps.samples.at(0).sent
+		s.setAhead(p, ps.samples.at(0).ahead)
 	}
 	if delivered && a.health.send.running {
 		a.deliveryAt, a.deliveryGen, a.deliveryCost = now, a.health.send.generation, s.stallCost(a)
 	}
-	switch a.out {
-	case OutSuspect:
-		if _, st := s.writeStall(p); !st {
-			a.out = OutActive
-			s.startProbation(p)
-			s.emitPipeState(p)
-			s.checkTakeover()
-			s.checkResumed()
-		}
-	case OutNone, OutJoining, OutActive, OutDraining, OutFailed, OutClosed, OutRetired:
-		// An acknowledgement changes no other state: joinConfirmed, not an
-		// acknowledgement, makes a joining direction active.
+	if a.out == OutSuspect {
+		a.recoveryAcked = true
+		s.tryRecoverPipe(p)
 	}
 	s.revalAcked(p)
 	s.pingsAcked(p)
@@ -93,6 +84,24 @@ func (s *Session) mpAdvanced(p *Pipe, ol *outLane, ps *pipeSend, now Time, deliv
 	s.armPathDeadline(p, pathDrain)
 	s.armPathDeadline(p, pathProbe)
 	s.mpLaneAdvanced(p, ol)
+}
+
+// tryRecoverPipe runs on both cumulative ACK progress and writer release.
+// An idle control lane can refuse writes even when no bytes are waiting
+// and the write stall clock is stopped.
+func (s *Session) tryRecoverPipe(p *Pipe) {
+	a := p.mp
+	if a.out != OutSuspect || !a.recoveryAcked || p.out.lanes[0].stalled() {
+		return
+	}
+	if _, stalled := s.writeStall(p); stalled {
+		return
+	}
+	a.out = OutActive
+	s.startProbation(p)
+	s.emitPipeState(p)
+	s.checkTakeover()
+	s.checkResumed()
 }
 
 // mpLaneAdvanced runs after any lane of the pipe was acknowledged further.

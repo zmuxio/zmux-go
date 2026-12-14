@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/metrics"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -172,10 +173,15 @@ func BenchmarkMultipathSpread(b *testing.B) {
 // BenchmarkMultipathHeterogeneousBulk sends a saturated stream across two
 // carrier pairs with independently paced delivery and distinct RTTs.
 func BenchmarkMultipathHeterogeneousBulk(b *testing.B) {
+	b.Run("short", func(b *testing.B) { benchmarkLinks(b, time.Millisecond, 4*time.Millisecond) })
+	b.Run("long", func(b *testing.B) { benchmarkLinks(b, 35*time.Millisecond, 55*time.Millisecond) })
+}
+func benchmarkLinks(b *testing.B, fast, slow time.Duration) {
+	b.Helper()
 	ln := netx.NewChanListener(nil, 0)
 	links := []link{
-		{d: time.Millisecond, rate: 80e6, cap: 512 << 10},
-		{d: 4 * time.Millisecond, rate: 35e6, cap: 512 << 10},
+		{d: fast, rate: 80e6, cap: max(512<<10, int(fast.Seconds()*80e6)*2)},
+		{d: slow, rate: 35e6, cap: max(512<<10, int(fast.Seconds()*80e6)*2)},
 	}
 	var dials atomic.Int32
 	env := startMPEnv(b, mpConfig(), &ListenerConfig{Config: mpConfig()},
@@ -211,8 +217,14 @@ func benchmarkBulkPair(b *testing.B, c, srv *Conn) {
 	buf := make([]byte, 64<<10)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(buf)))
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	var peak uint64
 	b.ResetTimer()
-	for range b.N {
+	for i := range b.N {
+		if i%16 == 0 {
+			metrics.Read(sample)
+			peak = max(peak, sample[0].Value.Uint64())
+		}
 		if _, err := st.Write(buf); err != nil {
 			b.Fatal(err)
 		}
@@ -221,6 +233,7 @@ func benchmarkBulkPair(b *testing.B, c, srv *Conn) {
 	_, _ = io.ReadAll(st)
 	<-got
 	b.StopTimer()
+	b.ReportMetric(float64(peak)/1e6, "peak-MB")
 	b.ReportMetric(float64(c.ConnectionStats().BytesReinjected), "reinjected-B")
 	var total float64
 	ps := c.PipeStats()

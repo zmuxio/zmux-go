@@ -206,20 +206,19 @@ func (s *Session) orderedCandidates() []*Pipe {
 // rateOf is R_p of an outbound pipe.
 func (s *Session) rateOf(p *Pipe) float64 { return p.out.snd.re.value() }
 
-// committed is the Q_p of tier saturation: bytes committed to p and not
-// yet transmitted (queuedOn). The core hands bytes over at write
-// opportunities only, so a pipe that merely refuses bytes saturates
-// nothing.
-func (s *Session) committed(p *Pipe) float64 { return float64(s.queuedOn(p)) }
-
 // notsentLowat is the carrier low-water mark of multipath sessions.
 const notsentLowat = 32 << 10
 
-// queued is Q_p of the arrival estimate: what is committed, and at least
-// the low-water mark while the carrier refuses bytes.
+// committed counts bytes, independently of write eligibility.
+func (s *Session) committed(p *Pipe) float64 { return float64(s.queuedOn(p)) }
+
+// A carrier explicitly signalling a full send buffer models the low-water
+// mark. Neither a pacing hold nor an in-progress write is that signal:
+// the latter's entire handed batch is already included in committed.
 func (s *Session) queued(p *Pipe) float64 {
 	q := s.committed(p)
-	if !s.open(p) {
+	// waitsFor clears only the refusal, even if a local limiter still holds p.
+	if p.out != nil && p.out.lanes[0].notWritable && (s.mp == nil || s.mp.openAs != p) {
 		q = max(q, notsentLowat)
 	}
 	return q
@@ -557,7 +556,7 @@ func (s *Session) readyBytes(st *Stream) uint64 {
 	if end <= off {
 		return 0
 	}
-	n := end - off
+	n := s.expectedBytes(st)
 	if st.idSet {
 		n = min64(n, sp.maxData-min64(sp.maxData, off))
 	} else if s.feat.Preamble {
@@ -590,7 +589,7 @@ type PipeSettings struct {
 	Probation    *Duration // <0: the session default; 0 disables
 	Liveness     *PipeLiveness
 	// Hold sets or clears the local hold of the attachment (MULTIPATH.md
-	// Section 9.1); ErrNotNegotiated when holding is not negotiated.
+	// Section 9.1).
 	Hold              *bool
 	ClearSendPriority bool
 	ClearSendStandby  bool
@@ -606,9 +605,6 @@ func (s *Session) SetPipe(id uint64, o PipeSettings) error {
 		return ErrInvalid
 	}
 	a := p.mp
-	if o.Hold != nil && !s.feat.Hold {
-		return ErrNotNegotiated
-	}
 	bp, bs := a.effPrio()
 	bw := a.weight
 	wasProbation := a.prob.on
@@ -626,6 +622,9 @@ func (s *Session) SetPipe(id uint64, o PipeSettings) error {
 	}
 	if o.Weight != nil {
 		a.weight = *o.Weight
+	}
+	if o.RecvPriority != nil && *o.RecvPriority != a.recvPrio || o.RecvStandby != nil && *o.RecvStandby != a.recvStandby {
+		s.pathChange()
 	}
 	req := false
 	if o.RecvPriority != nil {
@@ -806,7 +805,7 @@ func (s *Session) writeStatus(w *recWriter, q *Pipe) bool {
 			st = wire.PipeStatusStandby
 		}
 		n := 4 + varint.SizeVarint(id) + varint.SizeVarint(r.seq) + varint.SizeVarint(st) + varint.SizeVarint(r.prio)
-		if !w.controlFrame(n, true, r.seq <= qa.statusWritten, func(b []byte) []byte { return wire.AppendPipeStatus(b, id, r.seq, st, r.prio) }) {
+		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(n, true, r.seq <= qa.statusWritten, func(b []byte) []byte { return wire.AppendPipeStatus(b, id, r.seq, st, r.prio) }) {
 			return false
 		}
 		qa.statusWritten = max(qa.statusWritten, r.seq)

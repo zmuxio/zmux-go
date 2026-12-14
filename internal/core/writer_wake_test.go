@@ -75,10 +75,11 @@ func TestWriterWakeFollowingDatagram(t *testing.T) {
 		a, b = b, a
 	}
 	s.peerMaxDgram, s.gates.MaxDatagram = 65535, 65535
-	s.feat.DatagramFamily = true
+	s.feat.Family = true
 	st := &Stream{id: 4, idSet: true, bidi: true, local: true, opened: true, hasS: true}
 	st.snd.mpState().openSet = true
 	st.snd.mps.openPipe = b.id
+	s.ensureStreamIndex()
 	s.streams[st.id] = st
 	if err := s.SendDatagram(st, 0, []byte{9}); err != nil {
 		t.Fatal(err)

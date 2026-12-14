@@ -23,8 +23,7 @@ const (
 	ParamGoAway                 uint64 = 0x04528a5f
 	ParamPreamble               uint64 = 0x0439e07a
 	ParamPriority               uint64 = 0x31e7139d
-	ParamRetiredDatagramFlows   uint64 = 0x0af391ed
-	ParamDatagramFamily         uint64 = 0x27e7a042
+	ParamFamily                 uint64 = 0x27e7a042
 	ParamMultipath              uint64 = 0x30dc2978
 	ParamSessionCrypto          uint64 = 0x026f24b5
 	ParamAckThreshold           uint64 = 0x2762c7e5
@@ -34,10 +33,8 @@ const (
 	ParamResume                 uint64 = 0x0d5778ce
 	ParamCarrierDatagrams       uint64 = 0x3d274c5f
 	ParamCarrierDatagramPadding uint64 = 0x2071d4ee
-	ParamPipeHold               uint64 = 0x023f6bbd
 	ParamAckTime                uint64 = 0x3746be20
 	ParamPeerQuality            uint64 = 0x0e078660
-	ParamAppProtocols           uint64 = 0x3d4f9c2a8b1e6075 // the qmux crate's hook
 )
 
 // RecordFloor is the carrier record floor: every carrier takes records of
@@ -85,26 +82,23 @@ const (
 	HasGoAway
 	HasPreamble
 	HasPriority
-	HasDatagramFamily
+	HasFamily
 	HasMultipath
 	HasAckThreshold
 	HasPipeAck
 	HasAckDelay
 	HasLanes
 	HasResume
-	HasAppProtocols
 	HasCarrierDatagrams
 	HasSessionCrypto
 	HasCarrierDatagramPadding
-	// HasPipeHold is zmux_pipe_hold: sent only with zmux_multipath, and
-	// ignored (cleared on decoding) without it.
-	HasPipeHold
 	HasAckTime
 	HasPeerQuality
 )
 
-// HasAnyZmux are the zmux parameters whose presence identifies a zmux peer.
-const HasAnyZmux = HasRole | HasGoAway | HasPreamble | HasPriority | HasDatagramFamily | HasMultipath |
+// HasAnyZmux are the zmux parameters. Only zmux_family identifies a peer
+// of the family (SPEC.md Section 5.5); the others are used only with it.
+const HasAnyZmux = HasRole | HasGoAway | HasPreamble | HasPriority | HasFamily | HasMultipath |
 	HasAckThreshold | HasPipeAck | HasAckDelay | HasLanes | HasResume | HasCarrierDatagrams | HasSessionCrypto | HasCarrierDatagramPadding |
 	HasAckTime | HasPeerQuality
 
@@ -113,7 +107,6 @@ type Params struct {
 	// SessionCrypto is zmux_session_crypto: the Join Suites and Groups.
 	SessionCrypto        SessionCrypto
 	Locator              []byte
-	AppProtocols         [][]byte
 	GreaseValue          []byte
 	MaxIdleTimeout       uint64 // ms
 	InitialMaxData       uint64
@@ -138,16 +131,17 @@ type Params struct {
 	SessionNonce [16]byte
 	LaneKey      [16]byte
 	SecretFlags  uint8
-	// LegacyDatagrams (decoding only): an earlier zmux endpoint that
-	// sent zmux evidence but no zmux_datagram_family, with or without
-	// the retired zmux_datagram_flows. It is the same family, but its
-	// datagrams cannot be interpreted, so neither end uses them; the
-	// rest of the session is unaffected.
-	LegacyDatagrams bool
 }
 
-// IsZmux reports whether the parameters identify a zmux endpoint.
-func (p *Params) IsZmux() bool { return p.Has&HasAnyZmux != 0 }
+// IsZmux reports whether the parameters identify an endpoint of the family:
+// they contain zmux_family (SPEC.md Section 5.5). Any other block is a plain
+// QMux peer's, whatever other zmux parameters it carries.
+func (p *Params) IsZmux() bool { return p.Has&HasFamily != 0 }
+
+// HasZmuxEvidence reports whether the block contains any zmux parameter. A
+// remembered block with one cannot authorize early data (SPEC.md Section
+// 6.1.2).
+func (p *Params) HasZmuxEvidence() bool { return p.Has&HasAnyZmux != 0 }
 
 func isProhibited(id uint64) bool {
 	return id == 0x00 || id == 0x02 || id == 0x03 || (id >= 0x0a && id <= 0x10)
@@ -158,18 +152,17 @@ var paramBits = map[uint64]uint32{
 	ParamMaxStreamDataBidiRem: HasBidiRemote, ParamMaxStreamDataUni: HasUni, ParamMaxStreamsBidi: HasStreamsBidi,
 	ParamMaxStreamsUni: HasStreamsUni, ParamResetStreamAt: HasResetAt, ParamMaxDatagramFrameSize: HasDatagram,
 	ParamMaxRecordSize: HasRecordSize, ParamRole: HasRole, ParamGoAway: HasGoAway, ParamPreamble: HasPreamble,
-	ParamPriority: HasPriority, ParamDatagramFamily: HasDatagramFamily, ParamMultipath: HasMultipath, ParamSessionCrypto: HasSessionCrypto,
+	ParamPriority: HasPriority, ParamFamily: HasFamily, ParamMultipath: HasMultipath, ParamSessionCrypto: HasSessionCrypto,
 	ParamAckThreshold: HasAckThreshold, ParamPipeAck: HasPipeAck, ParamMaxAckDelay: HasAckDelay,
-	ParamMaxLanes: HasLanes, ParamResume: HasResume, ParamAppProtocols: HasAppProtocols,
+	ParamMaxLanes: HasLanes, ParamResume: HasResume,
 	ParamCarrierDatagrams:       HasCarrierDatagrams,
 	ParamCarrierDatagramPadding: HasCarrierDatagramPadding,
-	ParamPipeHold:               HasPipeHold,
 	ParamAckTime:                HasAckTime,
 	ParamPeerQuality:            HasPeerQuality,
 }
 
 // DecodeParams decodes and validates a parameter block, those of
-// the extensions included. Unknown parameters are ignored. It allocates only for the locator and application protocols.
+// the extensions included. Unknown parameters are ignored. It allocates only for the locator.
 func DecodeParams(b []byte, p *Params) *Error {
 	*p = Params{MaxRecordSize: DefaultMaxRecordSize}
 	// Duplicate detection: known parameters use the Has bits; unknown ones
@@ -177,22 +170,11 @@ func DecodeParams(b []byte, p *Params) *Error {
 	// of distinct unknown IDs costs no quadratic scan).
 	r := reader{data: Parts{Head: b}}
 	var seenUnknown []uint64
-	retiredFlows := false
 	for r.i < len(b) {
 		id := r.varint()
 		v := r.bytes(r.varint())
 		if r.bad {
 			return ErrParam("truncated parameter block")
-		}
-		if id == ParamRetiredDatagramFlows {
-			if retiredFlows {
-				return ErrParam("duplicate parameter")
-			}
-			if len(v) != 0 {
-				return ErrParam("non-empty flag parameter")
-			}
-			retiredFlows = true
-			continue
 		}
 		if isProhibited(id) {
 			return ErrParam("prohibited QUIC parameter")
@@ -210,25 +192,11 @@ func DecodeParams(b []byte, p *Params) *Error {
 			return err
 		}
 	}
-	if len(p.AppProtocols) == 0 {
-		p.Has &^= HasAppProtocols
-	}
 	slices.Sort(seenUnknown)
 	for i := 1; i < len(seenUnknown); i++ {
 		if seenUnknown[i] == seenUnknown[i-1] {
 			return ErrParam("duplicate parameter")
 		}
-	}
-	if retiredFlows || (p.IsZmux() && p.Has&HasDatagramFamily == 0) {
-		// An earlier endpoint of the same family; its datagram encoding
-		// differs, so no datagram is sent to this peer.
-		p.LegacyDatagrams = true
-		p.Has |= HasDatagramFamily
-		p.Has &^= HasDatagram
-		p.MaxDatagramFrameSize = 0
-	}
-	if p.Has&HasMultipath == 0 {
-		p.Has &^= HasPipeHold // meaningful only with zmux_multipath
 	}
 	return p.validate()
 }
@@ -244,7 +212,7 @@ func varintValue(v []byte) (uint64, *Error) {
 func (p *Params) decodeOne(id uint64, v []byte) *Error {
 	var err *Error
 	switch id {
-	case ParamResetStreamAt, ParamGoAway, ParamPriority, ParamDatagramFamily, ParamPipeAck, ParamCarrierDatagrams, ParamCarrierDatagramPadding, ParamPipeHold,
+	case ParamResetStreamAt, ParamGoAway, ParamPriority, ParamFamily, ParamPipeAck, ParamCarrierDatagrams, ParamCarrierDatagramPadding,
 		ParamAckTime, ParamPeerQuality:
 		if len(v) != 0 {
 			return ErrParam("non-empty flag parameter")
@@ -333,21 +301,6 @@ func (p *Params) decodeOne(id uint64, v []byte) *Error {
 		if err == nil && p.ResumeGrace == 0 {
 			err = ErrParam("zmux_resume grace 0")
 		}
-	case ParamAppProtocols:
-		// zmux does not define this parameter (SPEC 13.2, 13.3): a value
-		// that is not a non-empty list of varint-length-prefixed names is
-		// ignored like an unknown parameter.
-		var names [][]byte
-		for len(v) > 0 {
-			l, n := varint.ConsumeVarint(v)
-			if n == 0 || l > uint64(len(v)-n) {
-				names = nil
-				break
-			}
-			names = append(names, bytes.Clone(v[n:n+int(l)]))
-			v = v[n+int(l):]
-		}
-		p.AppProtocols = names
 	}
 	return err
 }
@@ -445,8 +398,8 @@ func AppendParams(b []byte, p *Params) ([]byte, *Error) {
 	if h&HasPriority != 0 {
 		b = appendParam(b, ParamPriority, nil)
 	}
-	if h&HasDatagramFamily != 0 {
-		b = appendParam(b, ParamDatagramFamily, nil)
+	if h&HasFamily != 0 {
+		b = appendParam(b, ParamFamily, nil)
 	}
 	if h&HasCarrierDatagrams != 0 {
 		b = appendParam(b, ParamCarrierDatagrams, nil)
@@ -462,9 +415,6 @@ func AppendParams(b []byte, p *Params) ([]byte, *Error) {
 		v = append(v, p.Locator...)
 		b = appendParam(b, ParamMultipath, v)
 		b = appendParam(b, ParamSessionCrypto, p.SessionCrypto.Append(nil))
-		if h&HasPipeHold != 0 {
-			b = appendParam(b, ParamPipeHold, nil)
-		}
 	}
 	if h&HasAckThreshold != 0 {
 		b = appendVarintParam(b, ParamAckThreshold, p.AckThreshold)
@@ -488,14 +438,6 @@ func AppendParams(b []byte, p *Params) ([]byte, *Error) {
 	}
 	if h&HasResume != 0 {
 		b = appendVarintParam(b, ParamResume, p.ResumeGrace)
-	}
-	if h&HasAppProtocols != 0 {
-		var v []byte
-		for _, a := range p.AppProtocols {
-			v = varint.AppendVarint(v, uint64(len(a)))
-			v = append(v, a...)
-		}
-		b = appendParam(b, ParamAppProtocols, v)
 	}
 	if p.GreaseID != 0 {
 		b = appendParam(b, p.GreaseID, p.GreaseValue)

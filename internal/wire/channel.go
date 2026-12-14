@@ -5,7 +5,7 @@ import "github.com/zmuxio/zmux-go/varint"
 // Channel datagrams: one DATAGRAM frame sent on a
 // carrier's own datagram channel instead of in a record, after the Pipe
 // Stream ID on channels shared by the pipes of a connection (QUIC,
-// WebTransport) and alone where the channel belongs to the pipe (HTTP/3).
+// WebTransport) and alone where the channel belongs to the pipe.
 
 // ChannelDatagramLen is the length of a channel datagram carrying n bytes
 // of DATAGRAM data, with the Pipe Stream ID id when withID.

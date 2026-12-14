@@ -19,7 +19,7 @@ func driveShaped(t *testing.T, s *Session, p *Pipe, st *Stream, step, limit Dura
 		s.PollTransmit(p.id, 0, b, DefaultBatch, now)
 		s.WriteDone(b, b.Len(), nil, now)
 		PutBatch(b)
-		if st.idSet && st.pre == nil && st.snd.sent >= st.snd.q.end {
+		if st.idSet && st.optional().pre == nil && st.snd.sent >= st.snd.q.end {
 			return
 		}
 	}
@@ -33,7 +33,7 @@ func TestSmallBurstDoesNotStall(t *testing.T) {
 		rate, burst uint64
 		openInfo    int
 	}{{1000, 1, 0}, {1000, 2, 0}, {1000, 4, 0}, {1000, 1, 300}} {
-		s, p, st := budgetSession(t, shaping.Limits{}, shaping.Budget{}, &fixedPlan{})
+		s, p, st := budgetSession(t, shaping.Limits{}, openBudget(), &fixedPlan{})
 		if c.openInfo > 0 {
 			s.feat.Preamble = true
 			if err := s.SetOpenInfo(st, make([]byte, c.openInfo)); err != nil {
@@ -62,7 +62,7 @@ func TestSmallBurstDoesNotStall(t *testing.T) {
 
 // A preamble larger than what the open gate holds goes whole, in debt.
 func TestPreambleOverdrawsOpenGate(t *testing.T) {
-	s, p, st := budgetSession(t, shaping.Limits{}, shaping.Budget{}, &fixedPlan{})
+	s, p, st := budgetSession(t, shaping.Limits{}, openBudget(), &fixedPlan{})
 	s.feat.Preamble = true
 	if err := s.SetOpenInfo(st, make([]byte, 300)); err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func TestPreambleOverdrawsOpenGate(t *testing.T) {
 // A preamble larger than the plan's largest record still opens the stream.
 func TestPreambleAboveMaxLen(t *testing.T) {
 	f := &fixedPlan{plan: shaping.RecordPlan{MaxLen: shaping.MinMaxLen}}
-	s, p, st := budgetSession(t, shaping.Limits{}, shaping.Budget{}, f)
+	s, p, st := budgetSession(t, shaping.Limits{}, openBudget(), f)
 	s.feat.Preamble = true
 	if err := s.SetOpenInfo(st, make([]byte, 300)); err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestHoldSettledOnGateChange(t *testing.T) {
 		{Set: shaping.EffectGate, Rate: 1 << 30},
 		{Set: shaping.EffectGate, Rate: 1000, Burst: 1000},
 	} {
-		s, p, _ := budgetSession(t, shaping.Limits{}, shaping.Budget{}, &fixedPlan{})
+		s, p, _ := budgetSession(t, shaping.Limits{}, openBudget(), &fixedPlan{})
 		ps := mustShape(t, s, p)
 		ps.apply(&shaping.Effects{Set: shaping.EffectGate, Rate: 1000, Burst: 100}, 0)
 		ps.bucket.tokens = -1000

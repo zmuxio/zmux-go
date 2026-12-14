@@ -217,15 +217,16 @@ func (l PipeLiveness) core() (core.PipeLiveness, error) {
 // raises nothing. While the unidirectional credit is still staged
 // (MaxIncomingUniStreams zero), uni raises the value the first
 // AcceptUniStream or HandleUniStreams moves it to. After GOAWAY no credit is sent. A negative
-// value or one above MaxStreamCredit is an ErrInvalidConfig error that
-// changes nothing.
+// value, one above MaxStreamCredit or a raise that the listener's memory
+// budget cannot cover returns ErrInvalidConfig and changes neither limit.
 func (c *Conn) RaiseIncomingStreams(bidi, uni int64) error {
 	if bidi < 0 || uni < 0 || bidi > MaxStreamCredit || uni > MaxStreamCredit {
 		return fmt.Errorf("%w: RaiseIncomingStreams %d, %d outside [0, MaxStreamCredit]", ErrInvalidConfig, bidi, uni)
 	}
 	return lockedError(c, func() error {
-		c.s.RaiseIncomingStreams(true, uint64(bidi))
-		c.s.RaiseIncomingStreams(false, uint64(uni))
+		if !c.s.RaiseIncomingStreams(uint64(bidi), uint64(uni)) {
+			return fmt.Errorf("%w: cannot reserve more incoming streams", ErrInvalidConfig)
+		}
 		return nil
 	})
 }

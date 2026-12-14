@@ -10,12 +10,16 @@ import (
 // An answer that repeats a PauseUntil a limit shortened counts it once.
 func TestRepeatedPauseCountsOnce(t *testing.T) {
 	s, p := channelSession(t, nil, false)
-	s.cfg.ShapeLimits.Profile = &shaping.ProfileLimits{WindowSeconds: 10, MaxAddedDelay: 10 * time.Millisecond}
-	s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return &gateAtShaper{at: 1 << 62} })
+	if !s.SetShapeLimits(shaping.Limits{MaxAddedDelay: 10 * time.Millisecond,
+		Accounts: map[string]shaping.Account{"local": {Kind: shaping.KindWindow, WindowSeconds: 10}},
+		Require:  []shaping.Requirement{{Account: "local"}}}) {
+		t.Fatal("limits refused")
+	}
+	s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return nopShaper{} })
 	s.SetNow(Time(Second))
 	ps := p.sh
 	if ps == nil {
-		s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return &gateAtShaper{at: 1 << 62} })
+		s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return nopShaper{} })
 		ps = p.sh
 	}
 	if ps == nil {
@@ -42,7 +46,7 @@ func TestRepeatedPauseCountsOnce(t *testing.T) {
 // write, carries that write's overhead in its lengths.
 func TestDelayedRecordFitsWhereItOpens(t *testing.T) {
 	s, p := channelSession(t, nil, false)
-	s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return &gateAtShaper{at: 1 << 62} })
+	s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return nopShaper{} })
 	ps := p.sh
 	if ps == nil {
 		t.Fatal("no pipe shape")

@@ -3,9 +3,6 @@ package core
 import (
 	"errors"
 	"testing"
-
-	"github.com/zmuxio/zmux-go/internal/wire"
-	"github.com/zmuxio/zmux-go/shaping"
 )
 
 func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
@@ -13,7 +10,7 @@ func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 	small, tcp := s.pipes[0], capacityExtra(s)
 	s.peerSeen, s.bootSetup, s.state = true, true, StateActive
 	s.peerMaxDgram, s.peerMaxRecord = 65535, 65535
-	s.feat = Features{DatagramFamily: true, CarrierDatagrams: true, Multipath: true}
+	s.feat = Features{Family: true, CarrierDatagrams: true, Multipath: true}
 	for _, p := range s.pipes {
 		p.out.lanes[0].confirmed = true
 	}
@@ -108,9 +105,8 @@ func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 	tooLarge(801, 800)
 	_ = write(800, PacketCapsule, nil)
 	s.cfg.DgramStreamSize = 800
-	_ = write(1, 0, DatagramDroppedError{Reason: DatagramDropQueueOverflow})
+	_ = write(800, PacketCapsuleQueued, nil) // Z3 also applies to a guarded path
 	s.cfg.DgramStreamSize = 2000
-	_ = write(800, PacketCapsuleQueued, nil)
 	set(wide, reliable)
 	s.DispatchCapsules()
 	if stats := s.PacketStats(st); stats.SentCapsules != 1 || stats.PendingCapsuleBytes != 800 {
@@ -126,45 +122,4 @@ func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 	poll(large, shrunk, 0) // policy changed after admission
 	set()
 	_ = write(1, 0, DatagramDroppedError{Reason: DatagramDropNoEligiblePath})
-}
-
-func TestPacketEgressRechecksBeforeShapedRecordHandoff(t *testing.T) {
-	s, p := channelSession(t, &testChannel{max: 32}, true)
-	s.peerZmux, s.peerMaxRecord = true, wire.RecordFloor
-	p.out.lanes[0].confirmed = true
-	s.SetNow(Time(Second))
-	sh := layoutShaper{maxLen: 71, flush: true, firstOnly: true}
-	budget := shaping.Budget{Profile: &shaping.ProfileLimits{WindowSeconds: 1, FloorBytes: 4}}
-	if !s.ConfigureShaper(func(uint64, uint8, int) shaping.Shaper { return sh }, budget) {
-		t.Fatal("configure shaper")
-	}
-	queueLayoutFrames(t, s, p, 1, 0)
-	st := &Stream{id: 4, idSet: true, bidi: true, hasS: true, opened: true}
-	policy := &PacketEgressPolicy{MaxPayload: 100, Candidates: []PacketEgressCandidate{{Pipe: p.id, Forms: PacketEgressRecord}}}
-	if err := s.SetPacketEgressPolicy(st, policy); err != nil {
-		t.Fatal(err)
-	}
-	req := DatagramRequest{Stream: st, PacketMax: 100, Payload: make([]byte, 65), At: s.now}
-	if admission, err := s.AdmitDatagram(req); err != nil || admission != DatagramQueued {
-		t.Fatalf("admission %v, %v", admission, err)
-	}
-	b := GetBatch()
-	defer PutBatch(b)
-	if !s.PollTransmit(p.id, 0, b, DefaultBatch, s.now) {
-		t.Fatal("missing first write")
-	}
-	s.WriteDone(b, b.Len(), nil, s.now)
-	if s.stats.DatagramsSent != 0 {
-		t.Fatal("selected a guarded DATAGRAM into the frozen suffix")
-	}
-	if err := s.SetPacketEgressPolicy(st, &PacketEgressPolicy{}); err != nil {
-		t.Fatal(err)
-	}
-	s.PollTransmit(p.id, 0, b, DefaultBatch, s.now)
-	if s.stats.DatagramsSent != 0 || s.dg.sendCount != 0 {
-		t.Fatalf("sent %d, queued %d", s.stats.DatagramsSent, s.dg.sendCount)
-	}
-	if b.Len() > 0 {
-		s.WriteDone(b, b.Len(), nil, s.now)
-	}
 }

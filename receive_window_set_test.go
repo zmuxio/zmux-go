@@ -105,22 +105,20 @@ func TestSetReceiveWindowNeverWithdrawsCredit(t *testing.T) {
 	}
 }
 
-// An initial below 4 KiB (the floor of the configured initial window) is an
-// invalid argument that changes nothing; 4096 is accepted.
-func TestSetReceiveWindowInitialBelowTheFloorIsInvalid(t *testing.T) {
+// An initial of 0 is an invalid argument that changes nothing; any
+// positive initial is accepted.
+func TestSetReceiveWindowZeroInitialIsInvalid(t *testing.T) {
 	leakcheck.Check(t)
 	as := receiveWindowPart(t)
 	if err := as.SetReceiveWindow(48<<10, 96<<10); err != nil {
 		t.Fatal(err)
 	}
-	for _, initial := range []uint64{0, 1, 4095} {
-		if err := as.SetReceiveWindow(initial, 0); !errors.Is(err, ErrInvalidConfig) {
-			t.Fatalf("SetReceiveWindow(%d, 0) = %v, want ErrInvalidConfig", initial, err)
-		}
+	if err := as.SetReceiveWindow(0, 0); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("SetReceiveWindow(0, 0) = %v, want ErrInvalidConfig", err)
 	}
-	wantReceiveWindow(t, "after the rejected calls", as, 48<<10, 96<<10)
-	if err := as.SetReceiveWindow(4096, 0); err != nil {
+	wantReceiveWindow(t, "after the rejected call", as, 48<<10, 96<<10)
+	if err := as.SetReceiveWindow(1, 0); err != nil {
 		t.Fatal(err)
 	}
-	wantReceiveWindow(t, "the floor", as, 4096, 0)
+	wantReceiveWindow(t, "the smallest", as, 1, 0)
 }

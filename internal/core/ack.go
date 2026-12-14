@@ -54,11 +54,12 @@ const (
 // detection use its cumulative acknowledgement point.
 type pipeSend struct {
 	qualityPending            *qualityInterval
-	witness                   backlogWitness
+	witness                   *backlogWitness
 	deliveryRestrictedThrough uint64
 	pace                      Deadline[*Pipe]
 	lim                       *limiter // carrier queue limiter; nil when not paced
-	samples                   []sample // per ack-eliciting batch in flight (ends in send order)
+	sampleSpace               ackSpace[sample]
+	samples                   fifo[sample] // per ack-eliciting batch in flight (ends in send order)
 	re                        rateEst
 	rtt                       rttEst // single-pipe sessions; multipath uses the attachment's
 	// The send time of the last batch an earlier advance acknowledged, and
@@ -66,7 +67,6 @@ type pipeSend struct {
 	prevSent, prevAckAt Time
 	so                  uint64 // send-order number of the next byte
 	cum                 uint64 // cumulative acknowledgement point
-	delivered           uint64
 	deliveredAt         Time
 	firstSentAt         Time
 	elicitEnd           uint64 // send order after the last ack-eliciting byte
@@ -76,8 +76,27 @@ type pipeSend struct {
 	gated bool
 }
 
-// sendSeg maps lane positions [pos, end) to send order from so.
-type sendSeg struct{ pos, end, so uint64 }
+// sendSeg maps lane positions [pos, end) to send order from so; coarse
+// when it absorbed a batch that was not contiguous in send order, so the
+// map is a lower bound inside it.
+type sendSeg struct {
+	pos, end, so uint64
+	coarse       bool
+}
+
+// laneTop returns one past the send-order number of byte pos-1 of the lane,
+// the byte from whose arrival the peer counts the entry's ACK Delay
+// (MULTIPATH.md Section 6.2); not known outside the map or inside a coarse
+// segment.
+func laneTop(ol *outLane, pos uint64) (uint64, bool) {
+	for i := range ol.segs.n {
+		g := ol.segs.at(i)
+		if g.pos < pos && pos <= g.end {
+			return g.so + (pos - g.pos), !g.coarse
+		}
+	}
+	return 0, false
+}
 
 type sample struct {
 	end         uint64
@@ -91,12 +110,58 @@ type sample struct {
 	// (MULTIPATH.md Section 7.2 step 3): its RTT sample is taken despite a
 	// suspicion since its sending when the path delivered it at its own
 	// pace (paced).
-	probe bool
+	coarse bool // multiple unpriced handoffs, no timing or rate estimate
+	probe  bool
+	stream bool // the sampled batch carried STREAM payload
 	// sent while an application-limited bubble was in flight
 	bubble bool
 	// the pipe's bytes unacknowledged ahead of it when it was sent: its
 	// own backlog, which a queue-proven range must have waited behind
 	backlog uint64
+	// The batch spans [end-lead, end+rest) in send order, all sent at sent;
+	// the bytes after end elicit nothing.
+	lead, rest uint64
+	// The latest batch after this one that elicits nothing (an
+	// acknowledgement alone), sent at tailSent over [tailStart, tailEnd);
+	// tailEnd 0 when there is none.
+	tailStart, tailEnd uint64
+	tailSent           Time
+}
+
+// byteSent returns the send time of the byte before send-order number top
+// from the samples in flight: the byte whose arrival the peer's ACK Delay
+// counts from (MULTIPATH.md Section 6.2). Bytes that elicit nothing after an
+// ack-eliciting batch (an acknowledgement the endpoint sent after a
+// PIPE_PING) arrive later than it, so the batch's own send time would
+// overstate the RTT by the gap. The time is unknown when the byte was in an
+// earlier one of several such batches, or in a batch a coarser sample
+// absorbed; the advance then gives no RTT sample.
+func byteSent(samples *fifo[sample], top uint64) (Time, bool) {
+	for k := range samples.n {
+		g := samples.at(k)
+		if top > g.end+g.rest {
+			continue
+		}
+		if g.coarse {
+			return 0, false
+		}
+		// Byte end-1 is always the batch's own.
+		if top+max(g.lead, 1) > g.end {
+			return g.sent, true
+		}
+		if k > 0 {
+			if f := samples.at(k - 1); f.tailStart < top && top <= f.tailEnd {
+				return f.tailSent, true
+			}
+		}
+		return 0, false
+	}
+	if k := samples.n; k > 0 {
+		if f := samples.at(k - 1); f.tailStart < top && top <= f.tailEnd {
+			return f.tailSent, true
+		}
+	}
+	return 0, false
 }
 
 // rttEst is RFC 9002 Section 5 with a 300 s minimum filter.
@@ -156,17 +221,18 @@ func newAckState(s *Session) *ackState {
 }
 
 // srttMax is the largest smoothed RTT over outbound lanes with a sample.
-func (a *ackState) srttMax() Duration {
+func (a *ackState) srttMax() (Duration, bool) {
 	var m Duration
+	var has bool
 	for _, p := range a.s.pipes {
 		if p.out == nil || !p.liveOut() {
 			continue
 		}
-		if d, ok := p.srtt(); ok && d > m {
-			m = d
+		if d, ok := p.srtt(); ok {
+			m, has = max(m, d), true
 		}
 	}
-	return m
+	return m, has
 }
 
 // onRecord accounts a processed inbound record of pipe p.
@@ -201,14 +267,14 @@ func (a *ackState) due(now Time) bool {
 }
 
 // paced reports whether the acknowledgement arriving now of the sample
-// ending at samples[i-1], a suspicion's PIPE_PING, came apart from that of
+// ending at samples.at(i-1), a suspicion's PIPE_PING, came apart from that of
 // the bytes acknowledged before it by at least half the time between
 // their sending: the path delivered them at their own pace, as on a path
 // whose round trip exceeds T_suspect, and the sample measures that path.
 // Released together after an outage (in one advance, or a gap that shrank
 // to nothing), the sample would measure the outage, which no sample does.
 func (ps *pipeSend) paced(i int, now Time) bool {
-	last := &ps.samples[i-1]
+	last := ps.samples.at(i - 1)
 	if i >= 2 || !ps.prevOK {
 		return false // acknowledged together with earlier bytes, or nothing to compare
 	}
@@ -373,14 +439,16 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 		// Past ackKeepMany unacknowledged entries (a peer that withholds
 		// PIPE_ACK on a pipe no limiter bounds) the newest absorbs the
 		// next: its acknowledgement covers both.
-		if k := len(ol.activity); k >= ackKeepMany {
-			ol.activity[k-1] = ol.pos
-		} else {
-			ol.activity = append(ol.activity, ol.pos)
+		if k := ol.activity.n; k >= ackKeepMany || !ol.activitySpace.push(a.s, &ol.activity, ol.pos) {
+			if k == 0 {
+				ol.activityThrough = ol.pos
+			} else {
+				*ol.activity.at(k - 1) = ol.pos
+			}
 		}
 	}
 	if w.epochAnswer != 0 {
-		ol.answers = append(ol.answers, epochAck{pos: ol.pos, n: w.epochAnswer})
+		ol.answers.push(epochAck{pos: ol.pos, n: w.epochAnswer})
 	}
 	if ol.lane != 0 && !ol.confirmed {
 		return
@@ -388,16 +456,8 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 	ps := &p.out.snd
 	so := ps.so
 	n := ol.pos - start
-	if k := len(ol.segs); k > 0 && ol.segs[k-1].end == start && (k >= ackKeepMany || ol.segs[k-1].so+(start-ol.segs[k-1].pos) == so) {
-		// Contiguous in send order, or, past ackKeepMany segments (lanes
-		// interleaving at a high batch rate, or a peer withholding
-		// PIPE_ACK), the newest absorbs the next as for activity: inside
-		// it the lane position maps to a send order at or below the true
-		// one, so the cumulative point is only reached later, never
-		// overstated, and the map takes no more memory.
-		ol.segs[k-1].end = ol.pos
-	} else {
-		ol.segs = append(ol.segs, sendSeg{pos: start, end: ol.pos, so: so})
+	if len(p.out.lanes) > 1 {
+		ol.mapSendOrder(start, so)
 	}
 	ps.so += n
 	if n != 0 && (w.deliveryRestricted) {
@@ -405,44 +465,77 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 	}
 	if w.anyElic {
 		if p.mp != nil {
-			p.mp.sentDeliveryRecords(so, w.b.recs)
+			p.mp.sentDeliveryRecords(a.s, so, w.b.recs)
 		}
 		// Send order up to the end of the last ack-eliciting record.
 		end := so + uint64(w.elicEnd)
 		if w.framing == FramingRecords {
 			end = ps.so
 		}
-		if len(ps.samples) == 0 {
+		if ps.samples.n == 0 {
 			ps.deliveredAt, ps.firstSentAt = now, now
 		}
 		ps.elicitEnd = max64(ps.elicitEnd, end)
 		bubble, epoch := ps.re.sendFlags(ps.cum)
-		smp := sample{end: end, sent: now, delivered: ps.delivered,
-			deliveredAt: ps.deliveredAt, firstSentAt: ps.firstSentAt, epoch: epoch, bubble: bubble, backlog: so - min64(so, ps.cum), ahead: ahead, probe: w.suspPing}
-		if k := len(ps.samples); k >= ackKeepMany {
-			ps.samples[k-1] = smp // as for activity: a coarser sample, not more memory
-		} else {
-			ps.samples = append(ps.samples, smp)
+		smp := sample{end: end, lead: end - so, rest: ps.so - end, sent: now, delivered: ps.cum,
+			deliveredAt: ps.deliveredAt, firstSentAt: ps.firstSentAt, epoch: epoch, bubble: bubble, backlog: so - min64(so, ps.cum), ahead: ahead, probe: w.suspPing, stream: w.dataSpent > 0}
+		if k := ps.samples.n; k >= ackKeepMany {
+			*ps.samples.at(k - 1) = smp
+		} else if !ps.sampleSpace.push(a.s, &ps.samples, smp) {
+			if k == 0 {
+				// mpAfterBatch already tracks the stall clock. Only
+				// the optional timing observation is lost.
+				ps.prevOK = false
+				return
+			}
+			// Preserve the oldest outstanding send time for stall detection.
+			// This combined interval no longer identifies a timing sample.
+			last := ps.samples.at(k - 1)
+			last.end, last.rest, last.coarse = smp.end, smp.rest, true
 		}
+	} else if k := ps.samples.n; k > 0 && n != 0 {
+		t := ps.samples.at(k - 1)
+		t.tailStart, t.tailEnd, t.tailSent = so, ps.so, now
 	}
 }
 
-// laneAcked trims a lane's send-order map to its acknowledged position and
+func (ol *outLane) mapSendOrder(start, so uint64) {
+	if k := ol.segs.n; k > 0 && ol.segs.at(k-1).end == start && (k >= ackKeepMany || ol.segs.at(k-1).so+(start-ol.segs.at(k-1).pos) == so) {
+		// Contiguous in send order, or, past ackKeepMany segments (lanes
+		// interleaving at a high batch rate, or a peer withholding
+		// PIPE_ACK), the newest absorbs the next as for activity: inside
+		// it the lane position maps to a send order at or below the true
+		// one, so the cumulative point is only reached later, never
+		// overstated, and the map takes no more memory.
+		g := ol.segs.at(k - 1)
+		g.coarse = g.coarse || g.so+(start-g.pos) != so
+		g.end = ol.pos
+	} else {
+		ol.segs.push(sendSeg{pos: start, end: ol.pos, so: so})
+	}
+}
+
+// cumPoint trims a lane's send-order map to its acknowledged position and
 // returns the pipe's cumulative acknowledgement point.
 func cumPoint(d *outDir, ol *outLane) uint64 {
+	if len(d.lanes) == 1 {
+		// Before negotiation, lane zero has a wire position but no send
+		// order. An ACK in that prefix cannot advance the cumulative point.
+		return d.snd.so - min64(d.snd.so, ol.pos-ol.acked)
+	}
 	i := 0
-	for i < len(ol.segs) && ol.segs[i].end <= ol.acked {
+	for i < ol.segs.n && ol.segs.at(i).end <= ol.acked {
 		i++
 	}
 	if i > 0 {
-		ol.segs = append(ol.segs[:0], ol.segs[i:]...)
+		ol.segs.drop(i)
 	}
 	cum := d.snd.so
 	for _, l := range d.lanes {
-		if len(l.segs) == 0 {
+		if l.segs.n == 0 {
 			continue
 		}
-		g := l.segs[0]
+		g := l.segs.at(0)
 		c := g.so
 		if l.acked > g.pos {
 			c += l.acked - g.pos
@@ -502,37 +595,54 @@ func (a *ackState) onPipeAck(f *wire.Frame, now Time, received *Pipe) *wire.Erro
 func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 	s := a.s
 	j := 0
-	for j < len(ol.activity) && ol.activity[j] <= e.Position {
+	for j < ol.activity.n && *ol.activity.at(j) <= e.Position {
 		j++
 	}
-	if j > 0 {
-		ol.activity = append(ol.activity[:0], ol.activity[j:]...)
+	if j > 0 || (ol.activityThrough != 0 && ol.activityThrough <= e.Position) {
+		ol.activityThrough = 0
+		ol.activity.drop(j)
+		ol.activitySpace.settle(s, &ol.activity)
 		s.noteActivity(now)
 	}
 	k := 0
-	for k < len(ol.answers) && ol.answers[k].pos <= e.Position {
-		s.epochAnswerAcked(ol.answers[k].n)
+	for k < ol.answers.n && ol.answers.at(k).pos <= e.Position {
+		s.epochAnswerAcked(ol.answers.at(k).n)
 		k++
 	}
 	if k > 0 {
-		ol.answers = append(ol.answers[:0], ol.answers[k:]...)
+		ol.answers.drop(k)
 	}
 	ps := &p.out.snd
+	// The entry's ACK Delay counts from its own lane's newest byte, top-1
+	// in send order: the RTT sample is that byte's (MULTIPATH.md Section
+	// 6.2). Without lanes it is the last byte below the cumulative point.
+	top, topKnown := laneTop(ol, e.Position)
 	cum := cumPoint(p.out, ol)
+	if len(p.out.lanes) < 2 {
+		top, topKnown = cum, true
+	}
 	if cum > ps.cum {
 		newly := cum - ps.cum
 		ps.cum = cum
-		ps.delivered += newly
 		var ev limAck
 		ev.roundEnd = ps.re.advance(cum, ps.so)
 		var last *sample
 		i := 0
-		for i < len(ps.samples) && ps.samples[i].end <= cum {
-			last = &ps.samples[i]
+		for i < ps.samples.n && ps.samples.at(i).end <= cum {
+			last = ps.samples.at(i)
 			i++
 		}
+		if last != nil && last.coarse {
+			ps.prevOK = false
+			last = nil
+		}
 		if last != nil {
-			rtt := now.Sub(last.sent)
+			sent, known := byteSent(&ps.samples, top)
+			known = known && topKnown && top <= cum
+			if !known {
+				sent = last.sent
+			}
+			rtt := now.Sub(sent)
 			ad := MulD(int64(e.Delay), Microsecond)
 			r := p.rtt()
 			var quality *pathQuality
@@ -543,8 +653,8 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			// the redundant copy) gives no RTT sample, unless the pipe has
 			// had none for 1 s or has never had one. Under multipath the
 			// attachment's estimator counts: pipe 0 starts it afresh.
-			late := ad > a.peerDelay && r.latestAt != 0 && now.Sub(r.latestAt) < Second
-			if !late && (p.sampleOK(last.sent) || last.probe && ps.paced(i, now)) {
+			late := ad > a.peerDelay && r.has && now.Sub(r.latestAt) < Second
+			if known && rtt >= 0 && !late && (p.sampleOK(last.sent) || last.probe && ps.paced(i, now)) {
 				quiet := p.mp != nil && s.quiet()
 				minBefore, minAtBefore, hadRTT := r.min, r.minAt, r.has
 				ev.rtt = r.update(rtt, minD(ad, a.peerDelay), a.peerDelay, now, quiet)
@@ -565,13 +675,13 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 				} else if s.directionObserver != nil {
 					s.publishUntrackedRTT(p, r, now, !hadRTT || r.min != minBefore || r.minAt != minAtBefore)
 				}
-				ev.rttSentAt = last.sent
+				ev.rttSentAt, ev.hasRTT = sent, true
 				// The one-way delay of the sampled byte in the peer's clock
 				// less ours: an unknown offset plus the forward delay.
 				if a.timed {
 					// Subtract before scaling the peer clock so a distant
 					// origin cannot wrap the one-way delay.
-					ev.fwd = int64(a.ackTime) - int64(e.Delay) - last.sent.Sub(s.start)/Microsecond
+					ev.fwd = int64(a.ackTime) - int64(e.Delay) - sent.Sub(s.start)/Microsecond
 					ev.hasFwd = true
 				}
 				if p.in != nil {
@@ -589,11 +699,10 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			// sample of a few bytes over an idle interval would replace R_p
 			// with a rate of a few hundred bytes a second.
 			iv := maxD(last.sent.Sub(last.firstSentAt), now.Sub(last.deliveredAt))
-			proven := r.has && r.min > 0 && rtt-minD(ad, a.peerDelay)-r.min >= 4*r.min &&
-				float64(last.backlog) >= ps.re.value()*float64(4*r.min)/1e9
-			if iv > 0 && (proven || p.sampleOK(last.sent)) {
-				rate := float64(ps.delivered-last.delivered) * 1e9 / float64(iv)
-				ev.rate = ps.re.sample(rate, last.bubble, proven, last.epoch, now, quality)
+			// A zero minimum provides no positive lower bound for the queue proof.
+			if iv > 0 {
+				rate := float64(ps.cum-last.delivered) * 1e9 / float64(iv)
+				ev.rate = ps.re.delivery(s, p, last, now, rate, rtt-minD(ad, a.peerDelay), known, ad <= a.peerDelay, quality)
 			}
 			if quality != nil || s.feat.PeerQuality || s.directionObserver != nil {
 				if ps.prevOK {
@@ -607,14 +716,15 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 		if last != nil {
 			ps.prevSent, ps.prevAckAt, ps.prevOK = last.sent, now, true
 		}
-		ps.samples = append(ps.samples[:0], ps.samples[i:]...)
+		ps.samples.drop(i)
+		ps.sampleSpace.settle(s, &ps.samples)
 		ps.deliveredAt = now
 		s.paceAck(p, &ev)
-		if s.q.band != nil || s.q.floorSet || p.out.q.band != nil {
+		if s.q.band != nil || s.q.floorSet || p.out.q != nil && p.out.q.band != nil {
 			s.qualitySample(p)
 		}
 		if p.mp != nil {
-			s.mpAdvanced(p, ol, ps, now, p.mp.ackedDeliveryRecords(cum))
+			s.mpAdvanced(p, ol, ps, now, p.mp.ackedDeliveryRecords(a.s, cum))
 		}
 	} else if p.mp != nil {
 		s.mpLaneAdvanced(p, ol)

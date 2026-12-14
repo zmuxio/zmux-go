@@ -54,7 +54,7 @@ func TestReceiveAcrossEveryBlockBoundary(t *testing.T) {
 		}
 		first.Free, second.Free = free, free
 		input := Input{First: first.Span(0, split)}
-		if n := s.Receive(p.id, 0, input, s.now); n != 0 || st.rcv.buf.bytes != 0 {
+		if n := s.Receive(p.id, 0, input, s.now); n != 0 || st.rcv.buf.buffered() != 0 {
 			t.Fatalf("split %d: consumed an incomplete record", split)
 		}
 		input.Second = second.Span(0, len(record)-split)

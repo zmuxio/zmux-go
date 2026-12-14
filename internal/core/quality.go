@@ -52,6 +52,12 @@ func (s *Session) SetQualityBand(pipe int64, b *QualityBand) error {
 	if p == nil || p.out == nil {
 		return ErrInvalid
 	}
+	if p.out.q == nil {
+		if b == nil {
+			return nil
+		}
+		p.out.q = new(pipeQuality)
+	}
 	p.out.q.band = b
 	return nil
 }
@@ -87,14 +93,18 @@ func (s *Session) qualitySample(p *Pipe) {
 	if p.out == nil {
 		return
 	}
-	q := &p.out.q
-	b := q.band
-	if b == nil {
-		b = s.q.band
+	q := p.out.q
+	b := s.q.band
+	if q != nil && q.band != nil {
+		b = q.band
 	}
 	if b != nil {
 		rtt, rate, ok := s.pipeEstimates(p)
 		if ok {
+			if q == nil {
+				q = new(pipeQuality)
+				p.out.q = q
+			}
 			switch {
 			case !q.has:
 				q.has, q.rtt, q.rate, q.lastAt = true, rtt, rate, s.now
@@ -133,7 +143,7 @@ func (s *Session) pipeEstimates(p *Pipe) (Duration, float64, bool) {
 }
 
 func (s *Session) reportQuality(p *Pipe, rtt Duration, rate float64) {
-	q := &p.out.q
+	q := p.out.q
 	q.rtt, q.rate, q.lastAt = rtt, rate, s.now
 	s.qualityTimers.Cancel(&q.timer)
 	s.emit(Event{Kind: EvPipeQuality, Pipe: p.id, RTT: rtt, Rate: rate})

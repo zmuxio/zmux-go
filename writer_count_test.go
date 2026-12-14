@@ -59,7 +59,7 @@ func TestWriterSamplesOnlyForPublishedWork(t *testing.T) {
 		}
 		for range 32 {
 			client.locked(func() {}) // unrelated work, including timer rearming
-			client.locked(func() { client.pipes[0].writer.wake.FireLocked() })
+			client.locked(func() { client.pipes.get(0).writer.wake.FireLocked() })
 			synctest.Wait()
 		}
 		client.locked(func() {

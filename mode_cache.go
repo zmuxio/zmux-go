@@ -250,7 +250,7 @@ func (p cachePerformance) fresh(now time.Time, window time.Duration) bool {
 	if p.ValidFor > 0 {
 		window = p.ValidFor
 	}
-	return p.Value > 0 && now.Sub(p.measuredAt()) < window
+	return !p.At.IsZero() && now.Sub(p.measuredAt()) < window
 }
 
 type cacheParams struct {
@@ -353,12 +353,13 @@ const (
 )
 
 // CarrierObservation adds original time, interval and protocol performance to
-// a report. Rate is in bytes per second. Zero RTT or Rate means absent.
+// a report. Rate is in bytes per second. HasRTT indicates a measured RTT, including zero. Zero Rate means absent.
 // ValidFor optionally caps the age of this performance evidence further.
 type CarrierObservation struct {
 	At       time.Time
 	Duration time.Duration
 	RTT      time.Duration
+	HasRTT   bool
 	Rate     float64
 	ValidFor time.Duration
 }
@@ -612,7 +613,7 @@ func cacheScore(e *cacheEntry, p *cacheParams, now time.Time) CarrierScore {
 	stab := pLive / (1 + frequency*p.dropWindow.Seconds())
 	rtt, rate := 1.0, 1.0
 	if e.rtt.fresh(now, p.performanceWindow) {
-		rtt = max(.5, min(2, .1/p.scoreRTT(e.rtt.Value)))
+		rtt = max(.5, min(2, .1/max(time.Nanosecond.Seconds(), p.scoreRTT(e.rtt.Value))))
 	}
 	if e.rate.fresh(now, p.performanceWindow) {
 		rate = max(.5, min(2, e.rate.Value/1250000))
@@ -753,7 +754,7 @@ func (cc *CarrierCache) updateWithWait(k CarrierCacheKey, o CacheOutcome, ob Car
 		lambda := math.Ln2 / p.halfLife.Seconds()
 		e.history.LateSeconds += w * -math.Expm1(-lambda*ob.Duration.Seconds()) / lambda
 	case CachePerformance:
-		if ob.RTT > 0 && ob.At.After(e.rtt.At) {
+		if ob.HasRTT && ob.At.After(e.rtt.At) {
 			e.rtt = cachePerformance{cachePoint{At: ob.At}, ob.RTT.Seconds(), ob.ValidFor, feedback.performanceSource()}
 		}
 		if ob.Rate > 0 && ob.At.After(e.rate.At) {

@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 
 	"github.com/zmuxio/zmux-go/internal/core"
-	"github.com/zmuxio/zmux-go/internal/labels"
 )
 
 // Goroutine labels (runtime/pprof) on the goroutines zmux starts, for
@@ -41,8 +40,7 @@ type SessionID uint64
 // nextSessionID is the identity of a new session.
 func nextSessionID() SessionID { return SessionID(sessionSeq.Add(1)) }
 
-// sessionLabels is the label set of new session id in role r.
-func sessionLabels(id SessionID, r core.Role) context.Context {
+func labelRole(r core.Role) string {
 	role := "auto"
 	switch r {
 	case core.RoleInitiator:
@@ -52,11 +50,21 @@ func sessionLabels(id SessionID, r core.Role) context.Context {
 	case core.RoleAuto:
 		// Not resolved yet when the session starts: the label stays "auto".
 	}
-	return pprof.WithLabels(context.Background(), pprof.Labels(
-		"zmux.role", role, "zmux.session", strconv.FormatUint(uint64(id), 10)))
+	return role
 }
 
-// pipeLabels is the label set of pipe id of session c.
-func (c *Conn) pipeLabels(id uint64) context.Context {
-	return labels.With(c.lctx, "zmux.pipe", strconv.FormatUint(id, 10))
+func sessionLabels(id SessionID, r core.Role) context.Context {
+	return pprof.WithLabels(context.Background(), pprof.Labels("zmux.role", labelRole(r), "zmux.session", strconv.FormatUint(uint64(id), 10)))
+}
+
+func (c *Conn) sessionLabels() context.Context {
+	return sessionLabels(c.id, c.s.Config().TransportRole)
+}
+
+// Build each long-lived goroutine's complete label set directly. Nested
+// WithLabels contexts would retain the intermediate sets for its lifetime.
+func (c *Conn) pipeTaskLabels(id uint64, task string) context.Context {
+	return pprof.WithLabels(context.Background(), pprof.Labels("zmux", task,
+		"zmux.role", labelRole(c.s.Config().TransportRole), "zmux.session", strconv.FormatUint(uint64(c.id), 10),
+		"zmux.pipe", strconv.FormatUint(id, 10)))
 }

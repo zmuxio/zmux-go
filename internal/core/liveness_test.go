@@ -80,23 +80,27 @@ func TestRaiseIncomingStreams(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Local.MaxStreamsBidi = 8
 	s := New(cfg, 0)
-	if s.RaiseIncomingStreams(true, 8) || s.RaiseIncomingStreams(true, 4) {
+	if !s.RaiseIncomingStreams(8, 0) || !s.RaiseIncomingStreams(4, 0) ||
+		s.rem[0].initial != 8 || s.pend.maxStreams[0] {
 		t.Fatal("a raise to the current value or below changed the limit")
 	}
-	if !s.RaiseIncomingStreams(true, 32) || s.rem[0].limit != 32 || s.rem[0].initial != 32 || !s.pend.maxStreams[0] {
+	if !s.RaiseIncomingStreams(32, 0) || s.rem[0].limit != 8 || s.rem[0].initial != 32 || !s.pend.maxStreams[0] {
 		t.Fatalf("raise to 32: %+v, pending %v", s.rem[0], s.pend.maxStreams[0])
 	}
-	if !s.RaiseIncomingStreams(false, 512) || s.cfg.UniTarget != 512 || s.rem[1].limit != 16 || s.pend.maxStreams[1] {
-		t.Fatalf("staged uni: target %d, %+v", s.cfg.UniTarget, s.rem[1])
+	if !s.RaiseIncomingStreams(0, 512) || s.rem[1].target != 512 || s.rem[1].limit != 16 || s.pend.maxStreams[1] {
+		t.Fatalf("staged uni: %+v", s.rem[1])
 	}
 	s.unstageUni()
-	if s.rem[1].limit != 512 {
-		t.Fatalf("unstaged uni limit %d", s.rem[1].limit)
+	if s.rem[1].initial != 512 || !s.pend.maxStreams[1] {
+		t.Fatalf("unstaged uni: %+v", s.rem[1])
 	}
 	// N19: a raise to the largest credit sends MAX_STREAMS 2^60.
 	s.pend.maxStreams = [2]bool{}
+	if !s.RaiseIncomingStreams(maxStreamCount, maxStreamCount) {
+		t.Fatal("raise to 2^60 failed")
+	}
 	for t2 := range 2 {
-		if !s.RaiseIncomingStreams(t2 == 0, maxStreamCount) || s.rem[t2].limit != 1<<60 || !s.pend.maxStreams[t2] {
+		if s.rem[t2].initial != 1<<60 || !s.pend.maxStreams[t2] {
 			t.Fatalf("raise to 2^60: %+v, pending %v", s.rem[t2], s.pend.maxStreams[t2])
 		}
 	}

@@ -81,7 +81,7 @@ func ResolveDuplicate(s1, s2 *Conn, opts *DuplicateOptions) (DuplicateResult, er
 	})
 	res := DuplicateResult{Survivor: win, Loser: lose}
 	if o.Rejoin && o.Dial != nil && loserDialer == EndpointLocal && win.ConnectionState().Multipath && win.joinReady() {
-		res.RejoinStarted = win.goSide(win.lctx, "duplicate-rejoin", func() {
+		res.RejoinStarted = win.goSide(win.sessionLabels(), "duplicate-rejoin", func() {
 			clk := win.clk.source()
 			ctx, cancel := timeshim.WithDeadline(win.ctx, clk, clk.Now().Add(win.cfg.joinTimeout()))
 			defer cancel()

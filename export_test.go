@@ -16,7 +16,7 @@ func ShapedRecordSizes(t *testing.T, f ShaperFactory, n int) []int {
 	var sizes []int
 	synctest.Test(t, func(t *testing.T) {
 		c, s, rc := fundedShapePair(t, shaping.Limits{}, false, 4096)
-		mustSetShaper(t, c, f, nil)
+		mustSetShaper(t, c, f, fundedBudget)
 		rc.start()
 		transfer(t, c, s, n)
 		sizes, _ = rc.records(true)

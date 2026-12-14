@@ -273,10 +273,10 @@ func (h *hooks) start() {
 	h.trRun = h.trRun || tr
 	h.mu.Unlock()
 	if dec {
-		labels.Go(h.c.lctx, "hooks-decide", h.runDecide)
+		labels.Go(h.c.sessionLabels(), "hooks-decide", h.runDecide)
 	}
 	if tr {
-		labels.Go(h.c.lctx, "hooks-trace", h.runTrace)
+		labels.Go(h.c.sessionLabels(), "hooks-trace", h.runTrace)
 	}
 }
 

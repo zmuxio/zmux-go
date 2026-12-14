@@ -37,7 +37,7 @@ func TestRetireRefusedKeepsBackoff(t *testing.T) {
 // another reader, or anyStreamOn's decision, leaves it as it was.
 func TestDecisionOwnsGate(t *testing.T) {
 	s, p := statsMP()
-	d := &s.mp.dec
+	d := s.mp.writerDecision()
 	s.newDecision(d, p)
 	if d.g == nil {
 		t.Fatal("no usable pipe")
@@ -46,7 +46,11 @@ func TestDecisionOwnsGate(t *testing.T) {
 	pipes := append([]*Pipe(nil), d.g.pipes...)
 	capacityExtra(s).mp.peerPrio = 7 // a new tier for the other readers
 	s.mp.stateGen++
-	if g := s.buildGate(&s.mp.gateBuf); g == d.g || len(g.tiers) == tiers {
+	g := s.buildGate(&s.mp.gateBuf)
+	if g == nil {
+		t.Fatal("no scratch gate")
+	}
+	if g == d.g || len(g.tiers) == tiers {
 		t.Fatalf("scratch gate %p, decision gate %p, tiers %d", g, d.g, len(g.tiers))
 	}
 	s.anyStreamOn(p, p.out.lanes[0])

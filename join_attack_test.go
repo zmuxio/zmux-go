@@ -380,7 +380,7 @@ func (e *atkEnv) openHello(hello []byte) join.HelloPayload {
 		e.t.Fatal(err)
 	}
 	_, psk, _ := e.keyOf()
-	_, pl, err := join.Accept(h, join.Stream, psk, nil, func(uint64) bool { return true }, false)
+	_, pl, err := join.Accept(h, join.Stream, psk, nil, func(uint64) bool { return true })
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -1618,6 +1618,19 @@ func TestJoinMemoryPressureRejects(t *testing.T) {
 	e := newAtkEnv(t, atkOpts{listener: func(l *ListenerConfig) {
 		l.OnReject = func(i RejectInfo) RejectAction { got <- i.Reason; return RejectClose }
 	}})
+	// Let the setup stream finish before measuring room. A late FIN
+	// or its ACK otherwise changes the paid sample and activity queues
+	// between the snapshot and the listener's admission decision.
+	if _, err := e.s.Ping(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Occupy the session's prepaid join flight. Leave the listener just
+	// enough room to classify the next Hello and reach the reject policy.
+	flight, err := e.s.reserveReceiveFlight(e.first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer flight.release()
 	full := e.lst.budget.Limit() - e.lst.budget.Used() - uint64(receiveFlightSize(nil))
 	if !e.lst.budget.TryCharge(full) {
 		t.Fatal("failed to fill the listener budget")

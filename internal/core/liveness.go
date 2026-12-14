@@ -25,13 +25,13 @@ type PipeLiveness struct {
 }
 
 // Liveness returns c's liveness settings.
-func (c *Config) Liveness() Liveness {
+func (c *sessionSettings) Liveness() Liveness {
 	return Liveness{KeepAlive: c.KeepAlive, SuspectFloor: c.SuspectFloor, DeadTimeout: c.DeadTimeout,
 		StandbyProbe: c.StandbyProbe, ProbeInterval: c.ProbeInterval, ProbeJitter: c.ProbeJitter}
 }
 
 // SetLiveness replaces c's liveness settings.
-func (c *Config) SetLiveness(l Liveness) {
+func (c *sessionSettings) SetLiveness(l Liveness) {
 	c.KeepAlive, c.SuspectFloor, c.DeadTimeout = l.KeepAlive, l.SuspectFloor, l.DeadTimeout
 	c.StandbyProbe, c.ProbeInterval, c.ProbeJitter = l.StandbyProbe, l.ProbeInterval, l.ProbeJitter
 }
@@ -53,32 +53,47 @@ func (s *Session) SetLiveness(l Liveness) {
 	s.wakeAllWriters()
 }
 
-// RaiseIncomingStreams raises the concurrency of the peer's streams of one
-// type to n: MAX_STREAMS only grows, so an n at or below the
-// current concurrency changes nothing. While unidirectional credit is
-// staged, n raises the target the first accept moves it to. After GOAWAY
-// the concurrency is recorded but no credit is sent. It reports whether
-// the concurrency changed.
-func (s *Session) RaiseIncomingStreams(bidi bool, n uint64) bool {
-	t := typeIndex(bidi)
-	rc := &s.rem[t]
-	if !bidi && rc.staged {
-		if n <= s.cfg.UniTarget {
-			return false
-		}
-		s.cfg.UniTarget = n
-		return true
-	}
-	if n <= rc.initial {
-		return false
-	}
-	rc.initial = n
+// RaiseIncomingStreams raises the peer stream targets together. A finite
+// budget must cover both increases before either limit changes.
+func (s *Session) RaiseIncomingStreams(bidi, uni uint64) bool {
 	if s.ga.sent || s.state >= StateClosing {
 		return true
 	}
-	if nl := min(n+rc.discarded, maxStreamCount); nl > rc.limit {
-		rc.limit = nl
-		s.pend.maxStreams[t] = true
+	targets := [2]uint64{bidi, uni}
+	var extra [2]uint64
+	for t, n := range targets {
+		r := &s.rem[t]
+		if n > r.target {
+			extra[t] = n - r.granted()
+		}
+	}
+	total := extra[0] + extra[1]
+	granted, paid, _ := s.grantSlots(total, total)
+	if granted != total {
+		return false
+	}
+	wake := false
+	for t, n := range targets {
+		r := &s.rem[t]
+		if n <= r.target {
+			continue
+		}
+		r.target = n
+		if paid {
+			r.slots += extra[t]
+		}
+		if paid || !r.staged {
+			r.floor = n
+		}
+		if !r.staged {
+			r.initial, r.activating = n, false
+			wake = s.queuePeerStreamCredit(t) || wake
+		}
+	}
+	if total != 0 {
+		s.receiveCapacityChanged()
+	}
+	if wake {
 		s.wakeAllWriters()
 	}
 	return true

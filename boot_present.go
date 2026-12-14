@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 )
@@ -18,11 +20,10 @@ import (
 // NO_ERROR after the parameters (closeUnstarted), a layer's refusal its
 // refusal close.
 
-// awaitBoot waits, within bound in the process's own time, until done
-// holds under the session lock; false when the bound passed or the session
-// ended first.
-func (c *Conn) awaitBoot(bound time.Duration, done func() bool) bool {
-	t := time.NewTimer(bound)
+// awaitBoot waits for done under the session lock, up to deadline or
+// the end of the session.
+func (c *Conn) awaitBoot(deadline time.Time, done func() bool) bool {
+	t := timeshim.NewTimerAt(c.clk.source(), deadline)
 	defer t.Stop()
 	for {
 		var ok bool
@@ -49,12 +50,12 @@ func (c *Conn) awaitBoot(bound time.Duration, done func() bool) bool {
 	}
 }
 
-// stopBootWriter stops the bootstrap writer and waits, within bound, until
-// it released the carrier's sending half.
-func (c *Conn) stopBootWriter(bound time.Duration) bool {
+// stopBootWriter stops the bootstrap writer and waits up to deadline
+// for it to release the carrier's sending half.
+func (c *Conn) stopBootWriter(deadline time.Time) bool {
 	var wdone chan struct{}
 	c.peek(func() {
-		pd := c.pipes[0]
+		pd := c.pipes.get(0)
 		if pd == nil {
 			return
 		}
@@ -70,7 +71,7 @@ func (c *Conn) stopBootWriter(bound time.Duration) bool {
 	if wdone == nil {
 		return true
 	}
-	t := time.NewTimer(bound)
+	t := timeshim.NewTimerAt(c.clk.source(), deadline)
 	defer t.Stop()
 	select {
 	case <-wdone:
@@ -81,15 +82,15 @@ func (c *Conn) stopBootWriter(bound time.Duration) bool {
 }
 
 // discardBoot ends a presented session whose carrier is not its own: once
-// its parameters record is out (bound), the writer stops, the carrier is
+// its parameters record is out, the writer stops, the carrier is
 // detached untouched, and the session ends at once, releasing its budget
 // and its shaper. It reports false when the record or the writer did not
-// finish within bound: the carrier is then unusable.
-func (c *Conn) discardBoot(bound time.Duration) bool {
-	ok := c.awaitBoot(bound, func() bool {
+// finish by the deadline: the carrier is then unusable.
+func (c *Conn) discardBoot(deadline time.Time) bool {
+	ok := c.awaitBoot(deadline, func() bool {
 		return c.s.BootParamsWritten() || c.s.State() >= core.StateClosing
 	})
-	ok = c.stopBootWriter(bound) && ok
+	ok = c.stopBootWriter(deadline) && ok
 	c.locked(func() {
 		c.detachBootLocked()
 		c.s.SetNow(c.clk.now())
@@ -100,7 +101,7 @@ func (c *Conn) discardBoot(bound time.Duration) bool {
 
 // detachBootLocked forgets the bootstrap pipe without closing its carrier.
 func (c *Conn) detachBootLocked() {
-	pd := c.pipes[0]
+	pd := c.pipes.get(0)
 	if pd == nil {
 		return
 	}
@@ -110,7 +111,7 @@ func (c *Conn) detachBootLocked() {
 	if pd.accountSegment != nil {
 		pd.accountSegment.retire()
 	}
-	delete(c.pipes, 0)
+	c.pipes.remove(0)
 }
 
 // closeUnstarted lets the bootstrap writer finish its parameters, then
@@ -119,9 +120,9 @@ func (c *Conn) detachBootLocked() {
 // the one writer of an unstarted session's close.
 func (c *Conn) closeUnstarted(p PipeIO, readDone <-chan struct{}, refuse *carrierio.UnstartedCloseError) {
 	bound := min(c.cfg.handshakeTimeout(), time.Duration(core.CloseLimit))
-	deadline := time.Now().Add(bound)
+	deadline := c.clk.source().Now().Add(bound)
 	var params bool
-	c.awaitBoot(bound, func() bool {
+	c.awaitBoot(deadline, func() bool {
 		params = c.s.BootParamsWritten()
 		return !c.s.BootParamsPending()
 	})
@@ -141,12 +142,12 @@ func (c *Conn) closeUnstarted(p PipeIO, readDone <-chan struct{}, refuse *carrie
 				c.s.Refuse("")
 			}
 		})
-		sent = c.awaitBoot(time.Until(deadline), c.s.CloseHandedOff)
+		sent = c.awaitBoot(deadline, c.s.CloseHandedOff)
 	}
-	stopped := c.stopBootWriter(time.Until(deadline))
+	stopped := c.stopBootWriter(deadline)
 	var half *halfCloser
 	c.locked(func() {
-		if pd := c.pipes[0]; pd != nil {
+		if pd := c.pipes.get(0); pd != nil {
 			half = pd.hc
 		}
 		c.detachBootLocked()
@@ -154,7 +155,7 @@ func (c *Conn) closeUnstarted(p PipeIO, readDone <-chan struct{}, refuse *carrie
 		c.s.Discard()
 	})
 	if sent && stopped && half != nil {
-		drainPresentation(p, half, readDone)
+		drainPresentation(c.clk.source(), p, half, readDone)
 	} else {
 		closePipe(p)
 	}
@@ -162,8 +163,8 @@ func (c *Conn) closeUnstarted(p PipeIO, readDone <-chan struct{}, refuse *carrie
 
 // drainPresentation keeps the receiving half alive after the final write
 // so a TCP close with unread data cannot reset away the close record.
-func drainPresentation(p PipeIO, half *halfCloser, readDone <-chan struct{}) {
-	ctx, cancel := context.WithTimeout(context.Background(), carrierio.Linger(0))
+func drainPresentation(clk timeshim.Clock, p PipeIO, half *halfCloser, readDone <-chan struct{}) {
+	ctx, cancel := timeshim.WithTimeout(context.Background(), clk, carrierio.Linger(0))
 	defer cancel()
 	defer closePipe(p)
 	stop := interruptOnCancel(ctx, func() { closePipe(p) })

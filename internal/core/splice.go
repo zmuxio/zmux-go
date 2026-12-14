@@ -20,10 +20,10 @@ type SpliceReadState struct {
 func (s *Session) SpliceReadState(st *Stream) SpliceReadState {
 	r := &st.rcv
 	n, end := s.ReadReady(st)
-	state := SpliceReadState{Ready: n, Offset: st.cnt.appRead, End: end, FIN: r.finKnown && !r.reset,
-		ResetAt: r.resetRel - min64(r.resetRel, r.preSize)}
+	state := SpliceReadState{Ready: n, Offset: st.cnt.appRead, End: end, FIN: r.finKnown && !r.reset}
 	if r.reset {
 		state.Reset = r.errState
+		state.ResetAt = st.ext.resetRel - min(st.ext.resetRel, r.preSize)
 	}
 	return state
 }
@@ -59,13 +59,15 @@ func (s *Session) canUseCapsule(st *Stream, cx uint64, size int, strict bool, de
 	return known && size > limit
 }
 
-// streamDatagramStructuralLimit returns a static payload bound. The bool
-// distinguishes an established bound from a hop still negotiating.
+// streamDatagramStructuralLimit returns the payload bound a DATAGRAM of st
+// can actually be sent with: MaxDatagramPayload, the negotiated frame limit
+// capped by the record and carrier channel limits. The bool distinguishes an
+// established bound from a hop still negotiating.
 func (s *Session) streamDatagramStructuralLimit(st *Stream, cx uint64) (int, bool) {
 	if !s.peerSeen {
 		return 0, false
 	}
-	if !s.feat.DatagramFamily || s.peerMaxDgram == 0 || !st.bidi {
+	if !s.feat.Family || s.peerMaxDgram == 0 || !st.bidi {
 		return -1, true
 	}
 	// An unassigned Flow may take more bytes when it opens. Use the
@@ -74,8 +76,7 @@ func (s *Session) streamDatagramStructuralLimit(st *Stream, cx uint64) (int, boo
 	if st.idSet {
 		flow = varint.SizeVarint(st.id + 1)
 	}
-	head := flow + varint.SizeVarint(cx) + s.datagramSequenceWidth()
-	return int(s.peerMaxDgram) - 1 - head, true
+	return s.MaxDatagramPayload(flow + varint.SizeVarint(cx)), true
 }
 
 // SpliceFlushPrefix starts the ordinary-reset fallback and returns the wire
@@ -111,7 +112,7 @@ func (s *Session) planDatagramGroup(r DatagramRequest, members []DatagramGroupMe
 		largest = max(largest, len(member.Payload))
 	}
 	plan, result, err := s.planDatagram(r, largest)
-	if err == nil && (!plan.egress.Guarded() || result == DatagramQueued) && s.feat.DatagramFamily && s.dg != nil &&
+	if err == nil && r.Representation != CapsuleOnly && (!plan.egress.Guarded() || result == DatagramQueued) && s.feat.Family && s.dg != nil &&
 		uint64(len(members)) > datagramSequenceSpace-s.dg.nextSequence {
 		return plan, DatagramRefused, s.rejectDatagram(DatagramDropSequenceExhausted)
 	}
@@ -274,14 +275,19 @@ func (l *SpliceLease) Release() {
 }
 
 func (rb *recvBuf) takeSplice(off uint64, limit int, read *spliceRead) (int, Span, error) {
-	if limit == 0 || rb.ps.n == 0 {
+	v := rb.front(off, limit)
+	n := v.Len()
+	if n == 0 {
 		return 0, Span{}, nil
 	}
-	p := *rb.ps.first()
-	if p.off != off {
-		return 0, Span{}, nil
+	if rb.slab != nil {
+		v = rb.loanSpan(v)
+		if v.Buf == nil {
+			return 0, Span{}, ErrReceiveLoanLimit
+		}
+		defer v.Buf.Unref()
 	}
-	b := p.root.buf
+	b := v.Buf
 	lease := rb.memory.accountFor(b).spliceLease(b)
 	if lease == nil {
 		return 0, Span{}, ErrReceiveLoanLimit
@@ -291,10 +297,8 @@ func (rb *recvBuf) takeSplice(off uint64, limit int, read *spliceRead) (int, Spa
 		return 0, Span{}, ErrReceiveLoanLimit
 	}
 	read.lease = lease
-	n := min(limit, p.n)
-	v := b.Span(p.start, p.start+n)
 	b.Ref()
-	rb.consumeFirst(p, n)
+	rb.advance(off, n)
 	return n, v, nil
 }
 
@@ -310,8 +314,9 @@ func (s *Session) spliceDatagramHead(st *Stream) *streamDgrams {
 		if e := s.popStreamDatagram(q); e.buf != nil {
 			e.buf.Unref()
 		}
+		s.stats.DatagramReceiveDrops.CoDel++
 		s.dropRecv(1)
-		st.cnt.dgDropped++
+		st.x().dgDropped++
 	}
 	if len(q.q) == 0 {
 		q.cd.idle()
@@ -405,7 +410,7 @@ func (s *Session) expireFlowItems(st *Stream, now Time) {
 		}
 		q.q = slices.Delete(q.q, i, i+1)
 		q.at = slices.Delete(q.at, i, i+1)
-		q.size -= uint64(len(e.data))
+		q.shrink(s.dg, len(e.data))
 		if !q.detached {
 			s.unaccountReceivedDatagram(e)
 		}
@@ -413,7 +418,8 @@ func (s *Session) expireFlowItems(st *Stream, now Time) {
 			e.buf.Unref()
 		}
 		q.expired++
-		st.cnt.dgDropped++
+		s.stats.DatagramReceiveDrops.Expiry++
+		st.x().dgDropped++
 		s.dropRecv(1)
 	}
 	if q.deadlines != nil {

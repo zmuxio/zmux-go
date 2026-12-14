@@ -14,6 +14,7 @@ import (
 	"github.com/zmuxio/zmux-go/admit"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/join"
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/seal/proto"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -130,8 +131,10 @@ type ServerConfig struct {
 	AcceptedProfiles []proto.Profile
 	// ShapingLimits limit those plans.
 	ShapingLimits shaping.Limits
-	// ShapingProfile is the selected handshake profile.
-	ShapingProfile *shaping.ProfileLimits
+	// ShapingBudget is the direction budget the session the carrier joins
+	// sends under; its handshake charges pay the optional bytes of the
+	// messages. The zero Budget is Lightweight.
+	ShapingBudget shaping.Budget
 	// HandshakeLimits limits concurrent reply construction. Nil uses a limit
 	// for this configuration of max(GOMAXPROCS, 2). Half the total, rounded
 	// up, is available for anonymous Hellos, leaving at least one permit for PSK.
@@ -297,11 +300,7 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 		return reject(err)
 	}
 	early := appData(1, first.AppData)
-	fb := hint.FirstBytes
-	if !first.AcceptsFirstBytes {
-		fb = nil // the client would drop them: the session's first record goes after the handshake
-	}
-	msg, writes, carried, err := c.buildReply(ctx, hs, p, h, src, keyID, early, fb)
+	msg, writes, carried, err := c.buildReply(ctx, hs, p, h, src, keyID, early, hint.FirstBytes)
 	if err != nil {
 		return reject(err)
 	}
@@ -455,7 +454,7 @@ func (c *ServerConfig) buildReply(ctx context.Context, hs *proto.Handshake, p zm
 		second.FirstBytes = fb.Bytes(zmux.RecordMode(h.Mode), &Peer{Handle: bytes.Clone(h.Handle), Profile: h.Profile,
 			RecordMode: zmux.RecordMode(h.Mode), PQConfidential: h.Profile.PQConfidential(), StaticKeyID: keyID})
 	}
-	if err := shape(ctx, c.Shaper, c.ShapingLimits, c.ShapingProfile, p, msgReply, hs, proto.FrameHeaderLen(f), &second, &writes, 0); err != nil {
+	if err := shape(ctx, c.Shaper, c.ShapingLimits, c.ShapingBudget, p, msgReply, hs, proto.FrameHeaderLen(f), &second, &writes, new(shapeacct.Handshake), 0); err != nil {
 		return nil, writes, 0, err
 	}
 	if n := len(second.FirstBytes); n > 0 {

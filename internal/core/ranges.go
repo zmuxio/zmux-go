@@ -178,3 +178,13 @@ func (r *rangeSet) total() uint64 {
 	r.each(func(x rng) { n += x.hi - x.lo })
 	return n
 }
+
+// receivedRanges needs only a contiguous prefix on an ordered pipe. The
+// first gaps are intervals. Dense fragmentation promotes them to pages.
+type receivedRanges struct {
+	near   uint64
+	sparse *receiptIndex
+	end    uint64
+}
+
+func (r *receivedRanges) prefix() uint64 { return r.end }

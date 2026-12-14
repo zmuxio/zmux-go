@@ -101,7 +101,7 @@ func TestConcurrentReadsReturnStaleSample(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		started, release := make(chan struct{}), make(chan struct{})
 		reads := 0
-		s := &Sampler{source: SourceQUICGo, read: func() Readout {
+		s := &Sampler{last: Observation{Source: SourceQUICGo}, read: func() Readout {
 			reads++
 			if reads == 2 {
 				close(started)
@@ -180,7 +180,7 @@ func TestUnavailableProviderPublishesOnce(t *testing.T) {
 			now := time.Unix(10, 0)
 			clock := func() time.Time { return now }
 			reads := 0
-			s := &Sampler{source: source, read: func() Readout {
+			s := &Sampler{last: Observation{Source: source}, read: func() Readout {
 				reads++
 				return Readout{}
 			}}
@@ -199,7 +199,7 @@ func TestPrimePanicReleasesWaiters(t *testing.T) {
 		started, release := make(chan struct{}), make(chan struct{})
 		panicked := make(chan any, 1)
 		calls := 0
-		s := &Sampler{source: SourceQUICGo, read: func() Readout {
+		s := &Sampler{last: Observation{Source: SourceQUICGo}, read: func() Readout {
 			calls++
 			if calls == 1 {
 				close(started)
@@ -239,7 +239,7 @@ func TestPrimePanicReleasesWaiters(t *testing.T) {
 }
 
 func TestLossVersionAdvancesOnWithdrawalWithinCounterGeneration(t *testing.T) {
-	s := &Sampler{source: SourceQUICGo}
+	s := &Sampler{last: Observation{Source: SourceQUICGo}}
 	for i, counts := range []Readout{
 		{Known: true, Sent: 100, Lost: 1},
 		{Known: true, Sent: 200, Lost: 2},
@@ -256,5 +256,30 @@ func TestLossVersionAdvancesOnWithdrawalWithinCounterGeneration(t *testing.T) {
 		if want := i%2 == 1; (s.last.Interval > 0) != want {
 			t.Fatalf("step %d: interval = %v, want presence %v", i, s.last.Interval, want)
 		}
+	}
+}
+
+// A lookup can upgrade the shared sampler after an unknown read started
+// but before its result arrives. The stale read cannot publish a timestamp
+// that would suppress the new provider's first query.
+func TestProviderUpgradeDuringRead(t *testing.T) {
+	conn := &testConn{readout: Readout{Sent: 7, Known: true}}
+	defer runtime.KeepAlive(conn)
+	s := Unknown(conn)
+	var complete func()
+	first := s.sample(time.Now, func(run func()) { complete = run })
+	if complete == nil || first.Source != SourceUnknown {
+		t.Fatal("unknown read did not start")
+	}
+	if For(conn, SourceQUICGo, readTestConn) != s {
+		t.Fatal("upgrade replaced the sampler")
+	}
+	complete()
+	if got := Cached(s); !got.At.IsZero() || got.Source != SourceQUICGo || got.ID != first.ID {
+		t.Fatalf("stale query changed the upgraded observation: %+v", got)
+	}
+	Prime(s)
+	if got := Cached(s); got.Readout != conn.readout || conn.reads != 1 {
+		t.Fatalf("first native sample: %+v, reads %d", got, conn.reads)
 	}
 }

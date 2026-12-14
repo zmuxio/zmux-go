@@ -33,7 +33,7 @@ func (s *scheduledShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
 
 func TestShaperDeadlineReplacementAndSameInstantInjection(t *testing.T) {
 	s, first, second := quietWriterPipes()
-	if !s.SetShapeBudget(shaping.Budget{Wire: &shaping.Account{Initial: 64, Ceiling: 64}}) {
+	if !s.SetShapeBudget(withCover(openBudget(), shaping.Account{Initial: 64, Ceiling: 64})) {
 		t.Fatal("cover account rejected")
 	}
 	const due = Time(Second)

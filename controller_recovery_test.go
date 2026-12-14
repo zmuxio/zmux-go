@@ -302,7 +302,7 @@ func TestLossReferenceExpiresOnSessionClock(t *testing.T) {
 		counts.Sent++
 		carrierstats.Sample(sampler)
 		synctest.Wait()
-		env.client.locked(func() { env.client.pipes[0].sampler = sampler })
+		env.client.locked(func() { env.client.pipes.get(0).sampler = sampler })
 		sample := sc.memberRead(t, id).Paths[0].Send
 		if sample.PhysicalLoss == nil {
 			t.Fatal("missing native interval")
@@ -388,8 +388,11 @@ func TestRecoveryWaitsForAttachmentCapacity(t *testing.T) {
 		}
 		synctest.Wait()
 		view, err := sc.Snapshot()
-		if err != nil || !errors.Is(view.Block, ErrCapacityBlocked) {
-			t.Fatalf("expected recovery to wait for attachment capacity, got %v (%v)", view.Block, err)
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		if !errors.Is(view.Block, ErrCapacityBlocked) {
+			t.Fatalf("expected recovery to wait for attachment capacity, got %v", view.Block)
 		}
 		select {
 		case <-opened:

@@ -10,24 +10,26 @@ const (
 // consumer. The protocol observations used for liveness and pacing stay in
 // rttEst and rateEst.
 type pathQuality struct {
-	generation        uint64
-	measured          MeasuredQuality
-	unsentAt          map[uint64]Time
-	rtt, hold, minRTT Duration
-	rttAt, minAt      Time
-	olderMinRTT       Duration
-	rate              float64
-	rateAt            Time
-	placedFrom        uint64
-	placedAt          Time
-	placed            bool
-	refreshAt         Time
+	generation          uint64
+	measured            MeasuredQuality
+	unsentAt            map[uint64]Time
+	rtt, hold, minRTT   Duration
+	rttAt, minAt        Time
+	olderMinRTT         Duration
+	rate                float64
+	rateAt              Time
+	placedFrom          uint64
+	placedAt            Time
+	hasRTT, hasOlderMin bool
+	placed              bool
+	refreshAt           Time
 	pathAdvice
 }
 
 type pathAdvice struct {
 	since, recoverAt Time
 	reference        Duration
+	hasReference     bool
 	advice, pending  PathQualityReason
 }
 
@@ -61,23 +63,23 @@ func (s *Session) EnablePathAdvice() {
 }
 
 func (q *pathQuality) sampleRTT(rtt, hold Duration, now Time, quiet bool) {
-	if rtt <= 0 {
+	if rtt < 0 {
 		return
 	}
-	observed := maxD(Microsecond, rtt-hold)
+	observed := maxD(0, rtt-hold)
 	// Keep the previous minimum while accumulating the current bucket.
 	// A floor stays available for at least one bucket, even across the
 	// boundary. Observations and the floor both exclude peer ACK hold.
-	if q.minRTT == 0 {
+	if !q.hasRTT {
 		q.minRTT, q.minAt = observed, now
 	} else if !quiet {
 		age := now.Sub(q.minAt)
 		switch {
 		case age >= 2*floorBucketWindow:
-			q.olderMinRTT = 0
+			q.hasOlderMin = false
 			q.minRTT, q.minAt = observed, now
 		case age >= floorBucketWindow:
-			q.olderMinRTT = q.minRTT
+			q.olderMinRTT, q.hasOlderMin = q.minRTT, true
 			q.minRTT, q.minAt = observed, q.minAt.Add(floorBucketWindow)
 		default:
 			q.minRTT = minD(q.minRTT, observed)
@@ -92,29 +94,29 @@ func (q *pathQuality) sampleRTT(rtt, hold Duration, now Time, quiet bool) {
 		}
 		q.rtt += (observed - q.rtt) / divisor
 	}
-	q.rttAt, q.hold = now, hold
+	q.rttAt, q.hold, q.hasRTT = now, hold, true
 }
 
 func (q *pathQuality) floor(now Time) (Duration, bool) {
-	if q.minRTT == 0 || q.rtt != 0 && !q.freshRTT(now) {
+	if !q.freshRTT(now) {
 		return 0, false
 	}
 	age := now.Sub(q.minAt)
 	if age >= 2*floorBucketWindow {
 		return 0, false
 	}
-	if q.olderMinRTT != 0 && age < floorBucketWindow {
+	if q.hasOlderMin && age < floorBucketWindow {
 		return minD(q.minRTT, q.olderMinRTT), true
 	}
 	return q.minRTT, true
 }
 
 func (q *pathQuality) freshRTT(now Time) bool {
-	return q.rtt > 0 && now.Sub(q.rttAt) < measurementWindow
+	return q.hasRTT && now.Sub(q.rttAt) < measurementWindow
 }
 
 func (q *pathQuality) currentRTT(now Time, fallback Duration) Duration {
-	if q.rtt == 0 {
+	if !q.hasRTT {
 		return fallback
 	}
 	if !q.freshRTT(now) {

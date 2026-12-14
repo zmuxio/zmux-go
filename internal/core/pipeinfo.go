@@ -13,9 +13,11 @@ import (
 // report: exact counts and settings, and the sender's RTT, one-way delay
 // and delivery-rate estimates.
 type PipeInfo struct {
-	Injections     shaping.InjectionStats
-	RecordSplits   shaping.RecordSplitStats
-	Grants         shaping.GrantStats
+	Injections   shaping.InjectionStats
+	RecordSplits shaping.RecordSplitStats
+	// Shaping are the account readings of the pipe's outbound attachment,
+	// or of the last one it had.
+	Shaping        shaping.Readings
 	Failure        error  // why the attachment failed, once it did
 	PrioritySource string // local, peer, default
 	StandbySource  string // local, peer, default
@@ -40,7 +42,7 @@ type PipeInfo struct {
 	RTTVar          Duration
 	LatestRTT       Duration
 	// SinceLastRTT is the age of LatestRTT on the session clock, from
-	// the source that gave it; 0 when LatestRTT is.
+	// the source that gave it; 0 before the first sample.
 	SinceLastRTT    Duration
 	OWD             Duration
 	DeliveryRate    float64 // bytes/s
@@ -123,7 +125,12 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 	}
 	var pi PipeInfo
 	pi.ID = id
-	pi.Injections, pi.RecordSplits, pi.Grants = p.injections, p.recordSplits, p.grants
+	if p.pipeShapeCounters != nil {
+		pi.Injections, pi.RecordSplits = p.injections, p.recordSplits
+	}
+	if p.acct != nil {
+		pi.Shaping = s.book().Readings(p.acct)
+	}
 	pi.ReplaceBy = Never
 	pi.Carrier = p.carrier
 	pi.HasOut, pi.HasIn = p.out != nil, p.in != nil
@@ -152,14 +159,14 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 			r := p.rtt()
 			pi.SmoothedRTT, pi.MinRTT, pi.RTTVar, pi.LatestRTT, pi.HasRTT = r.smoothed, r.min, r.rttvar, r.latest, r.has
 			pi.RTTSource = "ack"
-			if r.latest > 0 {
+			if r.has {
 				pi.SinceLastRTT = s.now.Sub(r.latestAt)
 			}
 		}
-		if s.tn.carrierMin > 0 && p.mp == nil {
+		if s.tn.hasCarrierMin && p.mp == nil {
 			pi.MinRTT, pi.RTTSource = s.tn.carrierMin, "kernel"
 		}
-		if !pi.HasRTT && p.mp == nil && s.ping.lastRTT > 0 {
+		if !pi.HasRTT && p.mp == nil && s.ping.completed != 0 {
 			pi.SmoothedRTT, pi.MinRTT, pi.LatestRTT, pi.HasRTT, pi.RTTSource = s.ping.lastRTT, s.ping.lastRTT, s.ping.lastRTT, true, "ping"
 			pi.SinceLastRTT = s.now.Sub(s.ping.lastRTTAt)
 		}
@@ -226,7 +233,7 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 // laneInfos returns the positions of p's lanes, nil for a pipe without
 // lanes (lane 0 alone and none offered).
 func laneInfos(p *Pipe, acked bool) []LaneInfo {
-	offered := p.out != nil && (p.out.lo.offered || len(p.out.lanes) > 1) || p.in != nil && len(p.in.lanes) > 1
+	offered := p.out != nil && (p.out.lo != nil || len(p.out.lanes) > 1) || p.in != nil && len(p.in.lanes) > 1
 	if !offered {
 		return nil
 	}
@@ -277,10 +284,13 @@ type SessionGauges struct {
 func (s *Session) Gauges() SessionGauges {
 	var g SessionGauges
 	g.StreamsActive = uint64(len(s.streams))
-	g.SendBuffered, g.RecvBuffered = s.unsent, s.conn.buffered
+	g.SendBuffered, g.RecvBuffered = s.unsent-min(s.unsent, s.conn.leased), s.conn.buffered
+	if s.holdSends() {
+		g.SendBuffered = s.SendBufferedSum()
+	}
 	src := s.pipe(0)
 	if s.mp != nil {
-		g.Retained = s.mp.retained
+		g.Retained = s.mp.retained - min(s.mp.retained, s.mp.preFlight)
 		src, _ = s.primary()
 		for _, p := range s.pipes {
 			if p.mp != nil && p.out != nil && p.mp.out == OutActive {
@@ -303,15 +313,34 @@ func (s *Session) Gauges() SessionGauges {
 // it follows every change of what unsentPayload reads (the queue's end,
 // the sent offset, the preamble, a reset) and the stream's end.
 func (s *Session) syncUnsent(st *Stream) {
-	var v uint64
-	if !st.discarded && !st.cancelled {
-		v = st.unsentPayload()
-	}
 	sp := &st.snd
-	s.unsent = s.unsent - sp.unsentC + v
-	sp.unsentC = v
-	if st.pkt != nil {
-		s.packetDue(st.pkt)
+	cl := classOf(st)
+	pre := st.unsent() - st.unsentPayload()
+	if st.discarded || st.cancelled || s.state == StateClosed {
+		cl = heldClass{}
+		pre = 0
+	}
+	s.conn.preQueued += pre - uint64(sp.preQueued)
+	sp.preQueued = uint16(pre)
+	if sp.big {
+		s.conn.bigCount--
+	} else {
+		s.conn.smallHeld -= sp.unsentC
+	}
+	if cl.big {
+		s.conn.bigCount++
+	} else {
+		s.conn.smallHeld += cl.held
+	}
+	recheck := cl.held < sp.unsentC || sp.big && !sp.wwait
+	s.unsent = s.unsent - sp.unsentC + cl.held
+	sp.unsentC, sp.big = cl.held, cl.big
+	if recheck && s.streamQueues != nil && len(s.roomWaiters) != 0 {
+		s.wakeRoomWaiters()
+	}
+	if st.optional().pkt != nil {
+		s.releaseWrittenCapsules(st.optional().pkt)
+		s.packetDue(st.optional().pkt)
 	}
 }
 
@@ -325,7 +354,7 @@ func (s *Session) SendBufferedSum() uint64 {
 	for _, st := range s.streams {
 		n += st.unsentPayload()
 	}
-	for _, st := range s.provisional {
+	for _, st := range s.provisionalStreams() {
 		n += st.unsentPayload()
 	}
 	return n
@@ -336,7 +365,7 @@ func (s *Session) SendBufferedSum() uint64 {
 func (s *Session) RecvBufferedSum() uint64 {
 	var n uint64
 	for _, st := range s.streams {
-		n += st.rcv.buf.bytes
+		n += st.rcv.buf.buffered()
 	}
 	return n
 }
@@ -347,7 +376,7 @@ func (st *Stream) unsentPayload() uint64 {
 		return 0
 	}
 	sp := &st.snd
-	from := max64(sp.sent, sp.preLen)
+	from := max(sp.sent, sp.preLen, sp.q.base)
 	if end := sp.sendEnd(); end > from {
 		return end - from
 	}
@@ -360,22 +389,24 @@ func (s *Session) CountCreditWait() { s.stats.StreamCreditWaits++ }
 // StreamInfo is the snapshot of one stream that StreamStats reports, in
 // payload bytes. A released stream keeps its final values.
 type StreamInfo struct {
-	BytesWritten, BytesSent, BytesAcknowledged uint64
-	BytesReceived, BytesRead                   uint64
-	DatagramsSent, DatagramsReceived           uint64
-	DatagramsDroppedRecv                       uint64
-	DatagramBytesSent, DatagramBytesReceived   uint64
-	SendBuffered, RecvBuffered, RecvWindow     uint64
-	Pipe                                       uint64 // the sending direction's pipe under affinity
-	PipeBound                                  bool   // Pipe is set: the sending direction is bound
+	BytesWritten, BytesSent, BytesAcknowledged       uint64
+	BytesReceived, BytesRead                         uint64
+	DatagramsSent, DatagramsReceived                 uint64
+	DatagramsDroppedRecv                             uint64
+	DatagramBytesSent, DatagramBytesReceived         uint64
+	SendBuffered, Retained, RecvBuffered, RecvWindow uint64
+	Pipe                                             uint64 // the sending direction's pipe under affinity
+	PipeBound                                        bool   // Pipe is set: the sending direction is bound
 }
 
 // StreamInfo returns st's snapshot.
 func (s *Session) StreamInfo(st *Stream) StreamInfo {
 	c := &st.cnt
-	in := StreamInfo{BytesSent: c.bytesSent, BytesRead: c.appRead,
-		DatagramsSent: c.dgSent, DatagramsReceived: c.dgReceived, DatagramsDroppedRecv: c.dgDropped,
-		DatagramBytesSent: c.dgBytesSent, DatagramBytesReceived: c.dgBytesReceived}
+	in := StreamInfo{BytesSent: c.bytesSent, BytesRead: c.appRead}
+	if x := st.ext; x != nil {
+		in.DatagramsSent, in.DatagramsReceived, in.DatagramsDroppedRecv = x.dgSent, x.dgReceived, x.dgDropped
+		in.DatagramBytesSent, in.DatagramBytesReceived = x.dgBytesSent, x.dgBytesReceived
+	}
 	if st.hasS {
 		sp := &st.snd
 		in.BytesWritten = sp.appWritten
@@ -392,12 +423,15 @@ func (s *Session) StreamInfo(st *Stream) StreamInfo {
 			in.BytesAcknowledged = sp.sent - min64(sp.sent, sp.preLen)
 		}
 		if term := sp.state == sendDataRecvd || sp.state == sendResetRecvd; !term {
-			in.SendBuffered = sp.q.end - min64(sp.q.end, max64(sp.q.base, sp.preLen))
+			in.SendBuffered = st.unsentPayload()
+			if s.feat.Multipath && s.state != StateClosed {
+				in.Retained = st.retained() - st.preFlight()
+			}
 		}
 	}
 	if st.hasR {
 		r := &st.rcv
-		in.RecvBuffered, in.RecvWindow = r.buf.bytes, r.window
+		in.RecvBuffered, in.RecvWindow = r.buf.buffered(), r.window
 		switch {
 		case !st.local && s.feat.Preamble && !r.preDone:
 			// Nothing counts before a peer stream's preamble.

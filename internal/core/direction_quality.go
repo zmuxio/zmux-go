@@ -22,6 +22,7 @@ type MeasuredDelivery struct {
 type QualityObservation struct {
 	Member   MemberID
 	RTT      Duration
+	HasRTT   bool
 	At       Time
 	Rate     float64
 	ValidFor Duration
@@ -30,11 +31,12 @@ type QualityObservation struct {
 type MeasuredQuality struct {
 	Generation                                  uint64
 	RTTVersion, MinimumVersion, DeliveryVersion uint64
-	Advisory                                    PathQualityReason
 	RTT, Minimum                                Duration
 	RTTAt, MinimumAt, RTTExpiry, MinimumExpiry  Time
 	Delivery                                    MeasuredDelivery
 	DeliveryExpiry                              Time
+	Advisory                                    PathQualityReason
+	HasRTT, HasMinimum                          bool
 }
 
 // A byte already queued and within credit at the start, and still unsent
@@ -94,12 +96,21 @@ func (s *Session) rememberBacklog(p *Pipe) {
 			}
 		}
 	}
-	p.out.snd.witness = w
+	ps := &p.out.snd
+	if ps.witness == nil {
+		if !w.eligible {
+			return
+		}
+		ps.witness = new(backlogWitness)
+	}
+	*ps.witness = w
 }
 
 func (s *Session) invalidateDeliveryBinding(id uint64) {
 	if p := s.pipe(id); p != nil && p.out != nil {
-		p.out.snd.witness = backlogWitness{}
+		if w := p.out.snd.witness; w != nil {
+			*w = backlogWitness{}
+		}
 	}
 }
 
@@ -111,9 +122,9 @@ func (s *Session) deliveryLoad(p *Pipe, start Time, bytes uint64, bubble bool) L
 		return LoadLocallyLimited
 	}
 	ps := &p.out.snd
-	unrestricted := ps.delivered-min(ps.delivered, bytes) >= ps.deliveryRestrictedThrough
+	unrestricted := ps.cum-min(ps.cum, bytes) >= ps.deliveryRestrictedThrough
 	w := ps.witness
-	if unrestricted && w.eligible && w.at <= start && w.topology == s.deliveryTopology() && s.deliveryUnrestricted(p) && s.deliveryShareAvailable(p) && s.conn.sent < w.connCredit {
+	if unrestricted && w != nil && w.eligible && w.at <= start && w.topology == s.deliveryTopology() && s.deliveryUnrestricted(p) && s.deliveryShareAvailable(p) && s.conn.sent < w.connCredit {
 		if st := s.streams[w.stream]; st != nil && !st.snd.reset && max(st.snd.sent, st.snd.q.base) < w.end && st.snd.sendEnd() >= w.end && s.unrestrictedDeliveryStream(p, st) {
 			return LoadBacklogged
 		}
@@ -179,7 +190,7 @@ func (s *Session) publishUntrackedRTT(p *Pipe, r *rttEst, now Time, newMinimum b
 	if !s.canPublishDirection() {
 		return
 	}
-	m := MeasuredQuality{RTT: r.smoothed, RTTAt: now, RTTExpiry: now.Add(s.cfg.RTTEvidenceValidity),
+	m := MeasuredQuality{RTT: r.smoothed, HasRTT: true, HasMinimum: true, RTTAt: now, RTTExpiry: now.Add(s.cfg.RTTEvidenceValidity),
 		Minimum: r.min, MinimumAt: r.minAt, MinimumExpiry: r.minAt.Add(s.cfg.MinRTTEvidenceValidity)}
 	s.directionObserver(p.id, DirectionSend, CurrentRTTEvidence, 0, &m)
 	if newMinimum {
@@ -197,16 +208,16 @@ func (s *Session) WithdrawMeasurement(id uint64, field MeasurementField) {
 	m := &p.mp.quality.measured
 	switch field {
 	case CurrentRTTEvidence:
-		if m.RTT == 0 {
+		if !m.HasRTT {
 			return
 		}
-		m.RTT = 0
+		m.HasRTT = false
 		m.RTTVersion++
 	case MinimumRTTEvidence:
-		if m.Minimum == 0 {
+		if !m.HasMinimum {
 			return
 		}
-		m.Minimum = 0
+		m.HasMinimum = false
 		m.MinimumVersion++
 	case DeliveryEvidence:
 		if m.Delivery.End <= m.Delivery.Start {
@@ -227,16 +238,16 @@ func (s *Session) RecordProtocolRTT(id uint64, rtt Duration, at, expires Time) {
 		return
 	}
 	m := &p.mp.quality.measured
-	if rtt <= 0 {
+	if rtt < 0 {
 		return
 	}
-	m.RTT, m.RTTAt, m.RTTExpiry = rtt, at, expires
+	m.RTT, m.RTTAt, m.RTTExpiry, m.HasRTT = rtt, at, expires, true
 	s.publishDirection(p, DirectionSend, CurrentRTTEvidence, 0)
 	var valid Duration
 	if expires != 0 {
 		valid = expires.Sub(at)
 	}
-	s.observedQuality(p, at, rtt, 0, valid)
+	s.observedQuality(p, QualityObservation{RTT: rtt, HasRTT: true, At: at, ValidFor: valid})
 }
 
 func (s *Session) RecordMinimumRTT(id uint64, rtt Duration, at, expires Time) {
@@ -245,11 +256,11 @@ func (s *Session) RecordMinimumRTT(id uint64, rtt Duration, at, expires Time) {
 		return
 	}
 	m := &p.mp.quality.measured
-	if rtt <= 0 {
+	if rtt < 0 {
 		return
 	}
-	changed := m.Minimum != rtt || m.MinimumAt != at
-	m.Minimum, m.MinimumAt, m.MinimumExpiry = rtt, at, expires
+	changed := !m.HasMinimum || m.Minimum != rtt || m.MinimumAt != at
+	m.Minimum, m.MinimumAt, m.MinimumExpiry, m.HasMinimum = rtt, at, expires, true
 	if changed {
 		s.publishDirection(p, DirectionSend, MinimumRTTEvidence, 0)
 	}
@@ -288,20 +299,24 @@ func (s *Session) RecordDelivery(id uint64, start, end Time, bytes uint64, expir
 	if expires != 0 {
 		valid = expires.Sub(end)
 	}
-	s.observedQuality(p, end, 0, capacity, valid)
+	s.observedQuality(p, QualityObservation{At: end, Rate: capacity, ValidFor: valid})
 }
 
-func (s *Session) observedQuality(p *Pipe, at Time, rtt Duration, rate float64, valid Duration) {
-	if !s.memberFeedback || p.member == nil {
+func (s *Session) observedQuality(p *Pipe, ob QualityObservation) {
+	if s.feedbackQueues == nil || p.member == nil {
 		return
 	}
 	s.NotifyCapacity()
-	if rtt > 0 || rate > 0 {
-		s.qualityUpdates = append(s.qualityUpdates, QualityObservation{Member: p.member.ID, RTT: rtt, At: at, Rate: rate, ValidFor: valid})
+	if ob.HasRTT || ob.Rate > 0 {
+		ob.Member = p.member.ID
+		s.qualityUpdates = append(s.qualityUpdates, ob)
 	}
 }
 
 func (s *Session) TakeQualityUpdates() []QualityObservation {
+	if s.feedbackQueues == nil {
+		return nil
+	}
 	updates := s.qualityUpdates
 	s.qualityUpdates = nil
 	return updates

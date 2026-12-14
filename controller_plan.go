@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"net"
 	"slices"
 	"time"
 
@@ -278,7 +279,6 @@ func candidateDirections(c Candidate) Directions {
 // blockedStart is a start choose found due but blocked: its caller
 // reports it (suppressStart) and, for recovery, withdraws the key's waiter.
 type blockedStart struct {
-	next     time.Time
 	err      error
 	key      CarrierCacheKey
 	withdraw bool // leave the key's recovery queue
@@ -322,7 +322,7 @@ func (sc *SessionControl) pick(p reconcilePlan, round *recoveryRound) (Candidate
 			return sel.candidate, work, time.Time{}, nil
 		}
 		wake = earliest(wake, next)
-		sc.applyBlocked([]blockedStart{{key: candKey(sel.candidate.CacheKey, sel.candidate), next: next, err: err}})
+		sc.applyBlocked([]blockedStart{{key: candKey(sel.candidate.CacheKey, sel.candidate), err: err}})
 		if errors.Is(err, errEligibilityChanged) || errors.Is(err, ErrStaleBinding) || sharedControllerBlock(err) ||
 			errors.Is(err, ErrControllerQueueFull) {
 			return Candidate{}, nil, wake, err
@@ -335,6 +335,10 @@ func (sc *SessionControl) pick(p reconcilePlan, round *recoveryRound) (Candidate
 }
 
 func (sc *SessionControl) applyBlocked(blocked []blockedStart) {
+	var cutoff time.Time
+	if len(blocked) != 0 && sc.c != nil && sc.demand.starts.recovery() {
+		sc.c.peek(func() { cutoff = sc.recoveryCutoffLocked() })
+	}
 	for _, b := range blocked {
 		switch {
 		case b.withdraw:
@@ -342,7 +346,7 @@ func (sc *SessionControl) applyBlocked(blocked []blockedStart) {
 		case b.wait && sc.c != nil:
 			sc.ctl.cache.joinWaiter(b.key, sc.c)
 		}
-		sc.ctl.suppressStart(&sc.demand, b.key, b.next, b.err)
+		sc.ctl.suppressStart(&sc.demand, b.key, cutoff, b.err)
 	}
 }
 
@@ -393,21 +397,42 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 	reason := ErrNoEligibleCandidate
 	intent := AttemptGrowth
 	stamp := p.eligibility
+	var directions Directions
 	if p.need != 0 {
 		intent = AttemptRecovery
-		var degraded map[CandidateID]bool
-		if stamp != (eligibilityStamp{}) {
-			sc.c.peek(func() {
-				if stamp == sc.eligibility.stamp {
-					degraded = sc.degradedCandidatesLocked(candidates, p.need)
-				}
-			})
-		}
-		candidates = sc.ctl.recoveryOrder(reg, candidates, p.anchors, degraded)
 	}
-	var directions Directions
 	if intent != AttemptRecovery && p.quota != nil {
 		directions = p.quota.Directions
+	}
+	var degraded map[CandidateID]bool
+	if stamp != (eligibilityStamp{}) {
+		sc.c.peek(func() {
+			if stamp == sc.eligibility.stamp {
+				degraded = sc.degradedCandidatesLocked(candidates, directions|p.need)
+			}
+		})
+	}
+	if intent == AttemptRecovery {
+		candidates = sc.ctl.recoveryOrder(reg, candidates, p.anchors, degraded)
+	} else if len(degraded) != 0 {
+		slices.SortStableFunc(candidates, func(a, b Candidate) int {
+			if a.Standby != b.Standby {
+				if a.Standby {
+					return 1
+				}
+				return -1
+			}
+			if a.Tier != b.Tier {
+				return cmp.Compare(a.Tier, b.Tier)
+			}
+			if degraded[a.ID] == degraded[b.ID] {
+				return 0
+			}
+			if degraded[a.ID] {
+				return 1
+			}
+			return -1
+		})
 	}
 
 	for _, c := range candidates {
@@ -432,10 +457,6 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 			case stamp != sc.eligibility.stamp:
 				err = errEligibilityChanged
 				return
-			case !sc.c.s.CandidateAllowed(string(c.ID), dirs):
-				err = ErrTopologyExcluded
-				blocked = append(blocked, blockedStart{key: key, err: err, withdraw: intent == AttemptRecovery})
-				return
 			}
 			var cutoff time.Time
 			if intent == AttemptRecovery {
@@ -447,14 +468,10 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 			// then the key's admission (in flight, resources). The first
 			// failing gate names the reason; the next start is the latest
 			// time over every timed gate that fails.
-			var avoidUntil, recoveryAt time.Time
+			var avoidUntil time.Time
 			avoided := avoidedNow(&p, c.ID, now, &avoidUntil)
-			if intent == AttemptRecovery {
-				if at := sc.recoveryWakeAt(c, cutoff); now.Before(at) {
-					recoveryAt = at
-				}
-			}
 			degraded := sc.degradationUntilLocked(c.ID, directions, now)
+			refusal := sc.joinRefusalUntilLocked()
 			var after time.Time
 			if at := sc.dialAfter[c.ID]; now.Before(at) {
 				after = at
@@ -462,16 +479,18 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 			admitNext, admitErr := sc.ctl.admissible(c, intent, &sc.demand, len(c.Attachments), cutoff)
 			admitRetry := retryGate(admitErr)
 			joinShort := round == nil && len(p.drain) != 0 && sc.c.s.ReplacementJoinRoom(p.drain[:1]) < len(c.Attachments)
-			next = latest(avoidUntil, recoveryAt, degraded, after)
+			next = latest(avoidUntil, degraded, refusal, after)
 			if admitRetry {
 				next = latest(next, admitNext)
 			}
 			fromAdmission := false
 			switch {
+			case errors.Is(admitErr, net.ErrClosed):
+				err = admitErr
+			case !sc.c.s.CandidateAllowed(string(c.ID), dirs):
+				err = ErrTopologyExcluded
 			case avoided:
 				err = ErrCandidateAvoided
-			case !recoveryAt.IsZero():
-				err = ErrRecoveryWait
 			case admitRetry && (errors.Is(admitErr, ErrRecoveryWait) ||
 				errors.Is(admitErr, ErrCarrierCooling) && !errors.Is(admitErr, ErrCarrierRefused)):
 				err, fromAdmission = admitErr, true
@@ -481,6 +500,8 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 				err = ErrCandidateDegraded
 			case admitRetry:
 				err, fromAdmission = admitErr, true
+			case !refusal.IsZero():
+				err = errRefusalCooling
 			case !after.IsZero():
 				err = ErrControllerDialAfter
 			case errors.Is(admitErr, ErrCarrierInFlight):
@@ -497,10 +518,10 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 				// Refused at admission, as acquire would refuse it: a
 				// recovery start keeps (or takes) its place in the key's
 				// queue.
-				blocked = append(blocked, blockedStart{key: key, next: next, err: err, wait: intent == AttemptRecovery})
+				blocked = append(blocked, blockedStart{key: key, err: err, wait: intent == AttemptRecovery})
 				return
 			}
-			blocked = append(blocked, blockedStart{key: key, next: next, err: err,
+			blocked = append(blocked, blockedStart{key: key, err: err,
 				withdraw: intent == AttemptRecovery && !errors.Is(err, ErrRecoveryWait)})
 		})
 		if err == nil {
@@ -811,7 +832,7 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 				work.releaseKey()
 				work.releaseWork()
 				work.releaseCleanup()
-				sc.suppressCurrentStart(revision, candidate, time.Time{}, ErrNoJoinCapacity)
+				sc.suppressCurrentStart(revision, candidate, ErrNoJoinCapacity)
 				return time.Time{}, ErrNoJoinCapacity
 			}
 			req.Drain = req.Drain[:size]
@@ -833,16 +854,11 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		var next time.Time
 		if errors.Is(err, ErrCapacityBlocked) {
 			// A Join backoff ends by itself, with no capacity change.
-			sc.c.peek(func() {
-				now := sc.c.clk.now()
-				if d := sc.c.s.JoinBackoffLeft(now); d > 0 {
-					next = sc.c.clk.wall(now.Add(d))
-				}
-			})
+			sc.c.peek(func() { next = sc.joinRefusalUntilLocked() })
 		}
 		if work != nil {
 			work.releaseKey()
-			sc.suppressCurrentStart(revision, candidate, next, err)
+			sc.suppressCurrentStart(revision, candidate, err)
 			work.releaseWork()
 			work.releaseCleanup()
 		}
@@ -867,7 +883,7 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		}, func(expired bool) error { return sc.checkOpenerStart(revision, candidate, work, expired) }, work)
 		if err != nil {
 			work.releaseKey()
-			sc.suppressCurrentStart(revision, candidate, time.Time{}, err)
+			sc.suppressCurrentStart(revision, candidate, err)
 			sc.recordRefusal(revision, err)
 			work.releaseWork()
 			work.releaseCleanup()
@@ -915,10 +931,10 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 	}
 }
 
-func (sc *SessionControl) suppressCurrentStart(revision uint64, candidate Candidate, next time.Time, err error) {
+func (sc *SessionControl) suppressCurrentStart(revision uint64, candidate Candidate, err error) {
 	sc.c.peek(func() {
 		if sc.currentLocked(revision) {
-			sc.ctl.suppressStart(&sc.demand, candKey(candidate.CacheKey, candidate), next, err)
+			sc.ctl.suppressStart(&sc.demand, candKey(candidate.CacheKey, candidate), sc.recoveryCutoffLocked(), err)
 		}
 	})
 }
@@ -940,7 +956,7 @@ func (sc *SessionControl) reserveRetirementLocked(ids []uint64) error {
 	}
 	retiring := make([]*pipeDrv, 0, len(ids))
 	for _, id := range ids {
-		if pd := sc.c.pipes[id]; pd != nil && !pd.retiring {
+		if pd := sc.c.pipes.get(id); pd != nil && !pd.retiring {
 			retiring = append(retiring, pd)
 		}
 	}
@@ -1022,6 +1038,8 @@ func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate,
 		return ErrCandidateDegraded
 	case timed != nil:
 		return timed
+	case !sc.joinRefusalUntilLocked().IsZero():
+		return errRefusalCooling
 	case now.Before(sc.dialAfter[candidate.ID]):
 		return ErrControllerDialAfter
 	}
@@ -1032,6 +1050,15 @@ func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate,
 	sc.noteAffinityStartLocked(work.affinity, candidate.ID)
 	sc.reservation = nil
 	return nil
+}
+
+// joinRefusalUntilLocked reports the protocol's Join backoff in owner time.
+func (sc *SessionControl) joinRefusalUntilLocked() time.Time {
+	now := sc.c.clk.now()
+	if wait := sc.c.s.JoinBackoffLeft(now); wait > 0 {
+		return sc.c.clk.wall(now.Add(wait))
+	}
+	return time.Time{}
 }
 
 func (ctl *SessionController) reportAttemptFailure(key CarrierCacheKey, retry time.Duration) {

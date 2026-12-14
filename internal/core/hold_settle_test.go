@@ -82,7 +82,7 @@ func TestHoldSettlesAfterInFlightData(t *testing.T) {
 		s, a, p := heldPipes(t)
 		ol := p.out.lanes[0]
 		ol.pos += 100
-		ol.log = append(ol.log, retained{end: ol.pos, d: frameDesc{kind: dStream, id: 1, n: 100}})
+		ol.log.seed(retained{end: ol.pos, d: frameDesc{kind: dStream, id: 1, n: 100}})
 		hold(t, s, p, true)
 		// The PIPE_STATUS goes on the serving pipe, which the peer
 		// acknowledges.

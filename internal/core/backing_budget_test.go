@@ -1,7 +1,7 @@
 package core
 
 import (
-	"errors"
+	"bytes"
 	"testing"
 
 	"github.com/zmuxio/zmux-go/internal/wire"
@@ -9,11 +9,13 @@ import (
 
 func TestBackingBudgetKeepsJoinAndWriteSpace(t *testing.T) {
 	const window = MinConnWindow + 64
-	const limit = receiveWorkingSpace + receiveLoanFloor + joinFlightSpace + sendWorkingSpace + receiveCreditCost*window
+	const limit = receiveWorkingSpace + receiveLoanFloor + joinFlightSpace + uint64(historyFloor) + sendWorkingSpace + receiveCreditCost*window
 	budget := NewBudget(limit)
 	cfg := DefaultConfig()
 	cfg.Budget = budget
 	cfg.Local.Has |= wire.HasMultipath
+	cfg.Local.MaxStreamsBidi, cfg.Local.MaxStreamsUni = 0, 0
+	cfg.StagedUni = false
 	if err := cfg.ReserveReceive(); err != nil || cfg.Local.InitialMaxData != window {
 		t.Fatalf("advertised window %d, error %v", cfg.Local.InitialMaxData, err)
 	}
@@ -37,7 +39,7 @@ func TestBackingBudgetKeepsJoinAndWriteSpace(t *testing.T) {
 		t.Fatal("Join reservation unavailable or overcommitted")
 	}
 	s.ReleaseFlight(joinFlightSpace)
-	if n, err := s.Write(st, make([]byte, smallHeld+1), false); n != smallHeld || !errors.Is(err, ErrMemoryBudget) {
+	if n, err := s.Write(st, make([]byte, smallHeld+1), false); n != smallHeld || err != nil {
 		t.Fatalf("write took %d bytes, error %v", n, err)
 	}
 	st.snd.q.drop()
@@ -59,21 +61,22 @@ func TestBackingBudgetKeepsJoinAndWriteSpace(t *testing.T) {
 
 func TestBackingBudgetSendLimitRoundsDownToPhysicalBlocks(t *testing.T) {
 	const limit = 128 << 20
-	const held = 80 << 20 // above the auto send-buffer floor
+	const held = 0
 	cfg := DefaultConfig()
 	cfg.Budget = NewBudget(limit)
+	defer cfg.Budget.SetLimit(UnlimitedBudget)
 	s := New(cfg, 0)
-	s.conn.sendHeld = held
+
 	if !cfg.Budget.TryCharge(limit - (sendBlockCharge - 1)) {
 		t.Fatal("could not set up a sub-block budget remainder")
 	}
-	if got := s.sendBufferLimit(); got != held {
+	if got := s.sendBackingRoom(); got != held {
 		t.Fatalf("send-buffer limit %d with no room for a backing, want %d", got, held)
 	}
 	if !cfg.Budget.Release(1) {
 		t.Fatal("could not return the last byte of a block")
 	}
-	if got := s.sendBufferLimit(); got != held+blockSize {
+	if got := s.sendBackingRoom(); got != held+blockSize {
 		t.Fatalf("send-buffer limit %d with room for one backing, want %d", got, held+blockSize)
 	}
 }
@@ -102,7 +105,12 @@ func TestBackingChargeFollowsOutstandingLoan(t *testing.T) {
 	if used := cfg.Budget.Used(); used != 4096+pieceCost {
 		t.Fatalf("loan holds %d bytes after close", used)
 	}
+	before := cfg.Budget.Snapshot()
 	v.Buf.ReturnView()
+	after := cfg.Budget.Snapshot()
+	if before.Generation+1 != after.Generation || before.Loaned != 4096 || after.Loaned != 0 || after.LiveUniqueBacking != 0 {
+		t.Fatalf("final return split over multiple generations: %+v -> %+v", before, after)
+	}
 	if used := cfg.Budget.Used(); used != 0 {
 		t.Fatalf("release retained %d bytes", used)
 	}
@@ -175,6 +183,7 @@ func TestReceiveBackingCompactsAtTwoToOne(t *testing.T) {
 
 func TestBudgetLimitAndChargeAreOneLedgerCommit(t *testing.T) {
 	budget := NewBudget(100)
+	defer budget.SetLimit(UnlimitedBudget)
 	if !budget.TryCharge(20) {
 		t.Fatal("initial charge")
 	}
@@ -192,5 +201,139 @@ func TestBudgetLimitAndChargeAreOneLedgerCommit(t *testing.T) {
 	added, resized := <-charged, <-lowered
 	if added == resized || budget.Used() > budget.Limit() {
 		t.Fatalf("charge %t, limit update %t, used %d, limit %d", added, resized, budget.Used(), budget.Limit())
+	}
+}
+
+// Every byte comes in its own carrier buffer. A descriptor per frame
+// would exhaust even the workspace before this advertised window fills.
+func TestFundedCreditTinyFrames(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Local.InitialMaxData = MinConnWindow
+	cfg.Budget = NewBudget(8 << 20)
+	s := admitBudgetSession(t, cfg)
+	s.peerSeen = true
+	used := cfg.Budget.Used()
+	if !cfg.Budget.SetLimit(used) {
+		t.Fatal("failed to exhaust the budget")
+	}
+	for i := range MinConnWindow {
+		f := wire.Frame{Kind: wire.KindStream, StreamID: 1, Offset: uint64(i), Data: []byte{byte(i)}}
+		if err := onStreamTest(s, &f); err != nil {
+			t.Fatalf("byte %d within initial credit: %v", i, err)
+		}
+	}
+	m := &s.conn.rx
+	if m.queued+m.liveMetadata() > receiveCreditCost*MinConnWindow || cfg.Budget.Used() != used {
+		t.Fatalf("queued %d, metadata %d, used %d", m.queued, m.liveMetadata(), cfg.Budget.Used())
+	}
+	dst := make([]byte, MinConnWindow)
+	if n, _, err := s.Read(s.streams[1], dst); err != nil || n != len(dst) {
+		t.Fatalf("read %d: %v", n, err)
+	}
+	for i, b := range dst {
+		if b != byte(i) {
+			t.Fatalf("byte %d: %d", i, b)
+		}
+	}
+}
+
+// A peer-created direction has no send history yet. At zero headroom
+// its first byte, FIN and a replacement copy must all reach the peer
+// and the last ACK must return the working space for another direction.
+func TestFundedFirstReplyAfterLoss(t *testing.T) {
+	for _, size := range []int{1, 48 << 10} {
+		cfg := cwMPConfigs()
+		for i := range cfg {
+			cfg[i].Budget = NewBudget(24 << 20)
+			cfg[i].Redundancy = false
+			cfg[i].Test.Seed = uint64(i + 1)
+			if err := cfg[i].ReserveReceive(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords}, 20*Millisecond)
+		m.established()
+		m.join()
+		m.run(500*Millisecond, func() bool { return false })
+		for _, s := range m.end {
+			b := s.cfg.Budget
+			if !b.SetLimit(b.Used()) || !b.Exhausted() {
+				t.Fatal("freeze")
+			}
+		}
+		client, server := m.end[0], m.end[1]
+		for turn := range 2 {
+			st, err := client.OpenStream(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := client.Write(st, []byte{byte(turn)}, true); err != nil || n != 1 {
+				t.Fatal("open", n, err)
+			}
+			request := cwReader{m: m, i: 1}
+			if !m.run(Second, func() bool { request.read(); return len(request.got) != 0 }) || !bytes.Equal(request.got, []byte{byte(turn)}) {
+				t.Fatal("request")
+			}
+			reply := cwPayload(size, byte(turn))
+			if n, err := server.Write(request.st, reply, true); err != nil || n != size {
+				t.Fatal("reply", n, err)
+			}
+			m.flush(1)
+			if turn == 0 {
+				id, ok := m.dataPipe(1)
+				if !ok {
+					t.Fatal("no first reply in flight")
+				}
+				m.fail(id)
+			}
+			var got []byte
+			var fin bool
+			buf := make([]byte, size)
+			if !m.run(3*Second, func() bool {
+				if !fin {
+					n, end, err := client.Read(st, buf)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = append(got, buf[:n]...)
+					fin = end
+				}
+				return fin && server.mp.retained == 0 && server.unsent == 0
+			}) || !bytes.Equal(got, reply) {
+				t.Fatalf("size=%d turn=%d got=%d fin=%v server=%+v", size, turn, len(got), fin, server.Memory())
+			}
+		}
+		for _, s := range m.end {
+			s.finishClose()
+			if v := s.cfg.Budget.Snapshot(); v.Committed != 0 {
+				t.Fatalf("close: %+v", v)
+			}
+		}
+	}
+}
+
+func TestBudgetLazyAttribution(t *testing.T) {
+	b := NewBudget(100)
+	a := newBudgetAllowance(b, 0)
+	if !a.adjust(100) || a.adjustBacking(1, true, 1) || !a.adjust(-100) {
+		t.Fatal("ordinary grant or packet rejection")
+	}
+	if b.notifications != nil || a.packets != nil || b.Snapshot().Sequence != 2 {
+		t.Fatal("unobserved pressure lost an edge or allocated optional state")
+	}
+	change := b.Changed()
+	if !a.adjustBacking(100, true, 10) {
+		t.Fatal("capsule not admitted")
+	}
+	select {
+	case <-change:
+	default:
+		t.Fatal("missing pressure wake")
+	}
+	if m := b.Snapshot(); m.Sequence != 3 || m.CapsuleBacking != 90 || m.DatagramMetadata != 10 {
+		t.Fatalf("wrong attribution: %+v", m)
+	}
+	if !a.adjustBacking(-100, true, -10) || b.Used() != 0 {
+		t.Fatal("capsule charge retained")
 	}
 }

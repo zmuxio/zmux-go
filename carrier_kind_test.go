@@ -54,12 +54,12 @@ func TestShaperFromFirstRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	transfer(t, c, s, 1000)
-	// The first record is shaped, its padding paid by the profile's floor
-	// allowance alone: no baseline precedes it. The trailing zero count also
+	// The first record is shaped, its padding paid by the Lightweight window
+	// account's floor allowance alone: no baseline precedes it. The trailing zero count also
 	// takes the zero bytes the frames themselves may end with (a varint
 	// field of zero), at most a few.
 	sizes, zeros := rs.records(false)
-	floor := shaping.Lightweight().FloorBytes
+	floor := shaping.Lightweight().Accounts["ongoing"].FloorBytes
 	if len(sizes) == 0 || zeros[0] == 0 || uint64(zeros[0]) > floor+4 {
 		t.Fatalf("first record %v with %v padding bytes, want some and at most the %d floor", sizes, zeros, floor)
 	}

@@ -25,7 +25,7 @@ func TestChannelDatagramRoundTrip(t *testing.T) {
 			}
 		}
 	}
-	// Without the Pipe Stream ID (HTTP/3): the frame alone.
+	// Without the Pipe Stream ID: the frame alone.
 	b := AppendChannelDatagram(nil, false, 99, []byte("x"))
 	if !bytes.Equal(b, []byte{0x30, 'x'}) || ChannelDatagramLen(false, 99, 1) != 2 {
 		t.Fatalf("%x", b)
@@ -58,7 +58,7 @@ func TestChannelDatagramMalformed(t *testing.T) {
 }
 
 func TestCarrierDatagramsParam(t *testing.T) {
-	p := Params{Has: HasDatagramFamily | HasCarrierDatagrams | HasDatagram, MaxDatagramFrameSize: 65535, MaxRecordSize: DefaultMaxRecordSize}
+	p := Params{Has: HasFamily | HasCarrierDatagrams | HasDatagram, MaxDatagramFrameSize: 65535, MaxRecordSize: DefaultMaxRecordSize}
 	b, _ := AppendParams(nil, &p)
 	var q Params
 	if err := DecodeParams(b, &q); err != nil {
@@ -76,7 +76,7 @@ func TestCarrierDatagramsParam(t *testing.T) {
 
 func TestPreambleParamBound(t *testing.T) {
 	ok := func(v uint64) *Error {
-		p := Params{Has: HasDatagramFamily | HasPreamble | HasResetAt | HasBidiRemote | HasUni, Preamble: v, MaxRecordSize: DefaultMaxRecordSize,
+		p := Params{Has: HasFamily | HasPreamble | HasResetAt | HasBidiRemote | HasUni, Preamble: v, MaxRecordSize: DefaultMaxRecordSize,
 			MaxStreamDataBidiRem: 1 << 20, MaxStreamDataUni: 1 << 20}
 		b, _ := AppendParams(nil, &p)
 		var q Params
@@ -115,7 +115,7 @@ func TestPaddedChannelFraming(t *testing.T) {
 		}
 	}
 	block, err := AppendParams(nil, &Params{
-		Has:                  HasDatagramFamily | HasDatagram | HasCarrierDatagrams | HasCarrierDatagramPadding,
+		Has:                  HasFamily | HasDatagram | HasCarrierDatagrams | HasCarrierDatagramPadding,
 		MaxRecordSize:        DefaultMaxRecordSize,
 		MaxDatagramFrameSize: 1200,
 	})

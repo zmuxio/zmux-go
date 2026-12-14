@@ -18,7 +18,7 @@ func openFundingSession(t *testing.T, limit uint64) (*Session, *Budget) {
 	if !s.sendMemory.adjust(s.sendMemory.available.Load()) {
 		t.Fatal("could not take the send working space")
 	}
-	t.Cleanup(func() { s.finishClose() })
+	t.Cleanup(func() { s.sendMemory.adjust(-sendWorkingSpace); s.finishClose() })
 	return s, cfg.Budget
 }
 
@@ -34,13 +34,12 @@ func TestWindowGrowthLeavesTheNextLocalStreamFunded(t *testing.T) {
 	if room := budget.room(); room < s.openFunding() {
 		t.Fatalf("growth left %d bytes, an open needs %d", room, s.openFunding())
 	}
-	if _, err := s.OpenStream(true); err != nil {
+	st, err := s.OpenStream(true)
+	if err != nil {
 		t.Fatalf("open after growth: %v", err)
 	}
-	if b := newBacking(s.sendMemory, int(s.openFunding())); b == nil {
+	if !st.reservePreamble(int(s.preambleMax())) {
 		t.Fatal("the preamble is not funded")
-	} else {
-		b.Unref()
 	}
 }
 
@@ -55,19 +54,73 @@ func TestABidirectionalOpenerRetriesAfterTheBudgetReleases(t *testing.T) {
 	if _, err := s.OpenStream(true); !errors.Is(err, ErrMemoryBudget) {
 		t.Fatalf("open during the shortage: %v", err)
 	}
-	released := s.MemoryReleased()
+	wait := s.WaitOpenMemory()
+	defer wait.Cancel()
+	released := wait.Done()
 	select {
 	case <-released:
 		t.Fatal("woken before a release")
 	default:
 	}
-	budget.Release(other)
+	budget.Release(openMinimum)
+	defer budget.Release(other - openMinimum)
 	select {
 	case <-released:
 	default:
 		t.Fatal("the release did not wake the opener")
 	}
+	if budget.TryCharge(1) || !wait.Claim() {
+		t.Fatal("open grant was not locked")
+	}
 	if _, err := s.OpenStream(true); err != nil {
 		t.Fatalf("open after the release: %v", err)
+	}
+}
+
+func TestOpenFundingSurvivesFullBudget(t *testing.T) {
+	s, b := openFundingSession(t, 8<<20)
+	s.feat.Preamble = true
+	s.peerSeen = true
+	s.loc[0].limit = 1
+	st, err := s.OpenStream(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra := b.room()
+	if !b.TryCharge(extra) {
+		t.Fatal("failed to exhaust budget")
+	}
+	defer b.Release(extra)
+	if !s.allocID(st) || st.snd.preLen != 1 {
+		t.Fatal("a funded stream could not open")
+	}
+}
+
+func TestFixedSendIndexLifecycle(t *testing.T) {
+	cfg := DefaultConfig()
+	b := NewBudget(16 << 20)
+	cfg.Budget = b
+	s := admitBudgetSession(t, cfg)
+	before := b.Snapshot()
+	st, err := s.OpenStream(true)
+	if err != nil || b.Snapshot().LiveUniqueBacking != before.LiveUniqueBacking+openMinimum {
+		t.Fatal("local open", err, b.Snapshot())
+	}
+	s.cancelUnopened(st)
+	if b.Snapshot().LiveUniqueBacking != before.LiveUniqueBacking {
+		t.Fatal("unused local index")
+	}
+	s.rem[0].limit = 1
+	if _, err := s.lookupStream(1, true); err != nil {
+		t.Fatal(err)
+	}
+	v := b.Snapshot()
+	if v.Committed != before.Committed || v.LiveUniqueBacking != before.LiveUniqueBacking+directionIndexCost ||
+		v.MetadataReserve+directionIndexCost != before.MetadataReserve || v.LiveUniqueBacking != s.Memory().LiveUniqueBacking {
+		t.Fatal("implicit open did not use its slot", before, v)
+	}
+	s.finishClose()
+	if b.Used() != 0 || b.Snapshot().LiveUniqueBacking != 0 {
+		t.Fatal("index survived close", b.Snapshot())
 	}
 }

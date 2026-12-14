@@ -147,7 +147,7 @@ func (c *Conn) EnableDirectionObservations(capacity int) (out DirectionObservati
 				return false
 			}
 			c.directionLog = &directionObservationLog{id: new(byte), ring: make([]DirectionObservation, capacity), opened: c.clk.now()}
-			for _, pd := range c.pipes {
+			for _, pd := range c.pipes.all {
 				c.seedCarrierLossLocked(pd)
 			}
 			c.s.SetDirectionObserver(c.recordDirectionObservationLocked)
@@ -190,7 +190,7 @@ func (c *Conn) recordDirectionObservationLocked(id uint64, direction Directions,
 	if !ok {
 		return
 	}
-	pd := c.pipes[id]
+	pd := c.pipes.get(id)
 	member, pipe := c.s.MemberOf(id), PipeID(id)
 	ref := c.qualityReferenceLocked(member, pipe)
 	ref.direction = direction
@@ -264,7 +264,7 @@ func (c *Conn) seedCarrierLossLocked(pd *pipeDrv) {
 	if pd.sampler == nil || pd.lossCursor != nil {
 		return
 	}
-	for _, other := range c.pipes {
+	for _, other := range c.pipes.all {
 		if other.sampler == pd.sampler && other.lossCursor != nil {
 			pd.lossCursor = other.lossCursor
 			return

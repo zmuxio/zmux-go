@@ -50,9 +50,6 @@ func TestDirectionObservationsPeerPublications(t *testing.T) {
 		if err != nil || empty.Count != 0 || empty.Skipped != 0 || empty.Changed != start.Changed {
 			t.Fatalf("initial read = %+v, %v", empty, err)
 		}
-		c.locked(c.s.CarrierEarlyIn)
-		report(99, p.ID()) // carrier early data cannot become evidence or advance the report sequence
-		c.locked(c.s.CarrierHandshakeDone)
 		report(3, p.ID(), sibling.ID())
 		report(3, p.ID()) // duplicate on this pipe
 		report(2, p.ID()) // stale on this pipe

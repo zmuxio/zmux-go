@@ -78,6 +78,11 @@ func TestListenerStats(t *testing.T) {
 	if _, err := bad.Write([]byte("GET / HTTP/1.1\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
+	// Give the drain an actual EOF. Other connections on this clock can
+	// arm the same deadline before this presentation starts draining.
+	if err := bad.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
 	check(done, false)
 
 	// No first record. Read entry follows registration of the deadline.
@@ -87,6 +92,10 @@ func TestListenerStats(t *testing.T) {
 	done = handle(watched)
 	waitTestSignal(t, watched.reading, "first-record read")
 	clock.Advance(firstTimeout)
+	// Advance publishes the timeout before the peer finishes writing.
+	if err := idle.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
 	check(done, false)
 
 	// A TLS handshake that fails.

@@ -42,7 +42,7 @@ func TestSessionConfigMixed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	scfg, ccfg := selfSignedTLS(t)
-	tlsLim, plainLim := shaping.Limits{Wire: &shaping.Account{Ceiling: 1, Initial: 1}}, shaping.Limits{Wire: &shaping.Account{Ceiling: 2, Initial: 2}}
+	tlsLim, plainLim := coverLimits(shaping.Account{Ceiling: 1, Initial: 1}), coverLimits(shaping.Account{Ceiling: 2, Initial: 2})
 	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), SessionConfig: func(_ context.Context, info *CarrierInfo, _ any) (*Config, error) {
 		if info.TLS != nil {
 			c := exporterConfig()

@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -56,7 +57,7 @@ func BenchmarkDoneChannel(b *testing.B) {
 // A pipe's Done closes once it was retired and its driver's goroutines
 // ended, with no goroutine of its own.
 func TestPipeEndDone(t *testing.T) {
-	e := &pipeEnd{retired: make(chan struct{})}
+	e := new(pipeEnd)
 	var g pipeGoroutines
 	g.add()
 	ch := e.done()
@@ -211,7 +212,7 @@ func TestTakeWaitsForRestartedWriter(t *testing.T) {
 		}
 		time.Sleep(2 * writerIdle) // synctest virtual time
 		synctest.Wait()
-		if server.pipes[0].writer.running {
+		if server.pipes.get(0).writer.running {
 			t.Fatal("server writer still active before restart")
 		}
 		g.arm()
@@ -271,8 +272,8 @@ func TestWriterIdleDeadlineAndReuse(t *testing.T) {
 		send(in, 0)
 		receive(out, 0)
 		synctest.Wait()
-		writer := &client.pipes[0].writer
-		peer := &server.pipes[0].writer
+		writer := &client.pipes.get(0).writer
+		peer := &server.pipes.get(0).writer
 		starts, peerStarts := writer.starts, peer.starts
 		for i := byte(1); i <= 5; i++ {
 			clk.Advance(writerIdle - time.Nanosecond)
@@ -336,7 +337,7 @@ func TestMultipathWriterIdleExpiry(t *testing.T) {
 		synctest.Wait()
 		for _, c := range []*Conn{e.client, e.server} {
 			c.peek(func() {
-				if c.pipes[0].writer.running {
+				if c.pipes.get(0).writer.running {
 					t.Error("bootstrap writer remained after its idle deadline")
 				}
 			})
@@ -348,26 +349,26 @@ func TestMultipathWriterIdleExpiry(t *testing.T) {
 // reacquire the session lock. A reservation scan would send another token
 // to every one of them while servicing a fresh request for a single lane.
 func TestWriterReservationsVisitRequestedLane(t *testing.T) {
-	c := &Conn{s: &core.Session{}, pipes: make(map[uint64]*pipeDrv)}
+	c := &Conn{s: &core.Session{}}
 	for id := range uint64(32) {
 		pd := &pipeDrv{end: &pipeEnd{}, lanes: make(map[uint64]*laneOut)}
-		c.pipes[id] = pd
+		c.pipes.set(id, pd)
 		for lane := uint64(1); lane <= 16; lane++ {
 			lo := &laneOut{}
 			pd.lanes[lane] = lo
 			w := &lo.writer
-			w.ctx, w.running, w.idleAt = t.Context(), true, 1
+			w.enabled, w.running, w.idleAt = true, true, 1
 			w.poll.Ready.Store(true)
-			w.wake.Make()
+			w.wake.Drain()
 		}
 	}
 	const pipe, lane = 29, 13
-	want := &c.pipes[pipe].lanes[lane].writer
+	want := &c.pipes.get(pipe).lanes[lane].writer
 	c.s.QueueWriter(pipe, lane, &want.poll)
 	if starts := c.reserveWritersLocked(nil); len(starts) != 0 {
 		t.Fatal("reserved a second running writer")
 	}
-	for id, pd := range c.pipes {
+	for id, pd := range c.pipes.all {
 		for n, lo := range pd.lanes {
 			if got := len(lo.writer.wake.C) != 0; got != (&lo.writer == want) {
 				t.Fatalf("writer (%d, %d) received token = %t", id, n, got)
@@ -381,9 +382,9 @@ func TestWriterReservationsVisitRequestedLane(t *testing.T) {
 func TestWriterRequestAllocations(t *testing.T) {
 	for _, n := range []int{0, 1, 16} {
 		pd := &pipeDrv{end: &pipeEnd{}, lanes: make(map[uint64]*laneOut)}
-		c := &Conn{s: &core.Session{}, pipes: map[uint64]*pipeDrv{0: pd}}
+		c := &Conn{s: &core.Session{}, pipes: pipeDrivers{bootstrap: pd}}
 		for i := 1; i <= n; i++ {
-			pd.lanes[uint64(i)] = &laneOut{writer: laneWriter{ctx: t.Context(), running: true}}
+			pd.lanes[uint64(i)] = &laneOut{writer: laneWriter{enabled: true, running: true}}
 		}
 		var allocs float64
 		c.peek(func() { // the request walk executes within this single lock entry
@@ -471,5 +472,51 @@ func TestPreciseCallbackDoesNotDelayEarlierDeadline(t *testing.T) {
 			t.Fatal(f.Deadlines())
 		}
 		c.timer.Stop()
+	})
+}
+
+func TestIdleWriterReleasesTimerAndRestarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := fpConfig()
+		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		a, b := net.Pipe()
+		client, server := pair(t, a, b, cfg, cfg)
+		time.Sleep(2 * writerIdle)
+		synctest.Wait()
+		for _, c := range []*Conn{client, server} {
+			c.peek(func() {
+				if c.timer != nil || c.timerAt != core.Never {
+					t.Error("idle session kept a timer")
+				}
+			})
+		}
+		out, err := client.OpenStreamSync(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = out.Write([]byte{42}); err != nil {
+			t.Fatal(err)
+		}
+		in, err := server.AcceptStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf [1]byte
+		if _, err = io.ReadFull(in, buf[:]); err != nil || buf[0] != 42 {
+			t.Fatalf("read after restart: %v, %v", buf, err)
+		}
+	})
+}
+
+func TestPipeWaitAfterRetirement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newMemMPEnv(t, mpConfig(), mpConfig())
+		p := e.addPipe(t, PipeOptions{})
+		if err := p.Abort(); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Wait(); !errors.Is(err, ErrPipeAborted) {
+			t.Fatalf("Wait after Abort: %v", err)
+		}
 	})
 }

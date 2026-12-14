@@ -1,6 +1,7 @@
 package core
 
 import (
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
@@ -9,9 +10,9 @@ import (
 // The scheduler has already transferred these bytes to the batch. Segment
 // offsets refer to its arena or to its existing pins. A layout owns no data.
 type ordinaryGroup struct {
-	frames                                      []ordinaryFrame
-	earned, receipts                            []frameRange
-	descFrames                                  []int
+	frames           []ordinaryFrame
+	earned, receipts []frameRange
+
 	startBytes, budget, descStart, receiptStart int
 	pendingOff                                  uint64
 	datagramOwn                                 int
@@ -37,10 +38,11 @@ type sizedRecord struct {
 }
 
 type ordinaryLayout struct {
-	parts      []frameRange
-	records    []sizedRecord
-	wire, body int
-	samples    int
+	parts                  []frameRange
+	records                []sizedRecord
+	wire, body             int
+	samples                int
+	peakRecords, peakParts int
 }
 
 type carrierWrite struct {
@@ -48,8 +50,7 @@ type carrierWrite struct {
 	release   Time
 }
 
-func sliceSegments(segs []bseg, skip, count int) []bseg {
-	var out []bseg
+func sliceSegments(out, segs []bseg, skip, count int) []bseg {
 	for _, s := range segs {
 		if count == 0 {
 			break
@@ -125,10 +126,10 @@ frames:
 	return r
 }
 
-func (w *recWriter) proposeLayout(g *ordinaryGroup, first shaping.RecordPlan) (ordinaryLayout, shaping.RecordCursor) {
+func (w *recWriter) proposeLayout(g *ordinaryGroup, first shaping.RecordPlan) (*ordinaryLayout, shaping.RecordCursor) {
 	ps := w.sh
 	pl := first
-	var l ordinaryLayout
+	l := &w.b.layout
 	var pos frameRange
 	var cursor shaping.RecordCursor
 	writeStart := w.recs == 0 || w.framing == FramingRecords || w.writeStart
@@ -177,10 +178,22 @@ func (w *recWriter) proposeLayout(g *ordinaryGroup, first shaping.RecordPlan) (o
 				pl = shaping.RecordPlan{Effects: pl.Effects}
 			}
 		}) {
-			return ordinaryLayout{}, nil
+			l.reset()
+			return l, nil
 		}
 	}
 	return l, cursor
+}
+
+func (l *ordinaryLayout) reset() {
+	// A short final group is not evidence that the next batch is small.
+	// Size the workspace once, at batch handoff, from the busiest group.
+	clear(l.records)
+	*l = ordinaryLayout{
+		peakRecords: max(len(l.records), l.peakRecords),
+		peakParts:   max(len(l.parts), l.peakParts),
+		records:     l.records[:0], parts: l.parts[:0],
+	}
 }
 
 func (w *recWriter) endOrdinaryGroup() {
@@ -200,7 +213,12 @@ func (w *recWriter) endOrdinaryGroup() {
 	ordinary += ps.overHere(w)
 	extra := uint64(max(0, l.wire-ordinary))
 	boundaries := len(l.records) - 1
-	accept := len(l.records) > 0 && extra <= w.shapeRoom() && l.body <= g.budget
+	// The group pays as one increment under its first plan's charge.
+	c := ps.s.payCharge(shaping.ClassRecord, first.Charge)
+	accept := len(l.records) > 0 && extra <= ps.s.payRoom(ps.p, c) && l.body <= g.budget
+	if accept && len(w.descs) > g.descStart && boundaries > 0 {
+		accept = w.historyRoom(len(w.descs) + boundaries + 1)
+	}
 	if cursor != nil {
 		n := 0
 		if accept {
@@ -214,7 +232,7 @@ func (w *recWriter) endOrdinaryGroup() {
 		ps.splitOutcome(accept)
 	}
 	if !accept {
-		l = ordinaryLayout{}
+		l.reset()
 		for i, f := range g.frames {
 			l.parts = append(l.parts, frameRange{frame: i, end: f.size})
 		}
@@ -224,20 +242,25 @@ func (w *recWriter) endOrdinaryGroup() {
 		l.body = w.recordWire(r.size)
 		extra = 0
 	}
-	var charge layoutReservation
+	inc := -1
 	if extra > 0 {
-		charge.dispatch = ps.s.reserveShape(ps.p, extra)
+		var pm shapeacct.Payment
+		ps.s.book().Pay(&pm, scopeOf(ps.p), c, extra)
+		inc = w.b.addIncrement(&pm, 0)
 	}
-	w.renderLayout(g, &l, &charge)
-	if extra > 0 {
-		w.b.layouts = append(w.b.layouts, charge)
-	}
+	earned := g.earned
+	w.tailSegs, w.headerSpans = w.b.tail, w.b.headers
+	w.renderLayout(g, l, inc)
+	w.b.tail, w.b.headers = w.tailSegs[:0], w.headerSpans[:0]
+	w.b.payload = recycle(w.b.payload)
+	g.frames, g.earned, g.receipts = recycle(g.frames), recycle(earned), recycle(g.receipts)
 	if first.Effects.Set&shaping.EffectInject != 0 && ps.req.ID == first.Effects.Injection.ID {
-		ps.reserveFutureCover(w.added)
+		ps.reserveFutureCover()
 	}
-	if w.stopShape == nil && l.records[len(l.records)-1].plan.Flush && w.framing == FramingBytes && ps.sh != nil {
-		w.pendingFlush = ps
+	if last := l.records[len(l.records)-1].plan; w.stopShape == nil && last.Flush && w.framing == FramingBytes && ps.sh != nil {
+		w.pendingFlush, w.pendingFlushCharge = ps, last.Charge
 	}
+	l.reset()
 }
 
 // begin has a real successor. A delay, the carrier, a batch bound or no
@@ -246,21 +269,28 @@ func (w *recWriter) acceptTerminalFlush() {
 	ps := w.pendingFlush
 	w.pendingFlush = nil
 	over := writeOverhead(ps.p)
-	room := ps.s.shapeRoom()
-	ok := uint64(over) <= room-min(room, w.added)
+	// The plan that asked for the Flush pays the envelope it adds.
+	c := ps.s.payCharge(shaping.ClassRecord, w.pendingFlushCharge)
+	ok := uint64(over) <= ps.s.payRoom(ps.p, c)
 	ps.splitOutcome(ok)
 	if !ok {
 		return
 	}
 	if over > 0 {
-		w.b.layouts = append(w.b.layouts, layoutReservation{dispatch: ps.s.reserveShape(ps.p, uint64(over)), hidden: []envelopeCost{{w.recs, over}}})
+		var pm shapeacct.Payment
+		ps.s.book().Pay(&pm, scopeOf(ps.p), c, uint64(over))
+		inc := w.b.addIncrement(&pm, 0)
+		w.b.incs[inc].hidden = append(w.b.incs[inc].hidden, envelopeCost{w.recs, over})
 	}
 	w.b.writes = append(w.b.writes, carrierWrite{first: w.recs, at: w.b.n})
 	w.writeStart = true
 	w.sh.fit(w, false)
 }
 
-func (w *recWriter) renderLayout(g *ordinaryGroup, l *ordinaryLayout, charge *layoutReservation) {
+// renderLayout writes the records of layout l; the encoded ranges and the
+// hidden envelopes of its framing increment go to the batch's increment
+// inc (-1: none).
+func (w *recWriter) renderLayout(g *ordinaryGroup, l *ordinaryLayout, inc int) {
 	business := w.recBytes
 	sizeCredit := 0
 	if w.framing == FramingBytes {
@@ -271,7 +301,7 @@ func (w *recWriter) renderLayout(g *ordinaryGroup, l *ordinaryLayout, charge *la
 		f.ordinaryHeader = f.header(0, f.size, i < len(g.frames)-1)
 	}
 
-	var pricedSpans [][2]int
+	pricedSpans, hidden := w.b.priced[:0], w.b.hidden[:0]
 	var known, unproved int
 	baseOver := w.sh.overHere(w)
 	net := max(0, l.wire-w.recordWire(business)-baseOver)
@@ -298,6 +328,8 @@ func (w *recWriter) renderLayout(g *ordinaryGroup, l *ordinaryLayout, charge *la
 			w.sh = ps
 			ps.planned = true
 			ps.plan = r.plan
+			// The records of the group pay under its first plan's charge.
+			ps.plan.Charge = l.records[0].plan.Charge
 			ps.wireMaxLen, ps.wirePadTo = r.plan.MaxLen, r.plan.PadTo
 			ps.fit(w, i > 0)
 			if i > 0 && r.plan.Delay > 0 {
@@ -327,13 +359,17 @@ func (w *recWriter) renderLayout(g *ordinaryGroup, l *ordinaryLayout, charge *la
 			h := f.header(part.start, part.end-part.start, j+r.first+1 < r.end)
 			base := min(h, f.ordinaryHeader)
 			f.ordinaryHeader -= base
-			w.pendingHeader = frameRange{start: base, end: h}
+			w.pendingHeader = frameRange{end: h - base}
 		}
 		if boundCover && ps.req.ID == coverID && ps.req.Place == shaping.PlaceMergeOpportunistic && i+1 == len(l.records) {
 			w.mergeCover = true
 		}
 		w.end()
 		mark := &w.b.recs[len(w.b.recs)-1]
+		pre, post := 0, 0
+		if w.b.owner != nil {
+			pre, post = w.b.owner.info.SealPrefix, w.b.owner.info.SealSuffix
+		}
 		head := 0
 		if w.framing == FramingBytes {
 			head = varint.SizeVarint(uint64(mark.size))
@@ -341,19 +377,18 @@ func (w *recWriter) renderLayout(g *ordinaryGroup, l *ordinaryLayout, charge *la
 			base := min(businessHead, sizeCredit)
 			sizeCredit -= base
 			if base < businessHead {
-				pricedSpans = append(pricedSpans, [2]int{encodedStart + base, encodedStart + businessHead})
+				// Per-record shaping growth was attributed by w.end. The
+				// split's growth is the leading part of the remaining Size.
+				at := encodedStart + pre + head - businessHead
+				pricedSpans = append(pricedSpans, [2]int{at, at + businessHead - base})
 			}
-		}
-		pre, post := 0, 0
-		if w.b.owner != nil {
-			pre, post = w.b.owner.info.SealPrefix, w.b.owner.info.SealSuffix
 		}
 		if r.writeStart && i > 0 {
 			if pre > 0 {
 				pricedSpans = append(pricedSpans, [2]int{encodedStart, encodedStart + pre})
 			}
 			if n := max(0, writeOverhead(ps.p)-pre-post); n > 0 {
-				charge.hidden = append(charge.hidden, envelopeCost{baseRec + i, n})
+				hidden = append(hidden, envelopeCost{baseRec + i, n})
 				unproved += n
 			}
 		}
@@ -376,16 +411,17 @@ func (w *recWriter) renderLayout(g *ordinaryGroup, l *ordinaryLayout, charge *la
 	for _, span := range pricedSpans {
 		n := min(saved, span[1]-span[0])
 		saved -= n
-		span[0] += n
-		if span[0] < span[1] {
-			charge.spans = append(charge.spans, span)
-		}
+		w.b.addSpan(inc, span[0]+n, span[1]-span[0]-n)
 	}
-	for i := range charge.hidden {
-		n := min(saved, charge.hidden[i].bytes)
+	for i := range hidden {
+		n := min(saved, hidden[i].bytes)
 		saved -= n
-		charge.hidden[i].bytes -= n
+		hidden[i].bytes -= n
 	}
+	if inc >= 0 {
+		w.b.incs[inc].hidden = append(w.b.incs[inc].hidden, hidden...)
+	}
+	w.b.priced, w.b.hidden = recycle(pricedSpans), recycle(hidden)
 
 	w.rendering, w.writeStart = false, false
 	w.bindLayout(g, l, baseRec)
@@ -457,9 +493,15 @@ func (w *recWriter) bindLayout(g *ordinaryGroup, l *ordinaryLayout, base int) {
 		return
 	}
 	// Match each receipt or retained STREAM range to its actual record.
-	handoffs := append([]batchHandoff(nil), w.b.handoffs[g.receiptStart:]...)
+	w.b.layoutHandoffs = append(w.b.layoutHandoffs[:0], w.b.handoffs[g.receiptStart:]...)
+	handoffs := w.b.layoutHandoffs
 	w.b.handoffs = w.b.handoffs[:g.receiptStart]
-	descs := append([]recDesc(nil), w.descs[g.descStart:]...)
+	var descs []recDesc
+	if n := len(w.descs) - g.descStart; n > 0 {
+		start := cap(w.descs)
+		descs = w.history.remap[start : start+n]
+		copy(descs, w.descs[g.descStart:])
+	}
 	w.descs = w.descs[:g.descStart]
 	var receipt, desc int
 	for i, r := range l.records {
@@ -483,7 +525,7 @@ func (w *recWriter) bindLayout(g *ordinaryGroup, l *ordinaryLayout, base int) {
 				}
 				receipt++
 			}
-			for desc < len(descs) && g.descFrames[desc] == part.frame {
+			for desc < len(descs) && descs[desc].frame == part.frame {
 				d := descs[desc]
 				future := false
 				if d.d.kind == dStream {
@@ -499,6 +541,7 @@ func (w *recWriter) bindLayout(g *ordinaryGroup, l *ordinaryLayout, base int) {
 				d.rec = base + i
 				w.descs = append(w.descs, d)
 				if future {
+					descs[desc].d.ackSlot = false
 					break
 				}
 				desc++
@@ -508,6 +551,7 @@ func (w *recWriter) bindLayout(g *ordinaryGroup, l *ordinaryLayout, base int) {
 	for _, h := range handoffs {
 		h.ref.unref()
 	}
+	w.b.layoutHandoffs = recycle(handoffs)
 }
 
 type recordFlags uint8

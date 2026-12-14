@@ -1,9 +1,6 @@
 package core
 
-import (
-	"math"
-	"slices"
-)
+import "slices"
 
 // Multipath scheduling policies: which stream data a pipe takes when it
 // can write (late binding), within the multipath sender rules.
@@ -19,18 +16,19 @@ const (
 // pipe shares; the gate is rebuilt per chunk only where it can change
 // (several tiers).
 type decision struct {
-	p         *Pipe
-	g         *gate // &gb, or nil when no pipe is usable
-	fastest   *Pipe // the eligible pipe of p's tier with the smallest ETA for a chunk
-	blockedBy *Pipe // the preferred open path, when a lower tier is held
-	lv        *levelStats
-	gb        gate
-	tier      int
-	multiTier bool
-	open      bool
-	usable    bool
-	takes     bool
-	probe     bool // a diagnostic decision never registers or moves work
+	p           *Pipe
+	g           *gate // &gb, or nil when no pipe is usable
+	fastest     *Pipe // the eligible pipe of p's tier with the smallest ETA for a chunk
+	blockedBy   *Pipe // the preferred open path, when a lower tier is held
+	lv          *levelStats
+	gb          gate
+	tier        int
+	multiTier   bool
+	levelsValid bool // valid only for this decision, even if no chunk was sent
+	open        bool
+	usable      bool
+	takes       bool
+	probe       bool // a diagnostic decision never registers or moves work
 }
 
 // newDecision prepares the decision for pipe p now.
@@ -45,17 +43,21 @@ func (s *Session) newDecision(d *decision, p *Pipe) {
 	d.usable = d.g.usable(s, p)
 	d.takes, d.blockedBy = s.tierRequirement(d.g, p)
 	d.tier = d.g.tierOf(p)
-	if d.tier >= 0 {
+}
+
+// Compute path estimates only when a placement or repair needs them.
+// Round robin can usually decide from the open pipes and weights alone.
+func (s *Session) fastestChunk(d *decision) *Pipe {
+	if d.fastest == nil && d.tier >= 0 {
 		d.fastest = s.fastestIn(d.g, d.tier, uint64(s.cfg.SpreadChunk), nil)
 	}
+	return d.fastest
 }
 
 // renew updates the decision after a chunk: only a multi-tier gate
 // depends on the data the chunk took.
 func (s *Session) renewDecision(d *decision) {
-	if d.lv != nil {
-		d.lv.valid = false
-	}
+	d.levelsValid = false
 	if d.multiTier {
 		s.newDecision(d, d.p)
 	}
@@ -117,11 +119,11 @@ func (s *Session) onPipe(d *decision, st *Stream) bool {
 			}
 		}
 		if !bypass && (m.resend.len() > 0 || m.finResend) {
-			return d.fastest == p && s.reinjectRoom(p)
+			return s.fastestChunk(d) == p && s.reinjectRoom(p)
 		}
 	}
 	if d.takes && s.redundant(st) {
-		l := min64(max64(s.readyBytes(st), 1), uint64(s.cfg.SpreadChunk))
+		l := min64(max64(min(st.unsent(), s.readyBytes(st)), 1), uint64(s.cfg.SpreadChunk))
 		a, b := s.earliestTwo(d.g, d.tier, l, nil)
 		if b != nil && (a == p || b == p) {
 			return true
@@ -203,7 +205,7 @@ func (s *Session) fastestOf(pr uint64) (t [2]rateTops) {
 			continue
 		}
 		e := &q.out.snd.re
-		if !e.measured || q.mp.quality != nil && !q.mp.quality.freshRate(s.now) {
+		if !e.measured || q.mp.rtt.inflated() {
 			continue
 		}
 		qp, qs := q.mp.effPrio()
@@ -211,7 +213,7 @@ func (s *Session) fastestOf(pr uint64) (t [2]rateTops) {
 			continue
 		}
 		c := &t[b2i(qs)]
-		switch r := s.recentRate(q); {
+		switch r := s.rateOf(q); {
 		case c.p1 == nil || r > c.r1:
 			if c.p1 != nil {
 				c.r2 = c.r1
@@ -236,10 +238,10 @@ func b2i(b bool) int {
 // bounded by the rate observation window.
 func (s *Session) placementRate(p *Pipe, tops *[2]rateTops) float64 {
 	e := &p.out.snd.re
-	own := s.recentRate(p)
+	own := s.rateOf(p)
 	a := p.mp
 	q := a.quality
-	if q == nil || e.measured || a.penaltyEnd > 0 || q.placed && (e.round >= q.placedFrom+placementRounds || s.now.Sub(q.placedAt) >= rateWindow) ||
+	if q == nil || e.measured || a.rtt.inflated() || a.penaltyEnd > 0 || q.placed && (e.round >= q.placedFrom+placementRounds || s.now.Sub(q.placedAt) >= rateWindow) ||
 		!s.pipeUsable(p, false) {
 		return own
 	}
@@ -271,51 +273,47 @@ func (s *Session) recentRate(p *Pipe) float64 {
 // pathEstimate is a value snapshot taken under the session lock. All
 // placement and repair costs at a decision use these same quality inputs.
 type pathEstimate struct {
-	rtt, deviation Duration
-	rate, arrival  float64 // service in bytes/s and arrival overhead in seconds
+	deviation     Duration
+	residual      float64 // X_p, after accounting for visible queueing
+	delay         float64 // T_p, without visible queueing
+	rate, arrival float64 // service in bytes/s and arrival overhead in seconds
 }
 
 func (e pathEstimate) eta(n uint64) float64 { return e.arrival + float64(n)/e.rate }
 
-// estimate separates propagation from delay already counted by the queue.
-func (s *Session) estimate(p *Pipe, tops *[2]rateTops, queued float64, staged uint64) pathEstimate {
-	a := p.mp
-	r := s.placementRate(p, tops)
-	q := a.quality
-	rtt := a.currentRTT(s.now)
-	forward := float64(rtt) / 2e9
-	var m Duration
-	var floorKnown bool
-	if q != nil {
-		m, floorKnown = q.floor(s.now)
-		ps := &p.out.snd
-		if floorKnown && ps.re.measured && q.freshRate(s.now) {
-			// Bytes exceeding one propagation/ACK flight are evidence of
-			// a hidden carrier backlog. Use the larger queue observation.
-			outstanding := ps.so - min64(ps.so, ps.cum)
-			inFlight := float64(outstanding - min64(outstanding, staged))
-			flight := r * float64(minD(rtt, m)+q.hold) / 1e9
-			queued = max(queued, inFlight-flight)
+// Each lane discards its descriptors on its own ACK, independently
+// of the cumulative point across lanes or delivery of a redundant copy.
+func (s *Session) outstandingDataAge(p *Pipe) Duration {
+	var oldest Duration
+	for _, l := range p.out.lanes {
+		for i := range l.log.n {
+			e := l.log.at(i)
+			if e.end <= l.acked || e.d.kind != dStream || e.d.n == 0 || !p.sampleOK(e.sent) {
+				continue
+			}
+			oldest = max(oldest, s.now.Sub(e.sent))
+			break
 		}
 	}
-	queue := queued / r
-	switch {
-	case floorKnown:
-		// Recent RTT follows the ACK estimator's adjustment. A known
-		// propagation floor separates queueing from that RTT.
-		floor := float64(minD(rtt, m)) / 2e9
-		forward = max(floor+queue, forward)
-	case q != nil && q.freshRTT(s.now):
-		// With no fresh floor the sample may already include the queue.
-		forward = max(forward, queue)
-	default:
-		forward += queue
+	return oldest
+}
+
+func (s *Session) estimate(p *Pipe, tops *[2]rateTops, queued float64) pathEstimate {
+	a := p.mp
+	rate := s.placementRate(p, tops)
+	m := a.rtt.smoothed
+	if a.rtt.has {
+		m = a.rtt.min
 	}
-	if a.unacked {
-		overdue := s.now.Sub(a.tref()) - s.pto(a) - s.queueDelay(a)
-		forward = max(forward, float64(rtt)/2e9+float64(overdue)/1e9)
+	age := s.outstandingDataAge(p)
+	if s.ack != nil {
+		age -= s.ack.peerDelay
 	}
-	return pathEstimate{rtt: rtt, deviation: a.rtt.rttvar, rate: r, arrival: forward}
+	visible := queued / rate
+	excess := float64(max(a.rtt.smoothed, age)-m) / 1e9
+	residual := max(0, excess-visible)
+	delay := float64(s.owd(p))/1e9 + residual
+	return pathEstimate{residual: residual, deviation: a.rtt.rttvar, rate: rate, delay: delay, arrival: delay + visible}
 }
 
 // gateQuality gives each usable pipe one estimate for this gate, shared
@@ -328,7 +326,7 @@ func (s *Session) gateQuality(g *gate) {
 	for i, tier := range g.tiers {
 		tops := s.fastestOf(tier.prio)
 		for _, p := range g.tierPipes(i) {
-			g.quality = append(g.quality, s.estimate(p, &tops, s.queued(p), 0))
+			g.quality = append(g.quality, s.estimate(p, &tops, s.queued(p)))
 		}
 	}
 }
@@ -392,7 +390,6 @@ type levelStats struct {
 	prefix  [8][]uint64 // prefix sums of incr
 	total   [8]uint64   // ready data of the level
 	nonIncr [8]uint64   // ready data of its non-incremental directions
-	valid   bool
 }
 
 func (s *Session) levels(d *decision) *levelStats {
@@ -400,7 +397,7 @@ func (s *Session) levels(d *decision) *levelStats {
 		d.lv = &levelStats{}
 	}
 	lv := d.lv
-	if lv.valid {
+	if d.levelsValid {
 		return lv
 	}
 	for u := range lv.total {
@@ -432,7 +429,7 @@ func (s *Session) levels(d *decision) *levelStats {
 		}
 		lv.prefix[u] = ps
 	}
-	lv.valid = true
+	d.levelsValid = true
 	return lv
 }
 
@@ -464,9 +461,11 @@ func (s *Session) spreadETATarget(d *decision, st *Stream) *Pipe {
 	g, p := d.g, d.p
 	ready := s.readyBytes(st)
 	whole := uint64(s.cfg.SpreadChunk)
-	chunk := min64(max64(ready, 1), whole)
-	f := d.fastest
-	if chunk != whole {
+	chunk := min64(max64(min(st.unsent(), ready), 1), whole)
+	var f *Pipe
+	if chunk == whole {
+		f = s.fastestChunk(d)
+	} else {
 		f = s.fastestIn(g, d.tier, chunk, nil)
 	}
 	if f == nil || f == p {
@@ -476,9 +475,6 @@ func (s *Session) spreadETATarget(d *decision, st *Stream) *Pipe {
 	etaP := g.pipeQuality(p, d.tier).eta(chunk)
 	if etaP <= qf.eta(chunk) {
 		return p
-	}
-	if ready <= chunk {
-		return f
 	}
 	// ECF with the backlog f carries before this direction's last ready byte.
 	u := st.urgency & 7
@@ -499,20 +495,30 @@ func (s *Session) spreadETATarget(d *decision, st *Stream) *Pipe {
 		backlog = min64(room, more+level)
 		backlog -= min64(backlog, chunk)
 	}
-	// An ordered receiver cannot deliver past this chunk until it arrives.
-	// Compare with the faster pipe's serial finish time. Its completion
-	// margin is limited by the serialization of the stream's own ready
-	// tail: an isolated chunk cannot trade delivery time for parallelism.
-	finish := qf.eta(backlog + chunk)
-	tail := min64(backlog-min64(backlog, more), ready-min64(ready, chunk))
-	margin := min(ecfBeta*finish, float64(tail)/qf.rate)
-	if etaP > finish+margin {
+	beta := ecfBeta
+	if u <= 2 {
+		beta = 0
+	}
+	if w := s.workProbe; w != nil {
+		w.etaFast, w.etaSlow = qf.eta(backlog+chunk), etaP
+	}
+	if etaP > (1+beta)*qf.eta(backlog+chunk) {
+		if w := s.workProbe; w != nil {
+			w.ecfRejected++
+		}
 		return f
 	}
-	// BLEST: what f sends while the chunk travels must fit the credit.
-	need := qf.rate * max(0, etaP-qf.eta(chunk))
-	w := min64(room, s.reorderBudget(g, chunk))
-	if need > float64(w) {
+	// Common delay can tie up credit but cannot let f overtake p.
+	transit := etaP - float64(s.owd(f))/1e9
+	need := qf.rate * transit
+	budget, common := s.reorderBudget(g, room)
+	if probe := s.workProbe; probe != nil {
+		probe.bleNeed, probe.bleRoom = need, room
+	}
+	if need > float64(room) || qf.rate*(transit-common) > budget {
+		if probe := s.workProbe; probe != nil {
+			probe.blestRejected++
+		}
 		return f
 	}
 	n := 1
@@ -521,35 +527,35 @@ func (s *Session) spreadETATarget(d *decision, st *Stream) *Pipe {
 	}
 	sroom := st.snd.maxData - min64(st.snd.maxData, st.snd.sent)
 	if need/float64(n) > float64(sroom) {
+		if probe := s.workProbe; probe != nil {
+			probe.blestRejected++
+		}
 		return f
 	}
 	return p
 }
 
-// reorderBudget bounds the stream data spread ahead of the slowest usable
-// pipe. The same arrival estimates include variation in serialization,
-// so similar RTTs cannot hide the reordering time of unequal rates.
-func (s *Session) reorderBudget(g *gate, chunk uint64) uint64 {
-	room := s.conn.sendMax - min64(s.conn.sendMax, s.conn.sent)
-	var sum float64
-	var lo, hi float64
-	first := true
-	for _, q := range g.quality {
-		sum += q.rate
-		o := q.eta(chunk)
-		if first || o < lo {
-			lo = o
+// reorderBudget takes the spread of T and the minimum of X over the
+// same usable pipes, including tiers that cannot yet send (Section 13.2).
+// Only the service sum includes all live outbound pipes.
+func (s *Session) reorderBudget(g *gate, room uint64) (budget, common float64) {
+	var sum, lo, hi float64
+	for _, p := range s.pipes {
+		if p.mp != nil && p.out != nil && p.mp.liveOut() {
+			sum += s.rateOf(p)
 		}
-		if first || o > hi {
-			hi = o
+	}
+	s.gateQuality(g)
+	for i, q := range g.quality {
+		if i == 0 {
+			lo, hi, common = q.delay, q.delay, q.residual
+			continue
 		}
-		first = false
+		lo = min(lo, q.delay)
+		hi = max(hi, q.delay)
+		common = min(common, q.residual)
 	}
-	b := 2*sum*(hi-lo) + float64(s.cfg.SpreadChunk)
-	if b >= float64(math.MaxUint64) {
-		return room
-	}
-	return min64(room, uint64(b))
+	return min(float64(room), 2*sum*(hi-lo)+float64(s.cfg.SpreadChunk)), common
 }
 
 // ---- weighted round-robin ----
@@ -564,6 +570,7 @@ func (s *Session) rrWeights(g *gate, ti int, byRate bool, f func(p *Pipe, w floa
 	for _, q := range g.tierPipes(ti) {
 		if s.open(q) && q.mp.weight > 0 {
 			allZero = false
+			break
 		}
 	}
 	for _, q := range g.tierPipes(ti) {
@@ -679,8 +686,7 @@ func (s *Session) rrSent(g *gate, ti int, p *Pipe, st *Stream, off, n uint64) {
 func (s *Session) rrCommit(g *gate, ti int, p *Pipe, st *Stream) {
 	own := st.pol != 0
 	byRate := s.policyOf(st) == PolicySpreadRateWeighted
-	var sum float64
-	s.rrWeights(g, ti, byRate, func(_ *Pipe, w float64) { sum += w })
+	var sum, chosen float64
 	add := func(q *Pipe, dv float64) {
 		if !own {
 			q.mp.rrCur += dv
@@ -696,12 +702,16 @@ func (s *Session) rrCommit(g *gate, ti int, p *Pipe, st *Stream) {
 		m.rr = append(m.rr, rrVal{q.id, dv})
 	}
 	s.rrWeights(g, ti, byRate, func(q *Pipe, w float64) {
+		sum += w
 		if q == p {
-			add(q, w-sum)
+			chosen = w
 		} else {
 			add(q, w)
 		}
 	})
+	if chosen != 0 {
+		add(p, chosen-sum)
+	}
 	if !own {
 		for _, q := range s.pipes {
 			if q.mp != nil && !g.admits(s, q) {
@@ -742,15 +752,15 @@ type binding struct {
 
 // expectedBytes is E of a stream direction.
 func (s *Session) expectedBytes(st *Stream) uint64 {
-	e := st.unsent()
-	if st.snd.wwait {
-		lim := s.sessionSendBuffer()
-		if st.snd.bufLimit > 0 {
-			lim = st.snd.bufLimit
+	sp := &st.snd
+	var extra uint64
+	if m := sp.mps; m != nil && m.demand != nil {
+		d := m.demand
+		if sp.wwait || s.now.Sub(d.last) <= Millisecond {
+			extra = d.prediction
 		}
-		e = max64(e, lim)
 	}
-	return e
+	return st.unsent() + extra
 }
 
 // affinityLoad is A_p: the expected bytes of the other directions bound to p.
@@ -1060,7 +1070,7 @@ func (s *Session) customOK(d *decision, st *Stream) bool {
 		return false
 	}
 	if !d.probe {
-		s.stats.SchedulerFallbacks++
+		s.pathStats().SchedulerFallbacks++
 	}
 	return d.usable && s.chosen(d, s.affinityTarget(d, st))
 }
@@ -1229,7 +1239,7 @@ func (s *Session) AnswerPick(req *PickRequest, answers []PickAnswer, failed bool
 		}
 		m := st.snd.mps
 		if failed || req.Gen != mp.pickGen || i >= len(answers) {
-			s.stats.SchedulerFallbacks++
+			s.pathStats().SchedulerFallbacks++
 			m.pick = pickAnswer{asked: true, gen: mp.pickGen} // asked long ago: a miss
 			continue
 		}
@@ -1238,10 +1248,10 @@ func (s *Session) AnswerPick(req *PickRequest, answers []PickAnswer, failed bool
 		case a.Wait: // not counted: only answers that name a pipe are
 			m.pick = pickAnswer{set: true, wait: true, gen: req.Gen, epoch: mp.inputEpoch, asked: true}
 		case a.Index < 0 || a.Index >= len(req.Pipes):
-			s.stats.SchedulerFallbacks++
+			s.pathStats().SchedulerFallbacks++
 			m.pick = pickAnswer{asked: true, gen: mp.pickGen}
 		default:
-			s.stats.SchedulerAnswers++
+			s.pathStats().SchedulerAnswers++
 			m.pick = pickAnswer{set: true, pipe: req.Pipes[a.Index].Pipe, left: a.Bytes, gen: req.Gen, asked: true}
 		}
 	}

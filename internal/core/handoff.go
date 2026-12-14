@@ -48,6 +48,7 @@ func (h *Handoff) unref() {
 
 func (h *Handoff) notify(sent, unsent int) {
 	if sent != 0 || unsent != 0 {
+		h.session.ensureStreamQueues()
 		h.session.handoffEvents = append(h.session.handoffEvents, HandoffEvent{sent: sent, unsent: unsent, report: h.report})
 	}
 }
@@ -75,6 +76,7 @@ func (h *Handoff) datagramAccepted(native bool) {
 		h.pkt = nil
 	}
 	if h.datagram != nil {
+		h.session.ensureStreamQueues()
 		h.session.handoffEvents = append(h.session.handoffEvents, HandoffEvent{datagram: h.datagram, native: native})
 		h.datagram = nil
 	}
@@ -82,6 +84,9 @@ func (h *Handoff) datagramAccepted(native bool) {
 
 // TakeHandoffEvents moves the accounting notifications out of the session.
 func (s *Session) TakeHandoffEvents() []HandoffEvent {
+	if s.streamQueues == nil {
+		return nil
+	}
 	events := s.handoffEvents
 	s.handoffEvents = nil
 	return events
@@ -109,7 +114,7 @@ type queueHandoff struct {
 }
 
 func (q *sendQ) markHandoffs(b *Batch, lo, hi uint64) {
-	if len(q.handoffs) == 0 || lo == hi {
+	if q.sendSegments == nil || len(q.handoffs) == 0 || lo == hi {
 		return
 	}
 	i := sort.Search(len(q.handoffs), func(i int) bool { return q.handoffs[i].end > lo })
@@ -143,6 +148,9 @@ func (q *sendQ) releaseHandoffs(off uint64) {
 }
 
 func (q *sendQ) untrackedPrefix(off, n uint64) uint64 {
+	if q.sendSegments == nil {
+		return n
+	}
 	for _, h := range q.handoffs {
 		if h.start >= off+n {
 			break

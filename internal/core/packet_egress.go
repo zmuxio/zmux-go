@@ -38,7 +38,7 @@ type PacketEgressSelection struct {
 
 func (g PacketEgressSelection) Guarded() bool { return g.policy != nil }
 
-func (s *Session) HasPacketEgressPolicy(st *Stream) bool { return st.packetEgress != nil }
+func (s *Session) HasPacketEgressPolicy(st *Stream) bool { return st.optional().packetEgress != nil }
 
 func (s *Session) SetPacketEgressPolicy(st *Stream, policy *PacketEgressPolicy) error {
 	if !st.bidi {
@@ -50,7 +50,7 @@ func (s *Session) SetPacketEgressPolicy(st *Stream, policy *PacketEgressPolicy) 
 	if st.appReleased() {
 		return &StreamError{Kind: StreamClosedLocally, StreamID: st.id}
 	}
-	st.packetEgress = policy
+	st.x().packetEgress = policy
 	if s.dg != nil {
 		if f := s.dg.flows[st]; f != nil {
 			for i, o := range slices.Backward(f.queue) {
@@ -60,7 +60,7 @@ func (s *Session) SetPacketEgressPolicy(st *Stream, policy *PacketEgressPolicy) 
 			}
 		}
 	}
-	if pq := st.pkt; pq != nil {
+	if pq := st.optional().pkt; pq != nil {
 		for i, e := range slices.Backward(pq.q) {
 			if e.egress.Guarded() && e.egress.policy != policy {
 				s.dropCapsule(pq, i, DatagramDropNoEligiblePath, nil)
@@ -106,7 +106,7 @@ func (g PacketEgressSelection) payloadMax(maxPath, packetMax int) int {
 func (s *Session) planPacketEgress(r DatagramRequest, plan datagramPlan, largest int) (datagramPlan, DatagramAdmission, error) {
 	st := r.Stream
 	allow := uint8(0)
-	if s.peerSeen && s.peerMaxDgram > 0 && s.feat.DatagramFamily && st.bidi {
+	if s.peerSeen && s.peerMaxDgram > 0 && s.feat.Family && st.bidi {
 		allow = PacketEgressNative | PacketEgressRecord
 	}
 	strict := plan.options.Carrier == DatagramRequireNative
@@ -117,11 +117,11 @@ func (s *Session) planPacketEgress(r DatagramRequest, plan datagramPlan, largest
 		allow |= PacketEgressCapsule
 	}
 	packetMax := r.PacketMax
-	if st.pkt != nil {
-		packetMax = min(packetMax, st.pkt.maxPacket)
+	if st.optional().pkt != nil {
+		packetMax = min(packetMax, st.optional().pkt.maxPacket)
 	}
 	head := plan.prefixLen - 8 + s.datagramSequenceWidth()
-	policy := st.packetEgress
+	policy := st.optional().packetEgress
 	for _, candidate := range policy.Candidates {
 		p := s.pipe(candidate.Pipe)
 		if !maySend(p, false) {
@@ -166,7 +166,7 @@ func (s *Session) planPacketEgress(r DatagramRequest, plan datagramPlan, largest
 }
 
 func (g PacketEgressSelection) pathMax(s *Session, st *Stream, head int) int {
-	if g.policy != st.packetEgress || s.pipe(g.pipe.id) != g.pipe || !maySend(g.pipe, false) {
+	if g.policy != st.optional().packetEgress || s.pipe(g.pipe.id) != g.pipe || !maySend(g.pipe, false) {
 		return -1
 	}
 	return g.payloadMax(s.packetPathMax(g.pipe, g.form)-head, math.MaxInt)

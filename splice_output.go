@@ -354,7 +354,7 @@ func (d *spliceRelay) sendDatagramGroup(ctx context.Context, g *spliceGroup) {
 	}
 	req := core.DatagramRequest{Stream: h.st, Context: g.meta.ContextID, Options: o, At: g.targetAt, Owned: true}
 	if d.packet && !d.fin {
-		req.Representation = core.DatagramOrCapsule
+		req.Representation = d.packetPolicy.representation()
 	}
 	if d.packet {
 		req.PacketMax, req.Egress = d.sizes.packet, &g.egress

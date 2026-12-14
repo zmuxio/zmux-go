@@ -263,3 +263,61 @@ func TestServeAdmissionMore(t *testing.T) {
 		t.Fatalf("variants %+v", vs)
 	}
 }
+
+// The first stream and the prefix decision use the same peek budget.
+func TestQUICFirstStreamPeekDeadline(t *testing.T) {
+	for _, send := range []bool{false, true} {
+		name := "no stream"
+		if send {
+			name = "late stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			clk := timeshim.NewFake(time.Unix(1, 0))
+			cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(clk), HandshakeTimeout: 10 * time.Second}
+			entered := make(chan time.Time, 1)
+			adm := &zmux.Admission{Peek: 1, PeekTimeout: 2 * time.Second, Decide: func(ctx context.Context, _ zmux.CarrierInfo, _ []byte) zmux.Decision {
+				dl, _ := ctx.Deadline()
+				entered <- dl
+				<-ctx.Done()
+				return zmux.Decision{}
+			}}
+			l, addr, cli, ctx := serveAdmissionFixture(t, cfg, adm)
+			qc, err := quic.DialAddr(ctx, addr, cli, QUICConfig(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = qc.CloseWithError(0, "") }()
+			due := clk.Now().Add(adm.PeekTimeout)
+			if err := clk.WaitDeadline(ctx, due); err != nil {
+				t.Fatal(err)
+			}
+			clk.Advance(1500 * time.Millisecond)
+			if send {
+				stream, err := qc.OpenStreamSync(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stream.Write([]byte{1}); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case dl := <-entered:
+					if !dl.Equal(due) {
+						t.Fatalf("decision deadline %v, want %v", dl, due)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			clk.AdvanceTo(due)
+			select {
+			case <-qc.Context().Done():
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if got := l.Stats().Admission; got != (zmux.AdmissionStats{PeekTimedOut: 1}) {
+				t.Fatalf("admission %+v", got)
+			}
+		})
+	}
+}

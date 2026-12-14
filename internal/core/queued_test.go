@@ -19,12 +19,18 @@ func TestQueuedOnSlowCarrier(t *testing.T) {
 	ol.handed += b.pos
 	ol.writing = true
 	s.SetCarrierUnsent(p.id, 0, 500, s.now)
-	if q := s.queuedOn(p); q != 3500 || s.committed(p) != 3500 {
-		t.Fatalf("Q_p %d, committed %v, want 3500", q, s.committed(p))
+	if q := s.queuedOn(p); q != 3500 || s.committed(p) != 3500 || s.queued(p) != 3500 {
+		t.Fatalf("Q_p %d, committed %v, want 3500", q, s.queued(p))
 	}
+	// A pacing hold is not a carrier backlog.
+	idle := s.pipes[0]
+	idle.out.snd.gated = true
+	if got := s.queued(idle); got != 0 {
+		t.Fatalf("paced idle carrier acquired %.0f queued bytes", got)
+	}
+	idle.out.snd.gated = false
 	// The scheduler sees the queue: the same chunk is due later on p
 	// than on the idle pipe 0 of the same rate.
-	idle := s.pipes[0]
 	measuredRate(p, 1e6)
 	measuredRate(idle, 1e6)
 	if etaOf(s, p) <= etaOf(s, idle) {
@@ -73,7 +79,8 @@ func TestUnsentAheadInSuspectTimer(t *testing.T) {
 	// The oldest is acknowledged: the next one, with 400 kB ahead of it,
 	// is the oldest now.
 	ps := &p.out.snd
-	ps.samples = []sample{{end: 1, ahead: aheadSnap{400_000, 400 * Millisecond}}}
+	ps.samples = fifo[sample]{}
+	ps.samples.push(sample{end: 1, ahead: aheadSnap{400_000, 400 * Millisecond}})
 	s.mpAdvanced(p, p.out.lanes[0], ps, s.now, false)
 	if a.unsentAhead != 400_000 {
 		t.Fatalf("unsent_ahead %d, want 400000", a.unsentAhead)
@@ -81,12 +88,13 @@ func TestUnsentAheadInSuspectTimer(t *testing.T) {
 	if got, want := s.tSuspect(a), maxD(base, 2*(s.pto(a)+400*Millisecond)); got != want {
 		t.Fatalf("T_suspect %v, want %v", got, want)
 	}
-	ps.samples = []sample{{end: 2, ahead: aheadSnap{50_000_000, Second}}}
+	ps.samples = fifo[sample]{}
+	ps.samples.push(sample{end: 2, ahead: aheadSnap{50_000_000, Second}})
 	s.mpAdvanced(p, p.out.lanes[0], ps, s.now, false)
 	if got := s.queueDelay(a); got != Second {
 		t.Fatalf("queue_p %v, want the 1 s cap", got)
 	}
-	ps.samples = nil
+	ps.samples = fifo[sample]{}
 	s.mpAdvanced(p, p.out.lanes[0], ps, s.now, false)
 	if a.unsentAhead != 0 || s.tSuspect(a) != base {
 		t.Fatal("the snapshot outlived the unacknowledged bytes")
@@ -105,7 +113,8 @@ func TestQueueDelaySnapshotsRate(t *testing.T) {
 		t.Fatalf("snapshot %+v, want 200000 B, 200 ms", snap)
 	}
 	ps := &p.out.snd
-	ps.samples = []sample{{end: 1, ahead: snap}}
+	ps.samples = fifo[sample]{}
+	ps.samples.push(sample{end: 1, ahead: snap})
 	measuredRate(p, 1e5) // the rate falls before the oldest moves to it
 	s.mpAdvanced(p, ol, ps, s.now, false)
 	if got := s.queueDelay(p.mp); got != 200*Millisecond {
@@ -117,5 +126,47 @@ func TestQueueDelaySnapshotsRate(t *testing.T) {
 func etaOf(s *Session, p *Pipe) float64 {
 	pr, _ := p.mp.effPrio()
 	tops := s.fastestOf(pr)
-	return s.estimate(p, &tops, s.queued(p), 0).eta(1000)
+	return s.estimate(p, &tops, s.queued(p)).eta(1000)
+}
+
+// The refusal floor affects placement only. A local gate can overlap the
+// refusal and stay closed after the carrier accepts a pending batch.
+func TestExplicitWriteRefusal(t *testing.T) {
+	s, p := statsMP()
+	lane := p.out.lanes[0]
+	s.SetCarrierUnsent(p.id, 0, 500, s.now)
+	p.out.snd.gated = true
+	check := func(want float64) {
+		t.Helper()
+		if got := s.queued(p); got != want {
+			t.Fatalf("placement queue %v, want %v", got, want)
+		}
+	}
+	check(500)
+	s.SetWritable(p.id, 0, false, s.now)
+	check(32 << 10)
+	if s.committed(p) != 500 || s.snapAhead(p).bytes != 500 {
+		t.Fatal("refusal inflated the actual queue")
+	}
+	s.mp.openAs = p
+	check(500)
+	s.mp.openAs = nil
+	s.SetCarrierUnsent(p.id, 0, 50000, s.now)
+	check(50000)
+	s.SetCarrierUnsent(p.id, 0, 500, s.now)
+	s.SetWritable(p.id, 0, true, s.now)
+	check(500)
+
+	b := GetBatch()
+	defer PutBatch(b)
+	b.Pipe, b.pos, b.owner = p.id, 3000, lane
+	lane.writing, lane.handed = true, b.pos
+	check(3500)
+	s.SetWritable(p.id, 0, false, s.now)
+	check(32 << 10)
+	s.WriteDone(b, 3000, nil, s.now)
+	check(500)
+	if lane.notWritable || s.open(p) {
+		t.Fatal("acceptance must clear only the carrier refusal")
+	}
 }

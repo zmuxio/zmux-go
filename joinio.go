@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/djylb/timeshim"
 
@@ -287,6 +289,9 @@ func (c *Conn) joinCarrier(ctx context.Context, pd *pipeDrv, p PipeIO, dir Direc
 	defer func() { flight.release() }()
 	ctx, cancel := context.WithCancel(ctx) // AddPipe set the join deadline
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	stopEnd := context.AfterFunc(c.ctx, cancel) // the session's end ends the handshake
 	defer stopEnd()
 	stop := context.AfterFunc(ctx, func() { closePipe(p) })
@@ -448,7 +453,7 @@ func (c *Conn) joinCarrier(ctx context.Context, pd *pipeDrv, p PipeIO, dir Direc
 					gone = err
 					return
 				}
-				if ended := c.closing || c.s.State() >= core.StateClosing; ended || pd.retiring || pd.dead || c.pipes[pd.id] != pd || !c.joinedAlive(pd.id) {
+				if ended := c.closing || c.s.State() >= core.StateClosing; ended || pd.retiring || pd.dead || c.pipes.get(pd.id) != pd || !c.joinedAlive(pd.id) {
 					gone = fmt.Errorf("zmux: pipe %d not joined: %w", pd.id, ErrPipeGone)
 					if ended {
 						gone = c.errLocked()
@@ -456,7 +461,7 @@ func (c *Conn) joinCarrier(ctx context.Context, pd *pipeDrv, p PipeIO, dir Direc
 					return
 				}
 				pd.hc, pd.framing, pd.maxRec = hc, q.Framing, maxRec
-				c.s.ConfirmJoinOwnBytes(helloOwn, c.clk.now())
+				c.s.ConfirmJoinOwnBytes(pd.id, helloOwn, c.clk.now())
 				c.startPipeLocked(pd, dir != DirectionSendOnly, dir != DirectionReceiveOnly, carrier, &flight)
 			})
 			if gone != nil {
@@ -500,8 +505,9 @@ func (c *Conn) joinPlan(ctx context.Context, p PipeIO, msg string) (core.JoinWri
 	var plan core.JoinWrite
 	var hook shaping.HandshakeShaper
 	var changed chan struct{}
+	var names *shaping.Installed
 	c.peek(func() {
-		hook = c.handshakeShaper
+		hook, names = c.handshakeShaper, c.s.ShapeNames()
 		if hook != nil && c.handshakeChange == nil {
 			c.handshakeChange = make(chan struct{})
 		}
@@ -514,7 +520,7 @@ func (c *Conn) joinPlan(ctx context.Context, p PipeIO, msg string) (core.JoinWri
 	if p.Carrier != 0 {
 		kind = p.Carrier.String()
 	}
-	planned, ok := shaping.Ask(hook, &shaping.HandshakeView{Kind: kind, Handshake: "join", Message: msg}, &plan.UnitPlan)
+	planned, ok := shaping.Ask(hook, &shaping.HandshakeView{Kind: kind, Handshake: "join", Message: msg, Charges: names}, &plan.UnitPlan)
 	var wait *core.HandshakeWait
 	c.locked(func() {
 		c.s.SetNow(c.clk.now())
@@ -594,11 +600,10 @@ func (h *heldJoin) evict() {
 }
 
 // acceptHello authenticates and confirms a Hello that named this session.
-func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, binding []byte, admitted any, wait *attachment) error {
-	// Waiting for establishment or the join keys is bounded even when the
-	// handshake is not (Config.joinWaitTimeout).
+func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, binding []byte, admitted any, wait *attachment, deadline time.Time) error {
+	// Establishment, keys, authorization and confirmation share the
+	// deadline fixed at Hello classification.
 	parent := ctx
-	deadline := c.clk.wall(c.clk.now().Add(core.Duration(c.cfg.joinTimeout())))
 	ctx, cancel := timeshim.WithDeadline(ctx, c.clk.source(), deadline)
 	defer cancel()
 	stopEnd := context.AfterFunc(c.ctx, cancel) // the session's end ends the handshake
@@ -840,9 +845,9 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 	pd, ci := attachment.pd, attachment.info
 	switch {
 	case !dirOut:
-		pd.end.opts.Direction = DirectionReceiveOnly
+		pd.end.mutableOptions().Direction = DirectionReceiveOnly
 	case !dirIn:
-		pd.end.opts.Direction = DirectionSendOnly
+		pd.end.mutableOptions().Direction = DirectionSendOnly
 	}
 	// The handover: from here p is the session's, so the bound must not
 	// close it any more; one that already did failed the join.
@@ -940,13 +945,14 @@ func (c *Conn) beforeActive(p ActivePoint) error {
 			return
 		}
 		token = &cancel
-		c.holdCancels = append(c.holdCancels, token)
+		q := c.controlQueues()
+		q.holdCancels = append(q.holdCancels, token)
 	})
 	if token != nil {
 		defer c.locked(func() {
-			for i, t := range c.holdCancels {
+			for i, t := range c.controlWork.holdCancels {
 				if t == token {
-					c.holdCancels = append(c.holdCancels[:i], c.holdCancels[i+1:]...)
+					c.controlWork.holdCancels = append(c.controlWork.holdCancels[:i], c.controlWork.holdCancels[i+1:]...)
 					break
 				}
 			}
@@ -1017,8 +1023,8 @@ type RecordOpener interface {
 // secure carrier. It does not check the carrier's record limit against the
 // Sealed floor: CheckSealedCarrier does, before the handshake.
 func SealRecords(p PipeIO, s RecordSealer, o RecordOpener, mode RecordMode, exp KeyingMaterialExporter) PipeIO {
-	r := &sealedReader{lower: p, o: o, msgs: p.Framing == FramingRecords, exp: exp, mode: mode}
-	w := &sealedWriter{lower: p, s: s, msgs: p.Framing == FramingRecords, exp: exp, mode: mode}
+	r := &sealedReader{lower: carrierHalves{p.R, p.W}, o: o, msgs: p.Framing == FramingRecords, exp: exp, mode: mode}
+	w := &sealedWriter{lower: carrierHalves{p.R, p.W}, s: s, msgs: p.Framing == FramingRecords, exp: exp, mode: mode}
 	overhead := p.WriteOverhead + s.Overhead()
 	if p.Framing != FramingRecords {
 		overhead += sealedLen
@@ -1074,7 +1080,7 @@ type sealedReader struct {
 	err   error
 	o     RecordOpener
 	exp   KeyingMaterialExporter
-	lower PipeIO
+	lower carrierHalves
 	head  [sealedLen]byte
 	msgs  bool
 	mode  RecordMode
@@ -1221,15 +1227,17 @@ func (r *sealedReader) RecordMode() RecordMode { return r.mode }
 
 // ReportsFailure forwards the lower carrier's (both halves alike): sealed
 // records fail when it fails.
-func (r *sealedReader) ReportsFailure() bool { return reportsFailure(r.lower) }
+func (r *sealedReader) ReportsFailure() bool { return reportsFailure(r.lower.pipe()) }
+
+var sealedScratch = sync.Pool{New: func() any { return new(carrierio.FlatBuffer) }}
 
 type sealedWriter struct {
+	private   carrierio.FlatBuffer // arbitrary RecordSealers never see another session's scratch
 	s         RecordSealer
 	exp       KeyingMaterialExporter
 	closeErr  error // published by closeOnce
 	writeErr  error // sticky, guarded by mu
-	buf       []byte
-	lower     PipeIO
+	lower     carrierHalves
 	closeOnce sync.Once
 	mu        sync.Mutex
 	msgs      bool
@@ -1255,6 +1263,19 @@ func (w *sealedWriter) WriteMessages(ms [][]byte) error {
 }
 
 func (w *sealedWriter) writeMessages(ms [][]byte, progress func(int)) error {
+	return w.writeRecords(ms, nil, progress)
+}
+
+// Only the built-in sealer supports exact overlap. Message carriers
+// still flush each record individually.
+func (w *sealedWriter) canSealBatch() bool {
+	_, builtin := w.s.(*join.Sealer)
+	return builtin && !w.msgs
+}
+
+// writeRecords accepts either individual messages or a batch to gather
+// in place. Both share the nonce lock and terminal write state.
+func (w *sealedWriter) writeRecords(ms [][]byte, batch *core.Batch, progress func(int)) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	defer func() {
@@ -1271,7 +1292,20 @@ func (w *sealedWriter) writeMessages(ms [][]byte, progress func(int)) error {
 			return ErrMessageTooLarge
 		}
 	}
-	out := w.buf[:0]
+	// A quiet pipe must not pin its largest sealed batch.
+	scratch := &w.private
+	if _, builtin := w.s.(*join.Sealer); builtin {
+		scratch = sealedScratch.Get().(*carrierio.FlatBuffer)
+		defer sealedScratch.Put(scratch)
+	}
+	out := (*scratch)[:0]
+	if batch != nil {
+		var err error
+		out, err = w.sealBatch(batch, scratch)
+		if err != nil {
+			return err
+		}
+	}
 	for _, m := range ms {
 		if !w.msgs {
 			out = binary.BigEndian.AppendUint16(out, uint16(len(m)+w.s.Overhead()))
@@ -1280,9 +1314,9 @@ func (w *sealedWriter) writeMessages(ms [][]byte, progress func(int)) error {
 		if w.writeErr != nil {
 			return w.writeErr
 		}
-		w.buf = out
+		*scratch = out[:0]
 		if w.msgs {
-			w.writeErr = w.lower.W.(MessageWriter).WriteMessage(out)
+			w.writeErr = w.lower.W.(MessageWriter).WriteMessage(slices.Clip(out))
 			if w.writeErr != nil {
 				return w.writeErr
 			}
@@ -1290,13 +1324,42 @@ func (w *sealedWriter) writeMessages(ms [][]byte, progress func(int)) error {
 		}
 	}
 	if !w.msgs && len(out) != 0 {
-		n, err := writeSuffix(w.lower.W, out, progress)
+		n, err := writeSuffix(w.lower.W, slices.Clip(out), progress)
 		if err != nil && n >= 0 && n <= len(out) {
 			err = &recordWriteError{cause: err, bytes: uint64(n), complete: n == len(out)}
 		}
 		w.writeErr = err
 	}
 	return w.writeErr
+}
+
+// Preflight the whole batch before consuming a nonce. The gathered
+// plaintext occupies exactly its ciphertext's destination, immediately
+// after the length field. Only return scratch to the pool on success.
+func (w *sealedWriter) sealBatch(b *core.Batch, scratch *carrierio.FlatBuffer) ([]byte, error) {
+	tag := w.s.Overhead()
+	for i := range b.RecordCount() {
+		if b.RecordSize(i) > join.MaxMessage-tag {
+			return nil, ErrMessageTooLarge
+		}
+	}
+	out := scratch.Reserve(b.Len() + b.RecordCount()*(2+tag))
+	keep := *scratch
+	*scratch = nil
+	for i := range b.RecordCount() {
+		out = binary.BigEndian.AppendUint16(out, uint16(b.RecordSize(i)+tag))
+		start := len(out)
+		plain := b.AppendMessage(out, i)[start:]
+		sealed, err := w.s.Seal(plain[:0], plain)
+		if err != nil {
+			w.writeErr = err
+			return nil, err
+		}
+		// Normally the result already occupies this exact range.
+		out = append(out, sealed...)
+	}
+	*scratch = keep
+	return out, nil
 }
 
 func (w *sealedWriter) Close() error {
@@ -1325,7 +1388,7 @@ func (w *sealedWriter) Abort(err error) {
 }
 
 // ReportsFailure forwards the lower carrier's, as the reader does.
-func (w *sealedWriter) ReportsFailure() bool { return reportsFailure(w.lower) }
+func (w *sealedWriter) ReportsFailure() bool { return reportsFailure(w.lower.pipe()) }
 
 // CarrierSampler is for internal use by zmux modules.
 func (w *sealedWriter) CarrierSampler() *carrierstats.Sampler {

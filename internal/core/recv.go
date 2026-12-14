@@ -36,15 +36,20 @@ func (s *Session) lookupStream(id uint64, opens bool) (*Stream, *wire.Error) {
 	for i := rc.opened; i <= idx; i++ {
 		nid := streamID(i, t == 0, s.role == RoleInitiator)
 		st := s.newStream(t == 0, false)
+		if rc.slots != 0 {
+			s.peerIndex(int64(st.indexCost()))
+			st.snd.indexFunded = true
+		}
 		st.id, st.idSet, st.opened = nid, true, true
 		st.urgency, st.incr = 3, true
 		s.streams[nid] = st
+		s.streamCapacity = max(s.streamCapacity, len(s.streams))
 		if s.shp != nil {
 			s.shapeStream(shaping.EventStreamOpen, nid)
 		}
 		st.applyPeerParams()
 		s.stats.StreamsOpenedRemote++
-		if s.ga.sent && i >= s.ga.sentWater[t] || s.cfg.receiveHold == 0 && s.underPressure() {
+		if s.ga.sent && i >= s.ga.sentWater[t] {
 			s.stackRejectStream(st)
 		} else if !s.feat.Preamble {
 			s.offer(st)
@@ -53,6 +58,9 @@ func (s *Session) lookupStream(id uint64, opens bool) (*Stream, *wire.Error) {
 		last = st
 	}
 	rc.opened = idx + 1
+	if s.peerStreamGrowthReady(t) {
+		s.wakeAllWriters()
+	}
 	return last, nil
 }
 
@@ -66,6 +74,7 @@ func (s *Session) offer(st *Stream) {
 	if idx := st.id>>2 + 1; idx > s.ga.maxOffered[t] {
 		s.ga.maxOffered[t] = idx
 	}
+	s.ensureStreamQueues()
 	s.acceptQ[t].push(st)
 	if len(s.acceptW[t]) > 0 {
 		s.wake(s.acceptW[t][0])
@@ -94,12 +103,15 @@ func (s *Session) AcceptStream(bidi bool) (*Stream, bool) {
 	if !bidi {
 		s.unstageUni()
 	}
+	if s.streamQueues == nil {
+		return nil, false
+	}
 	st := s.acceptQ[t].pop()
 	if st == nil {
 		return nil, false
 	}
 	st.accepted = true
-	if len(s.acceptW[t]) > 0 && s.acceptQ[t].len() > 0 {
+	if len(s.acceptW[t]) > 0 && s.acceptQ[t].n > 0 {
 		s.wake(s.acceptW[t][0])
 	}
 	return st, true
@@ -111,11 +123,15 @@ func (s *Session) WaitAccept(bidi bool, sig *Signal) {
 	if !bidi {
 		s.unstageUni()
 	}
+	s.ensureStreamQueues()
 	s.acceptW[t] = append(s.acceptW[t], sig)
 }
 
 // WakeAcceptWaiters signals every blocked accept of this direction to recheck ownership.
 func (s *Session) WakeAcceptWaiters(bidi bool) {
+	if s.streamQueues == nil {
+		return
+	}
 	for _, w := range s.acceptW[typeIndex(bidi)] {
 		s.wake(w)
 	}
@@ -123,9 +139,12 @@ func (s *Session) WakeAcceptWaiters(bidi bool) {
 
 // CancelAcceptWait removes sig.
 func (s *Session) CancelAcceptWait(bidi bool, sig *Signal) {
+	if s.streamQueues == nil {
+		return
+	}
 	t := typeIndex(bidi)
 	s.acceptW[t] = removeSig(s.acceptW[t], sig)
-	if len(s.acceptW[t]) > 0 && s.acceptQ[t].len() > 0 {
+	if len(s.acceptW[t]) > 0 && s.acceptQ[t].n > 0 {
 		s.wake(s.acceptW[t][0])
 	}
 }
@@ -137,13 +156,16 @@ func (s *Session) unstageUni() {
 		return
 	}
 	rc.staged = false
-	rc.initial = s.cfg.UniTarget
 	if s.ga.sent {
 		return
 	}
-	if nl := rc.initial + rc.discarded; nl > rc.limit {
-		rc.limit = nl
-		s.pend.maxStreams[1] = true
+	rc.initial = max(rc.initial, rc.floor)
+	s.receiveCapacityChanged()
+	rc.activating = rc.initial < rc.target
+	if rc.activating {
+		s.growPeerStreams(1)
+	}
+	if s.queuePeerStreamCredit(1) {
 		s.wakeAllWriters()
 	}
 }
@@ -193,6 +215,8 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 	if s.feat.Multipath {
 		s.countDuplicate(r, off, end)
 	}
+	raised := end > r.highest
+	var fresh uint64
 	effect := end > r.highest || f.Fin && !r.finKnown
 	r.highest = max64(r.highest, end)
 	if f.Fin && !r.finKnown {
@@ -200,9 +224,6 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 		if r.state == recvRecv {
 			r.state = recvSizeKnown
 		}
-	}
-	if s.tuneOn() {
-		s.tuneData(st)
 	}
 	// Preamble of a peer stream.
 	if !st.local && s.feat.Preamble && !r.preDone && off == 0 {
@@ -212,7 +233,9 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 		}
 		effect = true
 		r.preDone, r.preSize = true, uint64(pre.Size)
-		st.peerPre = copyPreamble(&pre)
+		if v := copyPreamble(&pre); v != nil {
+			st.x().peerPre = v
+		}
 		if pre.HasPriority && st.hasS && st.bidi {
 			st.urgency, st.incr = pre.Urgency, pre.Incr
 		}
@@ -225,8 +248,9 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 			s.bufSub(d)
 		}
 		newPre := uint64(pre.Size) - r.arrived.covered(0, uint64(pre.Size))
-		r.arrived.add(0, uint64(pre.Size))
+		r.arrived.add(0, uint64(pre.Size), &s.conn.rx)
 		s.releaseUnbuffered(newPre)
+		fresh += newPre
 		r.readOff = max64(r.readOff, r.preSize)
 		payload = payload.Slice(pre.Size, payload.Len())
 		off = uint64(pre.Size)
@@ -236,16 +260,16 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 	}
 	if payload.Len() > 0 {
 		lo := max64(off, r.readOff)
+		if r.stopped {
+			lo = off
+		}
 		hi := end
 		if r.reset {
-			hi = min64(hi, r.resetRel)
+			hi = min64(hi, st.ext.resetRel)
 		}
 		if lo < hi {
-			nb := r.arrived.add(lo, hi)
-			if r.arrived.len() > maxRecvRanges(r.adv-min64(r.adv, r.readOff)) {
-				return false, wire.NewError(wire.ExcessiveLoad, "stream data in too many pieces", "stream", st.id,
-					"ranges", r.arrived.len())
-			}
+			nb := r.arrived.add(lo, hi, &s.conn.rx)
+			fresh += nb
 			if nb > 0 {
 				effect = true
 			}
@@ -261,9 +285,6 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 				}
 				s.compactReceives(views.spanAt(0).Buf)
 				s.bufAdd(stored)
-				if s.conn.rx.refused {
-					return false, wire.NewError(wire.ExcessiveLoad, "receive backing budget exhausted")
-				}
 				if stored < nb {
 					s.releaseUnbuffered(nb - stored)
 				}
@@ -272,8 +293,14 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 		if end > hi && r.reset {
 			// Bytes above the Reliable Size after a reset: dropped; their
 			// credit was released with the reset's gap.
-			r.arrived.add(max64(hi, off), end)
+			r.arrived.add(max64(hi, off), end, &s.conn.rx)
 		}
+	}
+	if s.conn.rx.refused {
+		return false, wire.NewError(wire.ExcessiveLoad, "receive backing budget exhausted")
+	}
+	if s.tuneOn() {
+		s.tuneData(st, fresh, raised, end > top)
 	}
 	if f.Fin && !r.preDone && s.feat.Preamble && !st.local && end == 0 && !r.stopped {
 		return false, wire.NewError(wire.ProtocolViolation, "opener's sending part has final size 0", "stream", st.id)
@@ -310,21 +337,10 @@ func (s *Session) checkPreambleReset(st *Stream) *wire.Error {
 	if st.local || !s.feat.Preamble || r.stopSent || r.stopped || !r.reset {
 		return nil
 	}
-	if r.preDone && r.resetRel < r.preSize {
+	if r.preDone && st.ext.resetRel < r.preSize {
 		return wire.NewError(wire.ProtocolViolation, "reset below the preamble", "stream", st.id)
 	}
 	return nil
-}
-
-// maxRecvRanges bounds the disjoint ranges of a stream's received data
-// (out of order only on multipath): every range costs a piece of its own
-// and makes inserts linear in their number, so a peer sending bytes far
-// apart would otherwise grow memory and CPU well beyond the bytes its
-// window lets it buffer. The bound grows with the window open to the peer
-// (one range per 16 KiB), from 1024, ample for the reordering of any
-// pipe mix within it.
-func maxRecvRanges(window uint64) int {
-	return int(max64(1024, window>>14))
 }
 
 // unread reports whether the part holds received data the application has
@@ -337,8 +353,7 @@ func (r *recvPart) unread() bool {
 // recvProgress updates the receiving state after input and wakes the reader.
 func (s *Session) recvProgress(st *Stream) {
 	r := &st.rcv
-	if r.finKnown && r.state == recvSizeKnown && r.arrived.contains(r.readOff, r.final) &&
-		r.arrived.prefix() >= r.final {
+	if r.finKnown && r.state == recvSizeKnown && r.arrived.prefix() >= r.final {
 		r.state = recvDataRecvd
 	}
 	if (r.stopped || st.releasedR) && (r.state == recvDataRecvd || r.state == recvResetRecvd) {
@@ -374,7 +389,7 @@ func (s *Session) onReset(f *wire.Frame, at bool) (bool, *wire.Error) {
 	if f.FinalSize > r.adv {
 		return false, wire.NewError(wire.FlowControlError, "final size beyond the limit", "stream", st.id)
 	}
-	if r.reset && f.Code != r.resetCode {
+	if r.reset && f.Code != st.ext.resetCode {
 		return false, wire.NewError(wire.StreamStateError, "reset changes the error code", "stream", st.id)
 	}
 	top := r.highest
@@ -392,14 +407,15 @@ func (s *Session) onReset(f *wire.Frame, at bool) (bool, *wire.Error) {
 			return false, wire.NewError(wire.ProtocolViolation, "opener reset without the preamble", "stream", st.id)
 		}
 	}
-	effect := !r.reset || rel < r.resetRel
+	effect := !r.reset || rel < st.ext.resetRel
 	if !effect {
 		return false, nil
 	}
 	if !r.reset {
-		r.reset, r.resetCode, r.resetRel = true, f.Code, rel
+		st.x().relLo = 1<<62 - 1
+		r.reset, st.ext.resetCode, st.ext.resetRel = true, f.Code, rel
 	} else {
-		r.resetRel = min64(r.resetRel, rel)
+		st.ext.resetRel = min64(st.ext.resetRel, rel)
 	}
 	if !r.finKnown {
 		r.finKnown, r.final = true, f.FinalSize
@@ -409,20 +425,20 @@ func (s *Session) onReset(f *wire.Frame, at bool) (bool, *wire.Error) {
 	}
 	s.forgetStreamGap(st.id)
 	// Release the gap the reset makes undeliverable.
-	lo, hi := r.resetRel, min64(r.relLo, r.final)
+	lo, hi := st.ext.resetRel, min64(st.ext.relLo, r.final)
 	if lo < hi {
 		gap := (hi - lo) - r.arrived.covered(lo, hi)
-		r.relLo = lo
+		st.ext.relLo = lo
 		s.releaseUnbuffered(gap)
 	}
-	if d := r.buf.discardFrom(max64(r.resetRel, r.readOff)); d > 0 {
+	if d := r.buf.discardFrom(max64(st.ext.resetRel, r.readOff)); d > 0 {
 		s.bufSub(d)
 	}
 	if r.state != recvDataRead {
 		r.state = recvResetRecvd
-		r.errState = &StreamError{Kind: StreamReset, StreamID: st.id, Code: r.resetCode, Remote: true,
-			Reliable: r.resetRel}
-		if r.resetCode == wire.CodeRejected && st.local {
+		r.errState = &StreamError{Kind: StreamReset, StreamID: st.id, Code: st.ext.resetCode, Remote: true,
+			Reliable: st.ext.resetRel}
+		if st.ext.resetCode == wire.CodeRejected && st.local {
 			r.errState.Kind = StreamRejected
 		}
 	}
@@ -445,13 +461,13 @@ func (s *Session) consume(st *Stream, dst []byte, limit int, loan bool, splice *
 	}
 	r := &st.rcv
 	if r.stopped {
-		return 0, Span{}, false, &StreamError{Kind: StreamClosedLocally, StreamID: st.id, Code: r.stopCode}
+		return 0, Span{}, false, &StreamError{Kind: StreamClosedLocally, StreamID: st.id, Code: st.ext.stopCode}
 	}
 	if r.state == recvDataRead {
 		return 0, Span{}, true, nil
 	}
 	if r.reset {
-		limit = int(min(uint64(limit), r.resetRel-min(r.resetRel, r.readOff)))
+		limit = int(min(uint64(limit), st.ext.resetRel-min(st.ext.resetRel, r.readOff)))
 	}
 	var n int
 	var data Span
@@ -478,7 +494,7 @@ func (s *Session) consume(st *Stream, dst []byte, limit int, loan bool, splice *
 			return n, data, false, nil
 		}
 	}
-	if r.reset && r.readOff >= r.resetRel {
+	if r.reset && r.readOff >= st.ext.resetRel {
 		r.state = recvResetRead
 		s.maybeDiscard(st)
 		s.drainRead(st)
@@ -517,7 +533,7 @@ func (s *Session) StopInvalidPacket(st *Stream) {
 	r := &st.rcv
 	if st.idSet && st.hasR && !st.discarded && !st.cancelled && !r.stopped && (r.state == recvDataRead || r.state == recvDataRecvd) {
 		s.stopRecv(st, wire.CodePacketError)
-		r.stopped, r.stopCode = true, wire.CodePacketError
+		r.stopped, st.x().stopCode = true, wire.CodePacketError
 		s.queueCtl(st, ctlStop)
 		return
 	}
@@ -529,7 +545,7 @@ func (s *Session) stopRecv(st *Stream, code uint64) {
 	if r.stopped || r.state == recvDataRead || r.state == recvResetRead {
 		return
 	}
-	r.stopped, r.stopCode = true, code
+	r.stopped, st.x().stopCode = true, code
 	s.forgetStreamGap(st.id)
 	if d := r.buf.clear(); d > 0 {
 		s.bufSub(d)
@@ -589,10 +605,17 @@ func (s *Session) releaseIfDone(st *Stream) bool {
 	return true
 }
 
+// AppDirections returns the directions still owned by the application.
+// A closed direction no longer needs a driver deadline.
+func (st *Stream) AppDirections() (read, write bool) {
+	return st.hasR && !st.releasedR, st.hasS && !st.releasedS
+}
+
 // appReleased reports whether the application is done with every part
 // the stream has.
 func (st *Stream) appReleased() bool {
-	return (st.releasedS || !st.hasS) && (st.releasedR || !st.hasR)
+	read, write := st.AppDirections()
+	return !read && !write
 }
 
 // release ends what the application left of a stream it is done with.
@@ -639,12 +662,16 @@ func (s *Session) maybeDiscard(st *Stream) {
 	if !sendDone || !recvDone || !released {
 		return
 	}
-	if st.ctl&ctlStop != 0 && st.rcv.stopCode == wire.CodePacketError {
+	if st.ctl&ctlStop != 0 && st.ext.stopCode == wire.CodePacketError {
 		return
 	}
 	st.discarded = true
+	s.releaseTuner(&st.rcv.tune)
+	st.releaseIndex()
+	st.rcv.arrived.freeIndex()
 	s.syncUnsent(st)
 	delete(s.streams, st.id)
+	s.trimStreams(false)
 	if s.shp != nil {
 		s.shapeStream(shaping.EventStreamEnd, st.id)
 	}
@@ -658,19 +685,10 @@ func (s *Session) maybeDiscard(st *Stream) {
 		}
 	}
 	if st.local && st.bidi && st.hasR {
-		s.openLocalBidiRecv--
+		s.localWindowChanged(st, st.rcv.window, 0)
 	}
 	if !st.local {
-		t := typeIndex(st.bidi)
-		rc := &s.rem[t]
-		rc.discarded++
-		if !s.ga.sent && !rc.staged {
-			if nl := rc.initial + rc.discarded; nl > rc.limit {
-				rc.limit = nl
-				s.pend.maxStreams[t] = true
-				s.wakeAllWriters()
-			}
-		}
+		s.discardPeerStream(typeIndex(st.bidi))
 	}
 	s.endStreamDgrams(st) // a datagram waiter sees the end; the queue stays
 	// A graceful shutdown closes once its last stream is gone: checked by
@@ -706,9 +724,10 @@ func (s *Session) markCopyMSD(st *Stream) {
 		return
 	}
 	st.copyMSD = true
-	st.copyPrev, st.copyNext = nil, s.copyHead
+	x := st.x()
+	x.copyPrev, x.copyNext = nil, s.copyHead
 	if s.copyHead != nil {
-		s.copyHead.copyPrev = st
+		s.copyHead.ext.copyPrev = st
 	}
 	s.copyHead = st
 }
@@ -719,15 +738,15 @@ func (s *Session) unlinkCopyMSD(st *Stream) {
 		return
 	}
 	st.copyMSD = false
-	if st.copyPrev == nil {
-		s.copyHead = st.copyNext
+	if st.ext.copyPrev == nil {
+		s.copyHead = st.ext.copyNext
 	} else {
-		st.copyPrev.copyNext = st.copyNext
+		st.ext.copyPrev.ext.copyNext = st.ext.copyNext
 	}
-	if st.copyNext != nil {
-		st.copyNext.copyPrev = st.copyPrev
+	if st.ext.copyNext != nil {
+		st.ext.copyNext.ext.copyPrev = st.ext.copyPrev
 	}
-	st.copyNext, st.copyPrev = nil, nil
+	st.ext.copyNext, st.ext.copyPrev = nil, nil
 }
 
 // failAllStreams gives every stream the session error (close).
@@ -737,6 +756,7 @@ func (s *Session) failAllStreams() {
 
 // releaseAll drops every buffer of the session (CLOSED).
 func (s *Session) releaseAll() {
+	s.releaseTuner(&s.conn.tune)
 	s.closePacketQueues()
 	s.closeDatagramSends()
 	s.closeDatagramReceives()
@@ -744,57 +764,38 @@ func (s *Session) releaseAll() {
 	// own exits, so its links never claim a membership the lists dropped.
 	drop := func(st *Stream) {
 		s.endStreamDgrams(st)
+		s.releaseTuner(&st.rcv.tune)
 		if st.hasR {
+			st.rcv.arrived.freeIndex()
 			st.rcv.buf.clear()
 		}
 		if st.hasS {
+			st.snd.wwait, st.snd.pending = false, 0
 			st.snd.q.drop()
 		}
+		st.releaseIndex()
 		s.sched.remove(st)
 		s.unlinkCtl(st)
 		s.unlinkCopyMSD(st)
-		st.snd.unsentC = 0
+		s.syncUnsent(st)
 	}
 	for _, st := range s.streams {
 		drop(st)
 	}
-	for _, st := range s.provisional {
+	for _, st := range s.provisionalStreams() {
+		st.reservePreamble(0)
 		drop(st)
 	}
-	s.conn.buffered, s.conn.sendHeld, s.conn.smallHeld, s.conn.bigCount = 0, 0, 0, 0
+	s.conn.buffered = 0
+	if s.mp != nil {
+		s.mp.gaps = gapCharges{}
+		s.mp.retained, s.mp.gap, s.mp.preFlight = 0, 0, 0
+	}
 	s.conn.rx.account.memory.adjust(-int64(s.conn.rx.metadata()))
-	s.conn.rx.free, s.conn.rx.nfree = nil, 0
-	s.conn.rx.rootFree, s.conn.rx.nrootFree = nil, 0
-	s.conn.rx.roots = nil
+	s.conn.rx.recvIndex = nil
 	s.sched = scheduler{}
 	s.ctlHead, s.ctlTail, s.copyHead = nil, nil, nil
-	s.unsent = 0
 }
-
-// streamFIFO is a FIFO of streams.
-type streamFIFO struct {
-	q    []*Stream
-	head int
-}
-
-func (f *streamFIFO) push(st *Stream) { f.q = append(f.q, st) }
-
-func (f *streamFIFO) pop() *Stream {
-	for f.head < len(f.q) {
-		st := f.q[f.head]
-		f.q[f.head] = nil
-		f.head++
-		if f.head == len(f.q) {
-			f.q, f.head = f.q[:0], 0
-		}
-		if st != nil {
-			return st
-		}
-	}
-	return nil
-}
-
-func (f *streamFIFO) len() int { return len(f.q) - f.head }
 
 // localWindow is the initial receive window the local parameters give a
 // stream's receiving part: what the peer is told when the stream opens.
@@ -815,42 +816,35 @@ func (s *Session) localWindow(st *Stream) uint64 {
 // auto-tuning has grown it to, and the cap (SetReceiveWindow, else the
 // session's StreamWindowCap; 0: automatic).
 func (s *Session) ReceiveWindow(st *Stream) (initial, limit uint64) {
-	r := &st.rcv
-	initial = r.initWin
-	if initial == 0 {
-		initial = s.localWindow(st)
+	if x := st.ext; x != nil && x.initWin != 0 {
+		return x.initWin, x.maxWin
 	}
-	limit = r.maxWin
-	if !r.maxSet {
-		limit = s.cfg.StreamWindowCap
-	}
-	return initial, limit
+	return s.localWindow(st), s.cfg.StreamWindowCap
 }
 
-// MinStreamWindow is the smallest initial stream receive window: the floor of
-// the configured one, and of what SetReceiveWindow takes.
-const MinStreamWindow = 4096
-
-// MinConnWindow is the smallest configurable initial connection receive window.
+// MinConnWindow is the session receive window that memory admission grants
+// at least (or the configured one when smaller), or refuses the session.
 const MinConnWindow = 16 << 10
 
 // SetReceiveWindow sets a receiving part's window: initial is advertised at
 // once when it is above the window in force, limit caps auto-tuning (0: no
 // cap but the session's memory allowance, whatever the session's configured
-// cap is). An initial below 4 KiB (the floor of the configured initial
-// window) or a nonzero limit below initial is ErrInvalid and changes nothing.
+// cap is). An initial of 0 or a nonzero limit below initial is ErrInvalid and
+// changes nothing.
 // Credit already advertised is never withdrawn: an initial below the window in
 // force changes only what ReceiveWindow reads back.
 func (s *Session) SetReceiveWindow(st *Stream, initial, limit uint64) error {
-	if initial < MinStreamWindow || (limit != 0 && limit < initial) {
+	if initial == 0 || (limit != 0 && limit < initial) {
 		return ErrInvalid
 	}
 	r := &st.rcv
 	w := initial
-	r.initWin = w
-	r.maxSet = true
-	r.maxWin = limit
+	x := st.x()
+	x.initWin, x.maxWin = w, limit
 	if w > r.window {
+		if !st.discarded {
+			s.localWindowChanged(st, r.window, w)
+		}
 		r.window = w
 		s.queueCtl(st, ctlMaxStreamData)
 		s.wakeAllWriters()
@@ -860,7 +854,7 @@ func (s *Session) SetReceiveWindow(st *Stream, initial, limit uint64) error {
 
 // ReadChunk loans a contiguous view. ReleaseLoan ends the caller's ownership.
 func (s *Session) ReadChunk(st *Stream, limit int) (Span, bool, error) {
-	_, data, fin, err := s.consume(st, nil, max(limit, 0), true, nil)
+	_, data, fin, err := s.consume(st, nil, min(max(limit, 0), int(s.cfg.Local.MaxRecordSize)), true, nil)
 	return data, fin, err
 }
 
@@ -874,13 +868,13 @@ func (s *Session) ReadReady(st *Stream) (uint64, bool) {
 	r := &st.rcv
 	n := r.buf.contiguous(r.readOff) - r.readOff
 	if r.reset {
-		n = min64(n, r.resetRel-min64(r.resetRel, r.readOff))
+		n = min64(n, st.ext.resetRel-min64(st.ext.resetRel, r.readOff))
 	}
 	if n > 0 {
 		return n, false
 	}
 	end := r.stopped || r.state == recvDataRead || r.finKnown && r.readOff == r.final && !r.reset ||
-		r.reset && r.readOff >= r.resetRel || s.err != nil
+		r.reset && r.readOff >= st.ext.resetRel || s.err != nil
 	return 0, end
 }
 
@@ -891,7 +885,7 @@ func (s *Session) countDuplicate(r *recvPart, off, end uint64) {
 	if dup == 0 {
 		return
 	}
-	s.stats.BytesDuplicateReceived += dup
+	s.pathStats().BytesDuplicateReceived += dup
 	if p := s.rxPipe; p != nil && p.mp != nil {
 		p.mp.dupBytes += dup
 	}

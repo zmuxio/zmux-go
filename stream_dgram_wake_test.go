@@ -70,12 +70,18 @@ func TestStreamDatagramReaderWakes(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if st.h.dsig != nil {
+					t.Fatal("open allocated a datagram signal")
+				}
 				got := make(chan error, 1)
 				go func() {
 					_, _, err := st.ReceiveDatagram(context.Background())
 					got <- err
 				}()
 				synctest.Wait()
+				if st.h.dsig == nil {
+					t.Fatal("blocked datagram reader has no signal")
+				}
 				tc.cut(st)
 				synctest.Wait()
 				select {

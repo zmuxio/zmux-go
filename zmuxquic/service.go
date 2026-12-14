@@ -112,28 +112,38 @@ func AdoptConn(admitCtx context.Context, l *zmux.Listener, qc *quic.Conn) (*Conn
 		defer close(s.done)
 		defer stopConn()
 		defer s.Stop()
-		serveArrival(setup, lanes, stopAdmission, stopLanes, qc, a)
+		serveArrival(setup, lanes, stopAdmission, stopLanes, qc, a, l.Adapter())
 	})
 	return s, nil
 }
 
-func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context.CancelFunc, qc *quic.Conn, a *zmux.Arrival) {
+func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context.CancelFunc, qc *quic.Conn, a *zmux.Arrival, budget *zmux.ListenerAdapter) {
 	defer a.Release()
 	needsAdmission := !a.Admitted()
-	p, ok := a.AdmitFirst(setup, func(first context.Context) (zmux.PipeIO, error) {
-		if needsAdmission {
-			if err := handshakeReady(first, qc); err != nil {
-				return zmux.PipeIO{}, err
+	if needsAdmission {
+		err := a.PrepareCarrier(setup, func(ctx context.Context) error {
+			if err := handshakeReady(ctx, qc); err != nil {
+				return err
 			}
 			if qc.ConnectionState().Used0RTT {
-				return zmux.PipeIO{}, errors.New("zmuxquic: admission requires a completed handshake")
+				return errors.New("zmuxquic: admission requires a completed handshake")
 			}
+			return nil
+		})
+		if err != nil {
+			if setup.Err() == nil {
+				a.HandshakeFailed()
+				_ = qc.CloseWithError(0, "")
+			}
+			return
 		}
+	}
+	p, ok := a.AdmitFirst(setup, func(first context.Context) (zmux.PipeIO, error) {
 		stream, err := qc.AcceptStream(first)
 		if err != nil {
 			return zmux.PipeIO{}, err
 		}
-		return streamPipe(qc, stream), nil
+		return streamPipe(qc, stream, budget), nil
 	})
 	if !ok {
 		if needsAdmission && setup.Err() == nil && !a.Detached() {
@@ -167,7 +177,7 @@ func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context
 		if err != nil {
 			break
 		}
-		p := streamPipe(qc, stream)
+		p := streamPipe(qc, stream, budget)
 		if setup.Err() != nil {
 			zmux.ClosePipeIO(p)
 			break
@@ -248,7 +258,7 @@ func acceptLanes(ctx context.Context, qc *quic.Conn, a *zmux.Arrival) {
 		pending.Add(1)
 		labels.Go(ctx, "quic-lane", func() {
 			defer pending.Done()
-			p := zmux.PipeIO{R: &laneReader{s: stream, qc: qc}, Carrier: zmux.CarrierQUIC}
+			p := zmux.PipeIO{R: &laneReader{s: stream, qc: qc, complete: qc.HandshakeComplete(), failed: qc.Context().Done()}, Carrier: zmux.CarrierQUIC}
 			if a != nil {
 				_ = a.HandlePipe(ctx, p, zmux.PipeHint{})
 			} else {
@@ -260,6 +270,10 @@ func acceptLanes(ctx context.Context, qc *quic.Conn, a *zmux.Arrival) {
 
 func clientLanes(qc *quic.Conn) {
 	if registerReceiver(qc) {
-		labels.Go(qc.Context(), "quic-client-lanes", func() { acceptLanes(qc.Context(), qc, nil) })
+		labels.Go(qc.Context(), "quic-client-lanes", func() {
+			if handshakeReady(qc.Context(), qc) == nil {
+				acceptLanes(qc.Context(), qc, nil)
+			}
+		})
 	}
 }

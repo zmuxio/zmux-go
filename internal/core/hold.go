@@ -51,6 +51,9 @@ func (s *Session) holdChanged(p *Pipe, wasHeld, wasLocal, wasPeer bool) {
 		return
 	}
 	held := a.keepaliveOnly()
+	if held != wasHeld {
+		s.pathChange()
+	}
 	if held && !wasHeld {
 		s.dropCopies(p)
 	}
@@ -226,7 +229,7 @@ func (s *Session) heldArrival(p *Pipe, f *wire.Frame) {
 	if heldCarries(f, p.id) {
 		return
 	}
-	s.stats.HeldArrivals++
+	s.pathStats().HeldArrivals++
 }
 
 // HeldAttachments counts the held attachments that are not retired.
@@ -239,9 +242,6 @@ func (s *Session) HeldAttachments() int {
 	}
 	return n
 }
-
-// HoldNegotiated reports whether zmux_pipe_hold is negotiated.
-func (s *Session) HoldNegotiated() bool { return s.feat.Hold }
 
 // heldCarries reports a frame a held direction of attachment id carries
 // (MULTIPATH.md Section 9.1).

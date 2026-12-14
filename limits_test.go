@@ -16,9 +16,13 @@ import (
 // below 1 ms are configuration errors, not corrected.
 func TestConfigLimitsValidation(t *testing.T) {
 	bad := []Config{
-		{ShapingLimits: shaping.Limits{Wire: &shaping.Account{Ceiling: shaping.MaxAccountInitial + 1, Initial: shaping.MaxAccountInitial + 1}}},
-		{ShapingLimits: shaping.Limits{Wire: &shaping.Account{Ceiling: 0, PerMB: shaping.MaxAccountRate + 1}}},
-		{ShapingLimits: shaping.Limits{Wire: &shaping.Account{Ceiling: 0, PerSec: math.MaxUint64}}},
+		{ShapingLimits: localLimits("cap", shaping.Account{Ceiling: shaping.MaxAccountInitial + 1, Initial: shaping.MaxAccountInitial + 1})},
+		{ShapingLimits: localLimits("cap", shaping.Account{Ceiling: 0, PerMB: shaping.MaxAccountRate + 1})},
+		{ShapingLimits: localLimits("cap", shaping.Account{Ceiling: 0, PerSec: math.MaxUint64})},
+		{ShapingLimits: localLimits("open", shaping.Account{Kind: shaping.KindOpen})},
+		{ShapingLimits: localLimits("gated", shaping.Account{Ceiling: 10, Gated: true})},
+		{ShapingLimits: localLimits("w", shaping.Account{Kind: shaping.KindWindow})},
+		{ShapingLimits: shaping.Limits{Require: []shaping.Requirement{{Account: "missing"}}}},
 		{Liveness: Liveness{ProbeInterval: time.Nanosecond}},
 		{Liveness: Liveness{ProbeInterval: 999 * time.Millisecond}},
 		{Liveness: Liveness{StandbyProbe: 500 * time.Millisecond}},
@@ -35,15 +39,22 @@ func TestConfigLimitsValidation(t *testing.T) {
 		}
 	}
 	good := []Config{
-		{ShapingLimits: shaping.Limits{Wire: &shaping.Account{Ceiling: shaping.MaxAccountInitial, Initial: shaping.MaxAccountInitial, PerMB: shaping.MaxAccountRate, PerSec: shaping.MaxAccountRate}, Profile: &shaping.ProfileLimits{WindowSeconds: 10, MaxAddedDelay: time.Second}}},
+		{ShapingLimits: shaping.Limits{
+			MaxAddedDelay: time.Second,
+			Accounts: map[string]shaping.Account{
+				"cap":    {Ceiling: shaping.MaxAccountInitial, Initial: shaping.MaxAccountInitial, PerMB: shaping.MaxAccountRate, PerSec: shaping.MaxAccountRate},
+				"window": {Kind: shaping.KindWindow, WindowSeconds: 10},
+			},
+			Require: []shaping.Requirement{{Account: "cap", Classes: []shaping.UnitClass{shaping.ClassCover}}, {Account: "window"}},
+		}},
 
 		{Liveness: Liveness{ProbeInterval: time.Second}},
 		{Liveness: Liveness{KeepAlivePeriod: time.Second}, MaxIdleTimeout: time.Millisecond},
 		{Liveness: Liveness{ProbeInterval: -1, StandbyProbe: -1, ProbeJitter: -1}},
 		{Liveness: Liveness{ProbeJitter: -0.1}},
 		{ShapingLimits: shaping.Limits{NoPadding: true, NoInjection: true, NoPause: true}},
-		{MemoryBudget: -1, HandshakeTimeout: -1, Liveness: Liveness{KeepAlivePeriod: -1}, MaxIdleTimeout: -1, MaxIncomingStreams: -1, MaxIncomingUniStreams: -1},
-		{MemoryBudget: -2},
+		{MemoryBudget: NewMemoryBudget(-1), HandshakeTimeout: -1, Liveness: Liveness{KeepAlivePeriod: -1}, MaxIdleTimeout: -1, MaxIncomingStreams: -1, MaxIncomingUniStreams: -1},
+		{MemoryBudget: NewMemoryBudget(-2)},
 	}
 	for i := range good {
 		if _, err := good[i].coreConfig(core.RoleInitiator, core.RoleInitiator); err != nil {

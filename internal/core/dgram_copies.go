@@ -25,7 +25,7 @@ type datagramCopy struct {
 // commitDatagram consumes a sequence only after handing the original to a
 // record or channel. Additional copies share the same immutable bytes.
 func (s *Session) commitDatagram(p *Pipe, o *outDgram, data dgramView, channel bool) {
-	if !s.feat.DatagramFamily {
+	if !s.feat.Family {
 		return
 	}
 	seq := s.dg.nextSequence
@@ -164,7 +164,12 @@ func (s *Session) commitDatagram(p *Pipe, o *outDgram, data dgramView, channel b
 		}
 		s.dg.copyCount++
 		s.dg.copyBytes += o.n
-		s.dg.armDatagramExpiry(&target.datagramCopyExpiry, datagramExpiry{pipe: target}, o.deadline)
+		if o.deadline != Never {
+			if target.datagramCopyExpiry == nil {
+				target.datagramCopyExpiry = new(Deadline[datagramExpiry])
+			}
+			s.dg.armDatagramExpiry(target.datagramCopyExpiry, datagramExpiry{pipe: target}, o.deadline)
+		}
 		s.wakeDatagramCopy(target)
 	}
 }
@@ -194,7 +199,7 @@ func (s *Session) removeDatagramCopy(p *Pipe, index int) {
 	if index == 0 && p.sh != nil && p.sh.delayActive {
 		p.sh.refreshRecordCopyDelay()
 	}
-	if p.datagramCopyExpiry.index != 0 && queued.deadline == p.datagramCopyExpiry.at {
+	if timer := p.datagramCopyExpiry; timer != nil && timer.index != 0 && queued.deadline == timer.at {
 		s.refreshDatagramCopyExpiry(p)
 	}
 	if index == 0 && len(p.datagramCopies) > 0 && s.datagramCopyDue(p, !wasNative) {
@@ -228,7 +233,9 @@ func (s *Session) dropDatagramCopies(p *Pipe) {
 	d.copyCount -= count
 	s.wakeSendRoom(count)
 	s.stats.DatagramCopyPathDropped += uint64(count)
-	d.expiry.Cancel(&p.datagramCopyExpiry)
+	if p.datagramCopyExpiry != nil {
+		d.expiry.Cancel(p.datagramCopyExpiry)
+	}
 }
 
 func (s *Session) refreshDatagramCopyExpiry(p *Pipe) {
@@ -236,7 +243,7 @@ func (s *Session) refreshDatagramCopyExpiry(p *Pipe) {
 	for i := range p.datagramCopies {
 		at = min(at, p.datagramCopies[i].deadline)
 	}
-	s.dg.expiry.Set(&p.datagramCopyExpiry, at)
+	s.dg.expiry.Set(p.datagramCopyExpiry, at)
 }
 
 func (s *Session) datagramCopyDue(p *Pipe, channel bool) bool {

@@ -82,6 +82,7 @@ func knownHandshake(hs string) bool {
 // unitValues are the values of one handshake message.
 type unitValues struct {
 	padTo, padMul, pad, dly value
+	charge                  string // "": the default charge of handshake messages
 	set                     bool
 }
 
@@ -91,6 +92,7 @@ type Candidate struct {
 	gate           shaping.Budget // rate certificate only
 	pool           *poolDef
 	machines       []machineDef
+	names          names // what the machines name
 	hs             [len(handshakeOrder)]unitValues
 	includeControl bool
 }
@@ -140,6 +142,7 @@ func parseCandidate(b []byte, t map[string]json.RawMessage, l SizeLimits, layout
 			return nil, err
 		}
 	}
+	c.names = tt.names
 	c.gate = c.gateCertificate()
 	return c, nil
 }
@@ -162,12 +165,17 @@ func (c *Candidate) parseHandshakes(x any, t *tables) error {
 			if i < 0 || msgs.vals[msg] == nil {
 				continue
 			}
-			u, err := members(msgs.vals[msg], "message", "pad_to", "pad_multiple", "pad", "delay")
+			u, err := members(msgs.vals[msg], "message", "pad_to", "pad_multiple", "pad", "delay", "charge")
 			if err != nil {
 				return err
 			}
 			e := &c.hs[i]
 			e.set = true
+			if v := u.get("charge"); v != nil {
+				if e.charge, err = nameOf(v, "charge"); err != nil {
+					return err
+				}
+			}
 			for _, f := range []struct {
 				to  *value
 				k   string
@@ -214,7 +222,7 @@ func (c *Candidate) Compile(o Options) *Compiled {
 		cc.hs[i] = e
 	}
 	if len(c.machines) > 0 {
-		cc.machines = compileMachines(c.machines, c.includeControl, src, &cc.shared, &o)
+		cc.machines = compileMachines(c.machines, &c.names, c.includeControl, src, &cc.shared, &o)
 	}
 	if c.pool != nil {
 		cc.pool = c.pool.resolved(src, &cc.shared)
@@ -224,6 +232,8 @@ func (c *Candidate) Compile(o Options) *Compiled {
 
 // Handshake returns the shaper of handshake messages. Values of scope each
 // are drawn at each call; a message without an entry leaves the plan zero.
+// A plan's charge is resolved in the view's Charges, and stays the default
+// where they do not hold it.
 func (c *Compiled) handshake() shaping.HandshakeShaper {
 	draw := func(v *value) uint64 { return v.drawTable(runtimeSource{}) }
 	if c.o.NewSource != nil {
@@ -241,6 +251,9 @@ func (c *Compiled) handshake() shaping.HandshakeShaper {
 			return false
 		}
 		e := &c.hs[i]
+		if charge, ok := v.Charges.Charge(e.charge); ok {
+			p.Charge = charge
+		}
 		if e.padTo.set {
 			p.PadTo = int(draw(&e.padTo))
 		}

@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
@@ -167,7 +168,8 @@ type coverResult struct {
 // records contain only the ordinary layout and its independent shaping.
 type deferredCover struct {
 	coverResult
-	dispatch            shapeDispatch
+	pay                 shapeacct.Payment
+	charge              *shapeacct.Charge // what pay was admitted under
 	record, seg         int
 	recordStart, offset int // encoded start of the record, and insertion within its body
 }
@@ -175,30 +177,26 @@ type deferredCover struct {
 func (w *recWriter) deferCover(c coverResult) {
 	ps, b := c.shape, w.b
 	s := ps.s
-	cost := uint64(c.cost)
-	s.shp.acct.reserved += cost
-	ps.deferredCover = &deferredCover{
-		coverResult: c, dispatch: s.reserveShape(ps.p, cost),
-		record: len(b.recs), seg: len(b.segs), offset: w.recBytes,
-		recordStart: b.EncodedLen() - w.recBytes,
-	}
+	d := &deferredCover{coverResult: c, charge: s.payCharge(shaping.ClassCover, c.req.Charge),
+		record: len(b.recs), seg: len(b.segs), offset: w.recBytes, recordStart: b.EncodedLen() - w.recBytes}
+	s.book().Pay(&d.pay, scopeOf(ps.p), d.charge, uint64(c.cost))
+	ps.deferredCover = d
 	b.deferredCover = ps.deferredCover
 	w.budget -= c.cost
 }
 
-// finish releases the credit hold. On handoff reportCover debits the credit
-// and the carrier batch takes ownership of the overhead reservation.
+// finish adjudicates the held intent. On handoff the carrier batch has
+// taken its payment; otherwise the payment returns.
 func (c *deferredCover) finish(reason shaping.RuntimeReason) {
 	if c == nil || c.shape == nil {
 		return
 	}
 	s := c.shape.s
-	s.shp.acct.reserved -= uint64(c.cost)
 	c.shape.deferredCover = nil
 	result := c.coverResult
 	result.reason = reason
 	if reason != shaping.ReasonNone {
-		s.settleShape(c.dispatch, 0, 0)
+		s.book().Settle(&c.pay)
 		result.n, result.cost = 0, 0
 	}
 	*c = deferredCover{}
@@ -213,19 +211,28 @@ func (ps *pipeShape) checkCoverLimits() {
 	}
 }
 
-func (c *deferredCover) limitReason(checkWindow bool) shaping.RuntimeReason {
+// limitReason rechecks the held intent against the current limits. With
+// reconcile, or when the charge in force is no longer the one it paid
+// under, its reservation is admitted again by the accounts in force, its
+// own previous amount aside; otherwise the accounts behind its payment must
+// still be defined.
+func (c *deferredCover) limitReason(reconcile bool) shaping.RuntimeReason {
 	s := c.shape.s
-	sh := s.shp
-	sh.acct.accrue(usOf(s.now), 0)
-	window := c.dispatch.extra - c.dispatch.granted
-	switch {
-	case sh.eff.NoPadding || sh.eff.NoInjection:
+	if s.noPadding() || s.noInjection() {
 		return shaping.ReasonDisabled
-	case sh.acct.p.Ceiling == 0 || sh.acct.reserved > sh.acct.level:
-		return shaping.ReasonInsufficientCoverCredit
-	case s.shapePrecision() == shaping.CostUnavailable || checkWindow && window > s.shapeRoomExcluding(window):
-		return shaping.ReasonOverheadLimit
 	}
+	b := s.book()
+	charge := s.payCharge(shaping.ClassCover, c.req.Charge)
+	if !reconcile && charge == c.charge {
+		return b.Holds(&c.pay, c.charge)
+	}
+	b.Settle(&c.pay)
+	c.charge = charge
+	sc := scopeOf(c.shape.p)
+	if r := b.Refusal(sc, charge, uint64(c.cost)); r != shaping.ReasonNone {
+		return r
+	}
+	b.Pay(&c.pay, sc, charge, uint64(c.cost))
 	return shaping.ReasonNone
 }
 
@@ -251,10 +258,7 @@ func (ps *pipeShape) clearInjection() {
 }
 
 func (ps *pipeShape) releaseInjectionReservation() {
-	if ps.injReservation.extra != 0 {
-		ps.s.settleShape(ps.injReservation, 0, 0)
-		ps.injReservation = shapeDispatch{}
-	}
+	ps.s.book().Settle(&ps.injReservation)
 }
 
 // withdraw adjudicates the pending intent without a write.
@@ -311,21 +315,25 @@ func (ps *pipeShape) installCover(r *shaping.Effects, reserve bool) {
 	if ps.reqDue {
 		at = Never
 	} else if reserve {
-		ps.reserveFutureCover(0)
+		ps.reserveFutureCover()
 	}
 	ps.armDeadline(shapeInjectAt, at)
 }
 
-func (ps *pipeShape) reserveFutureCover(pending uint64) {
+// reserveFutureCover reserves, under its charge, the standalone cost of a
+// len intent that is not due yet, so that the output before it cannot take
+// what it needs; the intent gives it up when it is laid out.
+func (ps *pipeShape) reserveFutureCover() {
 	s, req := ps.s, ps.req
-	if req.ID == 0 || Time(req.NotBefore) <= s.now || ps.injReservation.extra != 0 {
+	if req.ID == 0 || Time(req.NotBefore) <= s.now || ps.injReservation.Left() != 0 {
 		return
 	}
 	if ol := s.coverLane(ps.p); ol != nil && !req.Target && req.Place != shaping.PlaceMergeStreamFirstFrame &&
-		!s.shp.eff.NoPadding && !s.shp.eff.NoInjection {
+		!s.noPadding() && !s.noInjection() {
 		cost := uint64(wireOf(min(max(req.PadBytes, 0), s.recMax(ol)), ol.info.Framing == FramingBytes, ol.info.SealPrefix+ol.info.SealSuffix))
-		if room := s.shapeRoom(); cost <= room-min(room, pending) {
-			ps.injReservation = s.reserveShape(ps.p, cost)
+		c := s.payCharge(shaping.ClassCover, req.Charge)
+		if b := s.book(); cost <= b.Room(scopeOf(ps.p), c) {
+			b.Pay(&ps.injReservation, scopeOf(ps.p), c, cost)
 		}
 	}
 }
@@ -346,7 +354,6 @@ func (s *Session) reportCover(c coverResult) {
 	e := shaping.Event{Pipe: ps.p.id, Now: time.Duration(s.now), RequestID: c.req.ID, RequestOwner: c.req.Owner}
 	switch c.reason {
 	case shaping.ReasonNone:
-		sh.acct.charge(usOf(s.now), uint64(c.cost))
 		if c.standalone {
 			s.recordNoEffect()
 		}
@@ -361,7 +368,8 @@ func (s *Session) reportCover(c coverResult) {
 	// The pipe's counts outlive its instances; the session's sum all pipes.
 	if n, ok := sh.stats.Injections.With(c.reason); ok {
 		sh.stats.Injections = n
-		ps.p.injections, _ = ps.p.injections.With(c.reason)
+		counts := ps.p.shapeCounters()
+		counts.injections, _ = counts.injections.With(c.reason)
 	}
 	s.emitShaping(e)
 	if ps.sh != nil && ps.p.sh == ps {
@@ -523,6 +531,7 @@ func (s *Session) shapeInject(w *recWriter) {
 		n--
 	}
 	noLayoutRoom := n == 0
+	ps.releaseInjectionReservation()
 	n = w.fitCover(n, func(k int) int { return w.recordWire(k) + over }, w.b.EncodedLen())
 	cost := 0
 	if n > 0 {
@@ -542,26 +551,28 @@ func (s *Session) shapeInject(w *recWriter) {
 }
 
 // fitCover bounds n PADDING bytes, whose wire cost is cost(n), by a target
-// request's gap above candidate encoded bytes, and then by the shared cover
-// credit and overhead allowance: a target takes the greatest increment that
-// fits, a len request is left whole for coverRejection.
+// request's gap above candidate encoded bytes, and then by what its charge
+// admits: a target takes the greatest increment that fits, a len request is
+// left whole for coverRejection.
 func (w *recWriter) fitCover(n int, cost func(int) int, candidate int) int {
 	ps := w.sh
 	if !ps.req.Target || n <= 0 {
 		return n
 	}
-	s := ps.s
-	limit := ps.obs.targetGap(&ps.req, candidate)
-	a := s.shp.acct
-	a.accrue(usOf(s.now), 0)
-	limit = min(limit, a.left())
-	room := s.shapeRoomExcluding(ps.injReservation.extra)
-	limit = min(limit, room-min(room, w.added))
+	limit := min(ps.obs.targetGap(&ps.req, candidate), ps.coverRoom())
 	for n > 0 && uint64(cost(n)) > limit {
 		n--
 	}
 	return n
 }
+
+// coverCharge is the charge the pending intent pays under.
+func (ps *pipeShape) coverCharge() *shapeacct.Charge {
+	return ps.s.payCharge(shaping.ClassCover, ps.req.Charge)
+}
+
+// coverRoom is what the pending intent's charge admits.
+func (ps *pipeShape) coverRoom() uint64 { return ps.s.payRoom(ps.p, ps.coverCharge()) }
 
 // peerUni reports a unidirectional stream the peer opened.
 func (s *Session) peerUni(id uint64) bool {
@@ -632,10 +643,11 @@ func (w *recWriter) mergeInjection(frames int) {
 	}
 	noLayoutRoom := n == 0
 	base := w.recordWire(frames)
+	ps.releaseInjectionReservation()
 	n = w.fitCover(n, func(k int) int { return w.recordWire(frames+k) - base }, w.b.EncodedLen()-w.recBytes+base+w.b.EnvelopeSize())
 	cost := w.recordWire(frames+n) - base
 	if n == 0 && ps.req.Place == shaping.PlaceMergeOpportunistic && !ps.req.Target && ps.req.PadBytes > 0 &&
-		!ps.s.shp.eff.NoInjection && !ps.s.shp.eff.NoPadding {
+		!ps.s.noInjection() && !ps.s.noPadding() {
 		ps.reqLead = true
 		return
 	}
@@ -656,13 +668,14 @@ func (w *recWriter) mergeInjection(frames int) {
 // coverRefusalOrder is the priority of cover refusals: of the reasons that
 // apply, the first is reported: a measured target, then the switches and the
 // no-effect rate, then the layout (no increment fits the room or the target
-// gap), then the cover credit, then the overhead allowance.
+// gap), then the first chain of the charge that cannot pay, by the kind of
+// its last account.
 var coverRefusalOrder = [...]shaping.RuntimeReason{
 	shaping.ReasonTargetMet,
 	shaping.ReasonDisabled,
 	shaping.ReasonRateLimit,
 	shaping.ReasonClippedRoom,
-	shaping.ReasonInsufficientCoverCredit,
+	shaping.ReasonInsufficientCredit,
 	shaping.ReasonOverheadLimit,
 }
 
@@ -689,27 +702,33 @@ func (r *refusals) first() shaping.RuntimeReason {
 // cannot take it; a target that got no increment names what stopped it.
 func (w *recWriter) coverRejection(n, cost int, noLayoutRoom, limited bool) shaping.RuntimeReason {
 	ps := w.sh
-	s := ps.s
-	sh := s.shp
-	a := sh.acct
-	a.accrue(usOf(s.now), 0)
-	room := s.shapeRoomExcluding(ps.injReservation.extra)
+	minCost := uint64(0)
+	if n == 0 && ps.req.Target && !noLayoutRoom && ps.obs.targetGap(&ps.req, w.b.EncodedLen()) != 0 {
+		minCost = 1
+	}
+	return ps.s.coverRefusal(ps.p, ps.coverCharge(), uint64(cost), minCost,
+		ps.obs.targetMet(&ps.req), limited && !ps.s.noEffect.available(ps.s.now))
+}
+
+// coverRefusal applies the direction's policy to a candidate carrier layout.
+// A zero cost means no increment fits; minCost distinguishes a target
+// whose smallest allowed layout could not be paid.
+func (s *Session) coverRefusal(p *Pipe, charge *shapeacct.Charge, cost, minCost uint64, targetMet, rateLimited bool) shaping.RuntimeReason {
 	var r refusals
-	r.add(shaping.ReasonTargetMet, ps.obs.targetMet(&ps.req))
-	r.add(shaping.ReasonDisabled, sh.eff.NoPadding || sh.eff.NoInjection)
-	r.add(shaping.ReasonRateLimit, limited && !s.noEffect.available(s.now))
-	switch {
-	case n > 0:
-		r.add(shaping.ReasonInsufficientCoverCredit, uint64(cost) > a.left())
-		r.add(shaping.ReasonOverheadLimit, satAdd(uint64(cost), w.added) > room)
-	case !ps.req.Target:
-		r.add(shaping.ReasonClippedRoom, true)
-	default:
-		layout := noLayoutRoom || ps.obs.targetGap(&ps.req, w.b.EncodedLen()) == 0
-		credit, overhead := a.left() == 0, room <= w.added
-		r.add(shaping.ReasonClippedRoom, layout || !credit && !overhead)
-		r.add(shaping.ReasonInsufficientCoverCredit, credit)
-		r.add(shaping.ReasonOverheadLimit, overhead)
+	r.add(shaping.ReasonTargetMet, targetMet)
+	r.add(shaping.ReasonDisabled, s.noPadding() || s.noInjection())
+	r.add(shaping.ReasonRateLimit, rateLimited)
+	if cost > 0 {
+		reason := s.book().Refusal(scopeOf(p), charge, cost)
+		r.add(reason, reason != shaping.ReasonNone)
+	} else {
+		reason := shaping.ReasonClippedRoom
+		if minCost > 0 {
+			if refused := s.book().Refusal(scopeOf(p), charge, minCost); refused != shaping.ReasonNone {
+				reason = refused
+			}
+		}
+		r.add(reason, true)
 	}
 	return r.first()
 }
@@ -718,12 +737,15 @@ func (w *recWriter) coverRejection(n, cost int, noLayoutRoom, limited bool) shap
 // commits, a refusal at once.
 func (w *recWriter) coverResult(ps *pipeShape, reason shaping.RuntimeReason, n, cost int) {
 	c := coverResult{shape: ps, req: ps.req, reason: reason, n: n, cost: cost}
+	charge := ps.coverCharge()
 	ps.clearInjection()
 	if reason != 0 || n == 0 {
 		ps.s.reportCover(c)
 		return
 	}
+	var pm shapeacct.Payment
+	ps.s.book().Pay(&pm, scopeOf(ps.p), charge, uint64(cost))
+	w.coverInc = w.b.addIncrement(&pm, 0)
 	w.b.cover = c
 	w.coverStart, w.coverLen = w.recBytes, n
-	w.added += uint64(cost)
 }

@@ -53,6 +53,8 @@ type additionalPipes struct {
 }
 
 type multiPath struct {
+	keyW []*Signal // waits for the deferred PSK
+
 	suspendCause error // the pipe loss that suspended the session
 	*additionalPipes
 	*prefixScheduler
@@ -73,16 +75,16 @@ type multiPath struct {
 	satRep    []satReport
 	copies    []*copyRec
 	pickQ     []*Stream // directions waiting for a custom decision
-	endsBuf   []uint64  // scratch of retainBatch
-	clock     pathClock
-	aff       affinityState
-	gateBuf   gate     // one-shot readers' gate (bindings, tiers, picks, PipeInfo)
-	dec       decision // the writer's (mpWrite, writeData)
-	probe     decision // anyStreamOn's
+
+	clock   pathClock
+	aff     affinityState
+	gateBuf gate      // one-shot readers' gate (bindings, tiers, picks, PipeInfo)
+	dec     *decision // the writer's (mpWrite, writeData)
+	probe   *decision // anyStreamOn's
 	// ep holds the accepted epochs, their join keys and Locators, and the
 	// state of the epoch exchange.
 	ep            epochs
-	replicaBudget replicaBudget
+	replicaBudget *replicaBudget
 	pingTimes     [8]Time // send times of the last 8 PIPE_PINGs
 	rrFill        rrFill  // the session round-robin chunk being filled
 	tierAt        Time
@@ -98,15 +100,18 @@ type multiPath struct {
 	h                uint64 // highest verified peer pipe ID
 	backoffUntil     Time
 	backoffExp       int
-	pingIdx          int
-	pingCount        int
 	redundantAt      Time   // when the redundant snapshot copy is due
 	busyUntil        Time   // traffic frames within the busy window
 	stateGen         uint64 // counts pipe state changes (mpHandleTimeout)
+	gaps             gapCharges
+	gap              uint64 // acknowledged bytes pinned behind an earlier gap
+	preFlight        uint64
 	retained         uint64 // unacknowledged stream bytes
 	pickGen          uint64
 	inputEpoch       uint64
 	pickDeadline     Time
+	pingIdx          uint8 // next slot in pingTimes
+	pingCount        uint8 // occupied slots in pingTimes
 	redundantPending bool
 	owdFloorValid    bool
 	candidatesValid  bool
@@ -155,28 +160,29 @@ func (s *Session) observePeer(p *Pipe, receiveRecord bool) {
 
 // attach is the per-attachment state of a multipath session.
 type attach struct {
-	failCause          error
-	physicalFault      *PhysicalFault
-	group              *join.Group // the key exchange of the pipe's Join
-	reply              *JoinReplyReader
-	sendPrio           *uint64
-	sendStandby        *bool
-	quality            *pathQuality // optional placement and advice measurements
-	provenFrames       []byte       // the return frames of a proven Reply
-	binding            []byte
-	statusQ            []statusReq // PIPE_STATUS owed
-	copyQ              []*copyRec
-	selfCopyQ          []*copyRec // copies for p's own copy lane (a single-pipe tier)
-	pingEnds           []uint64   // outbound positions after unanswered PIPE_PINGs
-	deliveryEnds       []uint64   // send-order ends of unacknowledged ack-eliciting records
-	rttIndex, ptoIndex Deadline[*Pipe]
-	deadlines          [pathDeadlineCount]Deadline[pathDeadline]
-	health             pipeHealth
-	rtt                rttEst
-	prob               probState
-	hist               history      // fate group 0
-	live               PipeLiveness // the pipe's own liveness settings
-	joinEpoch          uint64       // the epoch of the authenticated Hello
+	failCause                  error
+	physicalFault              *PhysicalFault
+	group                      *join.Group // the key exchange of the pipe's Join
+	reply                      *JoinReplyReader
+	sendPrio                   *uint64
+	sendStandby                *bool
+	quality                    *pathQuality // optional placement and advice measurements
+	binding                    []byte
+	statusQ                    []statusReq // PIPE_STATUS owed
+	copyQ                      []*copyRec
+	selfCopyQ                  []*copyRec // copies for p's own copy lane (a single-pipe tier)
+	pingEnds                   []uint64   // outbound positions after unanswered PIPE_PINGs
+	deliverySpace              ackSpace[uint64]
+	pingThrough, combinedPings uint64
+	deliveryEnds               fifo[uint64]       // send-order ends of unacknowledged ack-eliciting records
+	rttIndex, ptoIndex         Deadline[struct{}] // only the maximum durations are queried
+	deadlines                  [pathDeadlineCount]*Deadline[*Pipe]
+	health                     pipeHealth
+	rtt                        rttEst
+	prob                       probState
+	hist                       history      // fate group 0
+	live                       PipeLiveness // the pipe's own liveness settings
+	joinEpoch                  uint64       // the epoch of the authenticated Hello
 	// The SESSION_EPOCH frame repeated until the next phase: sent on this pipe
 	// (epochSent) at epochAt, again one probe interval later.
 	epochAt         Time
@@ -235,6 +241,13 @@ type attach struct {
 	lastRecord Time
 	maxGap     Duration
 
+	// The settling of the local hold (hold.go): keepaliveGen counts the
+	// times this end entered it, keepaliveStatusSeq is the PIPE_STATUS
+	// sequence number that carries it (0: the Hello), keepalivePeerApplied
+	// and keepaliveSettled its progress; keepaliveWaiters wait for it.
+	keepaliveGen            uint64
+	keepaliveStatusSeq      uint64
+	keepaliveWaiters        []*Signal
 	topologyOut, topologyIn bool
 	joinEpochKnown          bool
 	epochSent               bool
@@ -257,11 +270,13 @@ type attach struct {
 	unilateral              bool
 	draining                bool
 	drainSuspect            bool
+	measuring               bool
 	retired                 bool
 	unacked                 bool // unacknowledged ack-eliciting bytes exist
 	ackWatching             bool
 	lingering               bool
 	noSample                bool
+	recoveryAcked           bool // cumulative ACK advanced during this suspicion
 	suspPing                bool // the pending PIPE_PING is that of a suspicion
 	suspHeld                bool // suspFloor and suspDead hold: set on turning suspect
 	statusHeld              bool // the owed request was changed while JOINING
@@ -276,15 +291,8 @@ type attach struct {
 	held1                   bool
 	// The hold of the attachment (MULTIPATH.md Section 9.1): set by the
 	// local host, and by the peer's latest PIPE_STATUS or Hello Status.
-	keepaliveLocal bool
-	keepalivePeer  bool
-	// The settling of the local hold (hold.go): keepaliveGen counts the
-	// times this end entered it, keepaliveStatusSeq is the PIPE_STATUS
-	// sequence number that carries it (0: the Hello), keepalivePeerApplied
-	// and keepaliveSettled its progress; keepaliveWaiters wait for it.
-	keepaliveGen         uint64
-	keepaliveStatusSeq   uint64
-	keepaliveWaiters     []*Signal
+	keepaliveLocal       bool
+	keepalivePeer        bool
 	keepalivePeerApplied bool
 	keepaliveSettled     bool
 	ownFail              bool // the carrier reports its own failure (CarrierInfo.OwnFailure)
@@ -325,7 +333,7 @@ func (s *Session) startMultipath() *wire.Error {
 	} else if err := s.deriveKeys(); err != nil {
 		return err
 	}
-	envelope := s.cfg.SessionPolicy.Limits.Envelope()
+	envelope := s.envelope
 	m.cap = envelope
 	m.ownCap = m.cap
 	if s.cfg.Test.PipeCap > 0 {
@@ -386,7 +394,10 @@ func (m *multiPath) owedAbandons() map[uint64]pendingAbandon {
 }
 
 // joinKeys are join_psk of the session's initiator and responder.
-type joinKeys struct{ i, r []byte }
+type joinKeys struct {
+	id   uint64
+	i, r []byte
+}
 
 // keyInputsMissing reports what keeps a session join pending.
 func (s *Session) keyInputsMissing() bool {
@@ -418,6 +429,13 @@ func (s *Session) deriveKeys() *wire.Error {
 	if err := s.deriveEpochKeys(e); err != nil {
 		return err
 	}
+	// Only a deferred secret belongs to this session. An admission
+	// PSK can still belong to a listener or another session.
+	if s.secretSet {
+		clear(s.cfg.PSK)
+	}
+	s.cfg.PSK = nil
+	s.cfg.Exporter = nil
 	m.exporter, m.keysPending = nil, false
 	m.ep.stableSince = s.now
 	return nil
@@ -429,7 +447,7 @@ func (s *Session) deriveEpochKeys(e *epoch) *wire.Error {
 	if s.mp.additionalPipes == nil {
 		return nil
 	}
-	e.keys = map[uint64]*joinKeys{}
+	e.keys = make([]joinKeys, 0, len(s.mp.usable))
 	for _, id := range s.mp.usable {
 		su, ok := join.LookupSuite(id)
 		if !ok {
@@ -440,7 +458,7 @@ func (s *Session) deriveEpochKeys(e *epoch) *wire.Error {
 		if e1 != nil || e2 != nil {
 			return &wire.Error{Code: wire.InternalError, Reason: "join keys"}
 		}
-		e.keys[id] = &joinKeys{i: ki, r: kr}
+		e.keys = append(e.keys, joinKeys{id: id, i: ki, r: kr})
 	}
 	return nil
 }
@@ -456,10 +474,10 @@ func (s *Session) keysArrived() {
 		return
 	}
 	s.emit(Event{Kind: EvJoinKeys})
-	for _, w := range s.keyW {
+	for _, w := range s.mp.keyW {
 		s.wake(w)
 	}
-	s.keyW = nil
+	s.mp.keyW = nil
 }
 
 // DeclareEndToEnd states that the host proved pipe 0 end to end.
@@ -508,15 +526,18 @@ func (s *Session) WaitJoinKeys(sig *Signal) bool {
 	if !s.JoinPendingNow() || s.isClosing() {
 		return true
 	}
-	s.keyW = append(s.keyW, sig)
+	s.mp.keyW = append(s.mp.keyW, sig)
 	return false
 }
 
 // UnwaitJoinKeys removes sig registered by WaitJoinKeys.
 func (s *Session) UnwaitJoinKeys(sig *Signal) {
-	for i, w := range s.keyW {
+	if s.mp == nil {
+		return
+	}
+	for i, w := range s.mp.keyW {
 		if w == sig {
-			s.keyW = append(s.keyW[:i], s.keyW[i+1:]...)
+			s.mp.keyW = append(s.mp.keyW[:i], s.mp.keyW[i+1:]...)
 			return
 		}
 	}

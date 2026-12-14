@@ -67,7 +67,7 @@ func (s *Session) SetSessionPolicy(next SessionPolicy, revokeJoinAuthorization b
 	if s.isClosing() {
 		return s.err
 	}
-	if !next.Limits.Valid() || next.Limits.Envelope() > s.cfg.SessionPolicy.Limits.Envelope() {
+	if !next.Limits.Valid() || next.Limits.Envelope() > s.envelope {
 		return ErrInvalid
 	}
 	if next.Revision <= s.policy.Revision {
@@ -142,11 +142,11 @@ func (s *Session) WatchCapacity() (uint64, <-chan struct{}) {
 func (s *Session) ProtocolCapacity() (own, peer, reserved, envelope int) {
 	if s.mp == nil {
 		if s.role == RoleResponder {
-			return 0, len(s.pipes), 0, s.cfg.SessionPolicy.Limits.Envelope()
+			return 0, len(s.pipes), 0, s.envelope
 		}
-		return len(s.pipes), 0, 0, s.cfg.SessionPolicy.Limits.Envelope()
+		return len(s.pipes), 0, 0, s.envelope
 	}
-	return s.ownGoing(), s.peerAttachments(), s.mp.reservedJoins, s.cfg.SessionPolicy.Limits.Envelope()
+	return s.ownGoing(), s.peerAttachments(), s.mp.reservedJoins, s.envelope
 }
 
 // Directions is the set of local directions required or provided.

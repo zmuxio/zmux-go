@@ -130,6 +130,7 @@ func TestBatchManyRecordsShaped(t *testing.T) {
 	if sh.plans < len(b.recs) || sh.plans > len(b.recs)+1 {
 		t.Fatalf("%d plans for %d records", sh.plans, len(b.recs))
 	}
+	s.WriteDone(b, b.Len(), nil, Time(Second))
 }
 
 // A delayed plan ends the batch: the records before it go, the delayed
@@ -161,6 +162,7 @@ func TestBatchDelayedRecordEndsBatch(t *testing.T) {
 	if n := len(b.recs); n != 1 {
 		t.Fatalf("%d records after the delay, want 1", n)
 	}
+	s.WriteDone(b, b.Len(), nil, due)
 }
 
 // Control frames go ahead of the data records, in the first record.

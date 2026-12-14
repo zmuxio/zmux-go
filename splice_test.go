@@ -118,9 +118,16 @@ func TestSpliceEnds(t *testing.T) {
 		{name: "stopped", act: func(_ *testing.T, _, _ *Conn, _, ss *Stream, _ context.CancelFunc) { ss.CancelRead(0x55) },
 			want: SpliceEnd{Kind: SpliceStopped, Code: 0x55}},
 		{name: "upstream lost", act: func(_ *testing.T, client, _ *Conn, _, _ *Stream, _ context.CancelFunc) { _ = client.Close() },
-			want: SpliceEnd{Kind: SpliceUpstreamLost}},
+			want: SpliceEnd{Kind: SpliceUpstreamLost, Code: StreamCarrierFailed}},
 		{name: "downstream lost", act: func(_ *testing.T, _, server *Conn, _, _ *Stream, _ context.CancelFunc) { _ = server.Close() },
-			want: SpliceEnd{Kind: SpliceDownstreamLost}},
+			want: SpliceEnd{Kind: SpliceDownstreamLost, Code: StreamCarrierFailed}},
+		// An application close code travels on as the code of the other side's end.
+		{name: "upstream closed with code", act: func(_ *testing.T, client, _ *Conn, _, _ *Stream, _ context.CancelFunc) {
+			_ = client.CloseWithError(0x7d, "drain")
+		}, want: SpliceEnd{Kind: SpliceUpstreamLost, Code: 0x7d}},
+		{name: "downstream closed with code", act: func(_ *testing.T, _, server *Conn, _, _ *Stream, _ context.CancelFunc) {
+			_ = server.CloseWithError(0x7d, "drain")
+		}, want: SpliceEnd{Kind: SpliceDownstreamLost, Code: 0x7d}},
 		{name: "cancelled", act: func(_ *testing.T, _, _ *Conn, _, _ *Stream, cancel context.CancelFunc) { cancel() },
 			want: SpliceEnd{Kind: SpliceCancelled, Code: StreamCancelled}},
 	} {
@@ -175,8 +182,15 @@ func TestSpliceEnds(t *testing.T) {
 			// A lost session ends the other direction too, from its side.
 			lost := map[SpliceEndKind]SpliceEndKind{SpliceUpstreamLost: SpliceDownstreamLost,
 				SpliceDownstreamLost: SpliceUpstreamLost}
-			if lost[c.want.Kind] != 0 && r.BtoA.End.Kind != lost[c.want.Kind] {
+			if lost[c.want.Kind] != 0 && r.BtoA.End != (SpliceEnd{Kind: lost[c.want.Kind], Code: c.want.Code}) {
 				t.Fatalf("server -> client ended %v", r.BtoA.End)
+			}
+			if c.want.Kind == SpliceUpstreamLost {
+				// The far side sees the code of the closed session's end.
+				var se *StreamError
+				if _, err := io.ReadAll(ss); !errors.As(err, &se) || se.ErrorCode != c.want.Code {
+					t.Fatalf("server read after upstream end: %v, want code %#x", err, uint64(c.want.Code))
+				}
 			}
 			cs.CancelWrite(0)
 			cs.CancelRead(0)

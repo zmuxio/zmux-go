@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -112,13 +113,24 @@ func mp(mode, kind, addr string) {
 	defer cancel()
 	switch mode {
 	case "server":
-		l, err := zmux.NewListener(&zmux.ListenerConfig{Config: peer.MPConfig()})
+		var log *slog.Logger
+		if os.Getenv("ZMUX_INTEROP_DIAGNOSTICS") != "" {
+			log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		}
+		l, err := zmux.NewListener(&zmux.ListenerConfig{Config: peer.MPConfig(), Logger: log})
 		check(err)
 		hh, err := zmuxhttp.NewHandler(l, nil)
 		check(err)
 		wh, err := zmuxws.NewHandler(l, nil)
 		check(err)
 		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if log != nil {
+				started := time.Now()
+				log.DebugContext(r.Context(), "HTTP carrier request", "class", zmuxhttp.Classify(r), "method", r.Method, "major", r.ProtoMajor)
+				defer func() {
+					log.DebugContext(r.Context(), "HTTP carrier request ended", "elapsed", time.Since(started))
+				}()
+			}
 			if r.Method == http.MethodConnect || strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 				wh.ServeHTTP(w, r)
 				return

@@ -655,12 +655,12 @@ func (ctl *SessionController) acquire(c Candidate, intent AttemptCause, demand *
 type controllerWork struct {
 	affinity           *affinityChoice
 	eligibility        eligibilityStamp
-	quotaDirections    Directions
 	reservedAt         time.Time
 	ctl                *SessionController
 	round              *recoveryRound
 	key                keyReservation
 	demand             *controllerDemand
+	quotaDirections    Directions
 	terminal, returned bool // guarded by ctl.mu
 	cleanupOnce        sync.Once
 	attachments        int
@@ -1050,7 +1050,7 @@ func (ctl *SessionController) bindBootstrapLocked(c *Conn, id CandidateID) error
 		return fmt.Errorf("%w: bootstrap candidate %q is not registered", ErrNoEligibleCandidate, id)
 	}
 	member := c.s.MemberOf(0)
-	carrier := c.pipes[0]
+	carrier := c.pipes.get(0)
 	if member == 0 || carrier == nil {
 		return fmt.Errorf("%w: no bootstrap member for candidate %q", ErrUnknownMember, id)
 	}
@@ -1299,7 +1299,7 @@ func (sc *SessionControl) cancelBatchesLocked(keep *CapacityChange) {
 		w.releaseCleanup()
 		sc.reservation = nil
 	}
-	for _, tx := range slices.Clone(sc.c.changes) {
+	for _, tx := range slices.Clone(sc.c.activeChanges()) {
 		if tx.owner == sc && tx != keep {
 			tx.cancelLocked()
 		}

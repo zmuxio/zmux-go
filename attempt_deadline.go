@@ -117,7 +117,7 @@ func (c *Conn) tightenAttemptDeadlinesLocked(grace core.Time) {
 	}
 	end := grace.Add(-core.Duration(c.clk.domain.resolution()))
 	deadline := c.clk.wall(end)
-	for _, tx := range c.changes {
+	for _, tx := range c.activeChanges() {
 		for _, a := range tx.attempts {
 			if a == nil || a.done || !deadline.Before(a.deadlineAt()) {
 				continue

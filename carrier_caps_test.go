@@ -19,7 +19,7 @@ func (sharedHalf) CarrierSocketShared() bool     { return true }
 func TestSealedBootstrapReachesSocket(t *testing.T) {
 	a, b := tcpPair(t)
 	defer func() { _ = a.Close(); _ = b.Close() }()
-	w := &sealedWriter{lower: PipeIO{W: a}}
+	w := &sealedWriter{lower: carrierHalves{W: a}}
 	if tcpOf(w).rc == nil {
 		t.Fatal("sealed half hides its TCP socket")
 	}

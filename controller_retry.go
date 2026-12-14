@@ -129,13 +129,13 @@ func (m *dueStarts) ownerLocked() *startOwner {
 // suppressStart reports a blocked start of demand on key. A recovery start
 // counts only once its scheduled retry and its race stagger arrived;
 // waiting for them is no suppression.
-func (ctl *SessionController) suppressStart(demand *controllerDemand, key CarrierCacheKey, _ time.Time, err error) {
+func (ctl *SessionController) suppressStart(demand *controllerDemand, key CarrierCacheKey, cutoff time.Time, err error) {
 	var recovery *Conn
 	var stagger time.Time
 	if demand.session != nil && demand.starts.recovery() {
 		recovery, stagger = demand.session, demand.starts.raceStagger()
 	}
-	ctl.cache.suppressStart(key, demand.starts.opportunity(key), suppressionReason(err), recovery, stagger)
+	ctl.cache.suppressStart(key, demand.starts.opportunity(key), suppressionReason(err), recovery, cutoff, stagger)
 }
 
 // suppressWaitingStarts reports the n further starts of demand's current
@@ -144,6 +144,6 @@ func (ctl *SessionController) suppressWaitingStarts(demand *controllerDemand, ke
 	opp := demand.starts.opportunity(key)
 	for i := range n {
 		opp.slot = uint64(i) + 1
-		ctl.cache.suppressStart(key, opp, suppressionReason(err), nil, time.Time{})
+		ctl.cache.suppressStart(key, opp, suppressionReason(err), nil, time.Time{}, time.Time{})
 	}
 }

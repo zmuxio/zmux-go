@@ -32,13 +32,18 @@ func writeCalls() (uint64, bool) {
 // BenchmarkBulkShaped measures bulk throughput with every record planned
 // at 100 to 700 bytes (TCP loopback), and write calls per MB on Linux.
 func BenchmarkBulkShaped(b *testing.B) {
-	a, s := tcpPair(b)
-	c, srv := pair(b, a, s, nil, nil)
-	mustSetShaper(b, c, func(ShapedPipe) shaping.Shaper {
+	RunBulkShaped(b, func(ShapedPipe) shaping.Shaper {
 		return &fnShaper{caps: shaping.CapPlan, plan: func(v *shaping.RecordView, p *shaping.RecordPlan) {
 			p.MaxLen = 100 + int((v.Seq*1103515245+12345)&0x7fffffff)%601
 		}}
-	}, nil)
+	})
+}
+
+func RunBulkShaped(b *testing.B, factory ShaperFactory) {
+	b.Helper()
+	a, s := tcpPair(b)
+	c, srv := pair(b, a, s, nil, nil)
+	mustSetShaper(b, c, factory, nil)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -95,9 +100,8 @@ func BenchmarkBulkTCP1M(b *testing.B) {
 // BenchmarkShapingTimerPrecision measures the host timer's injection spacing.
 func BenchmarkShapingTimerPrecision(b *testing.B) {
 	a, peer := tcpPair(b)
-	cfg := &Config{ShapingPreciseTimer: true, ShapingLimits: shaping.Limits{
-		Wire: &shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20, PerSec: 4096},
-	}}
+	cover := shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20, PerSec: 4096}
+	cfg := &Config{ShapingPreciseTimer: true, ShapingLimits: coverLimits(cover)}
 	c, _ := pair(b, a, peer, cfg, nil)
 	const every = 10 * time.Millisecond
 	samples := b.N + 1
@@ -109,7 +113,7 @@ func BenchmarkShapingTimerPrecision(b *testing.B) {
 		if len(at) == samples {
 			close(ready)
 		}
-	}), nil)
+	}), func() shaping.Budget { return withCover(shaping.Lightweight(), cover) })
 	timer := time.NewTimer(max(time.Minute, 4*time.Duration(samples)*every))
 	defer timer.Stop()
 	select {

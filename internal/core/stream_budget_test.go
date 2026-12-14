@@ -30,6 +30,7 @@ func TestStreamSendBudgetIsDgramStreamSize(t *testing.T) {
 	if err := s.SendDatagram(st, 0, make([]byte, 30)); err != nil {
 		t.Fatal(err)
 	}
+	f = s.dg.flows[st]
 	if len(f.queue) != 1 || f.bytes != 30 || s.stats.DatagramsDroppedSend != 3 {
 		t.Fatalf("oversized alone: queue %d, bytes %d, dropped %d", len(f.queue), f.bytes, s.stats.DatagramsDroppedSend)
 	}

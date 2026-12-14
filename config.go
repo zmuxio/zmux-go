@@ -11,6 +11,7 @@ import (
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/internal/setting"
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
@@ -93,7 +94,8 @@ type Config struct {
 	// opened otherwise, for explicit Join, present theirs where they
 	// are dialed (PresentPipe, the adapters' options).
 	CarrierCredential CarrierCredential
-	// Shaping is the initial direction policy, or nil to disable shaping.
+	// Shaping is the initial direction policy. Nil uses shaping.Lightweight
+	// without machines. Conn.SetShaper(nil) disables shaping.
 	Shaping *ShapingPolicy
 	// RecordPolicy chooses the record mode of each carrier this endpoint joins; nil is
 	// always Sealed. PipeOptions.RecordMode wins over it.
@@ -147,8 +149,8 @@ type Config struct {
 	// ClockDomain selects the session clock and its sharing identity. The
 	// process default uses the host's monotonic clock.
 	ClockDomain *ClockDomain
-	// ShapingLimits are the application's bounds on shaping; an account field
-	// above its maximum is invalid.
+	// ShapingLimits are the application's bounds on shaping: they only
+	// tighten what the Shaping budget allows (shaping.Limits).
 	ShapingLimits shaping.Limits
 	// PipeAuth configures the source of the session secret. Multipath
 	// (SteadyAttachments above one) and resume need one: a PSK, a deferred PSK or the
@@ -202,8 +204,7 @@ type Config struct {
 	// value announces no idle timeout; a positive one is at least 1 ms.
 	MaxIdleTimeout time.Duration
 	// InitialStreamReceiveWindow is the initial receive window of a
-	// stream, in bytes. Zero is 256 KiB; otherwise at least 4 KiB; a
-	// negative value is invalid.
+	// stream, in bytes. Zero is 256 KiB; a negative value is invalid.
 	InitialStreamReceiveWindow int64
 	// MaxStreamReceiveWindow caps the auto-tuning of a stream's window, in
 	// bytes. Zero is automatic: a 64 MiB floor that grows within the memory
@@ -213,36 +214,36 @@ type Config struct {
 	// needs a positive budget); a negative value is invalid.
 	LatencyBudget time.Duration
 	// InitialConnectionReceiveWindow is the initial session window, in
-	// bytes. Zero is 1 MiB; otherwise at least 16 KiB; a negative value is
-	// invalid.
+	// bytes. Zero is 1 MiB; a negative value is invalid.
 	InitialConnectionReceiveWindow int64
 	// MaxConnectionReceiveWindow caps the session window, in bytes. Zero
 	// is automatic: a 96 MiB floor; a negative value is invalid.
 	MaxConnectionReceiveWindow int64
-	// MemoryBudget bounds the memory of a session without a listener, in
-	// bytes. It includes reserved receive credit and in-flight I/O. Zero
-	// is 1 GiB; a negative value is unlimited. The initial window may be
-	// reduced to fit. Establishment fails if 16 KiB cannot be granted.
-	MemoryBudget int64
-	// MaxIncomingStreams is initial_max_streams_bidi, the bidirectional
-	// streams the peer may open at first. Zero is 256; a negative value
-	// grants none; otherwise at least 4 and at most MaxStreamCredit.
+	// MemoryBudget shares memory commitments with other sessions and listeners.
+	// Nil gives each standalone session its own 1 GiB budget.
+	MemoryBudget *MemoryBudget
+	// MaxIncomingStreams bounds concurrent peer bidirectional streams.
+	// Zero is 256; a negative value
+	// grants none; otherwise at most MaxStreamCredit.
+	// A finite memory budget grants them in funded batches.
 	MaxIncomingStreams int64
-	// MaxIncomingUniStreams is initial_max_streams_uni. Zero is a staged
-	// credit: 16, raised to 256 on the first AcceptUniStream or HandleUniStreams; a negative
-	// value grants none; otherwise at most MaxStreamCredit.
+	// MaxIncomingUniStreams bounds concurrent peer unidirectional streams.
+	// Zero stages the credit: 16 at first, with up to 256 granted from the
+	// first AcceptUniStream or HandleUniStreams. A negative value grants
+	// none; otherwise at most MaxStreamCredit. A finite memory
+	// budget grants them in funded batches.
 	MaxIncomingUniStreams int64
 	// DatagramSendQueue, DatagramReceiveQueue, DatagramStreamQueue (per
 	// stream) and DatagramReceiveBytes size the datagram queues. Zero is
 	// 64, 128, 32 and 1 MiB (an empty queue would drop every datagram). A
 	// negative DatagramStreamQueue sets no per-stream count, leaving the
 	// session bounds; a negative value of the others is invalid.
-	// DatagramReceiveBytes bounds the session
-	// queue and the datagrams held for streams not opened yet, not the
-	// stream queues. DatagramSendQueue counts the queued originals, the
-	// copies waiting for dispatch and the unsettled native submissions
-	// together. On the send side DatagramStreamQueue counts a stream's
-	// datagrams and capsules together, one entry each.
+	// DatagramReceiveBytes bounds payload across the session queue, all
+	// streams, unopened streams and datagrams awaiting a limiter decision.
+	// DatagramSendQueue counts queued originals, committed unsent capsules,
+	// pending copies and unsettled native submissions. The eviction rules
+	// for DatagramSendBytes also apply to the count. DatagramStreamQueue
+	// counts a stream's datagrams and capsules together, one entry each.
 	DatagramSendQueue int
 	// DatagramFrameSize caps the encoded incoming DATAGRAM frame. Zero
 	// uses the default. It applies when EnableDatagrams is set.
@@ -258,16 +259,14 @@ type Config struct {
 	DatagramReceiveQueue int
 	DatagramStreamQueue  int
 	DatagramReceiveBytes int64
-	// DatagramSendBytes bounds the datagram payload bytes the session holds
-	// for sending, one bound for all of it: the session queue, every
-	// stream's send queue, extra copies waiting for dispatch and native
-	// submissions whose carrier outcome is not settled yet. An original that
-	// does not fit drops the oldest queued originals, each counted as
-	// dropped; a copy that does not fit is not made (a copy degraded by
-	// budget) and never drops an original; a single datagram larger than it
-	// is admitted only when nothing else holds send bytes. Zero is
-	// 1 MiB; a negative value is invalid. It has no unlimited setting: it
-	// is a memory bound.
+	// DatagramSendBytes limits payload across session and stream queues,
+	// including unsent capsules, pending replicas and native submissions.
+	// The oldest eligible originals leave first. When protected entries
+	// prevent admission, ordinary datagrams are refused without eviction.
+	// Packet streams instead evict all eligible entries and keep the new
+	// packet even if protected entries put the session over its limits.
+	// An oversized datagram may occupy the queue alone. Replicas never
+	// displace originals. Zero selects 1 MiB. Negative values are invalid.
 	DatagramSendBytes int64
 	// DatagramStreamBytes bounds the payload bytes each stream holds per
 	// direction: its received datagram queue, and on the send side its
@@ -277,9 +276,6 @@ type Config struct {
 	// single packet larger than it is kept alone. Zero is
 	// DefaultDatagramStreamBytes (512 KiB); a negative value is unlimited,
 	// leaving the counts and the session limits as the bounds.
-	// DatagramReceiveBytes does not include the stream queues, so with the
-	// defaults a session's received datagrams are bounded by about
-	// MaxIncomingStreams x DatagramStreamBytes (256 x 512 KiB) beside it.
 	DatagramStreamBytes int64
 	// DatagramQueueDelay is the target queueing delay of every datagram
 	// queue (the send queue, the session receive queue and each stream's):
@@ -294,14 +290,8 @@ type Config struct {
 	// writes forwarded from it. Zero uses 8 MiB. Ordinary Read does not
 	// reserve loan budget.
 	ReceiveLoanBudget int64
-	// SendBuffer starts the written-but-unreleased byte budget, in bytes.
-	// Zero is 4 MiB; a negative value is invalid. Multipath sessions grow
-	// it to the retransmit budget, within SendBufferMax.
+	// SendBuffer bounds unsent stream bytes across the session. Zero selects 4 MiB.
 	SendBuffer int64
-	// SendBufferMax fixes its growth maximum, in bytes; one below
-	// SendBuffer (or its default), or a negative one, is invalid. Zero is
-	// automatic: a 64 MiB floor, above it within the memory budget.
-	SendBufferMax int64
 	// MaxLanes is the lanes accepted per inbound pipe. Zero is
 	// DefaultMaxLanes (258); 1
 	// accepts the stream lane only.
@@ -362,7 +352,13 @@ type EarlyData struct {
 	// context. A remembered zmux block cannot authorize early data.
 	Remembered []byte
 	// PlainQMux declares that the carrier's resumption context is bound to
-	// plain QMux. Set it only when the carrier can prove that binding.
+	// plain QMux. Set it only when the carrier can prove that binding. On a
+	// client it authorizes sending early data with Remembered; on a server
+	// it is the evidence for early data the carrier accepted
+	// (EarlyServerCarrier): without it every application frame of that
+	// early data closes the session with PROTOCOL_VIOLATION, and with it
+	// only STREAM frames of a plain QMux peer are taken (SPEC.md Section
+	// 6.1.2).
 	PlainQMux bool
 	// Replayable permits carrier early data to be replayed.
 	Replayable bool
@@ -480,18 +476,16 @@ func checkProbeJitter(v float64, what string) error {
 
 // checkLimits reports shaping limits outside their ranges.
 func checkLimits(l *shaping.Limits) error {
-	if !l.Wire.Valid() || !l.Profile.Valid() {
-		return fmt.Errorf("%w: invalid shaping account or profile limits", ErrInvalidConfig)
+	if err := l.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	return nil
 }
 
-// resolve draws the direction budget before entering the session owner.
+// resolve draws the direction budget before entering the session owner: the
+// budget in force, Lightweight for none.
 func (p *ShapingPolicy) resolve(l *slog.Logger, transport core.Role) (shaping.Budget, error) {
 	var b shaping.Budget
-	if p == nil {
-		return b, nil
-	}
 	draw := p.Budget
 	if draw == nil && p.DirectionBudget != nil {
 		var role Role
@@ -509,11 +503,10 @@ func (p *ShapingPolicy) resolve(l *slog.Logger, transport core.Role) (shaping.Bu
 	if draw != nil && !safeLog(l, "ShapingPolicy.Budget", func() { b = draw() }) {
 		return b, fmt.Errorf("%w: shaping budget callback failed", ErrInvalidConfig)
 	}
-	if b.Profile == nil {
-		v := shaping.Lightweight()
-		b.Profile = &v
+	if err := b.Validate(); err != nil {
+		return b, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
-	return b.Clone(), nil
+	return b.Resolved().Clone(), nil
 }
 
 // coreConfig validates c and resolves it for the core.
@@ -544,7 +537,7 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	cc.QueueDelayWindow = core.Duration(c.QueueDelayWindow)
 	p := &c.SchedulerParams
 	if c.LatencyBudget < 0 || c.InitialStreamReceiveWindow < 0 || c.MaxStreamReceiveWindow < 0 ||
-		c.InitialConnectionReceiveWindow < 0 || c.MaxConnectionReceiveWindow < 0 || c.ReceiveLoanBudget < 0 || c.SendBuffer < 0 || c.SendBufferMax < 0 ||
+		c.InitialConnectionReceiveWindow < 0 || c.MaxConnectionReceiveWindow < 0 || c.ReceiveLoanBudget < 0 || c.SendBuffer < 0 ||
 		c.DatagramSendQueue < 0 || c.DatagramReceiveQueue < 0 || c.DatagramReceiveBytes < 0 || c.DatagramSendBytes < 0 ||
 		c.MaxLanes < 0 || c.ResumeTimeout < 0 ||
 		c.JoinTimeout < 0 ||
@@ -586,15 +579,9 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	}
 	cc.SetLiveness(clv)
 	if v := uint64(c.InitialStreamReceiveWindow); v != 0 {
-		if v < core.MinStreamWindow {
-			return cc, fmt.Errorf("%w: InitialStreamReceiveWindow below 4 KiB", ErrInvalidConfig)
-		}
 		l.MaxStreamDataBidiLoc, l.MaxStreamDataBidiRem, l.MaxStreamDataUni = v, v, v
 	}
 	if v := uint64(c.InitialConnectionReceiveWindow); v != 0 {
-		if v < core.MinConnWindow {
-			return cc, fmt.Errorf("%w: InitialConnectionReceiveWindow below 16 KiB", ErrInvalidConfig)
-		}
 		l.InitialMaxData = v
 	}
 	cc.StreamWindowCap = uint64(c.MaxStreamReceiveWindow)
@@ -602,18 +589,15 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	if c.LatencyBudget > 0 {
 		cc.LatencyBudget = core.Duration(c.LatencyBudget)
 	}
-	switch {
-	case c.MemoryBudget < 0:
-		cc.MemoryBudget = 0 // unlimited
-	case c.MemoryBudget > 0:
-		cc.MemoryBudget = uint64(c.MemoryBudget)
+	if c.MemoryBudget != nil {
+		cc.Budget = c.MemoryBudget.ledger()
 	}
 	switch {
 	case c.MaxIncomingStreams < 0:
 		l.MaxStreamsBidi = 0
 	case c.MaxIncomingStreams > 0:
-		if c.MaxIncomingStreams < 4 || c.MaxIncomingStreams > MaxStreamCredit {
-			return cc, fmt.Errorf("%w: MaxIncomingStreams must be 0, negative or in [4, MaxStreamCredit]", ErrInvalidConfig)
+		if c.MaxIncomingStreams > MaxStreamCredit {
+			return cc, fmt.Errorf("%w: MaxIncomingStreams above MaxStreamCredit", ErrInvalidConfig)
 		}
 		l.MaxStreamsBidi = uint64(c.MaxIncomingStreams)
 	}
@@ -625,10 +609,10 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	case c.MaxIncomingUniStreams > 0:
 		cc.StagedUni, l.MaxStreamsUni = false, uint64(c.MaxIncomingUniStreams)
 	}
-	// The preamble limit: 4096, or the smallest initial window and a
-	// quarter of the session window when smaller, at least 1024.
-	pre := min(uint64(core.MinStreamWindow), l.MaxStreamDataBidiRem, l.MaxStreamDataUni, l.InitialMaxData/4)
-	l.Preamble = max(pre, 1024)
+	// The preamble limit: 4096, or the initial stream window when smaller
+	// (EXTENSIONS.md Section 4.1: at most the sender's own initial stream
+	// windows).
+	l.Preamble = min(l.Preamble, l.MaxStreamDataBidiRem, l.MaxStreamDataUni)
 	if c.DatagramFrameSize < 0 || c.DatagramFrameSize > wire.MaxRecordSize {
 		return cc, fmt.Errorf("%w: DatagramFrameSize outside the protocol limit", ErrInvalidConfig)
 	}
@@ -694,10 +678,6 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	if c.SendBuffer > 0 {
 		cc.SendBuffer = uint64(c.SendBuffer)
 	}
-	if c.SendBufferMax != 0 && uint64(c.SendBufferMax) < cc.SendBuffer {
-		return cc, fmt.Errorf("%w: SendBufferMax %d below SendBuffer %d", ErrInvalidConfig, c.SendBufferMax, cc.SendBuffer)
-	}
-	cc.SendBufferMax = uint64(c.SendBufferMax)
 	if c.MaxLanes > 0 {
 		l.MaxLanes = uint64(c.MaxLanes)
 	}
@@ -725,15 +705,19 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 		return cc, err
 	}
 	cc.ShapeLimits = c.ShapingLimits.Clone()
-	cc.ShapeBudget, err = c.Shaping.resolve(c.Logger, transport)
-	if err != nil {
-		return cc, err
+	cc.ShapeBudget = shapeacct.LightweightBudget()
+	if c.Shaping != nil {
+		budget, err := c.Shaping.resolve(c.Logger, transport)
+		if err != nil {
+			return cc, err
+		}
+		cc.ShapeBudget = &budget
 	}
-	checked := cc.ShapeBudget
+	checked := *cc.ShapeBudget
 	if cc.Local.Has&wire.HasPreamble != 0 {
-		checked = cc.ShapeBudget.WithPreamble(wire.MaxPreambleSize)
+		checked = checked.WithPreamble(wire.MaxPreambleSize)
 	}
-	if !checked.Fits(cc.ShapeLimits) || !cc.ShapeBudget.Wire.Valid() || !cc.ShapeBudget.Grant.Valid() || !cc.ShapeBudget.Profile.Valid() || cc.ShapeBudget.Boundary > shaping.BoundaryCarrierInterface {
+	if !checked.Fits(cc.ShapeLimits) || cc.ShapeBudget.Boundary > shaping.BoundaryCarrierInterface {
 		return cc, fmt.Errorf("%w: invalid shaping budget", ErrInvalidConfig)
 	}
 	if c.Scheduler != nil {
@@ -751,7 +735,7 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	cc.DeferredPSK = a.DeferredPSK
 	cc.PSK = a.PSK
 	if cc.SessionPolicy.Limits.SteadyAttachments > 1 || cc.Resume > 0 {
-		l.Has |= wire.HasMultipath | wire.HasSessionCrypto | wire.HasPipeHold
+		l.Has |= wire.HasMultipath | wire.HasSessionCrypto
 		l.SessionCrypto = join.LocalCrypto()
 		if a.Exporter {
 			l.SecretFlags |= wire.SecretExporter

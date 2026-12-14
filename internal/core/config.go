@@ -1,6 +1,7 @@
 package core
 
 import (
+	"reflect"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/join"
@@ -33,25 +34,50 @@ const (
 // fills it from zmux.Config; the trace runner from a profile. Durations
 // are nanoseconds; Never-like values are math.MaxInt64.
 type Config struct {
-	RTTEvidenceValidity, MinRTTEvidenceValidity Duration
-
-	Budget *Budget // shared listener budget; replaces MemoryBudget
-	// Exporter reads the exporter of pipe 0's innermost end-to-end
-	// handshake (E flag); called once, while the peer's parameters are
-	// processed; nil: none.
-	Exporter func() ([]byte, error)
+	sessionSettings
 	// EarlyRemembered are the peer parameters remembered from an earlier
 	// session: a client sends early streams in carrier early data under
 	// them; nil: none.
 	EarlyRemembered *wire.Params
-	ShapeLimits     shaping.Limits
-	ShapeBudget     shaping.Budget
+	SessionPolicy   SessionPolicy
+	// Test hooks; never set from production configuration.
+	Test TestHooks
+	// UniTarget: see StagedUni.
+	UniTarget         uint64
+	joinHold          uint64
+	receiveSlots      [2]uint64 // peer direction commitments at bootstrap
+	receiveTargets    [2]uint64 // desired peer concurrency after bootstrap
+	ReceiveLoanBudget int64     // zero: defaultLoanCap
+	// Declared: pipe 0 is end to end from the start (a secure first pipe, or the
+	// host declared it in configuration). Otherwise DeclareEndToEnd says so.
+	Declared bool
+	// StagedUni: initial_max_streams_uni is a staged value raised to
+	// UniTarget on the first AcceptUni.
+	StagedUni      bool
+	EarlyPlainQMux bool
+	// EarlyCarrier: the bootstrap carrier reports a verdict on its early
+	// data (the zmux floor's early sends then wait for it, as remembered
+	// parameters' do).
+	EarlyCarrier bool
+	// HoldFirstFlight: pipe 0 writes nothing until ReleaseFirstFlight.
+	HoldFirstFlight bool
+}
+
+// sessionSettings excludes admission reservations, the early-data
+// transcript, and the initial policy (promoted to Session.policy).
+type sessionSettings struct {
+	RTTEvidenceValidity, MinRTTEvidenceValidity Duration
+
+	Budget *Budget // session or listener budget
+	// Exporter reads the exporter of pipe 0's innermost end-to-end
+	// handshake (E flag); called once, while the peer's parameters are
+	// processed; nil: none.
+	Exporter    func() ([]byte, error)
+	ShapeLimits shaping.Limits
+	ShapeBudget *shaping.Budget // nil at creation: Lightweight; nil after ConfigureShaper: disabled
 	// LocatorPrefix is the instance identifier that begins every local Locator.
 	LocatorPrefix []byte
 	PSK           []byte
-	SessionPolicy SessionPolicy
-	// Test hooks; never set from production configuration.
-	Test TestHooks
 	// Local is exactly what the endpoint sends (GREASE included).
 	Local             wire.Params
 	DatagramOptions   DatagramOptions
@@ -61,17 +87,11 @@ type Config struct {
 	HandshakeTimeout  Duration
 	JoinTimeout       Duration // the deadline of joins and lane confirmations
 	KeepAlive         Duration // 0 = off; capped at half the effective idle timeout
-	// UniTarget: see StagedUni.
-	UniTarget         uint64
 	StreamWindowCap   uint64   // 0 = auto (64 MiB floor + budget)
 	ConnWindowCap     uint64   // 0 = auto (96 MiB floor + budget)
 	LatencyBudget     Duration // B of auto-tuning
-	MemoryBudget      uint64   // 0 = unlimited
-	joinHold          uint64
-	receiveHold       uint64 // physical commitment taken before publishing Local.InitialMaxData
-	ReceiveLoanBudget int64  // zero: defaultLoanCap
+	receiveHold       uint64   // physical commitment taken before publishing Local.InitialMaxData
 	SendBuffer        uint64
-	SendBufferMax     uint64 // 0 = auto
 	DgramWindow       int
 	// DatagramSendBytes bounds the send payload bytes (send_bytes).
 	DatagramSendBytes int
@@ -88,19 +108,21 @@ type Config struct {
 	// DgramTarget is the CoDel target of every datagram queue: a datagram
 	// whose queue has held datagrams longer than it for an interval is
 	// dropped as it leaves; 0 = off.
-	DgramTarget   Duration
-	Resume        Duration
-	IdleTimeout   Duration // exact local override; zero uses Local.MaxIdleTimeout
-	SpreadChunk   int
-	SuspectFloor  Duration
-	DeadTimeout   Duration // 0 = default; <0 = stall-based failure off
-	Probation     Duration // <0 = default
-	OverflowDelay Duration
-	StandbyProbe  Duration
-	ProbeInterval Duration
-	ProbeJitter   float64 // 0 <= j < 1; 0: a fixed schedule
-	EpochPeriod   Duration
-	EpochJoins    int64
+	DgramTarget      Duration
+	Resume           Duration
+	IdleTimeout      Duration // exact local override; zero uses Local.MaxIdleTimeout
+	SpreadChunk      int
+	SuspectFloor     Duration
+	DeadTimeout      Duration // 0 = default; <0 = stall-based failure off
+	Probation        Duration // <0 = default
+	OverflowDelay    Duration
+	StandbyProbe     Duration
+	ProbeInterval    Duration
+	ProbeJitter      float64 // 0 <= j < 1; 0: a fixed schedule
+	EpochPeriod      Duration
+	EpochJoins       int64
+	ClockOrigin      time.Time // host monotonic origin for carrier counter times
+	QueueDelayWindow Duration  // zero uses measurementWindow
 	// JoinEarlyHello is the size of a Hello's first batch; 0 sends none.
 	JoinEarlyHello  int
 	ReplicaStandby  bool
@@ -108,9 +130,6 @@ type Config struct {
 	// DeferredPSK: the PSK (P flag) is supplied after establishment
 	// (SetJoinSecret); until then no join key exists.
 	DeferredPSK bool
-	// Declared: pipe 0 is end to end from the start (a secure first pipe, or the
-	// host declared it in configuration). Otherwise DeclareEndToEnd says so.
-	Declared bool
 	// SecureFirstPipe: the first pipe uses the secure carrier.
 	SecureFirstPipe bool
 	// FirstPipeMode is the record mode of a secure first pipe.
@@ -128,10 +147,7 @@ type Config struct {
 	// TransportRole is the carrier role used when role negotiation is not in
 	// use (who dialled the bootstrap carrier).
 	TransportRole Role
-	// StagedUni: initial_max_streams_uni is a staged value raised to
-	// UniTarget on the first AcceptUni.
-	StagedUni  bool
-	NoAutotune bool // fixed windows (tests)
+	NoAutotune    bool // fixed windows (tests)
 	// WindowPredicate: session window growth waits for the application's
 	// predicate (the driver runs it).
 	WindowPredicate bool
@@ -140,17 +156,25 @@ type Config struct {
 	DgramRecvLimited bool
 	Policy           Policy
 	Redundancy       bool
-	ClockOrigin      time.Time // host monotonic origin for carrier counter times
-	QueueDelayWindow Duration  // zero uses measurementWindow
-	PathAdvice       bool      // a host consumes sustained path quality events
-	TraceStreams     bool      // opt-in stream placement and receive-gap tracing
-	EarlyPlainQMux   bool
-	// EarlyCarrier: the bootstrap carrier reports a verdict on its early
-	// data (the zmux floor's early sends then wait for it, as remembered
-	// parameters' do).
-	EarlyCarrier bool
-	// HoldFirstFlight: pipe 0 writes nothing until ReleaseFirstFlight.
-	HoldFirstFlight bool
+	PathAdvice       bool // a host consumes sustained path quality events
+	TraceStreams     bool // opt-in stream placement and receive-gap tracing
+}
+
+// RuntimeConfig holds settings still in use after admission. Treat it as read-only outside the session.
+type RuntimeConfig struct {
+	sessionSettings
+	Test *TestHooks
+}
+
+var noTestHooks TestHooks
+
+func (c *Config) runtimeConfig() RuntimeConfig {
+	h := &noTestHooks
+	if !reflect.ValueOf(&c.Test).Elem().IsZero() {
+		hooks := c.Test
+		h = &hooks
+	}
+	return RuntimeConfig{sessionSettings: c.sessionSettings, Test: h}
 }
 
 // TestHooks are the trace runner's deterministic values.
@@ -196,7 +220,6 @@ func DefaultConfig() Config {
 		StagedUni:         true,
 		UniTarget:         256,
 		LatencyBudget:     100 * Microsecond,
-		MemoryBudget:      1 << 30,
 		SendBuffer:        4 << 20,
 		DgramWindow:       1024,
 		DatagramUrgency:   3,
@@ -220,12 +243,12 @@ func DefaultConfig() Config {
 	p := &c.Local
 	p.Has = wire.HasIdle | wire.HasMaxData | wire.HasBidiLocal | wire.HasBidiRemote | wire.HasUni |
 		wire.HasStreamsBidi | wire.HasStreamsUni | wire.HasResetAt | wire.HasRecordSize |
-		wire.HasDatagramFamily | wire.HasGoAway | wire.HasPreamble | wire.HasPriority | wire.HasPipeAck | wire.HasAckTime | wire.HasLanes
+		wire.HasFamily | wire.HasGoAway | wire.HasPreamble | wire.HasPriority | wire.HasPipeAck | wire.HasAckTime | wire.HasLanes
 	p.MaxIdleTimeout = uint64(DefaultIdleTimeout / Millisecond)
 	p.InitialMaxData = 1 << 20
-	p.MaxStreamDataBidiLoc = 256 << 10
-	p.MaxStreamDataBidiRem = 256 << 10
-	p.MaxStreamDataUni = 256 << 10
+	p.MaxStreamDataBidiLoc = defaultStreamWindow
+	p.MaxStreamDataBidiRem = defaultStreamWindow
+	p.MaxStreamDataUni = defaultStreamWindow
 	p.MaxStreamsBidi = 256
 	p.MaxStreamsUni = 16
 	p.MaxRecordSize = wire.MaxRecordSize
@@ -233,3 +256,5 @@ func DefaultConfig() Config {
 	p.MaxLanes = DefaultMaxLanes
 	return c
 }
+
+const defaultStreamWindow = 256 << 10

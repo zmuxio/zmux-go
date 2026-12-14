@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"strconv"
@@ -139,7 +140,11 @@ func TestInteropEstablishServer(t *testing.T) {
 				t.Fatal(err)
 			}
 			srv := &seal.ServerConfig{Gate: &gate{handle: h, psk: k}, StaticKey: nk, AcceptedProfiles: []proto.Profile{pr}}
-			l, err := zmux.NewListener(&zmux.ListenerConfig{Config: interopConfig(), WrapPipe: srv})
+			var log *slog.Logger
+			if os.Getenv("ZMUX_INTEROP_DIAGNOSTICS") != "" {
+				log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			}
+			l, err := zmux.NewListener(&zmux.ListenerConfig{Config: interopConfig(), WrapPipe: srv, Logger: log})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -153,15 +158,19 @@ func TestInteropEstablishServer(t *testing.T) {
 			served := make(chan struct{})
 			go func() { defer close(served); _ = l.Serve(ctx, ln) }()
 			defer func() { cancel(); _ = ln.Close(); <-served }()
+			started := time.Now()
 			p := startInteropPeer(t, "seal-client", ln.Addr().String(), strconv.FormatUint(uint64(pr), 10))
 			if got := p.Expect(t, "PROFILE "); got != strconv.FormatUint(uint64(pr), 10) {
 				t.Fatalf("profile %s", got)
 			}
+			t.Logf("peer reported Seal profile after %s", time.Since(started))
 			c, err := l.Accept(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Logf("Go accepted session after %s", time.Since(started))
 			p.Expect(t, "ESTABLISHED")
+			t.Logf("peer established session after %s", time.Since(started))
 			interopScript(t, ctx, c, p)
 		})
 	}

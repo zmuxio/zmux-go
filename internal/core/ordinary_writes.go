@@ -1,6 +1,7 @@
 package core
 
 import (
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
 )
@@ -36,25 +37,6 @@ func (f *frozenWrites) ready() Time {
 	return f.writer.b.writes[f.next-1].release
 }
 
-// takeDispatch transfers a portion of an existing reservation without a new
-// allowance check or a second grant withdrawal.
-func (d *shapeDispatch) takeDispatch(n uint64) shapeDispatch {
-	out := shapeDispatch{pipe: d.pipe, extra: n, granted: min(n, d.granted)}
-	d.extra -= n
-	d.granted -= out.granted
-	for need := out.granted; need > 0; {
-		part := &d.grantParts[0]
-		m := min(need, part.n)
-		out.grantParts = append(out.grantParts, grantPart{seq: part.seq, n: m})
-		need -= m
-		part.n -= m
-		if part.n == 0 {
-			d.grantParts = d.grantParts[1:]
-		}
-	}
-	return out
-}
-
 func (s *Session) submitFrozen(p *Pipe, ol *outLane, b *Batch) bool {
 	f := ol.frozen
 	if at := f.ready(); at > s.now {
@@ -75,6 +57,7 @@ func (s *Session) submitFrozen(p *Pipe, ol *outLane, b *Batch) bool {
 	first := b.takePart(src, ol, lo, hi, end-at)
 	var w recWriter
 	w.start(b, f.writer.part(b.recs, last))
+	w.descs = f.writer.descs[f.desc:f.desc]
 	for f.desc < len(f.writer.descs) {
 		d := f.writer.descs[f.desc]
 		if d.rec >= hi {
@@ -101,24 +84,10 @@ func (s *Session) submitFrozen(p *Pipe, ol *outLane, b *Batch) bool {
 	}
 	encodedStart := at + lo*b.EnvelopeSize()
 	encodedEnd := end + hi*b.EnvelopeSize()
-	var cost uint64
-	for _, span := range src.extraSpans {
-		a, z := max(encodedStart, span[0]), min(encodedEnd, span[1])
-		if a < z {
-			b.extraSpans = append(b.extraSpans, [2]int{a - encodedStart, z - encodedStart})
-			cost += uint64(z - a)
-		}
-	}
 	if src.cover.n > 0 && src.coverOffset >= encodedStart && src.coverOffset < encodedEnd {
 		b.cover, b.coverOffset = src.cover, src.coverOffset-encodedStart
 	}
-	b.dispatch = src.dispatch.takeDispatch(cost)
-	for i := range src.layouts {
-		c := src.layouts[i].take(encodedStart, encodedEnd, lo, hi)
-		if c.dispatch.extra > 0 {
-			b.layouts = append(b.layouts, c)
-		}
-	}
+	s.takeIncrements(b, src, encodedStart, encodedEnd, lo, hi)
 	if c := src.deferredCover; c != nil && c.shape != nil && c.record >= lo && c.record < hi {
 		// A writer may reach the release cut before the timer callback.
 		// Give due effects a chance to withdraw the intent before handoff.
@@ -130,13 +99,10 @@ func (s *Session) submitFrozen(p *Pipe, ol *outLane, b *Batch) bool {
 			c.submit(b, lo, first, encodedStart)
 		}
 	}
-	// Reservations survive the wait, but all proved and unknown costs
-	// belong to the second in which this physical write is handed off.
-	second := s.shapeSecond()
-	b.dispatch.second = second
-	for i := range b.layouts {
-		b.layouts[i].dispatch.second = second
-	}
+	// Reservations survive the wait, but all proved and unknown costs,
+	// shortfall and clipping belong to the second in which this physical
+	// write is handed off.
+	s.commitIncrements(b)
 	s.observeShape(b)
 	if last {
 		s.releaseFrozen(ol, false)
@@ -158,6 +124,7 @@ func (s *Session) submitFrozen(p *Pipe, ol *outLane, b *Batch) bool {
 func (b *Batch) takePart(src *Batch, owner *outLane, lo, hi, n int) int {
 	b.Pipe, b.Lane, b.owner = src.Pipe, src.Lane, owner
 	b.provisional, b.trackProgress, b.shapeProgress, b.shape = src.provisional, src.trackProgress, src.shapeProgress, src.shape
+	b.scope = src.scope
 	b.arena, b.sharedArena = src.arena, true
 	first := src.recs[lo].firstSeg
 	segs := src.segs[first:src.recs[hi-1].endSeg]
@@ -185,7 +152,7 @@ func (b *Batch) takePart(src *Batch, owner *outLane, lo, hi, n int) int {
 //   - epochAnswer and the PIPE_PING facts (pingWritten, revalPing, suspPing)
 //     stay only on the part carrying that frame;
 //   - descs and abandonsSent start empty: submitFrozen appends the part's
-//     own frames rebased to its records, without sharing the frozen log;
+//     own frames rebased to its records, reusing the consumed prefix;
 //   - closed, laneOnly, capped and controlFull are the build's outcome and
 //     belong to the last part; earlier parts end nothing;
 //   - delayed is cleared: it was the build poll's shaping delay, which the
@@ -226,14 +193,6 @@ func (c *deferredCover) submit(b *Batch, firstRecord, firstSeg, encodedStart int
 		c.finish(reason)
 		return
 	}
-	if !c.req.Target {
-		// Re-admit the window-funded part with any grants issued while parked.
-		s := c.shape.s
-		n, parts := s.grantFor(c.dispatch.extra-c.dispatch.granted, c.dispatch.grantParts)
-		c.dispatch.grantParts = parts
-		c.dispatch.granted += n
-		s.shapeLedger.reserved -= n
-	}
 	record, seg := c.record-firstRecord, c.seg-firstSeg
 	r := &b.recs[record]
 	start := c.recordStart - encodedStart + b.owner.info.SealPrefix
@@ -255,36 +214,29 @@ func (c *deferredCover) submit(b *Batch, firstRecord, firstSeg, encodedStart int
 		b.recs[i].endSeg++
 	}
 	b.n += c.cost
-	headEnd, padAt := start+oldHead, start+oldHead+c.offset
-	shiftCoverSpans(b.extraSpans, headEnd, growth, padAt, c.n)
-	for i := range b.layouts {
-		shiftCoverSpans(b.layouts[i].spans, headEnd, growth, padAt, c.n)
+	padAt := start + oldHead + c.offset
+	for i := range b.spans {
+		sp := &b.spans[i]
+		sp.lo, sp.hi = shiftCover(sp.lo, start, growth, padAt, c.n), shiftCover(sp.hi-1, start, growth, padAt, c.n)+1
 	}
 	b.cover, b.coverOffset = c.coverResult, padAt+growth
-	cost := layoutReservation{dispatch: c.dispatch}
-	if growth > 0 {
-		cost.spans = append(cost.spans, [2]int{headEnd, headEnd + growth})
-	}
-	cost.spans = append(cost.spans, [2]int{b.coverOffset, b.coverOffset + c.n})
-	b.layouts = append(b.layouts, cost)
+	inc := b.addIncrement(&c.pay, 0)
+	b.addSpan(inc, start, growth)
+	b.addSpan(inc, b.coverOffset, c.n)
 	c.finish(shaping.ReasonNone)
 }
 
-func shiftCoverSpans(spans [][2]int, headEnd, growth, padAt, pad int) {
-	for i, span := range spans {
-		if span[0] >= headEnd {
-			spans[i][0] += growth
-		}
-		if span[1] > headEnd {
-			spans[i][1] += growth
-		}
-		if span[0] >= padAt {
-			spans[i][0] += pad
-		}
-		if span[1] > padAt {
-			spans[i][1] += pad
-		}
+// shiftCover is where encoded byte at moves to when a Size field ending at
+// headStart grows by growth bytes and pad bytes are inserted at padAt.
+func shiftCover(at, headStart, growth, padAt, pad int) int {
+	moved := at
+	if at >= headStart {
+		moved += growth
 	}
+	if at >= padAt {
+		moved += pad
+	}
+	return moved
 }
 
 func (s *Session) releaseFrozen(ol *outLane, lost bool) {
@@ -296,17 +248,14 @@ func (s *Session) releaseFrozen(ol *outLane, lost bool) {
 	s.shp.timers.Cancel(&f.timer)
 	b := f.writer.b
 	b.deferredCover.finish(shaping.ReasonCancelled)
-	if lost {
-		for _, entry := range f.writer.descs[f.desc:] {
+	for _, entry := range f.writer.descs[f.desc:] {
+		if lost {
 			s.lost(&entry.d)
 		}
+		s.cancelAckSlot(&entry.d)
 	}
 	b.handoffs = b.handoffs[f.handoff:]
-	b.Discard()
-	s.settleShape(b.dispatch, 0, 0)
-	for i := range b.layouts {
-		s.settleShape(b.layouts[i].dispatch, 0, 0)
-	}
+	s.DiscardBatch(b)
 	b.sharedArena = true
 	PutBatch(b)
 }
@@ -319,56 +268,50 @@ func (s *Session) dropFrozen(p *Pipe, lost bool) {
 	}
 }
 
-// layoutReservation keeps each decision's original grant and its carrier evidence.
-// Ancillary padding has its own reservation and encoded spans.
-type layoutReservation struct {
-	dispatch shapeDispatch
-	spans    [][2]int
-	hidden   []envelopeCost
-}
+// envelopeCost is the bytes of a write envelope the carrier adds before
+// record, outside the batch's encoding.
 type envelopeCost struct{ record, bytes int }
 
-func (c *layoutReservation) opaque() uint64 {
-	var n uint64
-	for _, h := range c.hidden {
-		n += uint64(h.bytes)
-	}
-	return n
-}
-
-func (c *layoutReservation) finish(s *Session, uncertain uint64) {
-	if n := min(uncertain, c.dispatch.extra); n > 0 {
-		s.unknownShape(&c.dispatch, n)
-	}
-	s.settleShape(c.dispatch, 0, 0)
-	c.dispatch = shapeDispatch{}
-	c.spans = nil
-	c.hidden = nil
-}
-
-// take moves the reservation and evidence for one real carrier write.
-func (c *layoutReservation) take(start, end, first, last int) (out layoutReservation) {
-	var cost uint64
-	for len(c.spans) > 0 && c.spans[0][0] < end {
-		span := c.spans[0]
-		hi := min(span[1], end)
-		out.spans = append(out.spans, [2]int{span[0] - start, hi - start})
-		cost += uint64(hi - span[0])
-		if hi < span[1] {
-			c.spans[0][0] = hi
-			break
+// takeIncrements moves to b, the physical write of the frozen batch src's
+// encoded bytes [start, end) and records [first, last), what of each
+// increment of src lies there, without a new admission: in each chain of
+// its payment the accounts that pay first.
+func (s *Session) takeIncrements(b, src *Batch, start, end, first, last int) {
+	bk := s.book()
+	for i := range src.incs {
+		c := &src.incs[i]
+		inc, cost := -1, uint64(0)
+		take := func() int {
+			if inc < 0 {
+				var pm shapeacct.Payment
+				inc = b.addIncrement(&pm, 0)
+			}
+			return inc
 		}
-		c.spans = c.spans[1:]
+		for j := range src.spans {
+			sp := &src.spans[j]
+			if sp.inc != i || sp.lo >= end || sp.hi <= start || sp.lo >= sp.hi {
+				continue
+			}
+			lo, hi := max(sp.lo, start), min(sp.hi, end)
+			b.addSpan(take(), lo-start, hi-lo)
+			cost += uint64(hi - lo)
+			sp.lo = hi // what is left of the span belongs to a later write
+		}
+		for len(c.hidden) > 0 && c.hidden[0].record < last {
+			h := c.hidden[0]
+			h.record -= first
+			d := &b.incs[take()]
+			d.hidden = append(d.hidden, h)
+			cost += uint64(h.bytes)
+			c.hidden = c.hidden[1:]
+		}
+		if inc >= 0 {
+			d := &b.incs[inc]
+			d.pay = bk.Take(&c.pay, cost)
+			// The padding a record's charge could not pay is counted with
+			// the write that hands it off.
+			d.clipped, c.clipped = c.clipped, 0
+		}
 	}
-	for len(c.hidden) > 0 && c.hidden[0].record < last {
-		h := c.hidden[0]
-		h.record -= first
-		out.hidden = append(out.hidden, h)
-		cost += uint64(h.bytes)
-		c.hidden = c.hidden[1:]
-	}
-	if cost > 0 {
-		out.dispatch = c.dispatch.takeDispatch(cost)
-	}
-	return out
 }

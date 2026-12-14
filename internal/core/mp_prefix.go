@@ -4,7 +4,7 @@ import "math"
 
 // prefixScheduler is allocated on the first tracked STREAM handoff.
 type prefixScheduler struct {
-	prefixStreams                     []*Stream
+	prefixFirst, prefixLast           *Stream
 	prefixGate                        gate
 	prefixAt                          Time
 	prefixBytes, prefixPending        uint64
@@ -20,91 +20,91 @@ type prefixRepair struct {
 	sent   uint64 // end of the portion already passed to a carrier
 }
 
-// prefixRef identifies an original in its carrier's authoritative retention
-// log. A lane that has emptied can reuse serials, so also check the record end.
-type prefixRef struct {
-	source *Pipe
-	lane   *outLane
-	serial uint64
-	end    uint64
-}
-
-func (ref prefixRef) locate() *retained {
-	log := ref.lane.log
-	if ref.lane.prefixCount == 0 || len(log) == 0 {
-		return nil
-	}
-	i := ref.serial - log[0].serial
-	if i >= uint64(len(log)) || log[i].end != ref.end || log[i].confirm == 0 {
-		return nil
-	}
-	return &log[i]
-}
-
-// prefixTrack follows one sending direction's originals in stream order.
-// Only the first outstanding original can contain the next missing offset.
+// Each original has a stable address until its ACK, failure or lane
+// release. Link the prepaid log entries in stream order rather than
+// allocating a second FIFO whose growth could fail after dispatch.
 type prefixTrack struct {
-	refs   []prefixRef
-	head   int
-	active int // index in prefixStreams, -1 while empty
+	first, last *retained
+	prev, next  *Stream
 }
 
-func (s *Session) trackPrefix(st *Stream, source *Pipe, lane *outLane, r *retained) {
+func (s *Session) trackPrefix(st *Stream, source *Pipe, r *retained) {
 	m := st.snd.mps
-	if m.prefix == nil {
-		m.prefix = &prefixTrack{active: -1}
-	}
-	t := m.prefix
-	if t.active < 0 {
-		t.active = len(s.mp.prefixStreams)
-		s.mp.prefixStreams = append(s.mp.prefixStreams, st)
+	t := &m.prefix
+	r.source, r.stream, r.prev = source, st, t.last
+	if t.last != nil {
+		t.last.next = r
+	} else {
+		t.first = r
+		t.prev = s.mp.prefixLast
+		if t.prev != nil {
+			t.prev.snd.mps.prefix.next = st
+		} else {
+			s.mp.prefixFirst = st
+		}
+		s.mp.prefixLast = st
 		if r.d.off <= m.acked.prefix() {
 			s.checkPrefixAt(r.confirm)
 			s.mp.prefixWaiting = true
 		}
 	}
-	if t.head > 0 && t.head >= len(t.refs)/2 && len(t.refs) == cap(t.refs) {
-		n := copy(t.refs, t.refs[t.head:])
-		clear(t.refs[n:])
-		t.refs, t.head = t.refs[:n], 0
+	t.last = r
+}
+
+// A later lane may ACK before the head. Unlink it before the page is
+// reused, even when no contiguous stream prefix advances.
+func (s *Session) unlinkOriginal(r *retained) {
+	if r.stream == nil {
+		return
 	}
-	t.refs = append(t.refs, prefixRef{source, lane, r.serial, r.end})
+	t := &r.stream.snd.mps.prefix
+	if r.prev != nil {
+		r.prev.next = r.next
+	} else {
+		t.first = r.next
+	}
+	if r.next != nil {
+		r.next.prev = r.prev
+	} else {
+		t.last = r.prev
+	}
+	r.stream, r.source, r.prev, r.next = nil, nil, nil, nil
+	if t.first != nil {
+		return
+	}
+	if t.prev != nil {
+		t.prev.snd.mps.prefix.next = t.next
+	} else {
+		s.mp.prefixFirst = t.next
+	}
+	if t.next != nil {
+		t.next.snd.mps.prefix.prev = t.prev
+	} else {
+		s.mp.prefixLast = t.prev
+	}
+	*t = prefixTrack{}
 }
 
 func (s *Session) untrackPrefix(st *Stream) {
-	t := st.snd.mps.prefix
-	if t == nil || t.active < 0 {
-		return
+	t := &st.snd.mps.prefix
+	for t.first != nil {
+		s.unlinkOriginal(t.first)
 	}
-	list := s.mp.prefixStreams
-	last := len(list) - 1
-	list[t.active] = list[last]
-	list[t.active].snd.mps.prefix.active = t.active
-	list[last] = nil
-	s.mp.prefixStreams = list[:last]
-	clear(t.refs)
-	t.refs, t.head, t.active = t.refs[:0], 0, -1
 }
 
-func (s *Session) prefixHead(st *Stream, pre uint64, examined *int) (prefixRef, *retained) {
-	t := st.snd.mps.prefix
-	if t == nil || t.active < 0 {
-		return prefixRef{}, nil
-	}
-	for t.head < len(t.refs) {
-		ref := t.refs[t.head]
-		r := ref.locate()
+func (s *Session) prefixHead(st *Stream, pre uint64, examined *int) (*Pipe, *retained) {
+	t := &st.snd.mps.prefix
+	for t.first != nil {
+		r := t.first
 		if examined != nil {
 			*examined++
 		}
-		if r != nil && pre < r.d.off+r.d.n {
-			return ref, r
+		if r.confirm != 0 && pre < r.d.off+r.d.n {
+			return r.source, r
 		}
-		t.refs[t.head] = prefixRef{}
-		t.head++
+		s.unlinkOriginal(r)
 	}
-	s.untrackPrefix(st)
-	return prefixRef{}, nil
+	return nil, nil
 }
 
 func (s *Session) schedulePrefix(st *Stream, pre uint64) {
@@ -239,10 +239,10 @@ func (s *Session) checkPrefixAt(at Time) {
 	}
 }
 
-func (s *Session) prefixDeadline(p *Pipe, ahead, handed, length uint64) Time {
+func (s *Session) prefixDeadline(p *Pipe, ahead, length uint64) Time {
 	pr, _ := p.mp.effPrio()
 	tops := s.fastestOf(pr)
-	e := s.estimate(p, &tops, float64(ahead), handed)
+	e := s.estimate(p, &tops, float64(ahead))
 	// One return flight and bounded variation beyond the data ETA. Keep
 	// the handover estimate even if this path slows or later loses ACKs.
 	seconds := e.eta(length) + float64(p.mp.rtt.smoothed/2+minD(e.deviation, p.mp.rtt.smoothed/2)+s.ack.peerDelay)/1e9
@@ -271,7 +271,7 @@ func (s *Session) prefixTarget(g *gate, source *Pipe, anchor Time, n uint64) (*P
 		} else {
 			pr, _ := source.mp.effPrio()
 			tops := s.fastestOf(pr)
-			sourceETA = s.estimate(source, &tops, s.queued(source), 0).eta(n)
+			sourceETA = s.estimate(source, &tops, s.queued(source)).eta(n)
 		}
 		original := sourceETA + float64(source.mp.rtt.smoothed/2)/1e9
 		for ti := 0; ti <= g.last; ti++ {
@@ -325,19 +325,18 @@ func (s *Session) prefixTimersExamined(now Time, apply bool, examined *int) Time
 	var g *gate
 	built := false
 	var room uint64
-	for i := 0; i < len(m.prefixStreams); {
-		st := m.prefixStreams[i]
+	var next *Stream
+	for st := m.prefixFirst; st != nil; st = next {
+		next = st.snd.mps.prefix.next
 		ms := st.snd.mps
 		lo := ms.acked.prefix()
-		ref, r := s.prefixHead(st, lo, examined)
+		p, r := s.prefixHead(st, lo, examined)
 		if r == nil {
-			continue // untrackPrefix moved another direction to this index
+			continue
 		}
-		i++
 		if lo < r.d.off || ms.oppSent.covered(lo, lo+1) != 0 {
 			continue // only ACK progress can expose a new prefix
 		}
-		p := ref.source
 		if p.mp.out != OutActive || !p.mp.peerAttached(p.id) {
 			m.prefixStateWaiting = true
 			continue

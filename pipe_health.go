@@ -112,7 +112,7 @@ func (p *Pipe) Health() (PipeHealth, bool) {
 
 func (c *Conn) pipeHealth(h core.PipeHealth) PipeHealth {
 	out := PipeHealth{
-		Seq: h.Seq, Send: c.directionHealth(h.Send), Receive: c.directionHealth(h.Receive),
+		Seq: h.Seq, Send: c.clk.directionHealth(h.Send), Receive: c.clk.directionHealth(h.Receive),
 		PeerAttached: h.PeerAttached, JoinedAt: c.clk.wall(h.JoinedAt),
 		SinceJoin: time.Duration(c.clk.now().Sub(h.JoinedAt)), Failure: h.Failure,
 	}
@@ -122,13 +122,13 @@ func (c *Conn) pipeHealth(h core.PipeHealth) PipeHealth {
 	return out
 }
 
-func (c *Conn) directionHealth(h core.DirectionHealth) DirectionHealth {
+func (c clock) directionHealth(h core.DirectionHealth) DirectionHealth {
 	d := DirectionHealth{State: h.State, Reason: h.Reason, CanCarry: h.CanCarry, Settled: h.Settled, Generation: h.Generation, Proof: h.Proof}
 	if h.State != PipeHealthAbsent {
-		d.Since = c.clk.wall(h.Since)
+		d.Since = c.wall(h.Since)
 	}
 	if h.Stable {
-		d.StableSince = c.clk.wall(h.StableSince)
+		d.StableSince = c.wall(h.StableSince)
 	}
 	return d
 }

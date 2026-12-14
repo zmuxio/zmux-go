@@ -95,15 +95,18 @@ func TestProbeWaitShapingHold(t *testing.T) {
 		k, maxDelay, pauseTotal, want Duration
 	}{
 		{10 * Second, 3 * Second, 0, 7 * Second},
-		{10 * Second, -1, 0, 10 * Second},
+		{10 * Second, -1, 0, Second}, // a budget that bounds no delay
 		{10 * Second, 0, 0, 10 * Second},
 		{2 * Second, 3 * Second, 0, Second},
 		{Second, 500 * Millisecond, 0, Second},
 	} {
 		cfg := DefaultConfig()
 		cfg.ProbeInterval, cfg.ProbeJitter = c.k, 0
-		if c.maxDelay >= 0 {
-			cfg.ShapeLimits.Profile = &shaping.ProfileLimits{WindowSeconds: 10, MaxAddedDelay: time.Duration(c.maxDelay)}
+		switch {
+		case c.maxDelay > 0:
+			cfg.ShapeLimits.MaxAddedDelay = time.Duration(c.maxDelay)
+		case c.maxDelay == 0:
+			cfg.ShapeLimits.MaxAddedDelay = -1 // none added
 		}
 		s, p := probeSession(cfg)
 		p.out = &outDir{lanes: []*outLane{{}}}
@@ -126,7 +129,7 @@ func TestProbeWaitShapingHold(t *testing.T) {
 func TestProbeHoldAtWaitStart(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.ProbeInterval, cfg.ProbeJitter = 10*Second, 0
-	cfg.ShapeLimits.Profile = &shaping.ProfileLimits{WindowSeconds: 10, MaxAddedDelay: 3 * time.Second}
+	cfg.ShapeLimits.MaxAddedDelay = 3 * time.Second
 	s, p := probeSession(cfg)
 	p.out = &outDir{lanes: []*outLane{{}}}
 	s.SetPipeShaper(0, &delayShaper{delay: time.Second})
@@ -134,7 +137,7 @@ func TestProbeHoldAtWaitStart(t *testing.T) {
 	if w := s.probeWait(p); w != 7*Second {
 		t.Fatalf("H_p = MaxDelay: wait %v, want 7 s", w)
 	}
-	s.SetShapeLimits(shaping.Limits{Profile: &shaping.ProfileLimits{WindowSeconds: 10, MaxAddedDelay: 2 * time.Second}})
+	s.SetShapeLimits(shaping.Limits{MaxAddedDelay: 2 * time.Second})
 	if w := s.probeWait(p); w != 7*Second {
 		t.Fatalf("H_p changed during the wait: %v", w)
 	}
@@ -142,10 +145,12 @@ func TestProbeHoldAtWaitStart(t *testing.T) {
 	if w := s.probeWait(p); w != 8*Second {
 		t.Fatalf("H_p = the new bound: wait %v, want 8 s", w)
 	}
+	// Without a local bound the budget's applies: this one bounds no
+	// delay, so the wait is the floor.
 	s.SetShapeLimits(shaping.Limits{})
 	s.drawProbe(p.mp, p, false)
-	if w := s.probeWait(p); w != 10*Second {
-		t.Fatalf("no bound: wait %v, want k", w)
+	if w := s.probeWait(p); w != Second {
+		t.Fatalf("unbounded budget: wait %v, want 1 s", w)
 	}
 }
 
@@ -329,7 +334,7 @@ func TestProbeAcceptedJoinFirstWait(t *testing.T) {
 		s, _ := statsMP()
 		s.cfg.ProbeInterval, s.cfg.ProbeJitter = 10*Second, 0.5
 		s.rng = nil
-		s.cfg.Test.Seed = uint64(i + 1)
+		s.editTestHooks().Seed = uint64(i + 1)
 		s.role, s.roleKnown = RoleInitiator, true
 		s.peerSeen, s.bootSetup, s.mp.cap = true, true, 16
 		s.prepareAdditional()

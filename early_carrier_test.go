@@ -89,8 +89,14 @@ func (l *earlyLayer) RestartEarly(_ context.Context) (PipeIO, error) {
 
 func plainEarlyConfig() *Config {
 	cfg := &Config{}
-	params := plainEarlyParams()
-	block, err := wire.AppendParams(nil, &params)
+	// Remember the first grant the server can advertise after admission.
+	cc := core.DefaultConfig()
+	cc.Local = plainEarlyParams()
+	if err := cc.ReserveReceive(); err != nil {
+		panic(err)
+	}
+	defer cc.ReleaseReserved()
+	block, err := wire.AppendParams(nil, &cc.Local)
 	if err != nil {
 		panic(err)
 	}

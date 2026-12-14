@@ -120,9 +120,9 @@ func (c *Conn) attachmentQualityLocked(member MemberID, pipe PipeID, physical *d
 	}
 	m := c.s.DirectionQuality(uint64(pipe))
 	ref.direction, ref.generation, ref.health = Send, m.Generation, h.Send.Generation
-	d := &DirectionQuality{Health: c.directionHealth(h.Send), Generation: m.Generation, Reference: ref, Advisory: PipePathQualityReason(m.Advisory)}
+	d := &DirectionQuality{Health: c.clk.directionHealth(h.Send), Generation: m.Generation, Reference: ref, Advisory: PipePathQualityReason(m.Advisory)}
 	c.projectSendQuality(d, ref, m, now, window, core.DirectionEvidence)
-	if pd := c.pipes[uint64(pipe)]; pd != nil && pd.sampler != nil {
+	if pd := c.pipes.get(uint64(pipe)); pd != nil && pd.sampler != nil {
 		obs := carrierstats.Cached(pd.sampler)
 		loss, seen := physical.local[obs.ID]
 		if !seen {
@@ -139,7 +139,7 @@ func (c *Conn) attachmentQualityLocked(member MemberID, pipe PipeID, physical *d
 }
 
 func (c *Conn) receiveQualityLocked(ref QualityReference, health core.DirectionHealth, now core.Time, window time.Duration, physical *directionLossView) *DirectionQuality {
-	d := &DirectionQuality{Health: c.directionHealth(health), Generation: health.Generation, Reference: ref}
+	d := &DirectionQuality{Health: c.clk.directionHealth(health), Generation: health.Generation, Reference: ref}
 	q := c.s.ReceiveDirectionQuality(uint64(ref.pipe))
 	c.projectReceiveQuality(d, ref, q, now, window, core.DirectionEvidence)
 	if loss := physical.peer[q.Carrier]; loss.Sequence != 0 && now < loss.End.Add(core.Duration(window)) {
@@ -189,10 +189,10 @@ func (c *Conn) projectSendQuality(d *DirectionQuality, ref QualityReference, m c
 	m.RTTExpiry = expiry(m.RTTAt, m.RTTExpiry)
 	m.MinimumExpiry = expiry(m.MinimumAt, m.MinimumExpiry)
 	m.DeliveryExpiry = expiry(m.Delivery.End, m.DeliveryExpiry)
-	if projectsField(field, core.CurrentRTTEvidence) && m.RTT > 0 && now < m.RTTExpiry {
+	if projectsField(field, core.CurrentRTTEvidence) && m.HasRTT && now < m.RTTExpiry {
 		d.RTT = qualityMeasurement(ref.withField(core.CurrentRTTEvidence, m.RTTVersion), time.Duration(m.RTT), c.clk.wall(m.RTTAt), c.clk.wall(m.RTTExpiry), 0)
 	}
-	if projectsField(field, core.MinimumRTTEvidence) && m.Minimum > 0 && now < m.MinimumExpiry {
+	if projectsField(field, core.MinimumRTTEvidence) && m.HasMinimum && now < m.MinimumExpiry {
 		d.MinimumRTT = qualityMeasurement(ref.withField(core.MinimumRTTEvidence, m.MinimumVersion), time.Duration(m.Minimum), c.clk.wall(m.MinimumAt), c.clk.wall(m.MinimumExpiry), 0)
 	}
 	if projectsField(field, core.DeliveryEvidence) && m.Delivery.End > m.Delivery.Start && now < m.DeliveryExpiry {
@@ -280,7 +280,7 @@ func (sc *SessionControl) validQualityReferenceLocked(ref QualityReference, now 
 		return false
 	}
 	if ref.carrier != (CarrierID{}) {
-		pd := c.pipes[uint64(ref.pipe)]
+		pd := c.pipes.get(uint64(ref.pipe))
 		if pd == nil || pd.sampler == nil || !ref.matchesLoss(carrierstats.Cached(pd.sampler)) {
 			return false
 		}
@@ -318,9 +318,9 @@ func (r QualityReference) available(m core.MeasuredQuality) bool {
 	case core.DirectionEvidence:
 		return true
 	case core.CurrentRTTEvidence:
-		return m.RTT > 0 && m.RTTVersion == r.version
+		return m.HasRTT && m.RTTVersion == r.version
 	case core.MinimumRTTEvidence:
-		return m.Minimum > 0 && m.MinimumVersion == r.version
+		return m.HasMinimum && m.MinimumVersion == r.version
 	case core.DeliveryEvidence:
 		return m.Delivery.End > m.Delivery.Start && m.DeliveryVersion == r.version
 	default:
@@ -336,7 +336,7 @@ type bindingObservation struct {
 
 func (sc *SessionControl) observeMemberLocked(o core.QualityObservation) *bindingObservation {
 	if f := sc.feedback[o.Member]; f != nil {
-		return &bindingObservation{cache: sc.ctl.cache, key: f.key, observation: CarrierObservation{At: sc.c.clk.wall(o.At), RTT: time.Duration(o.RTT), Rate: o.Rate, ValidFor: time.Duration(o.ValidFor)}}
+		return &bindingObservation{cache: sc.ctl.cache, key: f.key, observation: CarrierObservation{At: sc.c.clk.wall(o.At), RTT: time.Duration(o.RTT), HasRTT: o.HasRTT, Rate: o.Rate, ValidFor: time.Duration(o.ValidFor)}}
 	}
 	return nil
 }

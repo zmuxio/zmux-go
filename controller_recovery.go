@@ -122,7 +122,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 						continue
 					}
 					retry := sc.recoveryWake(candidate)
-					sc.suppressCurrentStart(revision, candidate, retry, err)
+					sc.suppressCurrentStart(revision, candidate, err)
 					if errors.Is(err, errRecoveryNoLongerNeeded) {
 						continue
 					}
@@ -273,16 +273,8 @@ func (sc *SessionControl) parkRecoveryRound(tx *CapacityChange, p reconcilePlan,
 func (sc *SessionControl) recoveryWake(candidate Candidate) time.Time {
 	var cutoff time.Time
 	sc.c.peek(func() { cutoff = sc.recoveryCutoffLocked() })
-	return sc.recoveryWakeAt(candidate, cutoff)
-}
-
-func (sc *SessionControl) recoveryWakeAt(candidate Candidate, cutoff time.Time) time.Time {
 	s := sc.ctl.cache.Score(candidate.CacheKey, candidate.Kind, candidate.Variant)
-	retry := s.Recovery.gate(cutoff)
-	if s.PeerRetryUntil.After(retry) {
-		return s.PeerRetryUntil
-	}
-	return retry
+	return latest(s.Recovery.gate(cutoff), s.PeerRetryUntil)
 }
 
 // recoveryCutoff is the latest start that still leaves a full attempt

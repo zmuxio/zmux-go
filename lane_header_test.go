@@ -48,10 +48,9 @@ func TestDefaultFirstRecordTimeout(t *testing.T) {
 	if DefaultFirstRecordTimeout != 2*time.Second {
 		t.Fatalf("DefaultFirstRecordTimeout = %v", DefaultFirstRecordTimeout)
 	}
-	cfg, err := (&ListenerConfig{}).resolve()
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := mustNewListener(nil)
+	defer func() { _ = l.Close() }()
+	cfg := l.Limits()
 	if cfg.FirstRecordTimeout != DefaultFirstRecordTimeout {
 		t.Fatalf("listener default %v", cfg.FirstRecordTimeout)
 	}

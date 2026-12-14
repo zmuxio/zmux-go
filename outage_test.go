@@ -47,7 +47,7 @@ func (r *outageRig) disconnect() {
 	r.t.Helper()
 	var ids []PipeID
 	r.env.client.peek(func() {
-		for id := range r.env.client.pipes {
+		for id := range r.env.client.pipes.all {
 			ids = append(ids, PipeID(id))
 		}
 	})

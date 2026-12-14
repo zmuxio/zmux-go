@@ -38,7 +38,7 @@ func TestQuotaAffinityManagedGrowth(t *testing.T) {
 		if ctl.order(nil, false)[0].ID != "y" {
 			t.Fatal("y does not lead")
 		}
-		env.client.locked(func() { env.client.pipes[0].hc.io.Carrier = CarrierRaw })
+		env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		advanceClock(clk, time.Second) // settle the bootstrap member
 		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q", Count: 3, Directions: Both,
 			Candidates: []TargetCandidate{{ID: "x"}, {ID: "y"}}, Affinity: QuotaAffinity{Enabled: true}}}}}}
@@ -146,7 +146,7 @@ func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { close(gate); _ = ctl.Close(); synctest.Wait() }()
-		env.client.locked(func() { env.client.pipes[0].hc.io.Carrier = CarrierRaw })
+		env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		advanceClock(clk, time.Second)
 		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q", Count: 4, Directions: Both,
 			Candidates: []TargetCandidate{{ID: "x"}, {ID: "y"}}, Affinity: QuotaAffinity{Enabled: true}}}}}}

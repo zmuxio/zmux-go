@@ -277,8 +277,7 @@ func terminal(k EventKind) bool { return k == EventPipeFailed || k == EventPipeC
 // kind. Fields a kind does not use are zero.
 type eventKey struct {
 	variant    string // CarrierCandidate
-	pipe       uint64 // the pipe events
-	prio       uint64 // TierSaturation
+	id         uint64 // pipe ID for pipe events, priority for TierSaturation
 	kind       EventKind
 	dir        Direction // Suspect, Recovered, Failed, Closed
 	carrier    CarrierKind
@@ -313,7 +312,7 @@ func keyOf(ev *Event) eventKey {
 	k := eventKey{kind: ev.Kind}
 	for _, p := range pipeKeys {
 		if p.kind == ev.Kind {
-			k.pipe = uint64(ev.PipeID)
+			k.id = uint64(ev.PipeID)
 			if p.dir {
 				k.dir = ev.Direction
 			}
@@ -322,7 +321,7 @@ func keyOf(ev *Event) eventKey {
 	}
 	switch ev.Kind {
 	case EventTierSaturation:
-		k.prio = ev.Priority
+		k.id = ev.Priority
 	case EventJoinAuthFailed:
 		k.reason = ev.Reason
 	case EventCarrierCandidate:
@@ -345,11 +344,60 @@ func keepFirst(k EventKind) bool {
 	return k == EventPipeAdded || k == EventPipeJoined || terminal(k)
 }
 
+// Keep protocol timestamps until delivery. The tracer takes a separate
+// snapshot of every occurrence, including transitions later coalesced.
+type queuedHealth struct {
+	base          time.Time
+	before, after core.DirectionHealth
+	seq           uint64
+	at            core.Time
+	wait          core.Duration
+	err           error
+}
+
+func (h *queuedHealth) event(k eventKey) Event {
+	clk := clock{base: h.base}
+	id := PipeID(k.id)
+	return Event{Kind: k.kind, PipeID: id, Direction: k.dir, Health: &PipeHealthChange{
+		Seq: h.seq, PipeID: id, Dir: k.dir, Before: clk.directionHealth(h.before), After: clk.directionHealth(h.after),
+		Reason: h.after.Reason, At: clk.wall(h.at), SinceJoin: time.Duration(h.wait), Err: h.err}}
+}
+
 // eventNode is the one unread event of a key, on the queue's list.
 type eventNode struct {
 	prev, next *eventNode
 	key        eventKey
-	ev         Event
+	full       *Event
+	health     *queuedHealth
+	variant    string
+	epoch      uint64
+	direction  Direction
+	carrier    CarrierKind
+}
+
+// Lifecycle events usually account for the entire unread queue. Their
+// kind is already in the key. Keep the full payload only for other kinds.
+func (n *eventNode) store(ev Event) {
+	switch ev.Kind {
+	case EventPipeAdded, EventPipeJoined, EventPipeClosed, EventPipeFailed, EventPipeRecovered, EventPipeSuspect:
+		n.direction, n.carrier, n.variant = ev.Direction, ev.Carrier, ev.Variant
+	case EventEpochCommitted, EventEpochDeleted:
+		n.epoch = ev.Epoch
+	default:
+		if n.full == nil {
+			n.full = new(Event)
+		}
+		*n.full = ev
+	}
+}
+func (n *eventNode) event() Event {
+	if n.full != nil {
+		return *n.full
+	}
+	if n.health != nil {
+		return n.health.event(n.key)
+	}
+	return Event{Kind: n.key.kind, Epoch: n.epoch, PipeID: PipeID(n.key.id), Direction: n.direction, Carrier: n.carrier, Variant: n.variant}
 }
 
 // eventQueue holds session events for NextEvent; it is guarded by the
@@ -361,6 +409,7 @@ type eventNode struct {
 type eventQueue struct {
 	held           map[uint64]*joinEventHold
 	idx            map[eventKey]*eventNode
+	count          int
 	seenOut        map[uint64]core.OutState
 	dirs           map[uint64]uint8 // per pipe: dirInEnded, dirOutEnded
 	head, tail     *eventNode
@@ -369,6 +418,24 @@ type eventQueue struct {
 	frozen         bool    // the session is CLOSED: nothing more enters
 	controllerNext uint8
 	pollAdvice     bool // NextEvent enabled advice; StopEvents releases it
+}
+
+func (e *eventQueue) pushHealth(k eventKey, h queuedHealth) {
+	if e.frozen {
+		return
+	}
+	if e.fresh != nil {
+		e.fresh = append(e.fresh, h.event(k))
+	}
+	dst := e
+	if hold := e.held[k.id]; hold != nil {
+		dst = &hold.queue
+	}
+	n, _ := dst.touch(k)
+	if n.health == nil {
+		n.health = new(queuedHealth)
+	}
+	*n.health = h
 }
 
 // Bits of eventQueue.dirs: the terminal event of a direction entered the
@@ -406,12 +473,36 @@ func (e *eventQueue) unlink(n *eventNode) {
 	n.prev, n.next = nil, nil
 }
 
+// Two bidirectional pipes need only their lifecycle, health and epoch
+// events. Index longer lists, with hysteresis when readers catch up.
+const smallEventQueue = 12
+
+func (e *eventQueue) lookup(k eventKey) *eventNode {
+	if e.idx != nil {
+		return e.idx[k]
+	}
+	for n := e.head; n != nil; n = n.next {
+		if n.key == k {
+			return n
+		}
+	}
+	return nil
+}
+func (e *eventQueue) forget(k eventKey) {
+	e.count--
+	if e.count <= smallEventQueue/2 {
+		e.idx = nil
+	} else {
+		delete(e.idx, k)
+	}
+}
+
 // remove takes the unread event of k off the queue, if any.
 func (e *eventQueue) remove(k eventKey) *eventNode {
-	n := e.idx[k]
+	n := e.lookup(k)
 	if n != nil {
 		e.unlink(n)
-		delete(e.idx, k)
+		e.forget(k)
 	}
 	return n
 }
@@ -419,22 +510,28 @@ func (e *eventQueue) remove(k eventKey) *eventNode {
 // touch returns the node of k, appended at the tail when the key had none
 // and moved there otherwise (isNew: it had none).
 func (e *eventQueue) touch(k eventKey) (n *eventNode, isNew bool) {
-	if n = e.idx[k]; n != nil {
+	if n = e.lookup(k); n != nil {
 		e.unlink(n)
 		e.link(n)
 		return n, false
 	}
-	if e.idx == nil {
-		e.idx = map[eventKey]*eventNode{}
+	if e.idx == nil && e.count >= smallEventQueue {
+		e.idx = make(map[eventKey]*eventNode, e.count+1)
+		for p := e.head; p != nil; p = p.next {
+			e.idx[p.key] = p
+		}
 	}
 	n = &eventNode{key: k}
-	e.idx[k] = n
+	e.count++
+	if e.idx != nil {
+		e.idx[k] = n
+	}
 	e.link(n)
 	return n, true
 }
 
 // len is the number of unread events.
-func (e *eventQueue) len() int { return len(e.idx) }
+func (e *eventQueue) len() int { return e.count }
 
 // pop takes the oldest unread event.
 func (e *eventQueue) pop() (Event, bool) {
@@ -443,8 +540,8 @@ func (e *eventQueue) pop() (Event, bool) {
 		return Event{}, false
 	}
 	e.unlink(n)
-	delete(e.idx, n.key)
-	return n.ev, true
+	e.forget(n.key)
+	return n.event(), true
 }
 
 // push records an occurrence of ev: it is appended at the tail, or, when
@@ -479,7 +576,7 @@ func (e *eventQueue) push(ev Event) {
 	default:
 		k = keyOf(&ev)
 	}
-	if h := e.held[k.pipe]; h != nil {
+	if h := e.held[k.id]; h != nil && pipeEvent(k.kind) {
 		h.queue.merge(k, ev)
 	} else {
 		e.merge(k, ev)
@@ -487,17 +584,17 @@ func (e *eventQueue) push(ev Event) {
 }
 
 func (e *eventQueue) merge(k eventKey, ev Event) {
-	if n := e.idx[k]; n != nil && keepFirst(ev.Kind) {
+	if keepFirst(ev.Kind) && e.lookup(k) != nil {
 		return
 	}
 	n, isNew := e.touch(k)
 	switch {
 	case isNew:
-		n.ev = ev
+		n.store(ev)
 	case ev.Kind == EventJoinAuthFailed:
-		n.ev.Count += ev.Count
+		n.full.Count += ev.Count
 	default:
-		n.ev = ev
+		n.store(ev)
 	}
 }
 
@@ -548,7 +645,7 @@ func (e *eventQueue) foldRetired(id uint64, failed bool) {
 			n = len(dirs)
 		}
 		for _, dir := range dirs[:n] {
-			if e.remove(eventKey{kind: p.kind, pipe: id, dir: dir}) != nil && terminal(p.kind) {
+			if e.remove(eventKey{kind: p.kind, id: id, dir: dir}) != nil && terminal(p.kind) {
 				if dir == DirectionReceiveOnly {
 					unread |= dirInEnded
 				} else {
@@ -560,9 +657,9 @@ func (e *eventQueue) foldRetired(id uint64, failed bool) {
 	unreadEnd := queued&^unread == 0 // no queued terminal event was read (none queued counts)
 	n, isNew := e.touch(eventKey{kind: EventPipesRetired})
 	if isNew {
-		n.ev = Event{Kind: EventPipesRetired}
+		n.store(Event{Kind: EventPipesRetired})
 	}
-	sum := &n.ev
+	sum := n.full
 	sum.Retired++
 	if unreadEnd && failed {
 		sum.Failed++
@@ -577,15 +674,13 @@ func (e *eventQueue) foldRetired(id uint64, failed bool) {
 
 // endPipeLocked records how pipe id ended and releases its waiters.
 func (c *Conn) endPipeLocked(id uint64, failed bool, cause error) {
-	pd := c.pipes[id]
+	pd := c.pipes.get(id)
 	if pd == nil {
 		return
 	}
 	e := pd.end
-	select {
-	case <-e.retired:
+	if e.retired {
 		return
-	default:
 	}
 	if failed {
 		e.err = ErrPipeGone
@@ -598,7 +693,13 @@ func (c *Conn) endPipeLocked(id uint64, failed bool, cause error) {
 	}
 	e.firstRTT.end(cause)
 	pd.accountSegment.retire()
-	close(e.retired)
+	e.retired = true
+	// A writer either sees retirement before parking or receives
+	// this token. Both transitions hold the session lock.
+	pd.writer.wake.FireLocked()
+	for _, lo := range pd.lanes {
+		lo.writer.wake.FireLocked()
+	}
 	// Pipe.Done closes once the driver's goroutines have ended too.
 	e.drv.Load().gs.finishThen(e.end)
 }
@@ -606,14 +707,15 @@ func (c *Conn) endPipeLocked(id uint64, failed bool, cause error) {
 // drainEventsLocked moves the core's events into the queue and reports
 // whether NextEvent's waiters are due a wake (wakeEventWaitersLocked).
 func (c *Conn) drainEventsLocked() bool {
-	for _, id := range c.retiredDone {
-		if pd := c.pipes[id]; pd != nil {
-			delete(c.pipes, id)
-			pd.nest.drop()
+	if queues := c.controlWork; queues != nil {
+		for _, id := range queues.retiredDone {
+			if pd := c.pipes.get(id); pd != nil {
+				c.pipes.remove(id)
+				pd.nest.drop()
+			}
 		}
+		queues.retiredDone, queues.retiredIDs = queues.retiredIDs, queues.retiredDone[:0]
 	}
-	c.retiredDone = append(c.retiredDone[:0], c.retiredIDs...)
-	c.retiredIDs = c.retiredIDs[:0]
 	q := &c.events
 	for {
 		e, ok := c.s.PollEvent()
@@ -628,23 +730,23 @@ func (c *Conn) drainEventsLocked() bool {
 		case core.EvStreamGapFilled:
 			c.traceStream(e, EventStreamGapFilled, DirectionReceiveOnly)
 		case core.EvFirstRTT:
-			if pd := c.pipes[e.Pipe]; pd != nil {
+			if pd := c.pipes.get(e.Pipe); pd != nil {
 				pd.end.firstRTT.resolve(e.Cause)
 			}
 		case core.EvPipeState:
-			if pd := c.pipes[e.Pipe]; pd != nil && pd.end.join != nil && !pd.end.join.settled {
+			if pd := c.pipes.get(e.Pipe); pd != nil && pd.end.join != nil && !pd.end.join.settled {
 				switch {
 				case errors.Is(e.Cause, core.ErrJoinTimeout):
 					_ = pd.end.join.settleLocked(ErrJoinTimeout)
 				case errors.Is(e.Cause, core.ErrJoinRefused):
 					_ = pd.end.join.settleLocked(ErrJoinRefused)
 				case e.Dir == core.DirOut && (e.OutState == core.OutFailed || e.OutState == core.OutClosed || e.OutState == core.OutDraining),
-					e.Dir == core.DirIn && e.InState == core.InEnded && pd.end.opts.Direction == DirectionReceiveOnly:
+					e.Dir == core.DirIn && e.InState == core.InEnded && pd.end.options().Direction == DirectionReceiveOnly:
 					_ = pd.end.join.settleLocked(ErrPipeGone)
 				}
 			}
 			if e.Dir == core.DirOut && (e.OutState == core.OutFailed || e.OutState == core.OutClosed) {
-				if pd := c.pipes[e.Pipe]; pd != nil {
+				if pd := c.pipes.get(e.Pipe); pd != nil {
 					pd.end.firstRTT.end(e.Cause)
 				}
 			}
@@ -654,11 +756,7 @@ func (c *Conn) drainEventsLocked() bool {
 			if e.Dir == core.DirIn {
 				dir = DirectionReceiveOnly
 			}
-			change := PipeHealthChange{Seq: e.Count, PipeID: PipeID(e.Pipe), Dir: dir,
-				Before: c.directionHealth(e.HealthBefore), After: c.directionHealth(e.HealthAfter),
-				Reason: e.HealthAfter.Reason, At: c.clk.wall(e.At), SinceJoin: time.Duration(e.Wait), Err: e.Cause}
-
-			q.push(Event{Kind: EventPipeHealthChanged, PipeID: change.PipeID, Direction: dir, Health: &change})
+			q.pushHealth(eventKey{kind: EventPipeHealthChanged, id: e.Pipe, dir: dir}, queuedHealth{base: c.clk.base, before: e.HealthBefore, after: e.HealthAfter, seq: e.Count, at: e.At, wait: e.Wait, err: e.Cause})
 		case core.EvJoinAuthFailed:
 			q.push(Event{Kind: EventJoinAuthFailed, Reason: JoinAuthReason(e.Reason), Count: 1})
 		case core.EvEstablished:
@@ -675,8 +773,12 @@ func (c *Conn) drainEventsLocked() bool {
 				if over := c.lst.sessionSuspended(c); len(over) > 0 {
 					go closeSuspended(over)
 				}
+			} else {
+				c.suspGeneration++
 			}
+			c.s.Config().Budget.TrackSuspension(suspension{c, c.suspGeneration}, true)
 		case core.EvResumed:
+			c.s.Config().Budget.TrackSuspension(suspension{c, c.suspGeneration}, false)
 			q.push(Event{Kind: EventSessionResumed})
 			if c.lst != nil {
 				c.lst.sessionResumed(c)
@@ -709,7 +811,7 @@ func (c *Conn) drainEventsLocked() bool {
 			q.push(Event{Kind: EventPipeHoldSettled, PipeID: PipeID(e.Pipe), Held: true, HeldBy: HoldSource(e.Code),
 				Carrier: CarrierKind(c.s.PipeKind(e.Pipe))})
 		case core.EvPipeAttached:
-			if pd := c.pipes[e.Pipe]; pd != nil {
+			if pd := c.pipes.get(e.Pipe); pd != nil {
 				if o := pd.end.join; o != nil {
 					_ = o.settleLocked(nil)
 				}
@@ -734,6 +836,9 @@ func (c *Conn) drainEventsLocked() bool {
 		case core.EvShaping:
 			c.hk.trace(traceItem{ev: Event{Kind: EventShaping, PipeID: PipeID(e.Pipe), Shaping: e.Shape}})
 		case core.EvClosed:
+			if c.suspGeneration > 0 {
+				c.s.Config().Budget.TrackSuspension(suspension{c, c.suspGeneration}, false)
+			}
 			c.endFirstRTTLocked()
 		case core.EvDatagramDropped:
 			// Drops surface through the statistics.
@@ -779,7 +884,8 @@ func (c *Conn) pipeStateEvent(e core.Event) {
 			if e.Pipe != 0 {
 				// Forgotten at the next critical section, once the
 				// carrier commands of this one have run.
-				c.retiredIDs = append(c.retiredIDs, e.Pipe)
+				queues := c.controlQueues()
+				queues.retiredIDs = append(queues.retiredIDs, e.Pipe)
 			}
 			q.retire(e.Pipe, e.Failed)
 		case core.InEnded:

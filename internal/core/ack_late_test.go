@@ -19,11 +19,10 @@ func TestLateAckSamplesOnlyStalePipes(t *testing.T) {
 	var end uint64
 	ack := func(sent, now Time, delay Duration) {
 		t.Helper()
-		start := end
 		end += 100
 		ol.pos, ol.acked, ps.so = end, end, end
-		ol.segs = []sendSeg{{pos: start, end: end, so: start}}
-		ps.samples = []sample{{end: end, sent: sent, firstSentAt: sent, deliveredAt: sent}}
+		ps.samples = fifo[sample]{}
+		ps.samples.push(sample{end: end, sent: sent, firstSentAt: sent, deliveredAt: sent})
 		a.advanced(p, ol, wire.AckEntry{Position: end, Delay: uint64(delay / Microsecond)}, now)
 	}
 	late := 2 * a.peerDelay
@@ -59,11 +58,10 @@ func TestLateAckAfterMultipathStarts(t *testing.T) {
 	var end uint64
 	ack := func(sent, now Time, delay Duration) {
 		t.Helper()
-		start := end
 		end += 100
 		ol.pos, ol.acked, ps.so = end, end, end
-		ol.segs = []sendSeg{{pos: start, end: end, so: start}}
-		ps.samples = []sample{{end: end, sent: sent, firstSentAt: sent, deliveredAt: sent}}
+		ps.samples = fifo[sample]{}
+		ps.samples.push(sample{end: end, sent: sent, firstSentAt: sent, deliveredAt: sent})
 		a.advanced(p, ol, wire.AckEntry{Position: end, Delay: uint64(delay / Microsecond)}, now)
 	}
 	first := Time(200 * Millisecond)
@@ -106,9 +104,9 @@ func TestAckRTTEvidenceValidity(t *testing.T) {
 			a := newAckState(s)
 			ol, ps := p.out.lanes[0], &p.out.snd
 			ol.pos, ol.acked, ps.so = 100, 100, 100
-			ol.segs = []sendSeg{{end: 100}}
 			sampled := Time(2 * Second)
-			ps.samples = []sample{{end: 100, sent: sampled.Add(-Millisecond)}}
+			ps.samples = fifo[sample]{}
+			ps.samples.push(sample{end: 100, sent: sampled.Add(-Millisecond)})
 			s.SetNow(sampled)
 			a.advanced(p, ol, wire.AckEntry{Position: 100}, sampled)
 			got := s.DirectionQuality(p.id)

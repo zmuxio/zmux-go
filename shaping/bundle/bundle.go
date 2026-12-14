@@ -128,8 +128,10 @@ func (b *Bundle) Kinds() []string { return append([]string(nil), b.names...) }
 
 // DirectionBudget returns the budget function for the client's send direction
 // ("up") or the server's ("down"). Each call to the returned function draws a
-// session budget. It is nil for an unknown direction, or when neither a budget
-// nor a rate certificate is present.
+// session budget; of a direction without one it is Unset, which stands for
+// shaping.Lightweight, and carries the rate certificate. It is nil for an
+// unknown direction, or when neither a budget nor a rate certificate is
+// present.
 func (b *Bundle) DirectionBudget(dir string, o machine.Options) func() shaping.Budget {
 	return b.budgets[dir].Compile(o)
 }

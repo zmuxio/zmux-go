@@ -8,12 +8,11 @@ import (
 )
 
 // BenchmarkRecvReorderAtCap: a peer fills a stream with one-byte pieces at
-// every other offset, highest first, up to the bound on its disjoint
-// ranges (each insert the general, linear case of a sorted insert); the
+// every other offset, highest first, up to its window. The
 // time is per piece.
 func BenchmarkRecvReorderAtCap(b *testing.B) {
 	for _, window := range []uint64{1 << 20, 256 << 20} {
-		lim := maxRecvRanges(window)
+		lim := int((window - 1) / 2)
 		b.Run(strconv.Itoa(lim), func(b *testing.B) {
 			b.ReportAllocs()
 			data := []byte{1}

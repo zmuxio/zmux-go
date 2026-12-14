@@ -75,7 +75,7 @@ func (r *runner) sessionKeys() (secret, sessionCrypto []byte) {
 	if err != nil {
 		r.t.Fatalf("session crypto: %v", err)
 	}
-	return wire.SessionSecret(initN, respN, nil, r.s.Config().PSK), enc
+	return wire.SessionSecret(initN, respN, nil, r.initial.PSK), enc
 }
 
 // peerRole is the role of the scripted peer.
@@ -505,7 +505,7 @@ func (r *runner) readHello(p *rpipe) (*join.Hello, *join.HelloPayload, error) {
 	if r.peerRole() == join.RoleResponder {
 		localRole = join.RoleInitiator
 	}
-	acc, pl, err := join.Accept(h, joinFraming(p.framing), r.joinPSKOf(localRole, r.ep.latest(h.Phase)), nil, func(uint64) bool { return true }, false)
+	acc, pl, err := join.Accept(h, joinFraming(p.framing), r.joinPSKOf(localRole, r.ep.latest(h.Phase)), nil, func(uint64) bool { return true })
 	if err != nil {
 		return nil, nil, fmt.Errorf("pipe %d: Hello does not verify: %w", p.id, err)
 	}

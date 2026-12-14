@@ -56,7 +56,7 @@ func TestSuspensionSnapshotCannotEvictRecoveredSession(t *testing.T) {
 		p, _ := e.client.Pipe(0)
 		_ = p.Abort()
 		synctest.Wait()
-		candidate := e.lst.largestSuspended()
+		candidate := e.lst.budget.LargestSuspended().(suspension)
 		if candidate.c != e.server {
 			t.Fatal("missing suspended session")
 		}
@@ -65,11 +65,39 @@ func TestSuspensionSnapshotCannotEvictRecoveredSession(t *testing.T) {
 		echoOnce(t, t.Context(), e.client, e.server)
 		_ = joined.Abort()
 		synctest.Wait()
-		if next := e.lst.largestSuspended(); next.c != e.server || next.generation == candidate.generation {
+		if next := e.lst.budget.LargestSuspended().(suspension); next.c != e.server || next.generation == candidate.generation {
 			t.Fatal("suspension generation reused")
 		}
 		candidate.close()
 		e.addPipe(t, PipeOptions{})
 		echoOnce(t, t.Context(), e.client, e.server)
+	})
+}
+
+func TestSharedBudgetEvictsLargestAcrossListeners(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := NewMemoryBudget(32 << 20)
+		env := func(window int64) *mpEnv {
+			cfg := mpConfig()
+			cfg.ResumeTimeout = time.Minute
+			cfg.InitialConnectionReceiveWindow = window
+			e := newMemMPEnvOn(t, cfg, &ListenerConfig{Config: cfg, MemoryBudget: b})
+			p, _ := e.client.Pipe(0)
+			_ = p.Abort()
+			synctest.Wait()
+			return e
+		}
+		small, large := env(256<<10), env(5<<20)
+		held := b.Limit() - b.Used()
+		if !small.lst.Adapter().ChargeMemory(held) {
+			t.Fatal("failed to trigger pressure")
+		}
+		synctest.Wait()
+		if large.server.Context().Err() == nil || small.server.Context().Err() != nil || b.Pressure() {
+			t.Fatal("wrong suspension closed")
+		}
+		small.lst.Adapter().ChargeMemory(-held)
+		small.addPipe(t, PipeOptions{})
+		echoOnce(t, t.Context(), small.client, small.server)
 	})
 }

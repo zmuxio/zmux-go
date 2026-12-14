@@ -77,7 +77,7 @@ func newRelativeReplay(t *testing.T, c relativeFixture) *relativeReplay {
 	s, _, q := quietWriterPipes()
 	s.feat.Multipath, s.feat.Preamble = true, true
 	s.feat.Resume = c.Setup.Resume == nil || *c.Setup.Resume
-	s.cfg.Test.Seed = 13
+	s.editTestHooks().Seed = 13
 	s.cfg.ProbeInterval, s.cfg.StandbyProbe, s.cfg.KeepAlive = 0, 0, 0
 	s.cfg.Probation, s.policy.StabilityHold = 5*Second, 5*Second
 	s.cfg.SuspectFloor = 250 * Millisecond
@@ -137,17 +137,24 @@ func newRelativeReplay(t *testing.T, c relativeFixture) *relativeReplay {
 	return r
 }
 
-// Feed the scripted PTO and one-way placement observations into their actual
-// estimator outputs. A rate of 16 GB/s makes the 16-byte serialization 1 ns.
+// Feed the scripted PTO and placement estimates into the inputs to
+// estimate. Invert owdFrom using twice the smallest one-way delay as
+// the common RTT floor. The 16-byte prefix takes 1 ns to serialize.
 func (r *relativeReplay) inputs(p *Pipe, e replayEstimate) {
 	s := r.s
 	r.estimate[p] = e
-	p.mp.rtt = rttEst{has: true, smoothed: e.SRTT * Microsecond, rttvar: e.RTTVar * Microsecond, min: e.SRTT * Microsecond}
-	p.mp.quality.rtt = 2 * (e.ETA*Microsecond - 1)
-	p.mp.quality.rttAt = s.now
-	p.mp.quality.minRTT = 0
-	p.mp.quality.rate, p.mp.quality.rateAt = 16e9, s.now
-	s.pathRTTChanged(p, true)
+	p.mp.rtt = rttEst{has: true, smoothed: e.SRTT * Microsecond, rttvar: e.RTTVar * Microsecond}
+	p.out.snd.re.r = 16e9
+	least := e.ETA
+	for _, v := range r.estimate {
+		least = min(least, v.ETA)
+	}
+	for _, path := range s.pipes {
+		if v, ok := r.estimate[path]; ok && path.mp.rtt.has {
+			path.mp.rtt.min = (v.ETA+least)*Microsecond - 2
+			s.pathRTTChanged(path, true)
+		}
+	}
 	s.armPathDeadline(p, pathStall)
 }
 
@@ -207,7 +214,8 @@ func (r *relativeReplay) poll(p *Pipe) bool {
 		r.probeEnd[p] = ol.pos
 	}
 	if r.stream != nil && r.source != nil {
-		for _, e := range ol.log {
+		for i := range ol.log.n {
+			e := ol.log.at(i)
 			if e.end <= before || e.d.kind != dStream || e.d.id != r.stream.id {
 				continue
 			}
@@ -418,7 +426,7 @@ func TestRelativeStallSameCutWithdrawal(t *testing.T) {
 		t.Run(by, func(t *testing.T) {
 			r := stallReplay(t)
 			s, p, q := r.s, r.pipe["p"], r.pipe["q"]
-			s.cfg.Test.NoPrefixRepair = true
+			s.editTestHooks().NoPrefixRepair = true
 			r.open(p, replayPrefix{name: "s", bytes: 16})
 			pos := r.handoffControl(q, 0)
 			r.advance(r.base.Add(110 * Millisecond))
@@ -506,7 +514,7 @@ func TestRelativeStallCarrierOwnsFailure(t *testing.T) {
 	r := stallReplay(t)
 	s, p, q := r.s, r.pipe["p"], r.pipe["q"]
 	p.mp.ownFail = true
-	s.cfg.Test.NoPrefixRepair = true
+	s.editTestHooks().NoPrefixRepair = true
 	r.open(p, replayPrefix{name: "s", bytes: 16})
 	pos := r.handoffControl(q, 0)
 	r.advance(r.base.Add(200 * Millisecond))
@@ -561,7 +569,7 @@ func TestPrefixRepairFlowCreditUsesSameCap(t *testing.T) {
 func TestRelativeStallDoesNotRebaseFailureClock(t *testing.T) {
 	r := stallReplay(t)
 	s, p, q := r.s, r.pipe["p"], r.pipe["q"]
-	s.cfg.Test.NoPrefixRepair = true
+	s.editTestHooks().NoPrefixRepair = true
 	r.open(p, replayPrefix{name: "s", bytes: 16})
 	pos := r.handoffControl(q, 0)
 	r.advance(r.base.Add(200 * Millisecond))
@@ -588,11 +596,13 @@ func TestRelativeStallDoesNotRebaseFailureClock(t *testing.T) {
 func TestPrefixRepairFreezesSourceDueAndHasMinimumMargin(t *testing.T) {
 	r := stallReplay(t)
 	s, p, q := r.s, r.pipe["p"], r.pipe["q"]
-	fast := replayEstimate{SRTT: 10_000, RTTVar: 500, ETA: 10_000}
+	fast := replayEstimate{SRTT: 10_000, RTTVar: 500, ETA: 5_000}
 	r.inputs(q, fast)
 	r.open(p, replayPrefix{name: "s", bytes: 16})
 	_, original := s.prefixHead(r.stream, 0, nil)
-	wantSource := r.base.Add(3100*Millisecond + 3*Second + 118750*Microsecond + 25*Millisecond)
+	// The common return leg is 5 ms minus one nanosecond. The source
+	// estimate adds one nanosecond of serialization to the resulting ETA.
+	wantSource := r.base.Add(5995*Millisecond + 2 + 3*Second + 118750*Microsecond + 25*Millisecond)
 	if original.confirm != wantSource {
 		t.Fatalf("source deadline %d, want %d", original.confirm.Sub(r.base), wantSource.Sub(r.base))
 	}
@@ -605,14 +615,88 @@ func TestPrefixRepairFreezesSourceDueAndHasMinimumMargin(t *testing.T) {
 		t.Fatal("source RTT after handoff moved the frozen deadline")
 	}
 	r.ack(q, pos, true)
-	r.advance(r.base.Add(60*Millisecond - 1))
+	// The fast path has two nanoseconds of residual between its
+	// measured RTT and the RTT floor used to model its scripted ETA.
+	copyDue := r.base.Add(55*Millisecond + 2)
+	r.advance(copyDue - 1)
 	r.quiesce()
 	if len(r.events) != 0 {
 		t.Fatal("copy used a margin below 50 ms")
 	}
-	r.advance(r.base.Add(60 * Millisecond))
+	r.advance(copyDue)
 	r.quiesce()
 	if len(r.events) != 1 || r.events[0].Mode != "opportunistic" {
 		t.Fatalf("copy did not use the 50 ms minimum margin: %+v", r.events)
+	}
+}
+
+func TestRelativeStallRecoveryOrder(t *testing.T) {
+	for _, order := range []string{"write-in-flight", "refused", "writable-first"} {
+		t.Run(order, func(t *testing.T) {
+			r := stallReplay(t)
+			s, p, q := r.s, r.pipe["p"], r.pipe["q"]
+			s.editTestHooks().NoPrefixRepair = true
+			r.open(p, replayPrefix{name: "s", bytes: 16})
+			pos := r.handoffControl(q, 0)
+			r.advance(r.base.Add(200 * Millisecond))
+			r.ack(q, pos, true)
+			r.advance(r.base.Add(360 * Millisecond))
+			s.HandleTimeout(s.now)
+			if p.mp.out != OutSuspect {
+				t.Fatal("missing suspicion at 360 ms")
+			}
+
+			b := GetBatch()
+			defer PutBatch(b)
+			if !s.PollTransmit(p.id, 0, b, DefaultBatch, s.now) || p.mp.suspPing {
+				t.Fatal("no recovery probe handed to the writer")
+			}
+			end := p.out.lanes[0].pos
+			ack := func() {
+				t.Helper()
+				if err := s.mpAckEntry(wire.AckEntry{PipeID: p.id, Position: end}, s.now, q); err != nil {
+					t.Fatal(err)
+				}
+				if p.out.snd.cum != end {
+					t.Fatal("backup ACK did not cover the probe")
+				}
+			}
+			if order == "write-in-flight" {
+				ack()
+				if p.mp.out != OutSuspect {
+					t.Fatal("recovered during the write")
+				}
+			}
+			s.WriteDone(b, b.Len(), nil, s.now)
+			if order != "write-in-flight" {
+				s.SetWritable(p.id, 0, false, s.now)
+				if order == "refused" {
+					ack()
+				}
+				if p.mp.out != OutSuspect {
+					t.Fatal("recovered while the carrier refused writes")
+				}
+				s.SetWritable(p.id, 0, true, s.now)
+				if order == "writable-first" {
+					if p.mp.out != OutSuspect {
+						t.Fatal("recovered before cumulative progress")
+					}
+					ack()
+				}
+			}
+			if p.mp.out != OutActive {
+				t.Fatalf("probe acknowledged through %d and write released, state %v", end, p.mp.out)
+			}
+
+			// Start another suspicion at the same clock instant. The duplicate
+			// ACK and a new write opportunity cannot reuse the old progress.
+			s.makeSuspect(p)
+			s.SetWritable(p.id, 0, false, s.now)
+			ack()
+			s.SetWritable(p.id, 0, true, s.now)
+			if p.mp.out != OutSuspect {
+				t.Fatal("reused acknowledgement from the previous suspicion")
+			}
+		})
 	}
 }

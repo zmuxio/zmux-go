@@ -17,32 +17,89 @@ import (
 	"github.com/zmuxio/zmux-go/internal/labels"
 )
 
+// pipeDrivers stores pipe zero directly. Additional attachment IDs are
+// sparse and may be retired independently of the bootstrap. All accesses
+// are under the session lock or before the connection is published.
+type pipeDrivers struct {
+	bootstrap *pipeDrv
+	second    *pipeDrv
+	extra     map[uint64]*pipeDrv
+}
+
+func (t *pipeDrivers) get(id uint64) *pipeDrv {
+	if id == 0 {
+		return t.bootstrap
+	}
+	if t.second != nil && t.second.id == id {
+		return t.second
+	}
+	return t.extra[id]
+}
+
+func (t *pipeDrivers) set(id uint64, pd *pipeDrv) {
+	if id == 0 {
+		t.bootstrap = pd
+		return
+	}
+	if t.second != nil && t.second.id == id || t.second == nil && t.extra[id] == nil {
+		t.second = pd
+		return
+	}
+	if t.extra == nil {
+		t.extra = make(map[uint64]*pipeDrv)
+	}
+	t.extra[id] = pd
+}
+
+func (t *pipeDrivers) remove(id uint64) {
+	if id == 0 {
+		t.bootstrap = nil
+		return
+	}
+	if t.second != nil && t.second.id == id {
+		t.second = nil
+		return
+	}
+	delete(t.extra, id)
+	if len(t.extra) == 0 {
+		t.extra = nil
+	}
+}
+
+func (t *pipeDrivers) all(yield func(uint64, *pipeDrv) bool) {
+	if t.bootstrap != nil && !yield(0, t.bootstrap) {
+		return
+	}
+	if t.second != nil && !yield(t.second.id, t.second) {
+		return
+	}
+	for id, pd := range t.extra {
+		if !yield(id, pd) {
+			return
+		}
+	}
+}
+
 // pipeDrv owns the goroutines and carrier halves of one attachment.
 // Ownership: a reader goroutine owns its half and its read buffer; a writer
 // goroutine owns its half (the write token) and its batch; halves are
 // closed through hc (lane 0) or their laneOut exactly once each.
 type pipeDrv struct {
 	physical core.CarrierKeys
-	tcp      tcpInfo         // the TCP socket under the carrier, if any
-	opener   LaneOpener      // nil: the carrier offers no lanes
-	lctx     context.Context // the goroutine labels of the pipe (labels.go)
-	admitted any             // the admission value of the carrier that joined it (set once, under the session lock)
+	tcp      tcpInfo    // the TCP socket under the carrier, if any
+	opener   LaneOpener // nil: the carrier offers no lanes
+
+	admitted any // the admission value of the carrier that joined it (set once, under the session lock)
 	// Guarded by the session lock.
-	openCtx  context.Context
-	stopOpen context.CancelFunc
-	lanes    map[uint64]*laneOut       // outbound lanes above 0
-	inLanes  map[*inboundLane]struct{} // inbound lanes above 0
+	opening *laneOpening
+	lanes   map[uint64]*laneOut       // outbound lanes above 0
+	inLanes map[*inboundLane]struct{} // inbound lanes above 0
 	// The carrier's datagram channel (nil: none) and its sender.
-	ch      DatagramChannel
+	channel *pipeChannel
 	sampler *carrierstats.Sampler
 	c       *Conn
 	hc      *halfCloser
 	nest    *nestEdge // the nesting edge of a stream-backed carrier (nil: none)
-	chSig   *core.Signal
-	chEnd   chan struct{}
-	// chReady is closed once the channel's receiver is registered: the
-	// first record waits for it.
-	chReady chan struct{}
 	// graceT is the abort bound of a graceful close (closeGraceful), with
 	// the abort action for its halves and lanes, under the session lock.
 	graceT  *time.Timer
@@ -60,16 +117,14 @@ type pipeDrv struct {
 	id                        uint64
 	// The socket's low-water mark: lowFloor its floor (0: none set),
 	// lowSet the value in force, lowAt when it was last set.
-	lowFloor, lowSet        uint64
-	lowAt                   core.Time
-	maxRec                  int // the pipe's local record limit (carrierRecordLimit), applied to every lane
-	chOnce                  sync.Once
-	channelAccountingClosed bool // guarded by Conn.chIn.mu
-	hasCarrierSlot          bool
-	physicalReserved        bool
-	retiring                bool // under the session lock: the carrier close has claimed the lanes.
-	shutReq                 bool // under the session lock: lane 0's shutdown was requested (sticky)
-	framing                 Framing
+	lowFloor, lowSet uint64
+	lowAt            core.Time
+	maxRec           int // the pipe's local record limit (carrierRecordLimit), applied to every lane
+	hasCarrierSlot   bool
+	physicalReserved bool
+	retiring         bool // under the session lock: the carrier close has claimed the lanes.
+	shutReq          bool // under the session lock: lane 0's shutdown was requested (sticky)
+	framing          Framing
 	// sharedSocket: the socket carries other traffic (an HTTP/2
 	// connection), so its low-water mark and unsent count are not the
 	// pipe's; its minimum RTT still is the path's.
@@ -81,16 +136,14 @@ type pipeDrv struct {
 	hasOwner bool // holds a close reference until retirement
 }
 
-// pipeEnd is how an attachment ended: retired is closed when the session
-// retires it (err, guarded by the session lock, is set before),
-// waited when, besides, its goroutines ended.
+// pipeEnd records retirement under the session lock. Pipe.Done also
+// waits for the attachment's goroutines to finish.
 type pipeEnd struct {
 	accounting *pipeAccounting // published under the session lock at carrier handoff
 	join       *joinOutcome    // on additional pipes, persists through retirement
 	err        error
 	firstRTT   firstRTTResult          // session lock
 	drv        atomic.Pointer[pipeDrv] // the current driver (an early-data restart replaces pipe 0's)
-	retired    chan struct{}
 	// waited is Pipe.Done's channel, made on demand; ended is set once
 	// the pipe was retired and its goroutines ended, or the session ended.
 	waited chan struct{}
@@ -98,9 +151,23 @@ type pipeEnd struct {
 	// update applied (guarded by the session lock, like err); a pipe the
 	// application added has its Direction, RecordMode and FateGroup resolved.
 	// Pipe.Options reads them, also once the pipe is gone.
-	opts  PipeOptions
-	mu    sync.Mutex
-	ended bool
+	opts    *PipeOptions
+	mu      sync.Mutex
+	ended   bool
+	retired bool // guarded by the session lock, like err
+}
+
+func (e *pipeEnd) options() PipeOptions {
+	if e.opts == nil {
+		return PipeOptions{}
+	}
+	return *e.opts
+}
+func (e *pipeEnd) mutableOptions() *PipeOptions {
+	if e.opts == nil {
+		e.opts = new(PipeOptions)
+	}
+	return e.opts
 }
 
 // done returns Pipe.Done's channel, without a goroutine to close it.
@@ -130,7 +197,7 @@ func (e *pipeEnd) end() {
 }
 
 // goneEnd is the end of an attachment the session no longer knows.
-var goneEnd = &pipeEnd{retired: closedChan, waited: closedChan, ended: true}
+var goneEnd = &pipeEnd{retired: true, waited: closedChan, ended: true}
 
 // laneOut is the writer side of one outbound lane above 0.
 type laneOut struct {
@@ -380,14 +447,16 @@ func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPi
 // newPipeDrv samples the carrier before the session lock is taken.
 func (c *Conn) newPipeDrv(id uint64, p PipeIO) *pipeDrv {
 	pd := &pipeDrv{c: c, id: id, hc: newHalfCloser(p), framing: p.Framing}
-	pd.end = &pipeEnd{retired: make(chan struct{})}
+	pd.end = new(pipeEnd)
 	pd.end.drv.Store(pd)
 	if o, ok := p.W.(LaneOpener); ok {
 		pd.opener = o
 	} else if o, ok := p.R.(LaneOpener); ok {
 		pd.opener = o
 	}
-	pd.ch = channelOf(p)
+	if ch := channelOf(p); ch != nil && c.cfg.EnableDatagrams {
+		pd.channel = &pipeChannel{ch: ch}
+	}
 	return pd
 }
 
@@ -398,11 +467,16 @@ func (c *Conn) newPipeDrv(id uint64, p PipeIO) *pipeDrv {
 // that fails before (a join not confirmed) spends nothing.
 func (c *Conn) startPipeLocked(pd *pipeDrv, read, write bool, carrier any, held *receiveFlight) {
 	c.bindCarrierLocked(pd)
-	pd.lctx = c.pipeLabels(pd.id)
+	if pd.id != 0 && read {
+		if d, ok := pd.tcp.minRTT(); ok {
+			c.s.SetPipeCarrierMinRTT(pd.id, core.Duration(d))
+		}
+	}
+
 	pd.hc.take(pd.closeAll)
-	c.pipes[pd.id] = pd
+	c.pipes.set(pd.id, pd)
 	c.s.SetNow(c.clk.now())
-	if !c.s.AdmitHandshake(pd.id, pd.hc.io.HandshakeWrites, c.clk.wall(c.s.Now())) {
+	if !c.s.AdmitHandshake(pd.id, write, pd.hc.io.takeHandshake(), c.clk.wall(c.s.Now())) {
 		c.s.FailInternal("carrier handshake exceeds shaping profile")
 		return
 	}
@@ -415,10 +489,10 @@ func (c *Conn) startPipeLocked(pd *pipeDrv, read, write bool, carrier any, held 
 		}
 		pd.accountSegment = a.startSegment()
 		if read && p.R != nil {
-			pd.accountRead = pd.accountSegment.startHalf(p.ReceiveSource, false, 0)
+			pd.accountRead = pd.accountSegment.startHalf(p.receiveSource(), false, 0)
 		}
 		if write && p.W != nil {
-			pd.accountWrite = pd.accountSegment.startHalf(p.SendSource, true, 0)
+			pd.accountWrite = pd.accountSegment.startHalf(p.sendSource(), true, 0)
 		}
 		pd.gs.onAccounting = pd.accountSegment.finish
 		if out := pd.end.join; out != nil && out.attempt != nil {
@@ -440,9 +514,14 @@ func (c *Conn) startPipeLocked(pd *pipeDrv, read, write bool, carrier any, held 
 		c.startReaderLocked(pd, held)
 	}
 	if write && pd.hc.io.W != nil {
-		pd.writer.ctx = labels.With(pd.lctx, "zmux", "write")
-		c.queuePipeWriterLocked(pd)
+		c.startWriterLocked(pd)
 	}
+}
+
+// startWriterLocked enables lane zero once its carrier is ready.
+func (c *Conn) startWriterLocked(pd *pipeDrv) {
+	pd.writer.enabled = true
+	c.queuePipeWriterLocked(pd)
 }
 
 // startReaderLocked starts the reader of lane zero, which takes held.
@@ -454,7 +533,7 @@ func (c *Conn) startReaderLocked(pd *pipeDrv, held *receiveFlight) {
 	*held = receiveFlight{}
 	c.side.add()
 	pd.gs.add()
-	labels.Go(pd.lctx, "read", func() {
+	labels.GoLabeled(pd.c.pipeTaskLabels(pd.id, "read"), func() {
 		// The session ends (Done) only after the flight's bytes are back.
 		defer c.side.done()
 		defer pd.gs.done()
@@ -476,17 +555,17 @@ func (c *Conn) presentBootLocked(a preparedPipe) bool {
 	c.s.HoldBootstrap()
 	c.s.AttachBootstrap(a.info, a.info, &pd.writer.poll)
 	if p := pd.hc.io.Liveness; p != (PipeLiveness{}) {
-		pd.end.opts.Liveness = Set(p)
+		pd.end.mutableOptions().Liveness = Set(p)
 	}
 	c.s.SetPipeKind(0, uint8(pd.hc.io.Carrier)) // before its first record
 	if d, ok := pd.tcp.minRTT(); ok {
-		c.s.SetCarrierMinRTT(core.Duration(d))
+		c.s.SetPipeCarrierMinRTT(pd.id, core.Duration(d))
 	}
-	pd.lctx = c.pipeLabels(pd.id)
-	c.pipes[pd.id] = pd
+
+	c.pipes.set(pd.id, pd)
 	now := c.clk.now()
 	c.s.SetNow(now)
-	if !c.s.AdmitHandshake(pd.id, pd.hc.io.HandshakeWrites, c.clk.wall(c.s.Now())) {
+	if !c.s.AdmitHandshake(pd.id, true, pd.hc.io.takeHandshake(), c.clk.wall(c.s.Now())) {
 		c.s.FailInternal("carrier handshake exceeds shaping profile")
 		return false
 	}
@@ -495,7 +574,7 @@ func (c *Conn) presentBootLocked(a preparedPipe) bool {
 		pd.end.accounting = acct
 		pd.accountSegment = acct.startSegment()
 		if pd.hc.io.W != nil {
-			pd.accountWrite = pd.accountSegment.startHalf(pd.hc.io.SendSource, true, 0)
+			pd.accountWrite = pd.accountSegment.startHalf(pd.hc.io.sendSource(), true, 0)
 		}
 		pd.gs.onAccounting = pd.accountSegment.finish
 	}
@@ -510,8 +589,7 @@ func (c *Conn) presentBootLocked(a preparedPipe) bool {
 		core.PutBatch(b)
 	}
 	c.startChannel(pd)
-	pd.writer.ctx = labels.With(pd.lctx, "zmux", "write")
-	c.queuePipeWriterLocked(pd)
+	c.startWriterLocked(pd)
 	return c.s.State() < core.StateClosing
 }
 
@@ -524,7 +602,7 @@ func (c *Conn) adoptBootLocked(pd *pipeDrv, r io.ReadCloser, wait *attachment, h
 	c.bindCarrierLocked(pd)
 	pd.hc.take(pd.closeAll)
 	if pd.accountSegment != nil && r != nil {
-		pd.accountRead = pd.accountSegment.startHalf(pd.hc.io.ReceiveSource, false, 0)
+		pd.accountRead = pd.accountSegment.startHalf(pd.hc.io.receiveSource(), false, 0)
 	}
 	c.startReaderLocked(pd, held)
 }
@@ -566,7 +644,7 @@ func (c *Conn) queuePipeWriterLocked(pd *pipeDrv) {
 func (pd *pipeDrv) worker(name string, f func()) {
 	pd.gs.add()
 	pd.c.side.add()
-	labels.Go(pd.lctx, name, func() {
+	labels.GoLabeled(pd.c.pipeTaskLabels(pd.id, name), func() {
 		defer pd.c.side.done()
 		defer pd.gs.done()
 		safeLog(pd.c.cfg.Logger, name, f)
@@ -580,7 +658,6 @@ const writerExpired core.Time = -1
 
 // laneWriter serializes output on one carrier half. sessMu guards its state.
 type laneWriter struct {
-	ctx      context.Context
 	shutdown <-chan struct{} // pending half-close, ready after the close code is recorded
 	wake     core.Signal
 	idle     core.Deadline[*laneWriter]
@@ -588,6 +665,7 @@ type laneWriter struct {
 	starts   uint64    // reservations over this lane
 	poll     core.WriteSignal
 	running  bool
+	enabled  bool
 }
 
 func (c *Conn) expireWritersLocked(now core.Time) {
@@ -595,7 +673,6 @@ func (c *Conn) expireWritersLocked(now core.Time) {
 	if first == nil {
 		return
 	}
-	c.s.TrimSendReserve()
 	for d := first; d != nil; d = c.writerIdle.PopDue(now) {
 		w := d.Value
 		w.idleAt = writerExpired
@@ -613,14 +690,9 @@ type writerStart struct {
 func (c *Conn) reserveWritersLocked(starts []writerStart) []writerStart {
 	requests := c.s.TakePollRequests()
 	for _, req := range requests {
-		pd := c.pipes[req.Pipe]
-		if c.closing || pd == nil || pd.retiring || pd.dead {
+		pd := c.pipes.get(req.Pipe)
+		if c.closing || pd == nil || pd.retiring || pd.dead || pd.end.retired {
 			continue
-		}
-		select {
-		case <-pd.end.retired:
-			continue
-		default:
 		}
 		if req.Lane == 0 {
 			if !pd.wstop && req.Matches(&pd.writer.poll) {
@@ -635,7 +707,7 @@ func (c *Conn) reserveWritersLocked(starts []writerStart) []writerStart {
 }
 
 func (c *Conn) reserveWriterLocked(starts []writerStart, pd *pipeDrv, lo *laneOut, w *laneWriter, lane uint64) []writerStart {
-	if w.ctx == nil || w.shutdown == nil && !w.poll.Ready.Load() {
+	if !w.enabled || w.shutdown == nil && !w.poll.Ready.Load() {
 		return starts
 	}
 	if w.running {
@@ -644,7 +716,6 @@ func (c *Conn) reserveWriterLocked(starts []writerStart, pd *pipeDrv, lo *laneOu
 		}
 		return starts
 	}
-	w.wake.Make()
 	w.starts++
 	w.running = true
 	pd.gs.add()
@@ -667,9 +738,14 @@ func (s writerStart) releaseLocked() {
 func (s writerStart) run() {
 	defer s.pd.c.side.done()
 	defer s.pd.gs.done()
-	pprof.SetGoroutineLabels(s.writer.ctx)
-	if s.lo == nil && s.pd.chReady != nil {
-		<-s.pd.chReady
+	// Labels live with the worker, including across park/wake cycles.
+	task := "write"
+	if s.lo != nil {
+		task = "lane-write"
+	}
+	pprof.SetGoroutineLabels(s.pd.c.pipeTaskLabels(s.pd.id, task))
+	if ch := s.pd.channel; s.lo == nil && ch != nil && ch.ready != nil {
+		<-ch.ready
 	}
 	s.pd.c.writeLoop(s)
 }
@@ -737,11 +813,11 @@ func (c *Conn) addBootstrap(a preparedPipe, wait *attachment, held *receiveFligh
 	pd.nest, _ = nestPipe(c, a.outer) // a new session cannot form a loop
 	c.s.AttachBootstrap(a.info, a.info, &pd.writer.poll)
 	if p := pd.hc.io.Liveness; p != (PipeLiveness{}) {
-		pd.end.opts.Liveness = Set(p)
+		pd.end.mutableOptions().Liveness = Set(p)
 	}
 	c.s.SetPipeKind(0, uint8(pd.hc.io.Carrier)) // before its first record
 	if d, ok := pd.tcp.minRTT(); ok {
-		c.s.SetCarrierMinRTT(core.Duration(d))
+		c.s.SetPipeCarrierMinRTT(pd.id, core.Duration(d))
 	}
 	if wait != nil {
 		wait.attach(pd)
@@ -763,7 +839,7 @@ func reserveReceiveFlight(b *core.Budget, r io.Reader) (receiveFlight, error) {
 		return receiveFlight{}, nil
 	}
 	n := receiveFlightSize(r)
-	if !b.TryCharge(uint64(n)) {
+	if !b.AdjustCarrier(n) {
 		return receiveFlight{}, ErrMemoryBudget
 	}
 	return receiveFlight{ledger: b, bytes: n}, nil
@@ -789,10 +865,13 @@ func (c *Conn) reserveReceiveFlight(r io.Reader) (receiveFlight, error) {
 }
 
 func (f receiveFlight) release() {
-	if f.owner != nil {
+	if f.ledger != nil {
+		if f.owner != nil {
+			f.owner.AttributeReader(-f.bytes)
+		}
+		f.ledger.AdjustCarrier(-f.bytes)
+	} else if f.owner != nil {
 		f.owner.ReleaseFlight(f.bytes)
-	} else if f.ledger != nil {
-		f.ledger.Release(uint64(f.bytes))
 	}
 }
 
@@ -829,7 +908,7 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 	if pd.id == 0 && lane == 0 {
 		// Nothing of the bootstrap carrier is delivered before its own
 		// handshake is complete; its early bytes wait in the carrier.
-		if err := awaitCarrierHandshake(c.ctx, pd.hc.io); err != nil {
+		if err := awaitCarrierHandshake(c.ctx, pd.hc.io.pipe()); err != nil {
 			c.locked(func() {
 				if !pd.dead && errors.Is(err, ErrHandshakeFailed) {
 					now := c.clk.now()
@@ -889,7 +968,7 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 		}
 		// A carrier that fails before its handshake completed (a TLS
 		// handshake run by the first Read) ends no session but its own.
-		hsFailed := err != nil && pd.id == 0 && lane == 0 && carrierHandshakeIncomplete(pd.hc.io)
+		hsFailed := err != nil && pd.id == 0 && lane == 0 && carrierHandshakeIncomplete(pd.hc.io.pipe())
 		consumed, dead := 0, false
 		slot := c.announceInput()
 		if h := testHookInputAnnounced.Load(); h != nil {
@@ -949,9 +1028,9 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 				}
 				c.s.PipeEnded(pd.id, lane, graceful, input.Len() > consumed, cause, fault, now)
 			}
-			if reads++; reads&63 == 0 && pd.id == 0 && lane == 0 {
+			if reads++; reads&63 == 0 && lane == 0 {
 				if d, ok := pd.tcp.minRTT(); ok {
-					c.s.SetCarrierMinRTT(core.Duration(d))
+					c.s.SetPipeCarrierMinRTT(pd.id, core.Duration(d))
 				}
 			}
 			if hold && c.s.Established() {
@@ -998,19 +1077,19 @@ func (c *Conn) writeLoop(start writerStart) {
 	var reported bool // b was written and WriteDone is owed
 	defer func() {
 		panicValue := recover()
-		if panicValue != nil || reported || b != nil && b.Handoffs() {
+		if panicValue != nil || reported || b != nil && b.NeedsProgress() {
 			c.locked(func() {
 				if reported {
 					c.s.WriteDone(b, written, werr, c.clk.now(), fault)
-				} else if b != nil && b.Handoffs() {
-					b.Discard()
-				}
-				if panicValue != nil {
-					if b != nil {
+				} else if b != nil {
+					if panicValue != nil {
 						c.s.ShapeWriteUnknown(b, b.EncodedLen())
 					}
+					c.s.DiscardBatch(b)
+				}
+				if panicValue != nil {
 					// A panicking carrier cannot accept another batch.
-					start.writer.ctx = nil
+					start.writer.enabled = false
 					start.releaseLocked()
 					panic(panicValue)
 				}
@@ -1055,6 +1134,7 @@ func (c *Conn) writeLoop(start writerStart) {
 		var lowWant uint64 // a low-water mark to set outside the lock
 		produced, stop, wait := false, false, false
 		driveErr := c.drive(func() bool {
+			ending = ending || pd.end.retired
 			if !requested && !reported && !ending && !pd.dead && !pd.wstop && !pd.retiring && !c.closing &&
 				start.writer.idleAt > 0 && !start.writer.poll.Ready.Load() && start.writer.shutdown == nil {
 				// The timer still owns this parked writer. A stale token
@@ -1077,6 +1157,10 @@ func (c *Conn) writeLoop(start writerStart) {
 				return true
 			}
 			if start.writer.idleAt == writerExpired && !start.writer.poll.Ready.Load() && start.writer.shutdown == nil {
+				// Only this worker receives the token and every sender holds sessMu.
+				// The next worker creates its channel only if it parks.
+				start.writer.wake.C = nil
+				c.s.TrimIdleWriter(pd.id, lane)
 				stop = true
 				return true
 			}
@@ -1101,9 +1185,7 @@ func (c *Conn) writeLoop(start writerStart) {
 			shutdown = start.writer.shutdown
 			start.writer.shutdown = nil
 			if shutdown == nil && werr == nil && (unsentOf == nil || requested) && c.s.ClaimWrite(pd.id, lane, &start.writer.poll) {
-				if b == nil {
-					b = core.GetBatch()
-				}
+				b = c.s.TakeBatch(b)
 				produced = c.s.PollTransmit(pd.id, lane, b, core.DefaultBatch, now)
 			}
 			stop = !produced && shutdown == nil && (werr != nil || c.closing || pd.retiring || ending)
@@ -1135,8 +1217,6 @@ func (c *Conn) writeLoop(start writerStart) {
 			}
 			select {
 			case <-start.writer.wake.C:
-			case <-pd.end.retired:
-				ending = true
 			case <-c.done:
 				ending = true
 			}
@@ -1226,6 +1306,14 @@ func writeBatch(w io.Writer, framing Framing, b *core.Batch, gather *net.Buffers
 		return bw.WriteBatch(b)
 	}
 	if framing == FramingRecords {
+		if !b.NeedsProgress() {
+			if sealed, ok := unprefixed(w).(*sealedWriter); ok && sealed.canSealBatch() {
+				if err := sealed.writeRecords(nil, b, nil); err != nil {
+					return 0, err
+				}
+				return b.Len(), nil
+			}
+		}
 		msgs := b.Messages()
 		n := 0
 		if bw, ok := w.(MessageBatchWriter); ok && !b.NeedsProgress() {
@@ -1272,10 +1360,7 @@ func writeBatch(w io.Writer, framing Framing, b *core.Batch, gather *net.Buffers
 	}
 	if progress != nil {
 		// Keep the immutable layout until every short-write suffix is submitted.
-		if bufs := b.Bufs(); len(bufs) == 1 {
-			return writeSuffix(w, bufs[0], progress)
-		}
-		return writeSuffix(w, b.Flat(), progress)
+		return writeSuffix(w, b.FlatView(), progress)
 	}
 	if _, ok := w.(interface{ PreferFlatWrite() }); ok {
 		// These byte-stream carriers take one contiguous slice. Reuse the
@@ -1305,6 +1390,17 @@ func writeBatch(w io.Writer, framing Framing, b *core.Batch, gather *net.Buffers
 
 // ---- lanes ----
 
+// laneOpening exists from the first outbound lane request until retirement.
+type laneOpening struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// closeHalves cancels the shared context after claiming the attachment.
+func newLaneOpening(ctx context.Context, cancel context.CancelFunc) *laneOpening {
+	return &laneOpening{ctx, cancel}
+}
+
 // openLane opens a requested outbound lane outside the lock.
 func (c *Conn) openLane(pd *pipeDrv) {
 	defer c.side.done()
@@ -1312,7 +1408,7 @@ func (c *Conn) openLane(pd *pipeDrv) {
 	var w io.WriteCloser
 	err := hostCall(c.cfg.Logger, "LaneOpener.OpenLane", func() error {
 		var err error
-		w, err = pd.opener.OpenLane(pd.openCtx)
+		w, err = pd.opener.OpenLane(pd.opening.ctx)
 		return err
 	})
 	defer func() {
@@ -1326,11 +1422,11 @@ func (c *Conn) openLane(pd *pipeDrv) {
 			err = hostCall(c.cfg.Logger, "LaneSource", func() error { source = named.LaneSource(); return nil })
 		}
 		if source == (CarrierHalfSource{}) && pd.hc.io.LanesShareSource {
-			source = pd.hc.io.SendSource
+			source = pd.hc.io.sendSource()
 		}
 	}
 	c.locked(func() {
-		if pd.retiring || pd.dead || c.pipes[pd.id] != pd {
+		if pd.retiring || pd.dead || c.pipes.get(pd.id) != pd {
 			return
 		}
 		if err != nil || c.closing || w == nil {
@@ -1343,7 +1439,7 @@ func (c *Conn) openLane(pd *pipeDrv) {
 				return
 			}
 		}
-		lo := &laneOut{w: w, writer: laneWriter{ctx: labels.With(pd.lctx, "zmux", "lane-write")}}
+		lo := &laneOut{w: w, writer: laneWriter{enabled: true}}
 		info := core.CarrierInfo{Framing: core.Framing(pd.framing), Lanes: true, MaxRecord: pd.maxRec}
 		lane, ok := c.s.LaneOpened(pd.id, info, &lo.writer.poll)
 		if !ok {
@@ -1387,7 +1483,7 @@ type pendingAct struct {
 
 // resolveActionLocked binds a to its attachment (under the lock).
 func (c *Conn) resolveActionLocked(a core.Action) pendingAct {
-	pa := pendingAct{a: a, pd: c.pipes[a.Pipe]}
+	pa := pendingAct{a: a, pd: c.pipes.get(a.Pipe)}
 	if pd := pa.pd; pd != nil {
 		if pd.retiring {
 			// An abort may expedite the outstanding graceful-close timer.
@@ -1411,8 +1507,8 @@ func (c *Conn) resolveActionLocked(a core.Action) pendingAct {
 			}
 		}
 		if a.Kind == core.ActOpenLane && pd.opener != nil && !c.closing && !pd.retiring {
-			if pd.openCtx == nil {
-				pd.openCtx, pd.stopOpen = context.WithCancel(c.ctx) //nolint:gosec // closeHalves cancels the attachment's pending opens.
+			if pd.opening == nil {
+				pd.opening = newLaneOpening(context.WithCancel(c.ctx))
 			}
 			pd.gs.add()
 			c.side.add()
@@ -1467,7 +1563,7 @@ func (c *Conn) doAction(pa pendingAct) {
 		}
 	case core.ActOpenLane:
 		if start {
-			labels.Go(pd.lctx, "lane-open", func() { c.openLane(pd) })
+			labels.GoLabeled(pd.c.pipeTaskLabels(pd.id, "lane-open"), func() { c.openLane(pd) })
 		} else if pd.opener == nil {
 			// A full critical section: the wakes and actions the failure
 			// produces run now.
@@ -1514,7 +1610,9 @@ func (pd *pipeDrv) closeHalves(abort bool, bound time.Duration) {
 			lo.writer.wake.FireLocked()
 			lanes = append(lanes, lo)
 		}
-		stop = pd.stopOpen
+		if pd.opening != nil {
+			stop = pd.opening.cancel
+		}
 		in, pd.inLanes = pd.inLanes, nil
 		refs := int32(1) // the close pass
 		if !abort {

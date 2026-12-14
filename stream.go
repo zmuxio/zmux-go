@@ -17,30 +17,27 @@ import (
 // serialise reads and writes (lock level L0); close, cancel and deadline
 // changes never take them, so they can interrupt a blocked call.
 type handle struct {
-	c  *Conn
-	st *core.Stream
+	c       *Conn
+	st      *core.Stream
+	cleanup runtime.Cleanup // registered on the public stream wrapper
 	// orphanNext links the handle into Conn.orphans once it was collected
 	// unclosed; written before the push publishes it.
-	orphanNext *handle
-	dl         atomic.Pointer[deadlines] // nil until a deadline is set
-	rsig       core.Signal               // lazy: its channel is made by the first wait
-	wsig       core.Signal
-	// rnote is the pending NotifyReadable call, nil while there is none.
-	rnote       atomic.Pointer[readNote]
-	dsig        core.Signal // the stream's datagrams
-	dmu         sync.Mutex  // serialises datagram reads (lock level L0, after rmu)
+	orphanNext  *handle
+	dl          atomic.Pointer[deadlines] // nil until a deadline is set
+	rsig        core.Signal               // lazy: its channel is made by the first wait
+	wsig        core.Signal
+	dsig        *core.Signal // session lock, nil until a datagram wait or splice
+	dmu         sync.Mutex   // serialises datagram reads (lock level L0, after rmu)
 	rmu         sync.Mutex
 	wmu         sync.Mutex
-	spliceOwned bool         // under spliceOwners
-	rwaiters    atomic.Int32 // WaitReadable calls and the reads inside their wait, for passing the wake on
+	spliceOwned bool // under spliceOwners
 }
 
 // newHandle makes the handle of st (under the lock).
 func (c *Conn) newHandle(st *core.Stream) *handle {
 	h := &handle{c: c, st: st}
-	h.rsig.Hook = h.readChanged
 	c.handles++
-	st.SetSignals(&h.rsig, &h.wsig, &h.dsig)
+	st.SetSignals(&h.rsig, &h.wsig, nil)
 	return h
 }
 
@@ -52,109 +49,102 @@ func (c *Conn) newHandle(st *core.Stream) *handle {
 // section, at the latest at its orphan sweep (Conn.orphanSweepLocked).
 func cleanupHandle(h *handle) { h.c.orphans.push(h) }
 
-// deadlines are a handle's read and write deadlines, allocated when the
-// first one is set.
-type deadlines struct{ r, w deadline }
-
-func (h *handle) deadlines() *deadlines {
-	if d := h.dl.Load(); d != nil {
-		return d
-	}
-	d := &deadlines{}
-	d.r.expired = h.rsig.Hook // the read deadline makes the stream readable
-	h.dl.CompareAndSwap(nil, d)
-	return h.dl.Load()
-}
-
-// rwait and wwait return the channels a blocked read or write selects on:
-// nil while no deadline was ever set (setting one wakes the call, which
-// then selects on the new channel).
-func (h *handle) rwait() chan struct{} {
-	if d := h.dl.Load(); d != nil {
-		return d.r.wait()
-	}
-	return nil
-}
-
-func (h *handle) wwait() chan struct{} {
-	if d := h.dl.Load(); d != nil {
-		return d.w.wait()
-	}
-	return nil
-}
-
-// setDeadline moves a deadline and wakes a call blocked without one.
-func (h *handle) setDeadline(read, write bool, t time.Time) {
-	d := h.deadlines()
-	if read {
-		d.r.set(t, h.c.clk.source())
-	}
-	if write {
-		d.w.set(t, h.c.clk.source())
-	}
-	// The one wake of a slot outside the core: deadlines are the handle's
-	// own condition, which the core knows nothing of.
-	h.c.locked(func() {
-		if read {
-			h.rsig.FireLocked()
-			h.dsig.FireLocked()
-		}
-		if write {
-			h.wsig.FireLocked()
-		}
-	})
-}
-
 // released ends the handle's share of the session once the core released
 // its stream (Session.Release, ReleaseSend, ReleaseRecv, Reject report it),
 // under the lock.
 func (h *handle) released(now bool) {
 	if now {
+		// Stream methods and splices keep the wrapper alive through this
+		// call. For an orphan the cleanup has already run and Stop is inert.
+		h.cleanup.Stop()
 		h.c.handles--
-		h.stopDeadlines()
 	}
-}
-
-func (h *handle) stopDeadlines() {
-	if d := h.dl.Load(); d != nil {
-		d.r.stop()
-		d.w.stop()
-	}
+	h.cancelReleasedDeadlines()
 }
 
 // ---- waiting ----
 
+type streamWait uint8
+
+const (
+	waitRead streamWait = iota
+	waitWrite
+	waitDatagram
+	waitPacket // bytes or datagrams
+)
+
+// Install the datagram slot under the same lock as the readiness check.
+// Once published it stays with the handle, including after stream release.
+func (h *handle) datagramSignalLocked() *core.Signal {
+	if h.dsig == nil {
+		h.dsig = new(core.Signal)
+		h.st.SetSignals(&h.rsig, &h.wsig, h.dsig)
+	}
+	return h.dsig
+}
+
+func (h *handle) waitSignalsLocked(kind streamWait) (*core.Signal, *core.Signal) {
+	switch kind {
+	case waitWrite:
+		return &h.wsig, nil
+	case waitDatagram:
+		return h.datagramSignalLocked(), nil
+	case waitPacket:
+		return &h.rsig, h.datagramSignalLocked()
+	default:
+		return &h.rsig, nil
+	}
+}
+
 // waitOn runs try under the session lock until it reports done or fails,
-// waiting between tries for the core to wake one of the handle's slots
-// (a, and b when given: what the try waits for changed), ctx or the
-// deadline dl. A try that is not done is followed, under the same lock,
+// waiting between tries for the relevant slots, ctx or the deadline.
+// A try that is not done is followed, under the same lock,
 // by drain: it empties the slots of tokens fired for changes the try
 // already saw, so a change after the unlock wakes them again, and a lazy
 // slot gets its channel only once a wait needs it. When the critical
 // section panics the session is closed (unlock) and its error returned.
-// It returns the try's error as the API's, or (cut) the end of ctx or dl.
-func (h *handle) waitOn(ctx context.Context, a, b *core.Signal, dl func() chan struct{}, try func() (bool, error), wait func()) (cut bool, err error) {
+// It returns the try's error as the API's, or (cut) the end of ctx or the deadline.
+func (h *handle) waitOn(ctx context.Context, kind streamWait, try func() (bool, error), wait func() *core.BudgetWait) (cut bool, err error) {
 	c := h.c
 	done := ctx.Done()
+	var released *core.BudgetWait
+	var a, b *core.Signal
+	expired := h.readDeadlinePassed
+	if kind == waitWrite {
+		expired = h.writeDeadlinePassed
+	}
 	for {
 		var ok, ran bool
 		c.locked(func() {
-			if ok, err = try(); !ok && err == nil {
-				a.Drain()
+			released.Claim()
+			ok, err = try()
+			// Do not offer this same refund to another waiter until
+			// this attempt spends it or finds it no longer useful.
+			released.Recycle()
+			released = nil
+			if !ok && err == nil {
+				if expired() {
+					cut, err = true, os.ErrDeadlineExceeded
+					ran = true
+					return
+				}
+				a, b = h.waitSignalsLocked(kind)
+				a.Arm()
 				if b != nil {
-					b.Drain()
+					b.Arm()
 				}
 				if wait != nil {
-					wait()
+					released = wait()
 				}
 			}
 			ran = true
 		})
 		switch {
 		case !ran:
+			released.Recycle()
 			return false, c.closedErr()
 		case ok || err != nil:
-			return false, apiErr(err)
+			return cut, apiErr(err)
 		}
 		var bc <-chan struct{}
 		if b != nil {
@@ -163,38 +153,28 @@ func (h *handle) waitOn(ctx context.Context, a, b *core.Signal, dl func() chan s
 		select {
 		case <-a.C:
 		case <-bc:
+		case <-released.Done():
 		case <-done:
+			cut = true
+		}
+		a.Leave()
+		if b != nil {
+			b.Leave()
+		}
+		if cut {
+			released.Recycle()
 			return true, ctx.Err()
-		case <-dl():
-			return true, os.ErrDeadlineExceeded
 		}
 	}
 }
 
-// awaitRead waits for the receiving part (and with dgram for the stream's
-// datagrams too) as waitOn does, within the read deadline. Every read that
-// waits goes through it.
-func (h *handle) awaitRead(ctx context.Context, dgram bool, try func() (bool, error)) error {
-	var b *core.Signal
-	if dgram {
-		b = &h.dsig
-	}
-	h.rwaiters.Add(1)
-	_, err := h.waitOn(ctx, &h.rsig, b, h.rwait, try, nil)
-	h.passReadWake(1)
-	h.rwaiters.Add(-1)
+// awaitRead waits for bytes (or for waitPacket, bytes or datagrams).
+func (h *handle) awaitRead(ctx context.Context, kind streamWait, try func() (bool, error)) error {
+	_, err := h.waitOn(ctx, kind, try, nil)
+	// Other readers may be waiting for the same arrival. Leave has
+	// already withdrawn this read, so only another waiter gets a token.
+	h.rsig.Fire()
 	return err
-}
-
-// passReadWake hands the receiving part's one wake token on to the other
-// waiters: the token a waiter or read consumed may be the arrival the
-// others wait for too, and the slot holds a single token. A woken waiter
-// that finds nothing readable drains it again, so passing costs only a
-// spurious pass of the loop. others counts the callers' own entries in rwaiters.
-func (h *handle) passReadWake(others int32) {
-	if h.rwaiters.Load() > others {
-		h.c.locked(h.rsig.FireLocked)
-	}
 }
 
 // awaitWrite waits for the sending part as waitOn does, within the write
@@ -204,18 +184,18 @@ func (h *handle) passReadWake(others int32) {
 // part ended), or this does when ctx or the deadline cut it. Every write
 // that waits goes through it; the caller holds wmu, so no other write
 // shares the slot.
-func (h *handle) awaitWrite(ctx context.Context, room bool, try func() (bool, error)) error {
+func (h *handle) awaitWrite(ctx context.Context, room bool, buf *core.Buf, try func() (bool, error)) error {
 	c := h.c
-	var wait func()
+	var wait func() *core.BudgetWait
 	if room {
-		wait = func() { c.s.WaitWrite(h.st) }
+		wait = func() *core.BudgetWait { return c.s.WaitWriteRoom(h.st, buf) }
 	}
-	cut, err := h.waitOn(ctx, &h.wsig, nil, h.wwait, func() (bool, error) {
+	cut, err := h.waitOn(ctx, waitWrite, func() (bool, error) {
 		c.s.SetNow(c.clk.now())
 		return try()
 	}, wait)
-	if cut && room {
-		c.locked(func() { c.s.EndWaitWrite(h.st) }) // the one end of the wait the core cannot see
+	if room && (cut || err != nil) {
+		c.locked(func() { c.s.EndWaitWrite(h.st) })
 	}
 	return err
 }
@@ -227,7 +207,7 @@ func (h *handle) read(p []byte) (int, error) {
 	defer h.rmu.Unlock()
 	c := h.c
 	n, eof := 0, false
-	err := h.awaitRead(context.Background(), false, func() (bool, error) {
+	err := h.awaitRead(context.Background(), waitRead, func() (bool, error) {
 		var fin bool
 		var err error
 		n, fin, err = c.s.Read(h.st, p)
@@ -277,95 +257,43 @@ func (h *handle) tryRead(p []byte) (int, error) {
 	})
 }
 
-// readDeadlinePassed reports whether the read deadline has passed.
-func (h *handle) readDeadlinePassed() bool {
-	d := h.dl.Load()
-	return d != nil && isClosed(d.r.wait())
-}
-
-// readNote is a pending NotifyReadable call. done is set by the one that
-// wins it: the call of f or stop.
-type readNote struct {
-	f    func()
-	h    *handle
-	done atomic.Bool
-}
-
-// notifyReadable registers f for the next time the receiving part is
-// readable (ReadReady, the same test as WaitReadable and Read) or the read
-// deadline passes. The note is published before the test, under the
-// session lock: a change after the test queues rsig, whose Hook
-// (readChanged) runs after the unlock and sees the note, and a deadline
-// that passes after it calls the same hook. Every event tests again, so
-// none is lost to a token another waiter took.
+// The hook pointer is also the registration identity. Removing it wins
+// the race between delivery and cancellation, and allows f to register
+// the next notification before returning.
 func (h *handle) notifyReadable(f func()) func() bool {
-	n := &readNote{f: f, h: h}
-	if !h.rnote.CompareAndSwap(nil, n) {
+	slot := &h.rsig.Hook
+	var hook func()
+	stop := func() bool { return slot.CompareAndSwap(&hook, nil) }
+	hook = func() {
+		if h.readableNow() && stop() {
+			f()
+		}
+	}
+	if !slot.CompareAndSwap(nil, &hook) {
 		panic("zmux: NotifyReadable while a call is pending")
 	}
-	ready := h.readDeadlinePassed()
-	h.c.peek(func() {
-		h.rsig.Make() // the core wakes (and the driver calls the Hook of) a slot with its channel only
-		if !ready {
-			r, end := h.c.s.ReadReady(h.st)
-			ready = r > 0 || end
-		}
-	})
-	if ready {
-		n.fire()
-	}
-	return n.stop
-}
-
-// readChanged is rsig's Hook and the read deadline's expiry: it calls the
-// pending note's f if the part is readable now. It runs outside the
-// session lock.
-func (h *handle) readChanged() {
-	if n := h.rnote.Load(); n != nil && h.readableNow() {
-		n.fire()
-	}
+	// Publish before checking. A racing delivery rechecks readiness too.
+	hook()
+	return stop
 }
 
 // readableNow reports whether TryRead would return anything but
 // ErrWouldBlock (a concurrent blocked Read aside).
 func (h *handle) readableNow() bool {
-	if h.readDeadlinePassed() {
-		return true
-	}
 	ready := false
 	h.c.peek(func() {
 		n, end := h.c.s.ReadReady(h.st)
-		ready = n > 0 || end
+		ready = n > 0 || end || h.readDeadlinePassed()
 	})
 	return ready
-}
-
-// fire calls f unless the note was fired or stopped already. The note is
-// unpublished first, so f may register the next one.
-func (n *readNote) fire() {
-	if n.done.CompareAndSwap(false, true) {
-		n.h.rnote.CompareAndSwap(n, nil)
-		n.f()
-	}
-}
-
-// stop is NotifyReadable's stop.
-func (n *readNote) stop() bool {
-	if n.done.CompareAndSwap(false, true) {
-		n.h.rnote.CompareAndSwap(n, nil)
-		return true
-	}
-	return false
 }
 
 // awaitReadable waits as a read does, within the read deadline, for data
 // or the part's end, without taking any.
 func (h *handle) awaitReadable(ctx context.Context) error {
 	c := h.c
-	h.rwaiters.Add(1)
-	defer h.rwaiters.Add(-1)
-	defer func() { h.passReadWake(1) }()
-	cut, err := h.waitOn(ctx, &h.rsig, nil, h.rwait, func() (bool, error) {
+	defer h.rsig.Fire() // hand the arrival on to any remaining readers
+	cut, err := h.waitOn(ctx, waitRead, func() (bool, error) {
 		n, end := c.s.ReadReady(h.st)
 		return n > 0 || end, nil
 	}, nil)
@@ -396,7 +324,7 @@ func (h *handle) write(ctx context.Context, p []byte) (int, error) {
 	defer h.wmu.Unlock()
 	c := h.c
 	total := 0
-	err := h.awaitWrite(ctx, true, func() (bool, error) {
+	err := h.awaitWrite(ctx, true, nil, func() (bool, error) {
 		n, err := c.s.Write(h.st, p[total:], false)
 		total += n
 		return total == len(p), err
@@ -411,7 +339,7 @@ func (h *handle) writeBatch(b *core.Batch) (int, error) {
 	defer h.wmu.Unlock()
 	c := h.c
 	total := 0
-	err := h.awaitWrite(context.Background(), true, func() (bool, error) {
+	err := h.awaitWrite(context.Background(), true, nil, func() (bool, error) {
 		n, err := c.s.WriteBatch(h.st, b, total)
 		total += n
 		return total == b.Len(), err
@@ -452,7 +380,7 @@ func (h *handle) flush() error {
 	defer h.wmu.Unlock()
 	c := h.c
 	target, flushed := uint64(0), false
-	return h.awaitWrite(context.Background(), false, func() (bool, error) {
+	return h.awaitWrite(context.Background(), false, nil, func() (bool, error) {
 		if !flushed {
 			t, err := c.s.Flush(h.st)
 			if err != nil {
@@ -491,19 +419,19 @@ const (
 
 func newStream(h *handle) *Stream {
 	s := &Stream{h: h}
-	runtime.AddCleanup(s, cleanupHandle, h)
+	h.cleanup = runtime.AddCleanup(s, cleanupHandle, h)
 	return s
 }
 
 func newSendStream(h *handle) *SendStream {
 	s := &SendStream{h: h}
-	runtime.AddCleanup(s, cleanupHandle, h)
+	h.cleanup = runtime.AddCleanup(s, cleanupHandle, h)
 	return s
 }
 
 func newReceiveStream(h *handle) *ReceiveStream {
 	s := &ReceiveStream{h: h}
-	runtime.AddCleanup(s, cleanupHandle, h)
+	h.cleanup = runtime.AddCleanup(s, cleanupHandle, h)
 	return s
 }
 
@@ -604,6 +532,9 @@ func (s *Stream) CancelRead(code StreamErrorCode) { defer runtime.KeepAlive(s); 
 
 // SetReadDeadline sets the read deadline.
 func (s *Stream) SetReadDeadline(t time.Time) error {
+	if s == nil || s.h == nil {
+		return net.ErrClosed
+	}
 	defer runtime.KeepAlive(s)
 	s.h.setDeadline(true, false, t)
 	return nil
@@ -611,6 +542,9 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 
 // SetWriteDeadline sets the write deadline.
 func (s *Stream) SetWriteDeadline(t time.Time) error {
+	if s == nil || s.h == nil {
+		return net.ErrClosed
+	}
 	defer runtime.KeepAlive(s)
 	s.h.setDeadline(false, true, t)
 	return nil
@@ -618,6 +552,9 @@ func (s *Stream) SetWriteDeadline(t time.Time) error {
 
 // SetDeadline sets both deadlines.
 func (s *Stream) SetDeadline(t time.Time) error {
+	if s == nil || s.h == nil {
+		return net.ErrClosed
+	}
 	defer runtime.KeepAlive(s)
 	s.h.setDeadline(true, true, t)
 	return nil
@@ -655,6 +592,9 @@ func (s *SendStream) CancelWrite(code StreamErrorCode) {
 
 // SetWriteDeadline sets the write deadline.
 func (s *SendStream) SetWriteDeadline(t time.Time) error {
+	if s == nil || s.h == nil {
+		return net.ErrClosed
+	}
 	defer runtime.KeepAlive(s)
 	s.h.setDeadline(false, true, t)
 	return nil
@@ -691,6 +631,9 @@ func (s *ReceiveStream) CancelRead(code StreamErrorCode) {
 
 // SetReadDeadline sets the read deadline.
 func (s *ReceiveStream) SetReadDeadline(t time.Time) error {
+	if s == nil || s.h == nil {
+		return net.ErrClosed
+	}
 	defer runtime.KeepAlive(s)
 	s.h.setDeadline(true, false, t)
 	return nil
@@ -748,10 +691,9 @@ type StreamStats struct {
 	DatagramsSent, DatagramsReceived         uint64
 	DatagramsDroppedRecv                     uint64
 	DatagramBytesSent, DatagramBytesReceived uint64
-	// SendBuffered is a gauge of written bytes not yet released (unsent;
-	// unacknowledged in multipath), RecvBuffered of received bytes not yet
-	// read, RecvWindow of the current receive window.
-	SendBuffered, RecvBuffered, RecvWindow uint64
+	// SendBuffered counts unsent bytes. Retained counts distinct unacknowledged
+	// bytes on multipath sessions.
+	SendBuffered, Retained, RecvBuffered, RecvWindow uint64
 	// PipeID is the pipe the sending direction is bound to under the
 	// affinity scheduler while PipeBound is true; pipe 0 is a pipe, so an
 	// unbound direction reports PipeBound false (and PipeID 0).
@@ -767,7 +709,7 @@ func (h *handle) stats() StreamStats {
 			BytesAcknowledged: in.BytesAcknowledged, BytesReceived: in.BytesReceived, BytesRead: in.BytesRead,
 			DatagramsSent: in.DatagramsSent, DatagramsReceived: in.DatagramsReceived,
 			DatagramsDroppedRecv: in.DatagramsDroppedRecv, DatagramBytesSent: in.DatagramBytesSent,
-			DatagramBytesReceived: in.DatagramBytesReceived, SendBuffered: in.SendBuffered,
+			DatagramBytesReceived: in.DatagramBytesReceived, SendBuffered: in.SendBuffered, Retained: in.Retained,
 			RecvBuffered: in.RecvBuffered, RecvWindow: in.RecvWindow, PipeID: PipeID(in.Pipe), PipeBound: in.PipeBound}
 	})
 }

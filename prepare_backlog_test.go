@@ -23,7 +23,7 @@ func TestPreparePipeBacklogOnly(t *testing.T) {
 		{"plain", nopWriter{}, false},
 	} {
 		t.Run(x.name, func(t *testing.T) {
-			c := &Conn{cfg: &Config{}}
+			c := &Conn{cfg: &defaultDriverConfig}
 			a, err := c.preparePipe(0, PipeIO{R: io.NopCloser(nil), W: x.w}, PipeIO{W: x.w}, singleLowWater)
 			if err != nil {
 				t.Fatal(err)

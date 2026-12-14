@@ -487,7 +487,9 @@ func (f *flushingHalf) Abort(error)               { f.aborts.Add(1); close(f.flu
 func TestImmediateCloseLingersUntilAbort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := &flushingHalf{flushed: make(chan struct{})}
-		c := &Conn{cfg: &Config{}}
+		// This guard ends host I/O even with the protocol clock frozen.
+		clk := timeshim.NewFake(time.Unix(1, 0))
+		c := &Conn{cfg: &defaultDriverConfig, clk: newClock(NewClockDomain(clk))}
 		pd := &pipeDrv{c: c, hc: newHalfCloser(PipeIO{W: w})}
 		a := newAttachment(nil, true)
 		a.attach(pd)

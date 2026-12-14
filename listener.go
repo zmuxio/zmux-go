@@ -29,8 +29,8 @@ import (
 // ListenerConfig configures a Listener under the Settings rules of the
 // package documentation. These are safety bounds: the zero value of every
 // field selects its stated default. A negative FirstRecordTimeout is no
-// timeout and a negative MemoryBudget unlimited; any other negative
-// value makes NewListener fail with ErrInvalidConfig.
+// timeout, and negative SessionReceiveGrowthLimit values
+// remove their respective bounds.
 type ListenerConfig struct {
 	// WrapPipe, when set, is called once for every carrier the listener
 	// takes, whatever fed it (Serve, HandlePipe, the HTTP,
@@ -42,8 +42,10 @@ type ListenerConfig struct {
 	// as one p.
 	//
 	// While it runs the carrier holds its slots (MaxPending,
-	// MaxPendingPerSource), and Config.HandshakeTimeout bounds it: ctx
-	// ends at that bound, and p is closed then. FirstRecordTimeout runs from its return. The listener sets p's
+	// MaxPendingPerSource). Config.HandshakeTimeout bounds WrapPipe and
+	// the handshake of any new halves. FirstRecordTimeout starts once
+	// the resulting carrier is established. At the handshake bound ctx ends and the
+	// uncommitted carrier is closed. The listener sets p's
 	// Carrier, Label and FateGroup on the result, whose halves, Framing,
 	// WriteOverhead and Variant are WrapPipe's (p.Variant, the admission's
 	// Decision.Variant, stays where the result has none). An error, or the bound, closes p and counts a setup
@@ -94,10 +96,9 @@ type ListenerConfig struct {
 	// own: it must return promptly, well within the peer's handshake or
 	// join timeout.
 	OnReject func(RejectInfo) RejectAction
-	// OnMemoryPressure is called with the bytes in use and the budget when
-	// pressure starts (used >= budget) and when it ends, outside every
-	// lock, one call at a time; it may close sessions.
-	OnMemoryPressure func(used, budget int64)
+	// MemoryBudget covers all sessions and carrier admissions of this listener.
+	// Nil creates a private 1 GiB budget. It overrides Config.MemoryBudget.
+	MemoryBudget *MemoryBudget
 	// Admission, when set, decides on every carrier of the listener,
 	// whatever entry point took it (Serve, HandlePipe, the HTTP, exchange
 	// and upgrade handlers, the QUIC and WebTransport adapters), before
@@ -134,7 +135,7 @@ type ListenerConfig struct {
 	// settings stay the listener's: ListenerConfig.MemoryBudget replaces
 	// the returned MemoryBudget as it replaces Config's, the carrier-level
 	// bounds (split pairing, the handshake of a join in early data,
-	// WrapPipe) use Config.HandshakeTimeout, and the returned Clock must
+	// WrapPipe) use Config.HandshakeTimeout, and the returned ClockDomain must
 	// be nil or Config's. A returned Config that violates that or is
 	// invalid for a server session (ErrInvalidConfig), an error and a
 	// panic close the carrier without a byte, counted as rejected; an
@@ -162,7 +163,6 @@ type ListenerConfig struct {
 const (
 	defaultMaxSuspended = 1024
 	defaultBacklog      = 1024
-	defaultMemoryBudget = 1 << 30
 	// The default source prefixes: an IPv4 address on its own, an IPv6
 	// address to its /64.
 	defaultSourcePrefixV4 = 32
@@ -182,9 +182,8 @@ func (f WrapPipeFunc) WrapPipe(ctx context.Context, p PipeIO, hint PipeHint) (Pi
 	return f(ctx, p, hint)
 }
 
-// resolve returns c with every default filled in, or the configuration
-// error.
-func (c *ListenerConfig) resolve() (ListenerConfig, error) {
+// resolve fills in listener defaults and resolves the base session config.
+func (c *ListenerConfig) resolve(cc *core.Config) (ListenerConfig, error) {
 	var r ListenerConfig
 	if c != nil {
 		r = *c
@@ -200,7 +199,7 @@ func (c *ListenerConfig) resolve() (ListenerConfig, error) {
 		return r, err
 	}
 	r.Config = r.Config.Clone()
-	if _, err := r.Config.coreConfig(core.RoleResponder, core.RoleResponder); err != nil {
+	if *cc, err = r.Config.coreConfig(core.RoleResponder, core.RoleResponder); err != nil {
 		return r, fmt.Errorf("ListenerConfig.Config: %w", err)
 	}
 	if v, ok := r.WrapPipe.(interface{ Validate() error }); ok {
@@ -331,11 +330,12 @@ type FirstBytes struct {
 // Close stops accepting; Shutdown also closes the accepted sessions
 // gracefully. Its locks are leaves: none takes a session lock while held.
 type Listener struct {
-	cfg         ListenerConfig
-	pairing     core.SplitPairing
-	shutdownCtx context.Context
-	stopCtx     context.Context
-	clk         timeshim.Clock
+	pressureSubscriptions map[*func()]struct{}
+	cfg                   ListenerConfig
+	pairing               core.SplitPairing
+	shutdownCtx           context.Context
+	stopCtx               context.Context
+	clk                   timeshim.Clock
 	// lim holds the limits in effect (SetLimits); cfg keeps none.
 	lim atomic.Pointer[ListenerLimits]
 	// The suspended sessions in suspension order (Conn.suspPrev and
@@ -360,17 +360,13 @@ type Listener struct {
 	// while holding mu or a session lock. Lock order elsewhere: session
 	// lock, then mu, then the registry shard; the setup gap of a bootstrap
 	// (leave, enqueue) holds none.
-	pmu    sync.Mutex
-	suspMu sync.Mutex // protects the global oldest-first suspension limit
-	// served is set by the first carrier: SetLimits starts the memory
-	// watcher only on a listener that serves.
-	served       atomic.Bool
-	watching     atomic.Bool // the memory-pressure watcher was started (startWatch)
-	stallKey     [32]byte    // drawn by NewListener
-	closed       bool        // under mu
-	draining     bool        // under mu: policy for new bootstraps
-	shuttingDown bool        // under mu
-	queueHeld    int         // under mu: published sessions that reserved a place in accept and are not queued yet
+	pmu          sync.Mutex
+	suspMu       sync.Mutex // protects the global oldest-first suspension limit
+	stallKey     [32]byte   // drawn by NewListener
+	closed       bool       // under mu
+	draining     bool       // under mu: policy for new bootstraps
+	shuttingDown bool       // under mu
+	queueHeld    int        // under mu: published sessions that reserved a place in accept and are not queued yet
 }
 
 // ListenerStats are the counts of a listener since it was made. The
@@ -505,7 +501,8 @@ const MaxInstanceIDLen = 8
 // invalid for a server session, an invalid Admission or a WrapPipe whose
 // Validate fails is ErrInvalidConfig.
 func NewListener(cfg *ListenerConfig) (*Listener, error) {
-	r, err := cfg.resolve()
+	var cc core.Config
+	r, err := cfg.resolve(&cc)
 	if err != nil {
 		return nil, err
 	}
@@ -519,11 +516,10 @@ func NewListener(cfg *ListenerConfig) (*Listener, error) {
 	lim := l.cfg.ListenerLimits
 	l.cfg.ListenerLimits = ListenerLimits{} // lim is the only live copy
 	l.storeAdmissionLimits(&lim)
-	var limit uint64 // unlimited
-	if lim.MemoryBudget > 0 {
-		limit = uint64(lim.MemoryBudget)
+	if l.cfg.MemoryBudget == nil {
+		l.cfg.MemoryBudget = new(MemoryBudget)
 	}
-	l.budget = core.NewListenerBudget(limit)
+	l.budget = cc.RegisterListener(l.cfg.MemoryBudget.ledger(), lim.SessionReceiveGrowthLimit)
 	if a := l.cfg.Admission; a != nil {
 		l.stallMax = a.r.stallMax
 	} else {
@@ -532,34 +528,16 @@ func NewListener(cfg *ListenerConfig) (*Listener, error) {
 	return l, nil
 }
 
-// startWatch starts the memory-pressure watcher with the first carrier
-// the listener takes, so that a listener that never serves owns no
-// goroutine; Close stops it (one started after Close returns at once).
-func (l *Listener) startWatch() {
-	l.served.Store(true)
-	if l.budget.Limit() == 0 || l.watching.Load() || !l.watching.CompareAndSwap(false, true) {
-		return
-	}
-	labels.Go(context.Background(), "listener-budget", func() { l.watchBudget() })
-}
-
-// MemoryUsed reports the bytes charged to the listener's memory budget,
-// in the unit of ListenerConfig.MemoryBudget.
+// MemoryUsed reports committed bytes across the shared budget.
 func (a *ListenerAdapter) MemoryUsed() int64 { return int64(a.budget.Used()) }
 
-// MemoryPressure reports whether the memory charged to the listener's
-// budget is above ListenerConfig.MemoryBudget: an adapter that buffers a
-// carrier's data outside a session (the exchange carrier) then takes no
-// more.
+// MemoryPressure reports the shared pressure state.
 func (a *ListenerAdapter) MemoryPressure() bool { return a.budget.Pressure() }
 
 // ChargeMemory reserves bytes before an adapter takes ownership of data.
 // It reports whether the bytes fit. A negative delta releases a prior charge.
 func (a *ListenerAdapter) ChargeMemory(delta int64) bool {
-	if delta > 0 {
-		return a.budget.TryCharge(uint64(delta))
-	}
-	return a.budget.Release(uint64(-delta))
+	return a.budget.AdjustCarrier(delta)
 }
 
 // HasAdmission reports whether the listener runs an admission
@@ -578,30 +556,6 @@ func (a *ListenerAdapter) FirstRecordTimeout() time.Duration { return a.lim.Load
 // listener's sessions.
 func (a *ListenerAdapter) HandshakeTimeout() time.Duration { return a.cfg.Config.handshakeTimeout() }
 
-// watchBudget is the serial context of the memory budget: it calls the
-// pressure hook and, under pressure, closes suspended sessions holding the
-// most memory first.
-func (l *Listener) watchBudget() {
-	for {
-		select {
-		case <-l.budget.Changed:
-		case <-l.done:
-			return
-		}
-		over := l.budget.Pressure()
-		if h := l.cfg.OnMemoryPressure; h != nil {
-			h(int64(l.budget.Used()), int64(l.budget.Limit()))
-		}
-		for over && l.budget.Pressure() {
-			candidate := l.largestSuspended()
-			if candidate.c == nil {
-				break
-			}
-			candidate.close()
-		}
-	}
-}
-
 // A suspension ticket identifies a particular suspension of a session.
 // The session lock serializes its last validation with resume and close.
 type suspension struct {
@@ -618,26 +572,24 @@ func (t suspension) close() {
 	})
 }
 
-func (l *Listener) largestSuspended() suspension {
-	l.suspMu.Lock()
-	cs := make([]suspension, 0, l.suspN)
-	for c := l.suspHead; c != nil; c = c.suspNext {
-		cs = append(cs, suspension{c, c.suspGeneration})
-	}
-	l.suspMu.Unlock()
-	var best suspension
-	var most uint64
-	for _, ticket := range cs {
-		c := ticket.c
-		c.peek(func() {
-			if c.suspGeneration == ticket.generation && c.s.State() == core.StateSuspended {
-				if m := c.s.Charged(); best.c == nil || m > most {
-					best, most = ticket, m
-				}
-			}
-		})
-	}
-	return best
+func (t suspension) SuspendedBytes() (uint64, bool) {
+	var n uint64
+	var ok bool
+	c := t.c
+	c.peek(func() {
+		if c.suspGeneration == t.generation && c.s.State() == core.StateSuspended {
+			n, ok = c.s.NetReleasable(), true
+		}
+	})
+	return n, ok
+}
+func (t suspension) CloseSuspended() {
+	c := t.c
+	c.locked(func() {
+		if c.suspGeneration == t.generation && c.s.State() == core.StateSuspended && c.s.Config().Budget.Exhausted() {
+			c.s.CloseResumeTimeout()
+		}
+	})
 }
 
 // Accept returns a session published by a completed bootstrap. When it
@@ -672,14 +624,17 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 // Close stops the listener at once: Accept returns net.ErrClosed, Serve
 // returns net.ErrClosed and closes its net.Listener, every new carrier
 // is refused, joins and resumptions included, the admissions,
-// handshakes and pairing waits in progress are cancelled, and the
-// memory-pressure watcher stops. It does not block; sessions already
+// handshakes and pairing waits in progress are cancelled. It does not block; sessions already
 // accepted continue, without new pipes from the listener (Shutdown ends
 // them), and those still waiting for Accept are aborted.
 func (l *Listener) Close() error {
 	l.mu.Lock()
 	if !l.closed {
 		l.closed = true
+		for cancel := range l.pressureSubscriptions {
+			(*cancel)()
+		}
+		l.pressureSubscriptions = nil
 		l.stopCancel()
 		close(l.done)
 		if !l.shuttingDown {
@@ -880,28 +835,20 @@ func (l *Listener) take(hint PipeHint, wait *attachment) (func(context.Context) 
 	}, nil
 }
 
-// awaitPresented waits, within the handshake timeout, for the session
-// whose Locator k went out in parameters before the session was
-// registered (a peer that read them may join at once), and returns it
-// once registered; nil at once when no such session is pending, and when
-// it is dropped (refused, failed, the listener closed) or the wait ends.
-func (l *Listener) awaitPresented(ctx context.Context, k string) *Conn {
-	done := l.registry.pendingLocator(k)
-	if done == nil {
-		return nil
-	}
-	bound, cancel := timeshim.WithTimeout(ctx, l.clk, l.cfg.Config.handshakeTimeout())
-	defer cancel()
+// awaitPresented uses the same deadline as the rest of the incoming Join.
+func (l *Listener) awaitPresented(ctx context.Context, k string, done <-chan struct{}, deadline time.Time) *Conn {
+	t := timeshim.NewTimerAt(l.clk, deadline)
+	defer t.Stop()
 	l.st.pendingJoins.Add(1)
 	defer l.st.pendingJoins.Add(-1)
 	select {
 	case <-done:
-	case <-bound.Done():
-		return nil
+		return l.registry.lookup(k)
+	case <-t.C:
+	case <-ctx.Done():
 	case <-l.stopCtx.Done():
-		return nil
 	}
-	return l.registry.lookup(k)
+	return nil
 }
 
 // stopCause is err for a carrier's setup that ended with the listener: a
@@ -923,8 +870,12 @@ func (l *Listener) wrapPipe(ctx context.Context, p PipeIO, hint PipeHint, wait *
 	if wrap == nil {
 		return p, nil
 	}
-	ctx, cancel := timeshim.WithTimeout(ctx, l.clk, l.cfg.Config.handshakeTimeout())
+	deadline := l.handshakeDeadline(time.Time{})
+	ctx, cancel := timeshim.WithDeadline(ctx, l.clk, deadline)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return l.wrapFailed(p, PipeIO{}, err)
+	}
 	// A layer that does not watch ctx is interrupted by closing p, through
 	// the closer every failure below shares.
 	interrupt := interruptOnCancel(ctx, func() { closePipe(p) })
@@ -981,6 +932,17 @@ func (l *Listener) wrapPipe(ctx context.Context, p PipeIO, hint PipeHint, wait *
 	} else {
 		q.own = p.own
 	}
+	// Only newly introduced halves can still need a handshake.
+	layer := q
+	if carrierio.SameHalf(unprefixed(q.R), unprefixed(p.R)) {
+		layer.R = nil
+	}
+	if carrierio.SameHalf(unprefixed(q.W), unprefixed(p.W)) {
+		layer.W = nil
+	}
+	if err := l.carrierHandshake(ctx, layer, deadline, nil); err != nil {
+		return l.wrapFailed(p, q, err)
+	}
 	q = owned(q)
 	q.Carrier, q.Label, q.FateGroup = p.Carrier, p.Label, p.FateGroup
 	if q.Variant == "" {
@@ -1022,17 +984,41 @@ func (l *Listener) handleAdmitted(ctx context.Context, hint PipeHint, wait *atta
 }
 
 func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment) error {
+	started := l.clk.Now()
 	flight, err := reserveReceiveFlight(l.budget, wait.pipe.R)
 	if err != nil {
 		l.st.rejected.Add(1)
 		return err
 	}
-	defer flight.release()
-	if l.cfg.WrapPipe != nil {
-		// The layer reads the carrier: it starts once the carrier below
-		// it is complete.
-		if err := l.awaitHandshake(ctx, wait.pipe); err != nil {
+	wait.classification = &flight
+	defer func() { wait.classification = nil; flight.release() }()
+	defer func() {
+		wait.boot.release()
+		wait.boot = nil
+	}()
+	present := func() {
+		p := wait.pipe
+		admitted := hint.Admitted
+		if v := carrierPeer(p); v != nil {
+			admitted = v
+		}
+		wait.boot = l.prepareSession(ctx, p, admitted, hint.Source)
+		l.present(ctx, p, wait.boot, wait.outerReadyAt.IsZero())
+	}
+	if wait.outerReadyAt.IsZero() {
+		// Without admission or a transform the responder may send its
+		// parameters while the carrier still holds its early input.
+		var preSend func()
+		if l.cfg.WrapPipe == nil && wait.pipe.R != nil && wait.pipe.W != nil && wait.head == nil {
+			preSend = present
+		}
+		if err := l.awaitHandshake(ctx, wait.pipe, preSend); err != nil {
 			return err
+		}
+		wait.outerReadyAt = l.clk.Now()
+		if bp := wait.boot; bp != nil && bp.c != nil {
+			c := bp.c
+			c.locked(func() { c.s.StartHandshakeClock(c.clk.now()) })
 		}
 	}
 	var early *bootParams // prepared when the layer asks for its parameters
@@ -1048,6 +1034,13 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 		}}
 	}
 	p, err := l.wrapPipe(ctx, wait.pipe, hint, wait)
+	established := wait.outerReadyAt
+	if l.cfg.WrapPipe != nil {
+		established = l.clk.Now()
+	}
+	if log := l.cfg.Logger; log != nil && l.cfg.WrapPipe != nil {
+		log.DebugContext(ctx, "zmux: carrier transform completed", "elapsed", l.clk.Now().Sub(started), "error", err)
+	}
 	if cr := (*carriedRefusalError)(nil); errors.As(err, &cr) {
 		if !early.refuseCarried(hint.FirstBytes, cr.q, cr.close) {
 			closePipe(cr.q)
@@ -1066,8 +1059,7 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 		// A carrier whose head waits for acceptance (an HTTP response that
 		// a fallback may still take) allows no write before; its session
 		// writes them first once accepted.
-		bp := early
-		if bp != nil {
+		if bp := early; bp != nil {
 			carried, err := bp.carried(hint.FirstBytes, p)
 			if err != nil {
 				bp.release()
@@ -1075,47 +1067,23 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 				l.countSetupFailure()
 				return err
 			}
-			if !carried {
+			if carried {
+				wait.boot = bp
+			} else {
 				bp.release()
-				bp = nil
 			}
 		}
-		if bp == nil {
-			// SessionConfig sees the carrier's handshake metadata (SNI,
-			// ALPN): a TLS handshake that only completes here, since
-			// crypto/tls writes nothing before, runs first.
-			if hs := pendingHandshake(p); hs != nil {
-				hctx, cancel := timeshim.WithTimeout(ctx, l.clk, l.cfg.Config.handshakeTimeout())
-				err := hostCall(l.cfg.Logger, "HandshakeContext", func() error { return hs(hctx) })
-				cancel()
-				if err != nil {
-					closePipe(p)
-					l.countSetupFailure()
-					return err
-				}
-			}
-			admitted := hint.Admitted
-			if v := carrierPeer(p); v != nil {
-				admitted = v
-			}
-			bp = l.prepareSession(ctx, p, admitted, hint.Source)
-			l.present(ctx, p, bp)
+		if wait.boot == nil {
+			present()
 		}
-		wait.boot = bp
-		defer func() {
-			// The carrier can keep the attachment until close. Classification
-			// is its last use of the provisional session and its configuration.
-			wait.boot = nil
-			bp.release()
-		}()
 	} else {
 		early.release()
 	}
-	if err := l.awaitHandshake(ctx, p); err != nil {
-		return err
-	}
-	first, cls, err := l.readFirst(ctx, p, wait.boot)
+	first, cls, err := readFirstWithin(ctx, l.stopCtx, l.clk, established.Add(wait.firstTimeout), p, wait.boot.closeSent)
 	if err != nil {
+		if log := l.cfg.Logger; log != nil {
+			log.DebugContext(ctx, "zmux: first carrier record rejected", "elapsed", l.clk.Now().Sub(started), "error", err)
+		}
 		wait.boot.closeSent(p, nil) // an abandoned read has already closed the carrier
 		if tlsSetupFailed(p) {
 			l.countSetupFailure()
@@ -1124,7 +1092,14 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 		}
 		return err
 	}
+	if log := l.cfg.Logger; log != nil {
+		log.DebugContext(ctx, "zmux: first carrier record classified", "elapsed", l.clk.Now().Sub(started), "class", cls)
+	}
 	defer first.release()
+	var classified time.Time
+	if cls == core.ClassJoin {
+		classified = l.clk.Now()
+	}
 	if (cls == core.ClassSession || cls == core.ClassJoin) && (p.R == nil || p.W == nil) {
 		l.rejectedBy(errRejected)
 		return errRejected
@@ -1134,12 +1109,12 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 			wait.boot.closeSent(p, nil)
 			return err
 		}
-		// A joiner discards the parameters; nothing else of the session
-		// goes on the carrier, and nothing of the join before them.
-		if err := wait.boot.disarm(); err != nil {
-			closePipe(p)
-			l.countSetupFailure()
-			return err
+		if cls == core.ClassLane {
+			if err := wait.boot.disarm(l.handshakeDeadline(time.Time{})); err != nil {
+				closePipe(p)
+				l.countSetupFailure()
+				return err
+			}
 		}
 	}
 	// The provisional bootstrap keeps its writer until setupCore adopts
@@ -1162,7 +1137,7 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 		} else {
 			p = withBytePrefix(p, nil, 0, first.prefixEnd())
 		}
-		return l.join(ctx, p, first.takeBytes(), hint, wait)
+		return l.join(ctx, p, first.takeBytes(), hint, wait, classified)
 	case core.ClassLane:
 		return handleLane(ctx, l, first.replay(p), first.laneBody, wait)
 	case core.ClassMore, core.ClassReject:
@@ -1172,17 +1147,39 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 	return errRejected
 }
 
-// awaitHandshake holds p until its own handshake is complete, within the
-// handshake timeout: nothing of it is read before (SPEC.md Section 6.1,
-// carrier handshake completion). A carrier that fails or times out is
-// closed and counted as a failed setup.
-func (l *Listener) awaitHandshake(ctx context.Context, p PipeIO) error {
-	if len(pendingHandshakes(p)) == 0 {
+func (l *Listener) handshakeDeadline(limit time.Time) time.Time {
+	d := l.clk.Now().Add(l.cfg.Config.handshakeTimeout())
+	if !limit.IsZero() && limit.Before(d) {
+		return limit
+	}
+	return d
+}
+
+// carrierHandshake drives active handshakes and waits for all asynchronous
+// halves under one deadline. Only a plain bootstrap can pre-send parameters.
+func (l *Listener) carrierHandshake(ctx context.Context, p PipeIO, limit time.Time, preSend func()) error {
+	active := pendingHandshake(p)
+	if active == nil && len(pendingHandshakes(p)) == 0 {
 		return nil
 	}
-	hctx, cancel := timeshim.WithTimeout(ctx, l.clk, l.cfg.Config.handshakeTimeout())
+	hctx, cancel := timeshim.WithDeadline(ctx, l.clk, l.handshakeDeadline(limit))
 	defer cancel()
-	err := awaitCarrierHandshake(hctx, p)
+	if active != nil {
+		if err := hostCall(l.cfg.Logger, "HandshakeContext", func() error { return active(hctx) }); err != nil {
+			return err
+		}
+	}
+	if preSend != nil && len(pendingHandshakes(p)) != 0 && hctx.Err() == nil {
+		preSend()
+	}
+	if err := awaitCarrierHandshake(hctx, p); err != nil {
+		return err
+	}
+	return context.Cause(hctx)
+}
+
+func (l *Listener) awaitHandshake(ctx context.Context, p PipeIO, preSend func()) error {
+	err := l.carrierHandshake(ctx, p, time.Time{}, preSend)
 	if err != nil {
 		closePipe(p)
 		l.countSetupFailure()
@@ -1190,18 +1187,12 @@ func (l *Listener) awaitHandshake(ctx context.Context, p PipeIO) error {
 	return err
 }
 
-// readFirst reads until the first record is complete (or rejected),
-// within the first-record timeout; ctx ending or the listener closing
-// abandon the carrier as well. It reads on the caller's goroutine: the
-// timeout and the two ends close the carrier from callbacks, after the
-// parameters bp sent have been followed by their refusal.
-func (l *Listener) readFirst(ctx context.Context, p PipeIO, bp *bootParams) (firstInput, core.Class, error) {
-	return readFirstWithin(ctx, l.stopCtx, l.clk, l.lim.Load().firstRecord(), p, bp.closeSent)
-}
-
-// readFirstWithin reads the first record of p within d on clk; ctx or stop
-// ending abandons the carrier as well (stop ends as net.ErrClosed).
-func readFirstWithin(ctx, stop context.Context, clk timeshim.Clock, d time.Duration, p PipeIO, closeCarrier func(PipeIO, <-chan struct{})) (firstInput, core.Class, error) {
+// readFirstWithin reads the first record until deadline on clk. Cancellation
+// and listener stop also abandon the carrier.
+func readFirstWithin(ctx, stop context.Context, clk timeshim.Clock, deadline time.Time, p PipeIO, closeCarrier func(PipeIO, <-chan struct{})) (firstInput, core.Class, error) {
+	if !clk.Now().Before(deadline) {
+		return firstInput{}, core.ClassReject, errTimedOut
+	}
 	var once sync.Once
 	var abandoned chan struct{}
 	var why error
@@ -1216,15 +1207,19 @@ func readFirstWithin(ctx, stop context.Context, clk timeshim.Clock, d time.Durat
 			if done == nil {
 				return
 			}
-			defer close(done)
-			if closeCarrier != nil {
-				closeCarrier(p, readDone)
-			} else {
-				closePipe(p)
-			}
+			// Closing may wait for another clock tick (writer or linger).
+			// Never block the clock callback that published abandonment.
+			go func() {
+				defer close(done)
+				if closeCarrier != nil {
+					closeCarrier(p, readDone)
+				} else {
+					closePipe(p)
+				}
+			}()
 		}
 	}
-	t := clk.AfterFunc(d, abandon(func() error { return errTimedOut }))
+	t := timeshim.AfterFuncAt(clk, deadline, abandon(func() error { return errTimedOut }))
 	stopCtx := context.AfterFunc(ctx, abandon(ctx.Err))
 	stopListener := context.AfterFunc(stop, abandon(func() error { return net.ErrClosed }))
 	var b firstInput
@@ -1481,22 +1476,30 @@ func (l *Listener) prepareSession(ctx context.Context, p PipeIO, admitted any, s
 // the read of the first record, which a peer may send before it reads
 // anything (SPEC.md Section 13.2 rule 7, Section 6.1 rule 4). A session
 // started on the carrier goes on with it; a joiner discards the record.
-func (l *Listener) present(ctx context.Context, p PipeIO, bp *bootParams) {
+func (l *Listener) present(ctx context.Context, p PipeIO, bp *bootParams, early bool) {
 	if bp.err != nil || bp.draining || ctx.Err() != nil {
 		return // a carrier the listener would refuse now gets none
 	}
 	c, a, err := prepareConn(p, bp.cfg, bp.cc, false)
 	if err != nil {
-		if errors.Is(err, ErrInvalidConfig) {
-			return // a session refused at its start writes nothing before; a join goes on
+		if c == nil {
+			if errors.Is(err, ErrInvalidConfig) {
+				return // a join can still use the carrier
+			}
+			bp.cc.ReleaseReserved()
 		}
-		bp.taken, bp.err = true, err // the aborted session released the reservation
+		bp.taken, bp.err = true, err
 		return
 	}
 	bp.taken, bp.made = true, true // the session owns the reservation
-	bp.endLocator = l.registry.presented(string(bp.cc.Local.Locator))
+	bp.endLocator = l.registry.presented(string(bp.cc.Local.Locator), bp.cfg.joinTimeout())
 	var ok bool
-	c.locked(func() { ok = c.presentBootLocked(a) })
+	c.locked(func() {
+		if early {
+			c.s.HoldHandshakeClock()
+		}
+		ok = c.presentBootLocked(a)
+	})
 	bp.c, bp.a = c, a
 	if !ok {
 		bp.drop()
@@ -1550,7 +1553,7 @@ func (bp *bootParams) take() *Conn {
 func (bp *bootParams) drop() {
 	if c := bp.take(); c != nil {
 		defer bp.locatorDone()
-		c.stopBootWriter(bp.l.cfg.Config.handshakeTimeout())
+		c.stopBootWriter(bp.l.handshakeDeadline(time.Time{}))
 		c.locked(func() {
 			c.detachBootLocked()
 			c.s.SetNow(c.clk.now())
@@ -1612,7 +1615,7 @@ func (bp *bootParams) offerBytes(mode RecordMode) []byte {
 	}
 	c.exp, c.boot, c.presented = exp, exp, true
 	bp.made = true
-	bp.endLocator = bp.l.registry.presented(string(bp.cc.Local.Locator))
+	bp.endLocator = bp.l.registry.presented(string(bp.cc.Local.Locator), bp.cfg.joinTimeout())
 	bp.c, bp.layer, bp.mode, bp.sent = c, exp, mode, len(rec)
 	handed = true
 	return rec
@@ -1657,7 +1660,7 @@ func (bp *bootParams) carried(fb *FirstBytes, p PipeIO) (bool, error) {
 		return fail(fmt.Errorf("%w: a secure first pipe without an exporter", ErrInvalidConfig))
 	}
 	bp.layer.up, bp.layer.down = boot.up, boot.down
-	if !p.HandshakeWrites.Fits(bp.cc.ShapeBudget.Profile, bp.cc.ShapeLimits.Profile) {
+	if !p.HandshakeWrites.Fits(bp.cc.ShapeBudget, bp.cc.ShapeLimits) {
 		return fail(fmt.Errorf("%w: Establish exceeds shaping profile", ErrInvalidConfig))
 	}
 	a, err := c.bindBoot(p)
@@ -1667,8 +1670,7 @@ func (bp *bootParams) carried(fb *FirstBytes, p PipeIO) (bool, error) {
 	}
 	var ok bool
 	c.locked(func() {
-		// The carrier passed its commit point just now: the session's
-		// handshake timeout runs from here, not from message 2.
+		// The secure layer has returned from Commit.
 		c.s.StartHandshakeClock(c.clk.now())
 		ok = c.presentBootLocked(a)
 	})
@@ -1685,14 +1687,14 @@ func (bp *bootParams) carried(fb *FirstBytes, p PipeIO) (bool, error) {
 // disarm ends bp's session for a carrier that is no session's (a Join or
 // a lane), before anything else is written on it: once its parameters are
 // out, its writer stops and it is discarded. An error when the record or
-// the writer did not finish within the handshake timeout.
-func (bp *bootParams) disarm() error {
+// the writer did not finish by the carrier's deadline.
+func (bp *bootParams) disarm(deadline time.Time) error {
 	c := bp.take()
 	if c == nil {
 		return nil
 	}
 	bp.locatorDone() // the carrier is no session's: a join naming it waits no longer
-	if !c.discardBoot(bp.l.cfg.Config.handshakeTimeout()) {
+	if !c.discardBoot(deadline) {
 		return errTimedOut
 	}
 	return nil
@@ -1992,7 +1994,7 @@ func (a *ListenerAdapter) KnownJoin(prefix []byte) (known bool, need int) {
 
 // join runs the acceptor's side of a Hello. The carrier keeps its
 // pending slot until it is Confirmed.
-func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, wait *attachment) error {
+func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, wait *attachment, classified time.Time) error {
 	jf := join.Stream
 	if p.Framing == FramingRecords {
 		jf = join.Message
@@ -2003,15 +2005,39 @@ func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, 
 		return errRejected
 	}
 	h, _, err := join.ParseHelloExact(b, jf)
+	var k string
+	var c *Conn
+	var pending pendingLocator
+	if err == nil {
+		k = string(h.Locator)
+		c, pending = l.registry.joinTarget(k)
+	}
+	timeout := l.cfg.Config.joinTimeout()
+	if c != nil {
+		timeout = c.cfg.joinTimeout()
+	} else if pending.done != nil {
+		timeout = pending.joinTimeout
+	}
+	deadline := classified.Add(timeout)
+	// Nothing of the Join can precede the provisional parameters.
+	if wait.boot.disarm(deadline) != nil || !l.clk.Now().Before(deadline) {
+		closePipe(p)
+		l.rejectedBy(ErrJoinTimeout)
+		return ErrJoinTimeout
+	}
 	if errors.Is(err, join.ErrUnknownSuite) {
 		return reject(0, "unknown_suite")
 	}
 	if err != nil {
 		return reject(0, "malformed")
 	}
-	c := l.registry.lookup(string(h.Locator))
-	if c == nil {
-		c = l.awaitPresented(ctx, string(h.Locator))
+	if c == nil && pending.done != nil {
+		c = l.awaitPresented(ctx, k, pending.done, deadline)
+	}
+	if !l.clk.Now().Before(deadline) {
+		closePipe(p)
+		l.rejectedBy(ErrJoinTimeout)
+		return ErrJoinTimeout
 	}
 	if l.stopCtx.Err() != nil {
 		closePipe(p)
@@ -2020,13 +2046,6 @@ func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, 
 	}
 	if c == nil {
 		return reject(RecordMode(h.Mode), "unknown_locator")
-	}
-	if l.budget.Pressure() {
-		// Under pressure only a join that lets a suspended session resume.
-		susp := c.inSusp.Load()
-		if !susp {
-			return reject(RecordMode(h.Mode), "memory_pressure")
-		}
 	}
 	var binding []byte
 	if h.Mode == join.Bound {
@@ -2037,8 +2056,11 @@ func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, 
 		}
 	}
 	// Closing the listener ends the handshake, not an attached pipe.
-	err = c.acceptHello(ctx, p, h, binding, hint.Admitted, wait)
+	err = c.acceptHello(ctx, p, h, binding, hint.Admitted, wait, deadline)
 	if err != nil {
+		if errors.Is(err, ErrMemoryBudget) {
+			return reject(RecordMode(h.Mode), "memory_pressure")
+		}
 		if errors.Is(err, errUnknownSuite) {
 			return reject(RecordMode(h.Mode), "unknown_suite")
 		}
@@ -2206,8 +2228,13 @@ func (l *Listener) handlePair(ctx context.Context, p PipeIO, hint PipeHint, wait
 	}
 	// A half is paired only once its own handshake is complete; until then
 	// it holds no unpaired slot (SPEC.md Section 6.1.1).
-	if err := l.awaitHandshake(ctx, p); err != nil {
-		return err
+	if wait.outerReadyAt.IsZero() {
+		setup, cancel := l.stopContext(ctx)
+		err := l.awaitHandshake(setup, p, nil)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
 	hto := l.cfg.Config.handshakeTimeout()
 	me := &pairWait{ctx: ctx, p: p, admitted: hint.Admitted, wait: wait, done: make(chan error, 1)}
@@ -2247,6 +2274,7 @@ func (l *Listener) handlePair(ctx context.Context, p PipeIO, hint PipeHint, wait
 		// The partner took both halves and will report their shared outcome.
 		return <-me.done
 	case core.PairDone:
+		wait.outerReadyAt = l.clk.Now()
 	}
 	other := partner.(*pairWait)
 	mePrincipal, meBound := me.admitted.(carrierio.BoundPrefixPrincipal)

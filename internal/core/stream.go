@@ -34,14 +34,7 @@ const (
 // Stream is the core state of one stream. All fields are guarded by the
 // session lock; handles in the public package wrap it.
 type Stream struct {
-	packetEgress *PacketEgressPolicy
-	dgOptions    *DatagramOptions
-	pkt          *packetQueue // packet stream capsule queue (EnablePacketStream)
-	sess         *Session
-	// Local preamble settings (before the first frame; nil: empty).
-	pre *wire.PreambleSpec
-	// Peer preamble (copied out of the read buffer).
-	peerPre *peerPreamble
+	sess *Session
 	// Rarely used state (priority requests, capacity waiters).
 	ext     *streamExt
 	rsig    *Signal
@@ -49,10 +42,7 @@ type Stream struct {
 	dsig    *Signal // stream datagrams (dgramChanged)
 	ctlNext *Stream
 	ctlPrev *Stream
-	// copyNext and copyPrev link the streams whose latest MAX_STREAM_DATA
-	// rides the redundant snapshot (copyMSD; Session.copyHead).
-	copyNext, copyPrev *Stream
-	dg                 *streamDgrams
+	dg      *streamDgrams
 	// Scheduler and control links.
 	sch   schedLink
 	rcv   recvPart
@@ -90,8 +80,10 @@ type Stream struct {
 // streamCounters are the counts of StreamStats that no other field keeps;
 // they are never reset, so a released stream keeps them.
 type streamCounters struct {
-	bytesSent       uint64 // payload bytes put into STREAM frames, every copy
-	appRead         uint64 // payload bytes returned to the application
+	bytesSent uint64 // payload bytes put into STREAM frames, every copy
+	appRead   uint64 // payload bytes returned to the application
+}
+type streamDgramCounters struct {
 	dgSent          uint64
 	dgBytesSent     uint64
 	dgReceived      uint64
@@ -109,7 +101,31 @@ func (st *Stream) countFrame(off, n uint64) {
 }
 
 // streamExt is the rarely used state of a stream, allocated on first use.
+// optional returns the read-only defaults until the first setter calls x.
+var emptyStreamExt streamExt
+
+func (st *Stream) optional() *streamExt {
+	if st.ext != nil {
+		return st.ext
+	}
+	return &emptyStreamExt
+}
+
 type streamExt struct {
+	packetEgress *PacketEgressPolicy
+	dgOptions    *DatagramOptions
+	pkt          *packetQueue // packet stream capsule queue (EnablePacketStream)
+	// Local preamble settings (before the first frame; nil: empty).
+	pre *wire.PreambleSpec
+	// Peer preamble (copied out of the read buffer).
+	peerPre *peerPreamble
+
+	// Receiving direction overrides, termination and reliable reset gap.
+	initWin, maxWin                      uint64
+	stopCode, resetCode, resetRel, relLo uint64
+	streamDgramCounters
+	// Pending redundant MAX_STREAM_DATA snapshot (Session.copyHead).
+	copyNext, copyPrev *Stream
 	// The request for the peer's part's priority.
 	reqSeq         uint64
 	reqSent        uint64 // sequence acknowledged as sent
@@ -135,18 +151,20 @@ func (st *Stream) x() *streamExt {
 
 // preSpec returns the local preamble settings, allocated on first use.
 func (st *Stream) preSpec() *wire.PreambleSpec {
-	if st.pre == nil {
-		st.pre = &wire.PreambleSpec{}
+	if st.optional().pre == nil {
+		st.x().pre = &wire.PreambleSpec{}
 	}
-	return st.pre
+	return st.optional().pre
 }
+
+const emptyPreambleSize = 1 // the encoded length alone
 
 // preSize is the encoded size of the local preamble.
 func (st *Stream) preSize() int {
-	if st.pre == nil {
-		return 1 // an empty preamble: its length
+	if st.optional().pre == nil {
+		return emptyPreambleSize
 	}
-	return st.pre.Size()
+	return st.optional().pre.Size()
 }
 
 type peerPreamble struct {
@@ -173,6 +191,7 @@ type sendPart struct {
 	mps             *mpSend      // multipath retention state (nil outside multipath)
 	res             *block       // block lent by WriteSpace until CommitWrite, with a reference
 	q               sendQ
+	pending         uint64 // outstanding bytes of the current write while blocked
 	unsentC         uint64 // the part's share of Session.unsent (syncUnsent)
 	sent            uint64 // every byte below was sent at least once
 	maxData         uint64 // peer's limit
@@ -187,47 +206,49 @@ type sendPart struct {
 	bufLimit   uint64
 	appWritten uint64 // application bytes written (excludes the preamble)
 	// Ages for tier saturation.
-	waitAt    Time // the oldest unsent byte's write
-	wwaitAt   Time // the writer's wait for buffer space began
-	writeDone Time
-	creditAt  Time // stream credit arrived while data waited for it
-	state     sendState
-	finWr     bool
-	finSent   bool
-	hasBound  bool
-	reset     bool // the application or a STOP_SENDING asked to reset
-	resetAt   bool // send RESET_STREAM_AT
-	resetSent bool
-	stopped   bool
-	wwait     bool
-	wwaitSet  bool
+	waitAt      Time // the oldest unsent byte's write
+	wwaitAt     Time // the writer's wait for buffer space began
+	writeDone   Time
+	creditAt    Time // stream credit arrived while data waited for it
+	lease       int  // bytes held by a write reservation
+	preQueued   uint16
+	preReserved uint16 // encoded local preamble, bounded by wire.MaxPreambleSize
+	indexFunded bool   // fixed direction allocation, independent of table growth
+	big         bool   // last water-filling class recorded by syncUnsent
+	state       sendState
+	finWr       bool
+	finSent     bool
+	hasBound    bool
+	reset       bool // the application or a STOP_SENDING asked to reset
+	resetAt     bool // send RESET_STREAM_AT
+	resetSent   bool
+	stopped     bool
+	wwait       bool
+	wwaitSet    bool
 }
 
 type recvPart struct {
-	errState  *StreamError
-	tune      *tuner
-	arrived   rangeSet
-	buf       recvBuf
-	highest   uint64
-	final     uint64
-	readOff   uint64 // wire offset consumed (read, discarded or preamble)
-	window    uint64 // the advertised window: auto-tuning grows it
-	initWin   uint64 // the initial window as set (0: the local parameters')
-	adv       uint64 // advertised limit L
-	stopCode  uint64
-	resetCode uint64
-	resetRel  uint64
-	relLo     uint64 // lowest reliable size whose gap was released
+	errState *StreamError
+	tune     *tuner
+	arrived  receivedRanges
+	buf      recvBuf
+	highest  uint64
+	final    uint64
+	readOff  uint64 // wire offset consumed (read, discarded or preamble)
+	window   uint64 // the advertised window: auto-tuning grows it
+
+	adv uint64 // advertised limit L
+
 	preSize   uint64
 	blockSeen uint64 // largest STREAM_DATA_BLOCKED limit reported
-	maxWin    uint64 // the cap SetReceiveWindow set (0: automatic), when maxSet
-	state     recvState
-	maxSet    bool // SetReceiveWindow set the cap, automatic or not; else the session's
-	finKnown  bool
-	stopped   bool
-	stopSent  bool
-	reset     bool
-	preDone   bool
+
+	state recvState
+
+	finKnown bool
+	stopped  bool
+	stopSent bool
+	reset    bool
+	preDone  bool
 	// drainWait: the session waits for the application to read this
 	// part's buffered data and end before CLOSED (Session.readDrain).
 	drainWait bool
@@ -289,14 +310,18 @@ func (s *Session) OpenStream(bidi bool) (*Stream, error) {
 			return nil, ErrStreamLimit
 		}
 	}
-	if !s.sendMemory.canFund(int64(s.openFunding())) {
-		// A transient shortage: a waiting opener retries after the next
-		// release (Budget.Released).
+	// Reserve the empty preamble now. A later payload must not consume
+	// the bytes that let the scheduler open the stream and drain it.
+	if a := s.sendMemory; a != nil && !a.adjust(int64(s.openMinimum())) {
 		return nil, ErrMemoryBudget
 	}
-	s.loc[t].reserved++
 	st := s.newStream(bidi, true)
+	if st.snd.q.budget != nil {
+		st.snd.indexFunded, st.snd.preReserved = true, emptyPreambleSize
+	}
+	s.loc[t].reserved++
 	st.urgency, st.incr = 3, true
+	s.ensureStreamQueues()
 	s.provisional = append(s.provisional, st)
 	s.stats.StreamsOpenedLocal++
 	return st, nil
@@ -312,9 +337,45 @@ func (s *Session) openErr() error {
 	return nil
 }
 
+// streamQueues is allocated on the first peer offer or application wait.
+func (s *Session) provisionalStreams() []*Stream {
+	if s.streamQueues == nil {
+		return nil
+	}
+	return s.provisional
+}
+
+type streamQueues struct {
+	provisional, capWaiters []*Stream
+	handoffEvents           []HandoffEvent
+
+	roomWaiters    []*Stream
+	acceptW, openW [2][]*Signal
+	acceptQ        [2]fifo[*Stream]
+}
+
+func (s *Session) ensureStreamQueues() {
+	if s.streamQueues == nil {
+		s.streamQueues = new(streamQueues)
+	}
+}
+
+func (s *Session) releaseOpeners() {
+	if s.streamQueues == nil {
+		return
+	}
+	for i := range s.openW {
+		for _, w := range s.openW[i] {
+			s.wake(w)
+		}
+		s.openW[i] = nil
+	}
+}
+
 // WaitOpen registers sig until credit for an open of this type may exist.
 // A waiter that asks again keeps its place (FIFO).
 func (s *Session) WaitOpen(bidi bool, sig *Signal) {
+	s.ensureStreamQueues()
 	t := typeIndex(bidi)
 	if !slices.Contains(s.openW[t], sig) {
 		s.openW[t] = append(s.openW[t], sig)
@@ -322,12 +383,17 @@ func (s *Session) WaitOpen(bidi bool, sig *Signal) {
 }
 
 // OpenersWaiting reports application openers waiting for stream credit.
-func (s *Session) OpenersWaiting(bidi bool) bool { return len(s.openW[typeIndex(bidi)]) > 0 }
+func (s *Session) OpenersWaiting(bidi bool) bool {
+	return s.streamQueues != nil && len(s.openW[typeIndex(bidi)]) > 0
+}
 
 // CancelOpenWait removes sig from the open waiters.
 // The waiter's turn passes on: it is called when its open succeeded, as
 // when it gave up.
 func (s *Session) CancelOpenWait(bidi bool, sig *Signal) {
+	if s.streamQueues == nil {
+		return
+	}
 	t := typeIndex(bidi)
 	s.openW[t] = removeSig(s.openW[t], sig)
 	s.wakeOpeners()
@@ -353,6 +419,9 @@ func (s *Session) openRoom(t int) bool { return s.loc[t].next+s.loc[t].reserved 
 // it wakes the first waiter (FIFO), which re-checks; the next one is woken
 // when the first leaves the queue (CancelOpenWait), opened or not.
 func (s *Session) wakeOpeners() {
+	if s.streamQueues == nil {
+		return
+	}
 	for t := range 2 {
 		if s.openRoom(t) && len(s.openW[t]) > 0 {
 			s.wake(s.openW[t][0])
@@ -360,7 +429,14 @@ func (s *Session) wakeOpeners() {
 	}
 }
 
+func (s *Session) ensureStreamIndex() {
+	if s.streams == nil {
+		s.streams = make(map[uint64]*Stream)
+	}
+}
+
 func (s *Session) newStream(bidi, local bool) *Stream {
+	s.ensureStreamIndex()
 	st := &Stream{sess: s, local: local, bidi: bidi, replayable: !local && s.carrierEarlyIn}
 	st.hasS = local || bidi
 	if st.hasS {
@@ -368,13 +444,12 @@ func (s *Session) newStream(bidi, local bool) *Stream {
 	}
 	st.hasR = !local || bidi
 	if st.hasR {
-		st.rcv.relLo = 1<<62 - 1
+		s.conn.rx.ensureIndex()
 		st.rcv.buf.memory = &s.conn.rx
 	}
 	return st
 }
 
-// allocID gives a local stream its identifier.
 // allocID allocates the identifier and queues the preamble. A preamble
 // above the peer's limit (which may have shrunk since it was set) fails
 // the stream locally instead: nothing is sent, and it returns false.
@@ -387,8 +462,8 @@ func (s *Session) allocID(st *Stream) bool {
 			return false
 		}
 		var pre wire.PreambleSpec
-		if st.pre != nil {
-			pre = *st.pre
+		if st.optional().pre != nil {
+			pre = *st.optional().pre
 		}
 		if s.greaseFirst {
 			if s.cfg.Test.Enabled {
@@ -397,7 +472,7 @@ func (s *Session) allocID(st *Stream) bool {
 				g := randUint64()
 				pre.Grease = &wire.TLV{Type: 0x21 + 0x1f*(g%1000), Value: nil}
 			}
-			if uint64(pre.Size()) > s.preambleMax() {
+			if uint64(pre.Size()) > s.preambleMax() || !st.reservePreamble(pre.Size()) {
 				pre.Grease = nil // a later stream carries it
 			} else {
 				s.greaseFirst = false
@@ -406,11 +481,12 @@ func (s *Session) allocID(st *Stream) bool {
 		if s.sendMemory == nil {
 			preamble = make([]byte, 0, pre.Size())
 		} else {
-			owner = newBacking(s.sendMemory, pre.Size())
-			if owner == nil {
+			if !st.reservePreamble(pre.Size()) {
 				s.failUnopened(st, &StreamError{Kind: StreamMemoryBudget})
 				return false
 			}
+			owner = reservedBacking(s.sendMemory, pre.Size())
+			st.snd.preReserved = 0
 			preamble = owner.B[:0]
 		}
 		preamble = wire.AppendPreamble(preamble, &pre)
@@ -425,26 +501,27 @@ func (s *Session) allocID(st *Stream) bool {
 	st.id = streamID(idx, st.bidi, s.role == RoleResponder)
 	st.idSet = true
 	s.dropProvisional(st)
-	if st.bidi {
-		s.openLocalBidiRecv++
-	}
 	s.streams[st.id] = st
+	s.streamCapacity = max(s.streamCapacity, len(s.streams))
 	if s.shp != nil {
 		s.shapeStream(shaping.EventStreamOpen, st.id)
 	}
+	s.localWindowChanged(st, 0, st.rcv.window)
 	st.applyPeerParams()
 	if len(preamble) != 0 {
 		st.snd.preLen = uint64(len(preamble))
-		h := s.heldEnter(st)
 		st.snd.q.prepend(preamble, owner)
-		s.heldLeave(st, h)
+		s.syncUnsent(st)
 	}
-	st.pre = nil
+	if st.ext != nil {
+		st.ext.pre = nil
+	}
 	return true
 }
 
-// floorPreamble is the preamble limit every zmux endpoint advertises at
-// least.
+// floorPreamble is the preamble limit assumed while the peer's parameter is
+// unknown; a stream above the parameter that then arrives fails before it
+// is announced (failPreamble).
 const floorPreamble = 1024
 
 // preambleMax is the largest preamble a stream can send: the peer's
@@ -454,16 +531,24 @@ const floorPreamble = 1024
 // Every pipe's records are at least the floor, so a preamble within this
 // bound fits any pipe, attached now or later, and never stalls.
 // openFunding is the memory a local open needs before its first frame: its
-// preamble backing.
-func (s *Session) openFunding() uint64 { return s.preambleMax() }
+// preamble backing and minimum dispatch index.
+func (s *Session) openFunding() uint64 { return s.preambleMax() + s.cfg.slotCost() }
 
-// MemoryReleased returns a channel closed by the next release of the
-// session's memory budget, or nil without a budget.
-func (s *Session) MemoryReleased() <-chan struct{} {
-	if s.cfg.Budget == nil {
+const openMinimum = emptyPreambleSize + directionIndexCost
+
+func (s *Session) openMinimum() uint64 { return emptyPreambleSize + s.cfg.slotCost() }
+
+// WaitOpenMemory subscribes an opener refused its empty preamble.
+func (s *Session) WaitOpenMemory() *BudgetWait {
+	a := s.sendMemory
+	if a == nil {
 		return nil
 	}
-	return s.cfg.Budget.Released()
+	fixed := s.fixedBeside(a)
+	if impossible(s.openMinimum(), fixed, a.b.Limit()) {
+		return nil
+	}
+	return a.subscribe(s.openMinimum(), fixed)
 }
 
 func (s *Session) preambleMax() uint64 {
@@ -508,6 +593,10 @@ func (s *Session) editPreamble(st *Stream, f func(ps *wire.PreambleSpec)) error 
 		*ps = old
 		return preambleErr(lim)
 	}
+	if !st.reservePreamble(ps.Size()) {
+		*ps = old
+		return ErrMemoryBudget
+	}
 	return nil
 }
 
@@ -534,6 +623,7 @@ func (st *Stream) applyPeerParams() {
 		w := s.localWindow(st)
 		r.adv = w
 		if r.window == 0 {
+			s.localWindowChanged(st, 0, w)
 			r.window = w
 		}
 	}
@@ -691,7 +781,7 @@ func (s *Session) PeerPriority(st *Stream) (urgency uint8, incr, ok bool) {
 			return x.openUrgency, x.openIncr, true
 		}
 	}
-	if p := st.pre; p != nil && p.HasPriority {
+	if p := st.optional().pre; p != nil && p.HasPriority {
 		return p.Urgency, p.Incr, true
 	}
 	return 0, false, false
@@ -722,8 +812,57 @@ func (s *Session) SetPeerPriority(st *Stream, urgency uint8, incr bool) error {
 	return nil
 }
 
+// A peer-opened bidirectional stream converts its slot reservation
+// to live storage. A local open pays through the send allowance.
+func (s *Session) peerIndex(delta int64) {
+	b := s.cfg.Budget
+	b.mu.Lock()
+	b.reserves.indices += uint64(delta)
+	s.peerIndices += uint64(delta)
+	b.generation++
+	b.unlock()
+}
+
+func (st *Stream) indexCost() uint64 {
+	if !st.hasS {
+		return streamCost
+	}
+	return st.sess.cfg.slotCost()
+}
+
+func (st *Stream) releaseIndex() {
+	if !st.snd.indexFunded {
+		return
+	}
+	if m := st.snd.mps; m != nil {
+		cost := m.releaseAckPages()
+		m.acked = rangeSet{}
+		m.ackStorage = ackStorage{}
+		st.snd.q.budget.adjust(-cost)
+	}
+	st.snd.indexFunded = false
+	if st.local {
+		st.snd.q.budget.adjust(-int64(st.indexCost()))
+	} else {
+		st.sess.peerIndex(-int64(st.indexCost()))
+	}
+}
+
+func (st *Stream) reservePreamble(size int) bool {
+	sp := &st.snd
+	if sp.q.budget == nil {
+		return true
+	}
+	if !sp.q.budget.adjust(int64(size) - int64(sp.preReserved)) {
+		return false
+	}
+	sp.preReserved = uint16(size)
+	return true
+}
+
 func (s *Session) dropProvisional(st *Stream) {
-	for i, x := range s.provisional {
+	st.reservePreamble(0)
+	for i, x := range s.provisionalStreams() {
 		if x != st {
 			continue
 		}
@@ -751,7 +890,7 @@ type PeerPreamble struct {
 
 // PeerPreamble returns the stream's peer preamble, ok false when none.
 func (st *Stream) PeerPreamble() (PeerPreamble, bool) {
-	p := st.peerPre
+	p := st.optional().peerPre
 	if p == nil {
 		return PeerPreamble{}, false
 	}

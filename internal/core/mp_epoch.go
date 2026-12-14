@@ -24,11 +24,21 @@ const (
 
 // epoch is one epoch an endpoint accepts.
 type epoch struct {
-	keys   map[uint64]*joinKeys // per usable Suite
+	keys   []joinKeys // per usable Suite
 	secret []byte
 	local  []byte // the local Locator joins of this epoch name
 	peer   []byte // the peer's Locator for this epoch
 	n      uint64
+}
+
+// Suites are negotiated once. Keep keys densely in negotiation order.
+func (e *epoch) suiteKeys(id uint64) *joinKeys {
+	for i := range e.keys {
+		if e.keys[i].id == id {
+			return &e.keys[i]
+		}
+	}
+	return nil
 }
 
 func (e *epoch) wipe() {
@@ -233,6 +243,7 @@ func (s *Session) dropOld() {
 		return
 	}
 	old := ep.list[0]
+	ep.list[0] = nil
 	ep.list = ep.list[1:]
 	ep.join = ep.list[0]
 	if !bytes.Equal(old.local, ep.join.local) {
@@ -398,7 +409,7 @@ func (s *Session) onSessionEpoch(p *Pipe, f *wire.Frame) *wire.Error {
 			return nil // collision: the initiator's offer stands
 		}
 		// The responder yields: its offer and private values are dropped.
-		ep.offer, ep.offerBody, ep.st = nil, nil, epStable
+		ep.offer, ep.offerBody, ep.nextLocal, ep.st = nil, nil, nil, epStable
 		return s.answerOffer(f, g)
 	case phase == wire.EpochOffer && ep.st == epStable:
 		return s.answerOffer(f, g)
@@ -415,7 +426,7 @@ func (s *Session) onSessionEpoch(p *Pipe, f *wire.Frame) *wire.Error {
 			return werr
 		}
 		// New joins use d+1; d stays accepted for the retention.
-		ep.last, ep.frame = phase, nil
+		ep.last, ep.frame, ep.offerBody, ep.nextLocal = phase, nil, nil, nil
 		s.useNext()
 		return nil
 	}

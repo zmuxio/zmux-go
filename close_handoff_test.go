@@ -19,6 +19,7 @@ import (
 
 	"github.com/djylb/timeshim"
 
+	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
@@ -120,6 +121,9 @@ func runCloseExit(parent context.Context, ln net.Listener, addr string) error {
 		server.Abort(0, "")
 		<-server.Done()
 	}()
+	if err := signalAccepted(ctx, server); err != nil {
+		return fmt.Errorf("signal child session acceptance: %w", err)
+	}
 	<-childDone
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
@@ -156,12 +160,96 @@ func closeExitChild(addr string) error {
 	if err != nil {
 		return fmt.Errorf("child session: %w", err)
 	}
+	return closeAfterAccept(ctx, c)
+}
+
+// A provisional session can answer Ping before publishBootstrap acquires
+// the session lock. A close at that point reaches HandlePipe instead of
+// Wait. Only the application that returned from Accept sends this byte.
+func signalAccepted(ctx context.Context, server *Conn) error {
+	st, err := server.OpenUniStreamSync(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := st.Write([]byte{1}); err != nil {
+		return err
+	}
+	return st.Close()
+}
+
+func closeAfterAccept(ctx context.Context, c *Conn) error {
 	if _, err := c.Ping(ctx); err != nil {
 		return fmt.Errorf("child ping: %w", err)
+	}
+	st, err := c.AcceptUniStream(ctx)
+	if err != nil {
+		return fmt.Errorf("child accept signal: %w", err)
+	}
+	// Wait for FIN as well, so the session close cannot race the
+	// server's stream close.
+	ready, err := io.ReadAll(io.LimitReader(st, 2))
+	if err != nil {
+		return fmt.Errorf("child read signal: %w", err)
+	}
+	if !bytes.Equal(ready, []byte{1}) {
+		return fmt.Errorf("invalid child signal %x", ready)
 	}
 	_ = c.CloseWithError(7, "bye")
 	_ = c.Close()
 	return nil
+}
+
+// Stop the listener between startCore and publishBootstrap. Run the
+// client through the ping exchange while publication is still impossible.
+func TestCloseThenExitBeforePublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		cfg := closeExitConfig()
+		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		l := mustNewListener(&ListenerConfig{Config: cfg, InstanceID: []byte("instance")})
+		defer func() { _ = l.Close() }()
+		cc, err := cfg.coreConfig(core.RoleResponder, core.RoleResponder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cc.Local.Locator = []byte("publication-gate")
+		a, b := net.Pipe()
+		defer func() { _ = a.Close(); _ = b.Close() }()
+		done := make(chan error, 1)
+		go func() {
+			c, err := Client(ctx, a, cfg)
+			if err == nil {
+				defer c.Abort(0, "")
+				err = closeAfterAccept(ctx, c)
+			}
+			done <- err
+		}()
+		owner := newAttachment(l, false)
+		defer owner.release()
+		server, err := startCore(ctx, NetPipe(b), cfg, cc, l, nil, nil, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Abort(0, "")
+		synctest.Wait()
+		if refused, err := l.publishBootstrap(ctx, server, owner, false, ""); refused || err != nil {
+			t.Fatalf("publication after ping: refused=%v err=%v", refused, err)
+		}
+		accepted, err := l.Accept(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := signalAccepted(ctx, accepted); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		var ae *ApplicationError
+		if err := accepted.Wait(); !errors.As(err, &ae) || ae.ErrorCode != 7 {
+			t.Fatalf("session ended with %v, want application close 7", err)
+		}
+	})
 }
 
 // stallConn blocks its writes while stalled, until it is closed.
@@ -189,25 +277,24 @@ func closeTestConfig() *Config {
 	return &Config{ClockDomain: NewClockDomain(timeshim.Real)}
 }
 
-// A carrier that does not take CONNECTION_CLOSE ends Close at the limit:
-// the carriers are closed and the session ends.
+// Close enforces its I/O limit even while the session clock is frozen.
 func TestCloseHandOffLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		a, b := net.Pipe()
 		sc := &stallConn{Conn: a, closed: make(chan struct{})}
-		client, _ := bubblePairOn(t, sc, b, closeTestConfig)
+		client, _ := closeWithFrozenClock(t, sc, b)
 		if _, err := client.Ping(ctx); err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait()
 		sc.stall.Store(true)
 		t0 := time.Now()
 		_ = client.Close()
 		d := time.Since(t0)
-		// The fake clock makes the bound exact: lingering starts only once
-		// the carrier took CONNECTION_CLOSE, so nothing ends the close
-		// before the limit.
+		// The bubble advances Close's I/O timer. The protocol's hand-off
+		// and linger timers use the separate, frozen session clock.
 		if d != closeLimit {
 			t.Fatalf("Close took %v with a limit of %v", d, closeLimit)
 		}

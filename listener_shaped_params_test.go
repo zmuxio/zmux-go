@@ -27,9 +27,8 @@ func shapedParams(t *testing.T, padTo int, floor uint64) (wireLen, padding int) 
 	defer cancel()
 	cfg := mpConfig()
 	cfg.ClockDomain = NewClockDomain(timeshim.NewFake(time.Unix(1, 0)))
-	cfg.ShapingLimits.Profile = &shaping.ProfileLimits{WindowSeconds: 10, ExtraBytesPPM: 50000, FloorBytes: floor, MaxAddedDelay: time.Second}
 	k := &kindRecorder{padTo: padTo}
-	cfg.Shaping = &ShapingPolicy{Factory: k.factory, Budget: func() shaping.Budget { return shaping.Budget{Profile: cfg.ShapingLimits.Profile} }}
+	cfg.Shaping = &ShapingPolicy{Factory: k.factory, Budget: func() shaping.Budget { return windowBudget(50000, floor, time.Second) }}
 	l := mustNewListener(&ListenerConfig{Config: cfg})
 	defer func() { _ = l.Close() }()
 	a, b := tcpPair(t)
@@ -55,7 +54,7 @@ func TestShapedListenerParamsPadTo(t *testing.T) {
 	}
 }
 
-// The padding budget caps the first record (the profile floor is all its
+// The padding budget caps the first record (the window floor is all its
 // padding may take, with no baseline before it): pad_to 300 under a floor
 // of 40 bytes gives the unpadded record (its length varies with the GREASE
 // parameter) with exactly 40 bytes of padding.
@@ -95,7 +94,6 @@ func (r *readRecorder) read() []byte {
 func TestShapedListenerJoinGetsParamsThenReply(t *testing.T) {
 	leakcheck.Check(t)
 	cfg := mpConfig()
-	cfg.ShapingLimits.Profile = &shaping.ProfileLimits{WindowSeconds: 10, ExtraBytesPPM: 50000, FloorBytes: 1 << 20, MaxAddedDelay: time.Second}
 	var shapers atomic.Int32
 	cfg.Shaping = &ShapingPolicy{
 		Factory: func(ShapedPipe) shaping.Shaper {
@@ -106,7 +104,7 @@ func TestShapedListenerJoinGetsParamsThenReply(t *testing.T) {
 				}
 			}}
 		},
-		Budget: func() shaping.Budget { return shaping.Budget{Profile: cfg.ShapingLimits.Profile} },
+		Budget: func() shaping.Budget { return windowBudget(50000, 1<<20, time.Second) },
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

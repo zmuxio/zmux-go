@@ -12,8 +12,7 @@ import (
 // DatagramChannel is the datagram channel of a pipe's carrier, an optional
 // capability of a PipeIO half: an unreliable datagram
 // service of the carrier besides the reliable stream that is the pipe, such
-// as QUIC DATAGRAM frames of the connection a QUIC stream belongs to, the
-// HTTP Datagrams of an HTTP/3 request stream, or the datagrams of a
+// as QUIC DATAGRAM frames on a QUIC connection or the datagrams of a
 // WebTransport session. When both endpoints negotiate it, a session sends
 // a DATAGRAM frame that fits the channel on it instead of in a record, so
 // that a lost carrier packet loses that datagram instead of delaying every
@@ -23,7 +22,7 @@ type DatagramChannel interface {
 	// ChannelStreamID returns the Pipe Stream ID that starts the pipe's
 	// channel datagrams: the carrier stream ID of the pipe on channels
 	// shared by the streams of a connection (QUIC, WebTransport); ok is
-	// false on a channel of the pipe's own stream (HTTP/3).
+	// false on a channel of the pipe's own stream.
 	ChannelStreamID() (id uint64, ok bool)
 	// ChannelDatagramCapacity returns the structural payload limit and
 	// the room available now, both including any Pipe Stream ID. A limit
@@ -71,37 +70,51 @@ func channelOf(p PipeIO) DatagramChannel {
 	return nil
 }
 
+// Only a carrier with an enabled datagram channel needs this state.
+type pipeChannel struct {
+	ch               DatagramChannel
+	sig              *core.Signal
+	end              chan struct{}
+	ready            chan struct{} // the first record waits for receiver registration
+	once             sync.Once
+	accountingClosed bool // guarded by Conn.chIn.mu
+}
+
 // startChannel starts the goroutine of the attachment's datagram channel
 // (under the lock): it registers the channel's receiver, outside the lock
 // (host code), then runs the sender. The lane-0 writer waits for the
-// registration (chReady) before the attachment's first record, so that no
+// registration before the attachment's first record, so that no
 // datagram the peer sends once it learns the session's parameters arrives
 // before the receiver.
 func (c *Conn) startChannel(pd *pipeDrv) {
-	if pd.ch == nil || !c.cfg.EnableDatagrams {
+	if pd.channel == nil {
 		return
 	}
-	pd.chSig = core.NewSignal()
-	pd.chEnd = make(chan struct{})
-	pd.chReady = make(chan struct{})
-	c.s.SetChannelSignal(pd.id, pd.chSig)
+	// Published before the first channel callback and stable for its lifetime.
+	if c.chIn == nil {
+		c.chIn = new(chIn)
+	}
+	pd.channel.sig = core.NewSignal()
+	pd.channel.end = make(chan struct{})
+	pd.channel.ready = make(chan struct{})
+	c.s.SetChannelSignal(pd.id, pd.channel.sig)
 	c.side.add()
 	pd.gs.add()
-	labels.Go(pd.lctx, "channel", func() {
+	labels.GoLabeled(pd.c.pipeTaskLabels(pd.id, "channel"), func() {
 		defer pd.gs.done()
 		if pd.accountRead != nil {
 			defer func() {
 				c.chIn.mu.Lock()
-				pd.channelAccountingClosed = true
+				pd.channel.accountingClosed = true
 				c.chIn.mu.Unlock()
 			}()
 		}
 		var stop func()
 		err := hostCall(c.cfg.Logger, "DatagramChannel.ReceiveChannelDatagrams", func() error {
-			stop = pd.ch.ReceiveChannelDatagrams(func(frame []byte) { c.receiveChannel(pd, frame) })
+			stop = pd.channel.ch.ReceiveChannelDatagrams(func(frame []byte) { c.receiveChannel(pd, frame) })
 			return nil
 		})
-		close(pd.chReady)
+		close(pd.channel.ready)
 		if err != nil {
 			c.side.done()
 			pd.closeAll() // a carrier whose channel panicked fails
@@ -116,19 +129,19 @@ func (c *Conn) startChannel(pd *pipeDrv) {
 
 // channelUse reads what the attachment's datagram channel takes now.
 func (pd *pipeDrv) channelUse() core.ChannelUse {
-	limit, room := pd.ch.ChannelDatagramCapacity()
+	limit, room := pd.channel.ch.ChannelDatagramCapacity()
 	u := core.ChannelUse{Limit: limit}
 	if limit > 0 {
 		u.Room = min(max(room, 0), limit)
-		u.ID, u.HasID = pd.ch.ChannelStreamID()
+		u.ID, u.HasID = pd.channel.ch.ChannelStreamID()
 	}
 	return u
 }
 
 // endChannel ends the attachment's channel sender and receiver.
 func (pd *pipeDrv) endChannel() {
-	if pd.chEnd != nil {
-		pd.chOnce.Do(func() { close(pd.chEnd) })
+	if pd.channel != nil && pd.channel.end != nil {
+		pd.channel.once.Do(func() { close(pd.channel.end) })
 	}
 }
 
@@ -146,7 +159,7 @@ func (c *Conn) channelLoop(pd *pipeDrv) {
 	var out []core.ChannelOut
 	for {
 		// The channel is host code: read outside the lock.
-		changed := carrierio.ChannelCapacityChanged(pd.ch)
+		changed := carrierio.ChannelCapacityChanged(pd.channel.ch)
 		use := pd.channelUse()
 		live := false
 		c.locked(func() {
@@ -166,7 +179,7 @@ func (c *Conn) channelLoop(pd *pipeDrv) {
 				if out[i].Deadline != core.Never {
 					deadline = c.clk.wall(out[i].Deadline)
 				}
-				err := carrierio.SendChannelDatagram(pd.ch, out[i].Frame, deadline)
+				err := carrierio.SendChannelDatagram(pd.channel.ch, out[i].Frame, deadline)
 				returned = true
 				return err
 			}) != nil
@@ -189,9 +202,9 @@ func (c *Conn) channelLoop(pd *pipeDrv) {
 			continue
 		}
 		select {
-		case <-pd.chSig.C:
+		case <-pd.channel.sig.C:
 		case <-changed:
-		case <-pd.chEnd:
+		case <-pd.channel.end:
 			return
 		case <-c.done:
 			return
@@ -221,9 +234,9 @@ type chInDgram struct {
 // receiveChannel hands a channel datagram received for the pipe to the
 // session.
 func (c *Conn) receiveChannel(pd *pipeDrv, frame []byte) {
-	in := &c.chIn
+	in := c.chIn
 	in.mu.Lock()
-	if pd.accountRead != nil && !pd.channelAccountingClosed {
+	if pd.accountRead != nil && !pd.channel.accountingClosed {
 		pd.accountRead.add(RecordTotals{ChannelBytes: uint64(len(frame)), ChannelDatagrams: 1}, false)
 	}
 	if len(in.q) >= c.chInMax {
@@ -235,7 +248,7 @@ func (c *Conn) receiveChannel(pd *pipeDrv, frame []byte) {
 	start := !in.draining
 	in.draining = true
 	in.mu.Unlock()
-	if start && !c.goSide(c.lctx, "channel-drain", c.drainChannel) {
+	if start && !c.goSide(c.sessionLabels(), "channel-drain", c.drainChannel) {
 		// The session ended: nothing will take the queue.
 		in.mu.Lock()
 		clear(in.q)
@@ -246,7 +259,7 @@ func (c *Conn) receiveChannel(pd *pipeDrv, frame []byte) {
 
 // drainChannel processes the queued channel datagrams until none is left.
 func (c *Conn) drainChannel() {
-	in := &c.chIn
+	in := c.chIn
 	for {
 		in.mu.Lock()
 		q, dropped := in.q, in.dropped

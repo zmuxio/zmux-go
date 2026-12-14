@@ -73,7 +73,7 @@ func (s *Session) duplicateDatagram(seq uint64) bool {
 }
 
 func (s *Session) datagramSequenceWidth() int {
-	if s.feat.DatagramFamily {
+	if s.feat.Family {
 		var next uint64
 		if s.dg != nil {
 			next = s.dg.nextSequence
@@ -86,7 +86,7 @@ func (s *Session) datagramSequenceWidth() int {
 }
 
 func (s *Session) datagramData(o *outDgram) dgramView {
-	if !s.feat.DatagramFamily {
+	if !s.feat.Family {
 		return o.data
 	}
 	n := s.datagramSequenceWidth()
@@ -100,7 +100,7 @@ func (s *Session) datagramData(o *outDgram) dgramView {
 }
 
 func (s *Session) datagramDispatched() {
-	if s.feat.DatagramFamily {
+	if s.feat.Family {
 		d := s.dg
 		d.nextSequence++
 		switch d.nextSequence {
@@ -111,11 +111,11 @@ func (s *Session) datagramDispatched() {
 }
 
 func (s *Session) datagramExhausted() bool {
-	return s.feat.DatagramFamily && s.dg != nil && s.dg.nextSequence == datagramSequenceSpace
+	return s.feat.Family && s.dg != nil && s.dg.nextSequence == datagramSequenceSpace
 }
 
 func (s *Session) datagramDataLen(o *outDgram) int {
-	if !s.feat.DatagramFamily {
+	if !s.feat.Family {
 		return o.data.len()
 	}
 	return o.data.len() - 8 + s.datagramSequenceWidth()

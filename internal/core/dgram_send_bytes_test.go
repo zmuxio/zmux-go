@@ -151,7 +151,7 @@ func TestDatagramOversizedAloneOnlyWhenNothingHeld(t *testing.T) {
 func TestDatagramWrittenRecordOriginalNotHeld(t *testing.T) {
 	s, first, second := quietWriterPipes()
 	s.peerMaxDgram = 65535
-	s.feat.DatagramFamily = true
+	s.feat.Family = true
 	second.out.lanes[0].writing = true // keep the copy queued
 	options := DatagramOptions{Copy: DatagramDuplicate, Copies: 2}
 	if err := s.SendDatagramWith(nil, 0, []byte("payload"), options, s.now); err != nil {

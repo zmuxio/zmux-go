@@ -16,7 +16,7 @@ func TestStreamGapTracingUsesInitializedPathState(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := s.streams[f.StreamID]
-	if st == nil || st.rcv.arrived.len() == 0 {
+	if st == nil || st.rcv.arrived.highest() == 0 {
 		t.Fatal("fixture did not expose a receive gap")
 	}
 	s.traceStreamGap(st, f)

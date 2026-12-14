@@ -1,10 +1,13 @@
 package core
 
 import (
+	"math/bits"
 	"sync"
 
 	"github.com/zmuxio/zmux-go/internal/carrierio"
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
+	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
 )
 
@@ -13,8 +16,18 @@ import (
 // The driver writes Bufs and then reports the write with WriteDone, which
 // releases the referenced blocks. A Batch is reused across polls.
 type Batch struct {
-	layouts                      []layoutReservation
-	sharedArena                  bool
+	poolClass      int
+	layout         ordinaryLayout
+	group          ordinaryGroup
+	payload        []bseg
+	tail           []bseg
+	headers        [][2]int
+	layoutHandoffs []batchHandoff
+
+	incs                         []increment // the increments of its units
+	spans                        []incSpan   // encoded byte ranges of the increments
+	priced                       [][2]int    // scratch of a layout's added framing ranges
+	hidden                       []envelopeCost
 	selecting                    *ordinaryGroup
 	writes                       []carrierWrite
 	shapePrefix, coverOffset     int
@@ -30,23 +43,28 @@ type Batch struct {
 	touchedSet                   map[*Stream]struct{} // the directions in touched
 	touchedUnbound               int                  // those of touched not bound to a lane when touched
 	pieces                       []pendPiece          // scratch for the frame currently being assembled
-	descs                        []recDesc            // scratch for the frames retained by multipath
-	bufs                         [][]byte
-	msgs                         [][]byte             // Messages' result, reused
-	mbuf                         carrierio.FlatBuffer // message and flat-write storage, reused
-	cover                        coverResult
-	deferredCover                *deferredCover
-	obs                          obsDispatch // the pipe instance's observation of this submission
-	extraSpans                   [][2]int    // encoded byte ranges introduced by shaping
-	dispatch                     shapeDispatch
-	n                            int
-	pos                          uint64 // the lane position bytes of the batch, owed to WriteDone
+
+	bufs          [][]byte
+	msgs          [][]byte             // Messages' result, reused
+	mbuf          carrierio.FlatBuffer // message and flat-write storage, reused
+	cover         coverResult
+	deferredCover *deferredCover
+	obs           obsDispatch      // the pipe instance's observation of this submission
+	second        int64            // the dispatch bin of its ordinary bytes
+	scope         *shapeacct.Scope // the accounts of the attachment it is written on
+	n             int
+	pos           uint64 // the lane position bytes of the batch, owed to WriteDone
 	// Pipe and Lane the batch was produced for.
-	Pipe          uint64
-	Lane          uint64
-	provisional   bool
-	trackProgress bool
-	shapeProgress bool
+	Pipe                                uint64
+	Lane                                uint64
+	smallArena, smallFlat               uint8
+	smallSegs, smallRecs, smallPins     uint8
+	smallLayout, smallParts, smallSpans uint8
+	discardOnPut                        bool
+	sharedArena                         bool
+	provisional                         bool
+	trackProgress                       bool
+	shapeProgress                       bool
 	// Shutdown asks the driver to end the write side gracefully after
 	// writing the batch (after CONNECTION_CLOSE, a drained pipe).
 	Shutdown bool
@@ -69,24 +87,47 @@ type recMark struct {
 	eliciting            bool
 }
 
-// batchPool holds the storage of idle writers' batches: a writer takes one
-// while it has something to send and gives it back before it waits, so an
-// idle lane holds none and a busy one allocates nothing.
-var batchPool = sync.Pool{New: func() any { return new(Batch) }}
+// A short tail or ACK following a bulk write should not repeatedly shrink
+// the bulk workspace. Group idle batches by the amount of pending payload,
+// from inline writes up to one default batch. Each class shrinks against
+// its actual use. The class is a cache hint and never limits a write.
+var batchPools = make([]sync.Pool, 1+bits.Len64(DefaultBatch/inlineSendLimit))
+
+func takeBatch(class int) *Batch {
+	if b, ok := batchPools[class].Get().(*Batch); ok {
+		return b
+	}
+	return &Batch{poolClass: class}
+}
+
+// TakeBatch selects the workspace before a new poll, after WriteDone.
+func (s *Session) TakeBatch(b *Batch) *Batch {
+	class := bits.Len64(min(s.unsent, DefaultBatch) / inlineSendLimit)
+	if b != nil {
+		// A changing backlog need not move a busy writer between pools.
+		// Keep its scratch until it parks or switches to/from inline work.
+		if (b.poolClass == 0) == (class == 0) {
+			b.poolClass = class
+			return b
+		}
+		PutBatch(b)
+	}
+	return takeBatch(class)
+}
 
 // GetBatch returns an empty batch.
-func GetBatch() *Batch { return batchPool.Get().(*Batch) }
+func GetBatch() *Batch { return takeBatch(0) }
 
 // PutBatch gives back a batch whose write was reported (WriteDone).
 func PutBatch(b *Batch) {
 	b.release() // a batch never reported (its writer failed) still pins blocks
 	b.reset()
 	b.Pipe, b.Lane = 0, 0
-	clear(b.bufs)
-	b.bufs = b.bufs[:0]
-	clear(b.msgs)
-	b.msgs = b.msgs[:0]
-	batchPool.Put(b)
+	b.bufs = recycle(b.bufs)
+	b.msgs = recycle(b.msgs)
+	if !b.discardOnPut {
+		batchPools[b.poolClass].Put(b)
+	}
 }
 
 // Len returns the number of bytes in the batch.
@@ -118,40 +159,87 @@ func (b *Batch) Tally(written int, framed bool, sealedOverhead int) (bytes, reco
 // RequireProgress asks message carriers to preserve the completed record prefix.
 func (b *Batch) RequireProgress() { b.trackProgress = true }
 
-// reset empties the batch for reuse; it must have been released.
+// Only completed nonempty samples count. One quarter of the capacity
+// or less for four consecutive uses retires the current backing.
+func shrinkScratch(low *uint8, capacity, used, floor int) bool {
+	if used == 0 {
+		return false
+	}
+	if capacity <= floor || used > capacity/4 {
+		*low = 0
+		return false
+	}
+	*low++
+	if *low < 4 {
+		return false
+	}
+	*low = 0
+	return true
+}
+
+// Give descriptor arrays the same cooldown as byte scratch. An isolated
+// short batch must release references, but need not resize the arrays.
+func recycleScratch[T any](s []T, low *uint8) []T {
+	if shrinkScratch(low, cap(s), len(s), 8) {
+		return recycle(s)
+	}
+	clear(s)
+	return s[:0]
+}
+
+// reset empties the batch for reuse. Only the session owner can settle its
+// payments (WriteDone or DiscardBatch); pooling may run outside the lock.
 func (b *Batch) reset() {
+	if len(b.incs) != 0 {
+		panic("zmux: reusing a batch with unsettled increments")
+	}
 	if b.sharedArena {
 		b.arena = nil
 		b.sharedArena = false
 	}
-	clear(b.layouts)
-	b.layouts = b.layouts[:0]
+	b.spans = b.spans[:0]
+	l := &b.layout
+	if l.peakRecords != 0 {
+		l.records = recycleScratch(l.records[:l.peakRecords], &b.smallLayout)
+		l.parts = recycleScratch(l.parts[:l.peakParts], &b.smallParts)
+		l.peakRecords, l.peakParts = 0, 0
+	}
+	// Repeated short tails and ACKs share the current bulk poll's
+	// class. Keep its byte scratch across isolated small samples. Once
+	// demand stays low let the next actual payload size its replacement.
+	if shrinkScratch(&b.smallArena, cap(b.arena), len(b.arena), inlineSendLimit) {
+		b.arena = nil
+	}
 	b.arena = b.arena[:0]
+	if shrinkScratch(&b.smallFlat, cap(b.mbuf), b.n, blockSize) {
+		b.mbuf = nil
+	}
 	b.clearTouched()
-	clear(b.pieces)
-	b.pieces = b.pieces[:0]
-	b.descs = b.descs[:0]
-	clear(b.segs)
-	b.segs = b.segs[:0]
+	b.pieces = recycle(b.pieces)
+
+	b.segs = recycleScratch(b.segs, &b.smallSegs)
 	b.selecting = nil
-	b.writes = b.writes[:0]
+	b.writes = recycle(b.writes)
 	b.shapePrefix, b.coverOffset = 0, 0
 	b.shapeRecords, b.shapeRecordEnd, b.shapeProgress = 0, 0, false
-	b.extraSpans = b.extraSpans[:0]
-	b.recs = b.recs[:0]
+	b.recs = recycleScratch(b.recs, &b.smallRecs)
 	b.n = 0
 	b.pos = 0
 	b.owner, b.shape, b.cover, b.provisional, b.obs = nil, nil, coverResult{}, false, obsDispatch{}
 	b.deferredCover = nil
-	b.dispatch = shapeDispatch{}
+	b.second, b.scope = 0, nil
 	b.trackProgress = false
 	b.Shutdown = false
 }
 
 func (b *Batch) clearTouched() {
-	clear(b.touched)
-	b.touched = b.touched[:0]
-	clear(b.touchedSet)
+	old := cap(b.touched)
+	b.touched = recycle(b.touched)
+	if cap(b.touched) < old {
+		b.touchedSet = nil
+	} else {
+		clear(b.touchedSet)
+	}
 	b.touchedUnbound = 0
 }
 
@@ -175,7 +263,7 @@ func (b *Batch) touch(st *Stream, bound bool) {
 
 // Bufs returns the batch as iovecs (byte framing).
 func (b *Batch) Bufs() [][]byte {
-	b.bufs = b.bufs[:0]
+	b.bufs = recycle(b.bufs)
 	for _, sg := range b.segs {
 		b.bufs = append(b.bufs, b.seg(sg))
 	}
@@ -189,16 +277,28 @@ func (b *Batch) seg(sg bseg) []byte {
 	return b.arena[sg.a0:sg.a1]
 }
 
+// RecordCount and RecordSize describe a message-framed batch before
+// allocating the carrier's output or consuming any sealing nonces.
+func (b *Batch) RecordCount() int     { return len(b.recs) }
+func (b *Batch) RecordSize(i int) int { return b.recs[i].size }
+
+// AppendMessage gathers record i directly into the caller's output.
+func (b *Batch) AppendMessage(dst []byte, i int) []byte {
+	r := &b.recs[i]
+	for _, sg := range b.segs[r.firstSeg:r.endSeg] {
+		dst = append(dst, b.seg(sg)...)
+	}
+	return dst
+}
+
 // Messages returns one flat message per record (message framing). The messages share storage that the batch reuses: they are valid
 // until the next call or PutBatch, and a carrier must not retain them.
 func (b *Batch) Messages() [][]byte {
 	buf := b.mbuf.Reserve(b.n)
-	b.msgs = b.msgs[:0]
-	for _, r := range b.recs {
+	b.msgs = recycle(b.msgs)
+	for i := range b.recs {
 		start := len(buf)
-		for _, sg := range b.segs[r.firstSeg:r.endSeg] {
-			buf = append(buf, b.seg(sg)...)
-		}
+		buf = b.AppendMessage(buf, i)
 		b.msgs = append(b.msgs, buf[start:len(buf):len(buf)])
 	}
 	return b.msgs
@@ -226,8 +326,18 @@ func (b *Batch) appendFlat(out []byte) []byte {
 	return out
 }
 
-// Discard drops a batch whose write is never reported (its pipe was
-// replaced); under the session lock.
+// DiscardBatch drops a batch whose write is never reported. Its caller
+// reports any uncertain carrier progress first, with ShapeWriteUnknown.
+func (s *Session) DiscardBatch(b *Batch) {
+	if len(b.incs) != 0 {
+		s.settleIncrements(b, false, 0)
+	}
+	b.Discard()
+	b.owner = nil
+}
+
+// Discard releases the references of a batch without settling its accounts.
+// Use DiscardBatch for a batch the session's writer built or handed off.
 func (b *Batch) Discard() {
 	b.settleHandoffs(0)
 	b.release()
@@ -237,11 +347,10 @@ func (b *Batch) Discard() {
 func (b *Batch) release() {
 	var returned blockReturns
 	defer returned.settle()
-	for i, p := range b.pins {
+	for _, p := range b.pins {
 		returned.release(p)
-		b.pins[i] = pin{}
 	}
-	b.pins = b.pins[:0]
+	b.pins = recycleScratch(b.pins, &b.smallPins)
 }
 
 // writeCtx is the part of a recWriter that outlives building: handOff,
@@ -279,12 +388,10 @@ type recWriter struct {
 	// Only the next ordinary frame accepted by this poll can turn the
 	// previous ordinary group's terminal Flush into a carrier boundary.
 	pendingFlush  *pipeShape
-	flags         recordFlags
 	pendingHeader frameRange
 	headerSpans   [][2]int
 	// The shaped writer fixes optional boundaries after ordinary selection.
-	group                        *ordinaryGroup
-	exact, rendering, writeStart bool
+	group *ordinaryGroup
 	// An already pinned, selected tail uses these segments instead of repinning.
 	tailSegs  []bseg
 	b         *Batch
@@ -311,26 +418,34 @@ type recWriter struct {
 	recBound                                             int
 	dataSpent                                            uint64 // stream data bytes charged to the room
 	baseFrames, padStart, padLen, lengthStart, lengthLen int
-	added                                                uint64
-	qualityStart, qualityLen                             int
-	qualityLengthStart, qualityLengthLen                 int
-	coverStart, coverLen                                 int
-	dataRoom                                             int64  // stream data the limiter lets through; <0: no limit
-	cut                                                  int    // largest frames bytes of the open record when below recMax; 0: none
-	gateGen                                              uint64 // gate generation the batch follows
-	gateBase                                             uint64 // dataSpent when that gate took effect in the batch
-	recordOwn                                            uint32
-	open                                                 bool
-	datagramPlanning                                     bool // a DATAGRAM is opening the next record
-	elicit                                               bool // the open record has an ack-eliciting frame
-	retain                                               bool
-	newData                                              bool // new stream data was written (idle copy)
-	dataOut, controlOut, setup                           bool
-	mergeCover                                           bool
-	gateShut                                             bool // that gate holds stream data for the rest of the batch
-	gateOn                                               bool // gateGen and gateBase are set
-	gateWaiting                                          bool // data encountered a shaping gate during this batch
-	oversize                                             bool // an unsplittable frame was longer than recMax: it could never be written
+	// The open record's increment laid out and not paid yet, and the
+	// batch's increments of the open record and of its cover (-1: none).
+	recAdded                             uint64
+	recInc, coverInc                     int
+	qualityStart, qualityLen             int
+	qualityLengthStart, qualityLengthLen int
+	coverStart, coverLen                 int
+	dataRoom                             int64  // stream data the limiter lets through; <0: no limit
+	gateGen                              uint64 // gate generation the batch follows
+	gateBase                             uint64 // dataSpent when that gate took effect in the batch
+	recordOwn                            uint32
+	open                                 bool
+	datagramPlanning                     bool // a DATAGRAM is opening the next record
+	elicit                               bool // the open record has an ack-eliciting frame
+	retain                               bool
+	history                              *historyLog
+	funding                              *historyFunding
+	// The charge of the plan that asked for pendingFlush.
+	pendingFlushCharge           shaping.Charge
+	flags                        recordFlags
+	exact, rendering, writeStart bool
+	newData                      bool // new stream data was written (idle copy)
+	dataOut, controlOut, setup   bool
+	mergeCover                   bool
+	gateShut                     bool // that gate holds stream data for the rest of the batch
+	gateOn                       bool // gateGen and gateBase are set
+	gateWaiting                  bool // data encountered a shaping gate during this batch
+	oversize                     bool // an unsplittable frame was longer than recMax: it could never be written
 }
 
 // batchRecBound is the bytes after which stream data opens no further
@@ -391,14 +506,14 @@ func (w *recWriter) blocked() bool {
 }
 
 func (w *recWriter) init(b *Batch, framing Framing, recMax, budget int) {
-	w.start(b, writeCtx{framing: framing, onlyPing: true, descs: b.descs[:0]})
+	w.start(b, writeCtx{framing: framing, onlyPing: true})
 	w.recMax, w.budget = recMax, budget
 }
 
 // start is the one construction of a writer: the batch, its completion
 // context and the build-time defaults (no limiter bound, the record bound).
 func (w *recWriter) start(b *Batch, ctx writeCtx) {
-	*w = recWriter{writeCtx: ctx, b: b, dataRoom: -1, recBound: batchRecBound}
+	*w = recWriter{writeCtx: ctx, b: b, dataRoom: -1, recBound: batchRecBound, recInc: -1, coverInc: -1}
 }
 
 // sizeCost returns the bytes a new record's Size field costs.
@@ -454,7 +569,9 @@ func (w *recWriter) begin() {
 			w.acceptTerminalFlush()
 		}
 		if w.exact && (w.sh != nil && (w.sh.plan.MaxLen > 0 || w.sh.plan.Flush)) {
-			w.group = &ordinaryGroup{startBytes: w.b.n, budget: w.budget, descStart: len(w.descs), receiptStart: len(w.b.handoffs)}
+			g := &w.b.group
+			*g = ordinaryGroup{frames: g.frames, earned: g.earned, receipts: g.receipts, startBytes: w.b.n, budget: w.budget, descStart: len(w.descs), receiptStart: len(w.b.handoffs)}
+			w.group = g
 			w.b.selecting = w.group
 		}
 	}
@@ -562,6 +679,9 @@ func (w *recWriter) controlFrame(n int, elicit, repeated bool, f func([]byte) []
 // stream adds a STREAM frame; its header is decided when the record ends
 // or the next frame follows (LEN elided on the last frame).
 func (w *recWriter) stream(id, off uint64, data []byte, pn pin, fin bool, own int) bool {
+	if !w.historyRoom(len(w.descs) + 1) {
+		return false
+	}
 	if pd := &w.pend; w.open && pd.on && !pd.dg && !pd.fin && pd.id == id && pd.off+uint64(pd.n) == off && len(data) > 0 {
 		// A contiguous continuation joins the pending frame.
 		grow := wire.StreamHeaderLen(id, pd.off, pd.n+len(data), true) + len(data) -
@@ -731,8 +851,10 @@ func datagramDataMax(capy uint64, withLen bool) int {
 
 // Coalesce ordinary small send blocks into the encoded header. A borrowed
 // receive view already has an independent lifetime and stays a view.
-func inlinePayload(d []byte, pn pin) bool {
-	return pn.none() || pn.blk != nil && len(d) < inlineSendLimit
+// Use the entire frame size: a short block boundary inside a bulk
+// frame can share the same write lifetime as the rest of the frame.
+func inlinePayload(size int, pn pin) bool {
+	return pn.none() || pn.blk != nil && size < inlineSendLimit
 }
 
 const inlineSendLimit = 4096
@@ -766,8 +888,9 @@ func (w *recWriter) flushPend(withLen bool) {
 	case w.rendering:
 		w.b.segs = append(w.b.segs, bseg{a0: a0, a1: a0 + hl})
 		w.b.segs = append(w.b.segs, w.tailSegs...)
+		clear(w.tailSegs)
 		w.tailSegs = w.tailSegs[:0]
-	case len(pieces) == 0 && inlinePayload(p.data, p.pin):
+	case len(pieces) == 0 && inlinePayload(p.n, p.pin):
 		w.b.arena = append(w.b.arena, p.data...)
 		w.b.segs = append(w.b.segs, bseg{a0: a0, a1: len(w.b.arena)})
 		if !p.pin.none() {
@@ -785,7 +908,7 @@ func (w *recWriter) flushPend(withLen bool) {
 			if i >= 0 {
 				d, pn = pieces[i].data, pieces[i].pin
 			}
-			if inlinePayload(d, pn) {
+			if inlinePayload(p.n, pn) {
 				// Small pieces are copied: they extend the arena segment
 				// and need their block no longer.
 				b0 := len(w.b.arena)
@@ -816,7 +939,9 @@ func (w *recWriter) flushPend(withLen bool) {
 				f.minimum = int(st.snd.preLen)
 			}
 		}
-		f.payload = sliceSegments(w.b.segs[firstSeg:], hl, p.n)
+		start := len(w.b.payload)
+		w.b.payload = sliceSegments(w.b.payload, w.b.segs[firstSeg:], hl, p.n)
+		f.payload = w.b.payload[start:]
 		g.frames = append(g.frames, f)
 	}
 	clear(pieces)
@@ -878,12 +1003,7 @@ func (w *recWriter) end() {
 }
 
 // max is the largest frames bytes of the open record.
-func (w *recWriter) max() int {
-	if w.cut > 0 {
-		return w.cut
-	}
-	return w.recMax
-}
+func (w *recWriter) max() int { return w.recMax }
 
 // recordPositionBytes returns the bytes a record counts in positions.
 func recordPositionBytes(size int) int {

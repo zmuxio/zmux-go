@@ -207,13 +207,14 @@ func TestControllerBootstrapStagger(t *testing.T) {
 
 func TestPeerMemberRevocationDrains(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		e := newMemMPEnv(t, mpConfig(), mpConfig())
+		server := mpConfig()
+		e := newMemMPEnv(t, mpConfig(), server)
 		r := testMember(t, e, "peer", Both)
 		id, err := e.server.MemberOf(r.Pipes[0])
 		if err != nil {
 			t.Fatal(err)
 		}
-		policy := e.server.cfg.SessionPolicy
+		policy := server.SessionPolicy
 		policy.Revision++
 		policy.RevokeJoinAuthorization = true
 		if err := e.server.SetSessionPolicy(policy); err != nil {
@@ -296,7 +297,7 @@ func TestControllerRecoveryRacesAlternativesInOneBatch(t *testing.T) {
 		}
 		v, err := control.Snapshot()
 		var sameBatch bool
-		env.client.peek(func() { sameBatch = control.batch == batch && len(env.client.changes) == 1 })
+		env.client.peek(func() { sameBatch = control.batch == batch && len(env.client.activeChanges()) == 1 })
 		if !sameBatch || err != nil || !slices.Equal(v.Attempts, []AttemptID{r1.Attempt, r2.Attempt}) ||
 			v.Capacity.Reserved != 2 || r2.Need != Send {
 			t.Fatalf("alternative starts did not share one logical batch: %+v, %v", v, err)
@@ -352,7 +353,7 @@ func TestControllerRecoveryWithdrawnWhenExternalCarrierFillsNeed(t *testing.T) {
 		v, viewErr := control.Snapshot()
 		domain := ctl.Snapshot()
 		var liveBatch bool
-		env.client.peek(func() { liveBatch = control.batch != nil || len(env.client.changes) != 0 })
+		env.client.peek(func() { liveBatch = control.batch != nil || len(env.client.activeChanges()) != 0 })
 		for _, m := range v.Capacity.Members {
 			if m.ID == a.member.ID {
 				t.Fatal("withdrawn provisional member remains in the session")

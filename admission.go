@@ -718,14 +718,11 @@ func (l *Listener) arrive(source, peer netip.AddrPort) (*Arrival, error) {
 		source = peer
 	}
 	key := l.sourceKey(source)
-	slot, err := l.enter(key)
+	owner, err := l.enter(key)
 	if err != nil {
 		return nil, err
 	}
-	l.startWatch()
 	a := &Arrival{l: l, src: source, peer: peer, key: key}
-	owner := newAttachment(l, false)
-	owner.slot = slot
 	if !a.keep(owner) {
 		owner.release()
 		return nil, net.ErrClosed
@@ -759,14 +756,19 @@ func (a *Arrival) moveLocked() *attachment {
 // enter takes the slots of a carrier from the source of key, counting a
 // refusal; the error is net.ErrClosed, errRefused (the source's share) or
 // errRejected (every slot taken, none stalled).
-func (l *Listener) enter(key netip.Prefix) (*core.PendingSlot, error) {
+func (l *Listener) enter(key netip.Prefix) (*attachment, error) {
 	l.pmu.Lock()
 	closed := l.stopCtx.Err() != nil
-	var slot *core.PendingSlot
+	var owner *attachment
 	var evicted func()
 	r := core.EnterSourceFull
 	if !closed {
+		var slot *core.PendingSlot
 		slot, evicted, r = l.pending.Enter(key)
+		if r == core.EnterOK {
+			owner = newAttachment(l, false)
+			owner.slot = slot
+		}
 	}
 	l.pmu.Unlock()
 	if evicted != nil {
@@ -783,7 +785,7 @@ func (l *Listener) enter(key netip.Prefix) (*core.PendingSlot, error) {
 		l.st.refused.Add(1)
 		return nil, errRefused
 	}
-	return slot, nil
+	return owner, nil
 }
 
 // Release gives back the arrival's slots when no carrier of it is handed
@@ -842,16 +844,29 @@ func (a *Arrival) SetupContext(parent context.Context) (ctx context.Context, unl
 // PrepareCarrier runs an adapter's pre-handoff operation while the arrival
 // still accounts for its work. Its context ends on listener stop, parent
 // cancellation, or the earlier of the handshake and deferred peek deadlines.
-func (a *Arrival) PrepareCarrier(ctx context.Context, prepare func(context.Context) error) (err error) {
+func (a *Arrival) PrepareCarrier(ctx context.Context, prepare func(context.Context) error) error {
+	return a.prepareCarrier(ctx, false, prepare)
+}
+
+func (a *Arrival) prepareCarrier(ctx context.Context, first bool, prepare func(context.Context) error) (err error) {
+	now := a.l.clk.Now()
 	a.mu.Lock()
 	owner := a.first
 	if owner == nil || !owner.reserve() {
 		a.mu.Unlock()
 		return net.ErrClosed
 	}
-	deadline := a.l.clk.Now().Add(a.l.cfg.Config.handshakeTimeout())
-	if d := a.deferred; d != nil && d.deadline.Before(deadline) {
-		deadline = d.deadline
+	if owner.prepareDeadline.IsZero() {
+		owner.prepareDeadline = now.Add(a.l.cfg.Config.handshakeTimeout())
+	}
+	deadline := owner.prepareDeadline
+	if d := a.deferred; d != nil {
+		owner.peekDeadline = d.deadline
+	} else if first && !a.accepted && a.l.cfg.Admission != nil {
+		owner.peekDeadline = now.Add(a.l.cfg.Admission.r.peekTimeout)
+	}
+	if d := owner.peekDeadline; !d.IsZero() && d.Before(deadline) {
+		deadline = d
 	}
 	a.mu.Unlock()
 	defer owner.release()
@@ -873,8 +888,10 @@ func (a *Arrival) PrepareCarrier(ctx context.Context, prepare func(context.Conte
 	return err
 }
 
-// AdmitFirst is Admit for an adapter whose first carrier comes after the
-// arrival's head decision (an HTTP upgrade): first completes the upgrade
+// AdmitFirst admits an adapter's first carrier. For a raw connection with
+// admission, complete the outer handshake with PrepareCarrier first.
+// Waiting for the stream and admitting it share one PeekTimeout. For an
+// HTTP upgrade with a head decision, first completes the upgrade
 // or waits for the carrier (the first stream of a WebTransport session)
 // and returns it, within the effective HandshakeTimeout. While the decision is deferred (VerdictDefer) first
 // runs under a context that also ends at the decision's PeekTimeout and
@@ -891,7 +908,7 @@ func (a *Arrival) AdmitFirst(ctx context.Context, first func(context.Context) (P
 	preparedRequest := a.first != nil && a.first.handoff != nil
 	a.mu.Unlock()
 	var p PipeIO
-	err := a.PrepareCarrier(ctx, func(bound context.Context) error {
+	err := a.prepareCarrier(ctx, true, func(bound context.Context) error {
 		var err error
 		p, err = first(bound)
 		return err
@@ -929,10 +946,14 @@ func (a *Arrival) HandshakeFailed() {
 	if owner.pipe.own != nil {
 		closePipe(owner.pipe)
 	}
+	deadline := owner.peekDeadline
+	if dfr != nil {
+		deadline = dfr.deadline
+	}
 	switch {
 	case owner.handoff != nil:
 		owner.handoff.prepare(a.l, false)
-	case dfr != nil && !a.l.clk.Now().Before(dfr.deadline):
+	case !deadline.IsZero() && !a.l.clk.Now().Before(deadline):
 		a.l.st.adm.peekTimedOut.Add(1)
 	case a.l.cfg.Admission != nil:
 		a.l.st.adm.handshakeFailed.Add(1)
@@ -963,7 +984,8 @@ func (a *Arrival) begin(p PipeIO, observe bool) (*attachment, error) {
 	}
 	a.mu.Unlock()
 	if owner == nil {
-		slot, err := a.l.enter(a.key)
+		var err error
+		owner, err = a.l.enter(a.key)
 		if err != nil {
 			if errors.Is(err, errRefused) && !a.l.isClosed() {
 				return nil, a.l.refusePending(p, a.src, a.peer)
@@ -971,8 +993,9 @@ func (a *Arrival) begin(p PipeIO, observe bool) (*attachment, error) {
 			closePipe(p)
 			return nil, err
 		}
-		owner = newAttachment(a.l, false)
-		owner.slot = slot
+	}
+	if owner == nil {
+		panic("zmux: admission succeeded without an attachment")
 	}
 	if observe {
 		owner.done = make(chan struct{})
@@ -1220,6 +1243,7 @@ func (a *Arrival) admit(ctx context.Context, owner *attachment, async bool) admi
 	}
 	switch d.Verdict {
 	case VerdictAccept:
+		owner.outerReadyAt = a.l.clk.Now()
 		a.accept()
 		owner.pipe = q
 		return admissionResult{kind: admissionContinue}
@@ -1318,39 +1342,36 @@ func (a *Arrival) admitPipe(ctx context.Context, owner *attachment) (q PipeIO, p
 	dfr := a.deferred
 	a.deferred = nil
 	a.mu.Unlock()
-	if handshake := pendingHandshake(p); handshake != nil {
-		deadline := l.clk.Now().Add(l.cfg.Config.handshakeTimeout())
-		if dfr != nil && dfr.deadline.Before(deadline) {
-			deadline = dfr.deadline
-		}
-		hctx, hcancel := timeshim.WithDeadline(ctx, l.clk, deadline)
-		err := hostCall(l.cfg.Logger, "HandshakeContext", func() error { return handshake(hctx) })
-		hcancel()
-		if err != nil {
-			closePipe(p)
-			switch {
-			case dfr != nil && !l.clk.Now().Before(dfr.deadline):
-				l.st.adm.peekTimedOut.Add(1)
-			case dfr != nil && ctx.Err() != nil:
-				l.st.adm.closed.Add(1)
-			default:
-				l.st.adm.handshakeFailed.Add(1)
-			}
-			return PipeIO{}, nil, Decision{Verdict: verdictFailed}
-		}
+	deadline := owner.peekDeadline
+	if dfr != nil {
+		deadline = dfr.deadline
 	}
-	deadline := l.clk.Now().Add(adm.r.peekTimeout)
+	if err := l.carrierHandshake(ctx, p, deadline, nil); err != nil {
+		closePipe(p)
+		switch {
+		case !deadline.IsZero() && !l.clk.Now().Before(deadline):
+			l.st.adm.peekTimedOut.Add(1)
+		case dfr != nil && ctx.Err() != nil:
+			l.st.adm.closed.Add(1)
+		default:
+			l.st.adm.handshakeFailed.Add(1)
+		}
+		return PipeIO{}, nil, Decision{Verdict: verdictFailed}
+	}
+	if deadline.IsZero() {
+		deadline = l.clk.Now().Add(adm.r.peekTimeout)
+	}
 	info := &CarrierInfo{Source: a.src, Peer: a.peer, Encrypted: adm.Encrypted}
 	if cs, ok := TerminatedTLS(p); ok {
 		info.TLS = &cs
 	}
 	if dfr != nil {
-		info, deadline = &dfr.info, dfr.deadline
-		if !l.clk.Now().Before(deadline) {
-			l.st.adm.peekTimedOut.Add(1)
-			closePipe(p)
-			return PipeIO{}, nil, Decision{Verdict: VerdictClose}
-		}
+		info = &dfr.info
+	}
+	if !l.clk.Now().Before(deadline) {
+		l.st.adm.peekTimedOut.Add(1)
+		closePipe(p)
+		return PipeIO{}, nil, Decision{Verdict: VerdictClose}
 	}
 	info.Framing = p.Framing
 	if early, ok := p.W.(EarlyServerCarrier); ok {
@@ -1463,23 +1484,33 @@ func (a *Arrival) planPipeDecision(owner *attachment, info *CarrierInfo, d Decis
 	return a.count(d)
 }
 
-// pendingHandshake is the HandshakeContext of p's half whose own
-// handshake has not run (a Handshaker; a *tls.Conn only while its
-// handshake is incomplete), nil without one. The half stays p's.
+// pendingHandshake runs every distinct active handshake once. Async
+// completion signals are checked afterwards by awaitCarrierHandshake.
 func pendingHandshake(p PipeIO) func(context.Context) error {
-	for _, x := range []any{p.R, p.W} {
-		x = unprefixed(x)
-		if tc, ok := x.(*tls.Conn); ok {
-			if !tc.ConnectionState().HandshakeComplete {
-				return tc.HandshakeContext
-			}
-			continue
+	active := func(x any) Handshaker {
+		if tc, ok := x.(*tls.Conn); ok && tc.ConnectionState().HandshakeComplete {
+			return nil
 		}
-		if h, ok := x.(Handshaker); ok {
-			return h.HandshakeContext
+		h, _ := x.(Handshaker)
+		return h
+	}
+	r, w := unprefixed(p.R), unprefixed(p.W)
+	rh, wh := active(r), active(w)
+	switch {
+	case rh == nil && wh == nil:
+		return nil
+	case rh == nil:
+		return wh.HandshakeContext
+	case wh == nil || carrierio.SameHalf(r, w):
+		return rh.HandshakeContext
+	default:
+		return func(ctx context.Context) error {
+			if err := rh.HandshakeContext(ctx); err != nil {
+				return err
+			}
+			return wh.HandshakeContext(ctx)
 		}
 	}
-	return nil
 }
 
 // peekMore reads on until the prefix holds need bytes (see decide): the

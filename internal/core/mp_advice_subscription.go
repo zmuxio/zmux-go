@@ -8,7 +8,7 @@ func (s *Session) DisablePathAdvice() {
 		return
 	}
 	for _, p := range s.pipes {
-		if len(s.pipes) == 1 && !s.memberFeedback {
+		if len(s.pipes) == 1 && s.feedbackQueues == nil {
 			p.mp.quality = nil
 		} else if q := p.mp.quality; q != nil {
 			if q.advice != 0 {

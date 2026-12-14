@@ -45,14 +45,13 @@ func TestErrorCodeRegistry(t *testing.T) {
 // one.
 func TestSessionErrorSentinels(t *testing.T) {
 	cause := errors.New("carrier reset")
-	sentinels := []error{ErrIdleTimeout, ErrHandshakeTimeout, ErrEarlyDataRejected, ErrResumeTimeout, ErrPipesLost}
+	sentinels := []error{ErrIdleTimeout, ErrHandshakeTimeout, ErrResumeTimeout, ErrPipesLost}
 	for _, c := range []struct {
 		err  error
 		want error
 	}{
 		{&IdleTimeoutError{}, ErrIdleTimeout},
 		{&HandshakeTimeoutError{}, ErrHandshakeTimeout},
-		{&EarlyDataRejectedError{}, ErrEarlyDataRejected},
 		{&ResumeTimeoutError{LastPipeErr: cause}, ErrResumeTimeout},
 		{&PipesLostError{LastPipeErr: cause}, ErrPipesLost},
 		{&ApplicationError{}, nil},
@@ -90,9 +89,6 @@ func TestSessionErrorSentinels(t *testing.T) {
 				t.Errorf("%T over %v: errors.Is(net.ErrClosed) = false", end, last)
 			}
 		}
-	}
-	if !IsRetryable(fmt.Errorf("x: %w", &EarlyDataRejectedError{})) {
-		t.Error("a rejected early-data session is not retryable")
 	}
 }
 

@@ -169,6 +169,9 @@ func TestWaitHeldEnds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newMemMPEnv(t, mpConfig(), mpConfig())
 		p := e.addPipe(t, PipeOptions{})
+		// Let the join writes finish before injecting the refusal. A
+		// successful write completion restores carrier writability.
+		synctest.Wait()
 		e.client.locked(func() {
 			for _, id := range []uint64{0, uint64(p.ID())} {
 				e.client.s.SetWritable(id, 0, false, e.client.clk.now())
@@ -217,7 +220,7 @@ func checkRTTAge(t *testing.T, c *Conn, id PipeID, floor time.Duration) {
 	time.Sleep(time.Second) // the exchanges that followed the sample end
 	synctest.Wait()
 	st := pipeStatsOf(t, c, id)
-	if st.LatestRTT < floor || st.SinceLastRTT <= 0 {
+	if !st.HasRTT || st.LatestRTT < floor || st.SinceLastRTT <= 0 {
 		t.Fatalf("pipe %d: latest RTT %v (source %q), age %v", id, st.LatestRTT, st.RTTSource, st.SinceLastRTT)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -248,7 +251,7 @@ func TestPipeStatsLatestRTT(t *testing.T) {
 		cc.ClockDomain = NewClockDomain(timeshim.Real)
 		sc.ClockDomain = cc.ClockDomain
 		e := newMemMPEnv(t, cc, sc)
-		if st := pipeStatsOf(t, e.client, 0); st.LatestRTT == 0 && st.SinceLastRTT != 0 {
+		if st := pipeStatsOf(t, e.client, 0); !st.HasRTT && st.SinceLastRTT != 0 {
 			t.Fatalf("no sample, age %v", st.SinceLastRTT)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

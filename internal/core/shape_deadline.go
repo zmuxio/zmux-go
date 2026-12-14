@@ -54,8 +54,8 @@ func (ps *pipeShape) gateRelease() Time {
 		}
 		at = max(at, release)
 	}
-	if p := ps.s.shp.eff.Profile; p != nil && ps.heldSince != Never {
-		at = min(at, ps.heldSince.Add(max(Duration(p.MaxAddedDelay)-ps.priorWait(ps.heldSince), 0)))
+	if ps.heldSince != Never {
+		at = min(at, ps.heldSince.Add(max(ps.s.delayLimit()-ps.priorWait(ps.heldSince), 0)))
 	}
 	return at
 }

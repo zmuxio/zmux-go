@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"math/bits"
 	"math/rand/v2"
+	"time"
+
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // family is the range of a kind of value.
@@ -14,7 +17,7 @@ const maxCount = 1 << 53
 
 var (
 	famLength    = family{0, 1<<31 - 1}
-	famTime      = family{0, 1_000_000_000_000_000}
+	famTime      = family{0, uint64(shaping.MaxDelay / time.Microsecond)}
 	famPPM       = family{0, 1_000_000}
 	famWeight    = family{0, 1<<32 - 1}
 	famCounter   = family{0, maxCount}
@@ -66,7 +69,8 @@ type tables struct {
 	l      SizeLimits
 	bytes  int
 	slots  int64
-	budget bool // parsing a budget: its tables have scope session
+	budget bool  // parsing a budget: its tables have scope session
+	names  names // of the candidate's machines
 }
 
 // named returns the table called name, parsed at its first reference.

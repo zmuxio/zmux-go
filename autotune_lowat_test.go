@@ -4,11 +4,12 @@ import (
 	"context"
 	"io"
 	"net"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/djylb/timeshim"
+	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
@@ -18,7 +19,8 @@ import (
 type virtualTCPDelay struct {
 	net.Conn
 	clock   *timeshim.Fake
-	enabled atomic.Bool
+	mu      sync.Mutex
+	enabled bool
 }
 
 const controlDelay = 50 * time.Millisecond
@@ -26,9 +28,11 @@ const controlDelay = 50 * time.Millisecond
 func (c *virtualTCPDelay) NetConn() net.Conn { return c.Conn }
 
 func (c *virtualTCPDelay) Write(p []byte) (int, error) {
-	if c.enabled.Load() {
+	c.mu.Lock()
+	if c.enabled {
 		c.clock.Advance(controlDelay)
 	}
+	c.mu.Unlock()
 	return c.Conn.Write(p)
 }
 
@@ -42,8 +46,7 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 
 	a, b := tcpPair(t)
 	clock := timeshim.NewFake(time.Now())
-	receiver := &virtualTCPDelay{Conn: b, clock: clock}
-	receiver.enabled.Store(true)
+	receiver := &virtualTCPDelay{Conn: b, clock: clock, enabled: true}
 	ccfg, scfg := mpConfig(), mpConfig()
 	scfg.ClockDomain = NewClockDomain(clock)
 	closeCarrier := func() { _ = a.Close(); _ = b.Close() }
@@ -97,11 +100,32 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 			return e.Kind == EventPipeHealthChanged && e.PipeID == pipe.ID() && e.Direction == DirectionSendOnly
 		})
 	}
-	receiver.enabled.Store(false)
+	receiver.mu.Lock()
+	receiver.enabled = false
+	receiver.mu.Unlock()
 	rtt := pipeStat(t, pipe).MinRTT
 	if rtt < controlDelay {
 		t.Fatalf("probe RTT %v, want at least %v", rtt, controlDelay)
 	}
+
+	// TCP_INFO sees only loopback. Give the tuner the carrier minimum
+	// measured on the virtual clock, including the control delay.
+	s.locked(func() {
+		s.s.SetPipeCarrierMinRTT(0, core.Duration(rtt))
+		if q := s.pipes.get(0).tcp.q; q != nil {
+			// Keep periodic samples in the same clock domain.
+			q.mu.Lock()
+			control := q.control
+			q.control = func(fd uintptr) {
+				if q.op == queryMinRTT {
+					q.d, q.ok = rtt, true
+					return
+				}
+				control(fd)
+			}
+			q.mu.Unlock()
+		}
+	})
 
 	st, err := c.OpenStreamSync(ctx)
 	if err != nil {
@@ -121,7 +145,11 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.Advance(rtt)
-	for range 4 {
+	// The initial window plus all credit from the first burst covers at
+	// most 256 KiB after the clock advance. Read beyond that bound so the
+	// receiver has processed the rate sample and sent another credit
+	// update before the sender sends FIN.
+	for range 5 {
 		chunk := burst[:64<<10]
 		if _, err := st.Write(chunk); err != nil {
 			t.Fatal(err)
@@ -130,19 +158,17 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	// Read the FIN: after the peer's close the receiver's session ends only
-	// once its received data is read or the linger timeout passes, and the
-	// receiver's fake clock no longer advances.
-	if _, err := io.Copy(io.Discard, as); err != nil {
-		t.Fatal(err)
-	}
 	if w := as.Stats().RecvWindow; w <= 256<<10 {
 		t.Fatalf("receive window stayed at %d; pipes %+v", w, s.PipeStats())
 	}
 	if initial, limit := as.ReceiveWindow(); initial != 256<<10 || limit != 0 {
 		t.Fatalf("receive window setting %d %d after auto-tuning, want 262144 0", initial, limit)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the FIN before closing the sessions.
+	if _, err := io.Copy(io.Discard, as); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -6,6 +6,19 @@ import (
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
+func TestSRTTMaxOutPreservesZero(t *testing.T) {
+	s := &Session{mp: &multiPath{}}
+	if got := s.srttMaxOut(); got != 333*Millisecond {
+		t.Fatalf("without a live outbound pipe: srtt %v", got)
+	}
+	p := &Pipe{out: &outDir{}, mp: &attach{out: OutActive}}
+	p.rtt().update(0, 0, 0, 0, false)
+	s.indexPathRTT(p)
+	if got := s.srttMaxOut(); got != 0 {
+		t.Fatalf("with a zero RTT sample: srtt %v", got)
+	}
+}
+
 // LatestRTT and its age on the session clock, from each source: none
 // before a sample, the acknowledgement sample of the pipe's estimator, and
 // QX_PING on a single pipe without one.
@@ -31,8 +44,8 @@ func TestPipeInfoSinceLastRTT(t *testing.T) {
 	a := newAckState(s)
 	ol, ps := p.out.lanes[0], &p.out.snd
 	ol.pos, ol.acked, ps.so = 100, 100, 100
-	ol.segs = []sendSeg{{end: 100}}
-	ps.samples = []sample{{end: 100, sent: s.now.Add(-40 * Millisecond)}}
+	ps.samples = fifo[sample]{}
+	ps.samples.push(sample{end: 100, sent: s.now.Add(-40 * Millisecond)})
 	a.advanced(p, ol, wire.AckEntry{Position: 100}, s.now)
 	s.SetNow(s.now.Add(500 * Millisecond))
 	pi, _ = s.PipeInfo(p.id)

@@ -17,6 +17,7 @@ func TestDataLaneTurns(t *testing.T) {
 	s := &Session{}
 	l0, l1, l2, l3 := &outLane{lane: 0}, &outLane{lane: 1}, &outLane{lane: 2}, &outLane{lane: 3}
 	p := &Pipe{out: &outDir{lanes: []*outLane{l0, l1, l2, l3}}}
+	p.out.offerLanes(true)
 	p.out.lo.copyLane = l3
 	take := func(l *outLane) bool {
 		if !s.dataTurn(p, l) {
@@ -61,7 +62,7 @@ func laneSession(t *testing.T, n uint64) (*Session, *Pipe) {
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
 	s.feat = Features{PipeAck: true, LanesOut: true, LanesIn: true}
-	p.out.lo.offered = true
+	p.out.offerLanes(true)
 	for i := uint64(1); i <= n; i++ {
 		p.out.lanes = append(p.out.lanes, &outLane{lane: i, info: info, confirmed: true})
 	}
@@ -97,13 +98,13 @@ func produce(s *Session, p *Pipe, ol *outLane, handed bool) uint64 {
 }
 
 func boundOn(p *Pipe, st *Stream) (uint64, uint64, bool) {
-	n, ok := p.out.laneOf[st]
+	n, ok := p.out.lo.laneOf[st]
 	if !ok {
 		return 0, 0, false
 	}
-	for _, b := range p.out.lane(n).boundSt {
+	for _, b := range n.lane.boundSt {
 		if b.st == st {
-			return n, b.end, true
+			return n.lane.lane, b.end, true
 		}
 	}
 	panic("binding listed on the pipe but not on its lane")
@@ -337,7 +338,7 @@ func TestLaneFirstRecordShaped(t *testing.T) {
 	s.peer.MaxLanes = 3
 	s.peerMaxRecord = 65535
 	s.feat = Features{PipeAck: true, LanesOut: true, LanesIn: true}
-	p.out.lo.offered = true
+	p.out.offerLanes(true)
 	ps := &planShaper{delay: 20 * time.Millisecond, padTo: 200}
 	s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return ps })
 	lane, ok := s.LaneOpened(p.id, info, nil)
@@ -381,6 +382,7 @@ func TestLaneFirstRecordShaped(t *testing.T) {
 	if size, n := varint.ConsumeVarint(b.Bufs()[0]); int(size)+n != 200 {
 		t.Fatalf("PIPE_LANE record of %d bytes on the wire, want the planned 200", int(size)+n)
 	}
+	s.WriteDone(b, b.Len(), nil, now)
 }
 
 // A close that first waits for lanes (up to the 2 s linger at a long RTT)
@@ -474,15 +476,15 @@ func TestLanesCappedScenario(t *testing.T) {
 			}
 			listed := 0
 			for _, l := range p.out.lanes {
-				for _, b := range l.boundSt {
-					if p.out.laneOf[b.st] != l.lane {
-						t.Fatalf("side %d: binding listed on lane %d, recorded on %d", i, l.lane, p.out.laneOf[b.st])
+				for j, b := range l.boundSt {
+					if slot := p.out.lo.laneOf[b.st]; slot.lane != l || slot.index != j {
+						t.Fatalf("side %d: binding listed on lane %d, wrong reverse index", i, l.lane)
 					}
 					listed++
 				}
 			}
-			if listed != len(p.out.laneOf) {
-				t.Fatalf("side %d: %d bindings listed, %d recorded", i, listed, len(p.out.laneOf))
+			if listed != len(p.out.lo.laneOf) {
+				t.Fatalf("side %d: %d bindings listed, %d recorded", i, listed, len(p.out.lo.laneOf))
 			}
 			// Whenever all six directions are on the two data lanes, they
 			// are spread evenly.
@@ -529,8 +531,8 @@ func TestLanesCappedScenario(t *testing.T) {
 		if !spread[i] {
 			t.Fatalf("side %d: the six directions were never all on the data lanes", i)
 		}
-		if len(p.out.laneOf) != 0 {
-			t.Fatalf("side %d: %d bindings left after acknowledgement", i, len(p.out.laneOf))
+		if len(p.out.lo.laneOf) != 0 {
+			t.Fatalf("side %d: %d bindings left after acknowledgement", i, len(p.out.lo.laneOf))
 		}
 	}
 }

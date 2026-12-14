@@ -42,14 +42,15 @@ type ListenerLimits struct {
 	// until the pair is complete.
 	MaxPendingPerSource int
 	// FirstRecordTimeout closes a carrier whose first record does not
-	// arrive in time. Zero is 2 s; a negative value is no timeout.
+	// arrive in time after carrier establishment, including any WrapPipe
+	// handshake. Zero is 2 s; a negative value is no timeout.
 	FirstRecordTimeout time.Duration
-	// MemoryBudget bounds the listener's reserved receive credit, in-flight
-	// I/O and retained storage. Zero is 1 GiB; a negative value is unlimited.
-	// It replaces the sessions' Config.MemoryBudget. The initial connection
-	// window may be reduced to fit. Establishment fails if 16 KiB cannot be
-	// granted. SetLimits rejects any limit below existing commitments.
-	MemoryBudget int64
+	// SessionReceiveGrowthLimit bounds how many physical bytes a session
+	// may add to its receive window reservation after admission. Zero uses
+	// a quarter of the current MemoryBudget, or no cap if it is unlimited.
+	// A negative value removes the per-session cap. MemoryBudget still
+	// bounds all reservations.
+	SessionReceiveGrowthLimit int64
 	// SourcePrefixV4 and SourcePrefixV6 aggregate a source to its prefix:
 	// an IPv4 source (an IPv4-mapped IPv6 one included) counts by its first
 	// *SourcePrefixV4 bits (0 to 32; nil: 32, the address on its own), an
@@ -107,10 +108,9 @@ func (r ListenerLimits) resolve() (ListenerLimits, error) {
 	if !ok4 || !ok6 {
 		return r, fmt.Errorf("%w: SourcePrefixV4 beyond 0..32 or SourcePrefixV6 beyond 0..128", ErrInvalidConfig)
 	}
-	if r.MemoryBudget == 0 {
-		r.MemoryBudget = defaultMemoryBudget
-	} else if r.MemoryBudget < 0 {
-		r.MemoryBudget = -1
+
+	if r.SessionReceiveGrowthLimit < 0 {
+		r.SessionReceiveGrowthLimit = -1
 	}
 	return r, nil
 }
@@ -123,7 +123,8 @@ func (r ListenerLimits) firstRecord() time.Duration {
 // Limits returns the limits in effect, defaults filled in: a zero count
 // or timeout reads as its default, no timeout as -1, unlimited
 // MaxPending as -1, a nil source prefix as its length, so that a changed
-// copy keeps the others' meaning. The prefix pointers are the caller's own.
+// copy keeps the others' meaning. SessionReceiveGrowthLimit retains zero
+// for the budget-relative default. The prefix pointers are the caller's own.
 func (l *Listener) Limits() ListenerLimits {
 	r := *l.lim.Load()
 	r.SourcePrefixV4, _ = resolvePrefix(r.SourcePrefixV4, 0, 32)
@@ -139,19 +140,14 @@ func (l *Listener) Limits() ListenerLimits {
 // displace new carriers until the count is below them, but close no
 // carrier already held; a lowered MaxSuspended closes the
 // longest-suspended sessions beyond it with ZMUX_RESUME_TIMEOUT; a changed
-// FirstRecordTimeout applies to carriers that arrive after the call; a
-// MemoryBudget below already committed memory rejects the entire update.
-// Otherwise the new budget applies to subsequent charges immediately.
+// FirstRecordTimeout applies to future carriers. A lower receive growth
+// cap leaves their existing receive grants intact.
 func (l *Listener) SetLimits(lim ListenerLimits) error {
 	r, err := lim.resolve()
 	if err != nil {
 		return err
 	}
-	over, err := l.applyLimits(&r)
-	if err != nil {
-		return err
-	}
-	if len(over) > 0 {
+	if over := l.applyLimits(&r); len(over) > 0 {
 		go closeSuspended(over)
 	}
 	return nil
@@ -159,24 +155,15 @@ func (l *Listener) SetLimits(lim ListenerLimits) error {
 
 // applyLimits stores resolved limits and returns the suspended sessions
 // beyond the new MaxSuspended, for the caller to close.
-func (l *Listener) applyLimits(r *ListenerLimits) ([]suspension, error) {
+func (l *Listener) applyLimits(r *ListenerLimits) []suspension {
 	l.pmu.Lock()
-	var mem uint64 // unlimited
-	if r.MemoryBudget > 0 {
-		mem = uint64(r.MemoryBudget)
-	}
-	if !l.budget.SetLimit(mem) {
-		l.pmu.Unlock()
-		return nil, fmt.Errorf("%w: MemoryBudget below committed memory", ErrInvalidConfig)
-	}
+	l.budget.SetGrowthLimit(r.SessionReceiveGrowthLimit)
 	l.storeAdmissionLimits(r)
 	l.pmu.Unlock()
-	if l.served.Load() {
-		l.startWatch()
-	}
+
 	l.suspMu.Lock()
 	defer l.suspMu.Unlock()
-	return l.trimSuspended(), nil
+	return l.trimSuspended()
 }
 
 // storeAdmissionLimits is used during construction and under pmu thereafter.

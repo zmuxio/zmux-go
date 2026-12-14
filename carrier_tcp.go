@@ -27,33 +27,51 @@ type tcpInfo struct {
 	q  *tcpQuery
 }
 
-// tcpQuery holds the RawConn.Control callbacks of one socket, bound once,
-// and their results, so that a query allocates nothing (a closure per call
-// would escape through Control); mu serialises the queries.
+type tcpOperation uint8
+
+const (
+	queryUnsent tcpOperation = iota
+	queryMinRTT
+	setLowWater
+)
+
+// One bound Control callback serves all queries on the socket. The mutex
+// protects the operation, its argument and its results through Control.
 type tcpQuery struct {
-	unsent, rtt func(uintptr)
-	lowWater    func(uintptr)
-	n           uint64
-	d           time.Duration
-	low         int
-	mu          sync.Mutex
-	ok          bool
+	control func(uintptr)
+	n       uint64
+	d       time.Duration
+	low     int
+	mu      sync.Mutex
+	op      tcpOperation
+	ok      bool
 }
 
 func newTCPQuery() *tcpQuery {
 	q := &tcpQuery{}
-	q.unsent = func(fd uintptr) { q.n, q.ok = tcpUnsent(fd) }
-	q.rtt = func(fd uintptr) { q.d, q.ok = tcpMinRTT(fd) }
-	q.lowWater = func(fd uintptr) { q.ok = setNotsentLowat(fd, q.low) == nil }
+	q.control = func(fd uintptr) {
+		switch q.op {
+		case queryUnsent:
+			q.n, q.ok = tcpUnsent(fd)
+		case queryMinRTT:
+			q.d, q.ok = tcpMinRTT(fd)
+		case setLowWater:
+			q.ok = setNotsentLowat(fd, q.low) == nil
+		}
+	}
 	return q
 }
 
-// run runs f, one of q's callbacks, on rc and returns its results.
-func (q *tcpQuery) run(rc syscall.RawConn, f func(uintptr)) (uint64, time.Duration, bool) {
+func (t tcpInfo) run(op tcpOperation, low int) (uint64, time.Duration, bool) {
+	if t.rc == nil {
+		return 0, 0, false
+	}
+	q := t.q
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.op, q.low = op, low
 	q.n, q.d, q.ok = 0, 0, false
-	if rc.Control(f) != nil {
+	if t.rc.Control(q.control) != nil {
 		return 0, 0, false
 	}
 	return q.n, q.d, q.ok
@@ -84,33 +102,21 @@ func tcpOf(x any) tcpInfo {
 // setLowWater sets TCP_NOTSENT_LOWAT where the platform has it; true when
 // the carrier now bounds its unsent bytes.
 func (t tcpInfo) setLowWater(n int) bool {
-	if t.rc == nil {
-		return false
-	}
-	q := t.q
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.low, q.ok = n, false
-	return t.rc.Control(q.lowWater) == nil && q.ok
+	_, _, ok := t.run(setLowWater, n)
+	return ok
 }
 
 // minRTT is the carrier's own minimum RTT (Linux tcpi_min_rtt, Windows
 // MinRttUs); Darwin reports only a smoothed value, which is not used.
 func (t tcpInfo) minRTT() (time.Duration, bool) {
-	if t.rc == nil {
-		return 0, false
-	}
-	_, d, ok := t.q.run(t.rc, t.q.rtt)
+	_, d, ok := t.run(queryMinRTT, 0)
 	return d, ok && d > 0
 }
 
 // unsent is the carrier's unsent count, an optional capability: the bytes
 // the socket holds and has not sent (Linux SIOCOUTQNSD).
 func (t tcpInfo) unsent() (uint64, bool) {
-	if t.rc == nil {
-		return 0, false
-	}
-	n, _, ok := t.q.run(t.rc, t.q.unsent)
+	n, _, ok := t.run(queryUnsent, 0)
 	return n, ok
 }
 

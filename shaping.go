@@ -42,7 +42,7 @@ func (c *Conn) coreFactory(f ShaperFactory) func(uint64, uint8, int) shaping.Sha
 // variantLocked is the PipeIO.Variant of pipe id's carrier ("" for none
 // or a reservation without its carrier).
 func (c *Conn) variantLocked(id uint64) string {
-	if pd := c.pipes[id]; pd != nil {
+	if pd := c.pipes.get(id); pd != nil {
 		return pd.hc.io.Variant
 	}
 	return ""
@@ -68,13 +68,14 @@ func (c *Conn) SetShaper(policy *ShapingPolicy) error {
 	if c == nil {
 		return net.ErrClosed
 	}
-	b, err := policy.resolve(c.cfg.Logger, c.s.Config().TransportRole)
-	if err != nil {
-		return err
-	}
+	var b *shaping.Budget
 	var next ShapingPolicy
 	if policy != nil {
-		next = *policy
+		r, err := policy.resolve(c.cfg.Logger, c.s.Config().TransportRole)
+		if err != nil {
+			return err
+		}
+		b, next = &r, *policy
 	}
 	return lockedError(c, func() error {
 		c.s.SetNow(c.clk.now())
@@ -95,8 +96,8 @@ func (c *Conn) invalidateHandshakePlans() {
 }
 
 // SetShapingLimits replaces the session's Config.ShapingLimits, tighter or
-// looser; they are never sent. The account's spending carries over. An invalid
-// l fails with ErrInvalidConfig and changes nothing.
+// looser; they are never sent. The accounts carry over. An invalid l fails
+// with ErrInvalidConfig and changes nothing.
 func (c *Conn) SetShapingLimits(l shaping.Limits) error {
 	if c == nil {
 		return net.ErrClosed
@@ -124,7 +125,21 @@ func (c *Conn) ShapingLimits() shaping.Limits {
 	})
 }
 
-// ShapingMeters returns the session's shaping readings.
+// ShapingReadings returns the readings of the session's shaping accounts:
+// a pipe account as the sum over the session's attachments, retired ones
+// included (PipeStats.Shaping has those of one pipe).
+func (c *Conn) ShapingReadings() shaping.Readings {
+	if c == nil {
+		return shaping.Readings{}
+	}
+	return lockedValue(c, func() shaping.Readings {
+		c.s.SetNow(c.clk.now())
+		return c.s.ShapeReadings()
+	})
+}
+
+// ShapingMeters returns the session's shaping readings that are not
+// accounts (ShapingReadings has those).
 func (c *Conn) ShapingMeters() shaping.Meters {
 	if c == nil {
 		return shaping.Meters{}

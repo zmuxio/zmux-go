@@ -10,7 +10,7 @@ import (
 func TestDatagramReportDeadlineFollowsRTT(t *testing.T) {
 	s, p, _ := quietWriterPipes()
 	s.SetNow(Time(Second))
-	s.feat.DatagramFamily = true
+	s.feat.Family = true
 	s.gates.MaxDatagram = 65535
 	p.mp.rtt.has, p.mp.rtt.smoothed = true, 400*Millisecond
 	s.pathRTTChanged(p, true)
@@ -71,7 +71,7 @@ func TestDatagramReroutesAfterTopologyChange(t *testing.T) {
 func TestDatagramCopyWaitsForInFlightWrite(t *testing.T) {
 	s, first, second := quietWriterPipes()
 	s.peerMaxDgram = 65535
-	s.feat.DatagramFamily = true
+	s.feat.Family = true
 	lane := second.out.lanes[0]
 	lane.writing = true
 	options := DatagramOptions{Copy: DatagramDuplicate, Copies: 2}

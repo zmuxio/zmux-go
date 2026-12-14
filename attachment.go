@@ -27,24 +27,37 @@ const (
 // resource and release after their final access. A failed setup keeps the
 // pending slot until the last child (including refusal I/O) retires.
 type attachment struct {
-	ctx           context.Context
-	handoff       *admissionHandoff // preparation and host dispatch belong to this carrier
-	listener      *Listener
-	parentsEnded  func() bool
-	stopHandshake <-chan struct{} // Shutdown interrupts a bootstrap already negotiating at the drain cutoff
-	slot          *core.PendingSlot
-	onEnd         func()
-	head          func(context.Context) error
-	pair          *attachment // aggregate physical lifetime after split pairing
-	boot          *bootParams // the session a bidirectional carrier would start, prepared before its class is known
-	done          chan struct{}
-	pipe          PipeIO
-	state         atomic.Uint32
-	refs          atomic.Int32
+	classification *receiveFlight
+	*attachmentLife
+	ctx             context.Context
+	parentsEnded    func() bool
+	stopHandshake   <-chan struct{} // Shutdown interrupts a bootstrap already negotiating at the drain cutoff
+	firstTimeout    time.Duration   // captured with the pending slot
+	outerReadyAt    time.Time       // after admission, outer handshake or pairing
+	prepareDeadline time.Time       // adapter setup across PrepareCarrier and AdmitFirst
+	peekDeadline    time.Time       // first stream and its admission
+	head            func(context.Context) error
+	pair            *attachment // aggregate physical lifetime after split pairing
+	boot            *bootParams // the session a bidirectional carrier would start, prepared before its class is known
+	pipe            PipeIO
+	state           atomic.Uint32
+}
+
+// Only the shared release state follows the carrier into active I/O.
+type attachmentLife struct {
+	handoff  *admissionHandoff // preparation and host dispatch belong to this carrier
+	listener *Listener
+	slot     *core.PendingSlot
+	onEnd    func()
+	done     chan struct{}
+	refs     atomic.Int32
 }
 
 func newAttachment(l *Listener, observe bool) *attachment {
-	a := &attachment{listener: l}
+	a := &attachment{attachmentLife: &attachmentLife{listener: l}}
+	if l != nil {
+		a.firstTimeout = l.lim.Load().firstRecord()
+	}
 	a.refs.Store(1)
 	if observe {
 		a.done = make(chan struct{})
@@ -195,13 +208,13 @@ func (a *attachment) reserveRefs(count int32) bool {
 	}
 	return false
 }
-func (a *attachment) leave() {
+func (a *attachmentLife) leave() {
 	if a.slot != nil {
 		a.listener.leave(a.slot)
 		a.slot = nil
 	}
 }
-func (a *attachment) release() {
+func (a *attachmentLife) release() {
 	if a.refs.Add(-1) != 0 {
 		return
 	}

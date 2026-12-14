@@ -304,13 +304,14 @@ func (l *limiter) standing(srtt Duration) Duration {
 
 // limAck is one acknowledgement that advanced the pipe's position.
 type limAck struct {
-	rtt       Duration // adjusted RTT sample; 0: none
+	rtt       Duration // adjusted RTT sample
 	rttSentAt Time
 	fwd       int64   // one-way delay plus clock offset in microseconds
 	rate      float64 // bottleneck rate sample; 0: none
 	acked     uint64  // the cumulative point
 	sent      uint64  // end of the last ack-eliciting byte (at least acked)
 	held      uint64  // held bytes left out (lanes)
+	hasRTT    bool
 	roundEnd  bool
 	hasFwd    bool
 }
@@ -333,7 +334,7 @@ func (l *limiter) onAck(now Time, ev *limAck, e *rateEst, srtt Duration, p *limP
 		base := l.baseOr(srtt)
 		l.revD = maxD(l.revD, min(srtt-maxD(m, base)-aTime, base))
 	}
-	if ev.rtt > 0 {
+	if ev.hasRTT {
 		l.rttSample(now, l.forwardU(now, ev, srtt), ev.rtt, ev.fwd, ev.rttSentAt, srtt, p, aTime)
 	}
 	base := l.baseOr(srtt)

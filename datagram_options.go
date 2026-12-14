@@ -62,7 +62,7 @@ func (p *Pipe) updateDatagramSource(update func(*Conn) error) error {
 	}
 	c := p.c
 	return lockedError(c, func() error {
-		if pd := c.pipes[p.id]; pd == nil || pd.end != p.end || pd.retiring {
+		if pd := c.pipes.get(p.id); pd == nil || pd.end != p.end || pd.retiring {
 			return ErrPipeGone
 		}
 		c.s.SetNow(c.clk.now())

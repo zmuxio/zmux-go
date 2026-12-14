@@ -6,8 +6,8 @@ import (
 	"slices"
 
 	"github.com/zmuxio/zmux-go/internal/join"
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
-	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // JoinOptions are the options of a local join.
@@ -30,8 +30,7 @@ type JoinOptions struct {
 	Mode         join.Mode
 	Dir          uint8 // pipe direction: 0 up, 1 down, 2 bidi (joiner's view)
 	RecvStandby  bool
-	// Hold joins the attachment held (Hello Status 2, no first batch);
-	// ErrNotNegotiated when holding is not negotiated.
+	// Hold joins the attachment held (Hello Status 2, no first batch).
 	Hold bool
 	Kind uint8 // the carrier's kind (SetPipeKind)
 }
@@ -121,7 +120,7 @@ func (s *Session) AddPipe(o JoinOptions) (uint64, AddPipeResult, error) {
 	if m.keysPending {
 		return 0, 0, s.joinPendingErr()
 	}
-	if m.ep.join == nil || len(m.ep.join.peer) == 0 || o.Hold && !s.feat.Hold {
+	if m.ep.join == nil || len(m.ep.join.peer) == 0 {
 		return 0, 0, ErrNotNegotiated
 	}
 	s.prepareAdditional()
@@ -172,13 +171,13 @@ func (s *Session) AddPipe(o JoinOptions) (uint64, AddPipeResult, error) {
 	}
 	p.mp = a
 	if o.Dir != 1 { // up or bidi: we write
-		p.out = &outDir{lanes: []*outLane{{info: o.Out, confirmed: true}}, sig: o.OutSig}
-		p.out.lo.offered = o.Out.Lanes && o.Mode != join.Sealed
+		p.out = s.newOut(p, nil, o.Out, o.OutSig)
+		p.out.offerLanes(o.Out.Lanes && o.Mode != join.Sealed)
 		a.out = OutJoining
 		a.firstRecord = true
 	}
 	if o.Dir != 0 { // down or bidi: we read
-		p.in = &inDir{lanes: []*inLane{{info: o.In}}}
+		p.in = &inDir{lanes: []*inLane{{info: o.In.inbound()}}}
 		a.in = InJoining
 	}
 	res := AddPipeOK
@@ -198,12 +197,11 @@ func (s *Session) AddPipe(o JoinOptions) (uint64, AddPipeResult, error) {
 
 // suiteKeys returns the join keys of a Suite in both sets, of the epoch new local
 // joins use.
-func (m *multiPath) suiteKeys(id uint64) (*joinKeys, bool) {
+func (m *multiPath) suiteKeys(id uint64) *joinKeys {
 	if m.ep.join == nil {
-		return nil, false
+		return nil
 	}
-	k, ok := m.ep.join.keys[id]
-	return k, ok
+	return m.ep.join.suiteKeys(id)
 }
 
 // Handshake message names of a Join.
@@ -229,7 +227,7 @@ func (s *Session) JoinPrepare(id uint64, sig *Signal) (msg string, ready bool, e
 		}
 		return "", false, nil
 	}
-	if _, ok := s.mp.suiteKeys(join.Preferred(s.mp.usable).ID); !ok {
+	if s.mp.suiteKeys(join.Preferred(s.mp.usable).ID) == nil {
 		return "", false, s.joinPendingErr()
 	}
 	p.mp.early = s.cfg.JoinEarlyHello > 0 && s.noUsablePipe(p)
@@ -281,8 +279,8 @@ func (s *Session) JoinHello(id uint64, f Framing, over int, plan *JoinWrite) ([]
 	}
 	a, m := p.mp, s.mp
 	suite := join.Preferred(m.usable)
-	k, ok := m.suiteKeys(suite.ID)
-	if !ok {
+	k := m.suiteKeys(suite.ID)
+	if k == nil {
 		return nil, 0, s.joinPendingErr()
 	}
 	psk := k.r
@@ -310,7 +308,7 @@ func (s *Session) JoinHello(id uint64, f Framing, over int, plan *JoinWrite) ([]
 	var own uint64
 	if a.early && p.out != nil && s.ack != nil && holdAdmits(a, sendData) {
 		target := 0
-		if plan != nil && s.ShapeLimitsInForce().Profile == nil {
+		if plan != nil {
 			target = plan.PadTo
 		}
 		lim := firstBatchLimit(s.cfg.JoinEarlyHello, target, j.HelloWire(plain)+over)
@@ -330,13 +328,13 @@ func (s *Session) JoinHello(id uint64, f Framing, over int, plan *JoinWrite) ([]
 	w := j.HelloWire(plain) + over
 	padding := 0
 	if plan != nil {
-		room := shaping.HandshakeRoom(w, j.HelloRoom(plain), &plan.UnitPlan)
+		room := plan.room(s, scopeOf(p), w, j.HelloRoom(plain))
 		if v, ok := join.FitValue(room); ok {
 			pl.Padding, pl.PadEmpty = v, v == 0
 			padding = join.ItemSize(v)
 		}
 	}
-	plan.prepare(s, id, padding, j.HelloWire(0)-suite.TagLen())
+	plan.prepare(s, id, scopeOf(p), padding, j.HelloWire(0)-suite.TagLen())
 	hello, err := j.WriteHello(nil, pl)
 	if err != nil {
 		plan.Complete(0, false)
@@ -372,6 +370,9 @@ func (s *Session) firstBatch(limit int) ([]byte, uint64) {
 	var out []byte
 	var own uint64
 	for i := range s.sched.head {
+		if s.sched.mask&(1<<i) == 0 {
+			continue
+		}
 		for st := s.sched.head[i]; st != nil; {
 			n := st.sch.next
 			if !st.idSet && !st.cancelled && st.hasS && st.snd.q.end > 0 && s.canSendNow(st) {
@@ -401,7 +402,7 @@ func (s *Session) firstBatch(limit int) ([]byte, uint64) {
 		if off < sp.sent {
 			old = min64(sp.sent-off, want)
 		}
-		room := s.capRetained(s.conn.sendMax - min64(s.conn.sendMax, s.conn.sent))
+		room := s.capRetained(min(want-old, s.conn.sendMax-min64(s.conn.sendMax, s.conn.sent)))
 		want = sp.q.untrackedPrefix(off, min64(want, old+room))
 		// One frame over the queue's chunks, as far as they are contiguous.
 		var have uint64
@@ -427,10 +428,7 @@ func (s *Session) firstBatch(limit int) ([]byte, uint64) {
 		}
 		if newEnd := off + have; newEnd > sp.sent {
 			own += newEnd - min(newEnd, max(sp.sent, sp.preLen))
-			s.conn.sent += newEnd - sp.sent
-			s.mp.retain(newEnd - sp.sent)
-			sp.sent = newEnd
-			s.syncUnsent(st)
+			s.advanceFlight(st, newEnd)
 			st.opened = true
 			s.openedCtl(st)
 			if sp.state == sendReady {
@@ -458,17 +456,17 @@ func (s *Session) applyBatch(b []byte) {
 	for len(b) > 0 {
 		n, e := wire.DecodeFrameWith(wire.Parts{Head: b}, &f, s.syntax())
 		if e != nil {
-			s.stats.JoinBatchDropped++
+			s.pathStats().JoinBatchDropped++
 			return
 		}
 		b = b[n:]
 		start += n
 		if f.Kind != wire.KindStream || f.Fin {
-			s.stats.JoinBatchDropped++
+			s.pathStats().JoinBatchDropped++
 			continue
 		}
 		if _, e := s.onStream(&f, Input{First: buf.Span(start-len(f.Data), start)}); e != nil {
-			s.stats.JoinBatchDropped++
+			s.pathStats().JoinBatchDropped++
 		}
 	}
 }
@@ -529,16 +527,17 @@ func (s *Session) VerifyReply(id uint64, b []byte, now Time) JoinStep {
 		s.retire(p, true) // its EvPipeState reports the retirement
 		return step
 	}
-	a.proven, a.provenFrames = true, slices.Clone(frames)
+	a.proven, a.reply.provenFrames = true, slices.Clone(frames)
 	return step
 }
 
-// JoinReplyReader holds only the original framing and handshake transcript.
+// JoinReplyReader holds the framing, transcript and any verified return frames.
 // An in-flight read can authenticate a Reply after its pipe is retired.
 type JoinReplyReader struct {
-	joiner    *join.Joiner
-	framing   join.Framing
-	tpSkipped bool
+	provenFrames []byte // owned by the session until JoinFinish
+	joiner       *join.Joiner
+	framing      join.Framing
+	tpSkipped    bool
 }
 
 func (s *Session) JoinReplyReader(id uint64) *JoinReplyReader {
@@ -614,13 +613,13 @@ func (s *Session) JoinFinish(id uint64, over int, plan *JoinWrite) (confirm []by
 	if plan != nil && a.mode != join.Bound {
 		w, room := a.reply.joiner.ConfirmWire()
 		w += over
-		zeros = shaping.HandshakeRoom(w, room, &plan.UnitPlan)
+		zeros = plan.room(s, scopeOf(p), w, room)
 	}
 	prefix := join.FramingLen(a.reply.framing)
 	if a.mode == join.Trusted {
 		prefix, _ = a.reply.joiner.ConfirmWire()
 	}
-	plan.prepare(s, id, zeros, prefix)
+	plan.prepare(s, id, scopeOf(p), zeros, prefix)
 	if confirm, err = a.reply.joiner.WriteConfirm(nil, zeros); err != nil {
 		plan.Complete(0, false)
 		return fail(err)
@@ -629,8 +628,8 @@ func (s *Session) JoinFinish(id uint64, over int, plan *JoinWrite) (confirm []by
 		plan.Complete(0, false)
 		return fail(err)
 	}
-	frames := a.provenFrames
-	a.proven, a.provenFrames = false, nil
+	frames := a.reply.provenFrames
+	a.proven, a.reply.provenFrames = false, nil
 	a.hs, a.reply, a.binding = false, nil, nil
 	a.lastAdvance, a.lastRecord, a.liveAt = s.now, s.now, s.now
 	if p.in != nil {
@@ -697,6 +696,7 @@ type PeerJoin struct {
 	Pipe           join.Pipe
 	epoch          uint64
 	authGeneration uint64
+	acct           *shapeacct.Scope // the accounts of the attachment its Reply starts
 	Mode           join.Mode
 	authorizing    bool
 	accepted       bool
@@ -744,7 +744,7 @@ func (pj *PeerJoin) FirstBatchInfo() (info FirstBatchInfo) {
 
 // HelloWithoutBinding records a Hello in Bound refused because its carrier has no Binding.
 func (s *Session) HelloWithoutBinding() {
-	s.stats.JoinAuthFailures++
+	s.pathStats().JoinAuthFailures++
 	s.emit(Event{Kind: EvJoinAuthFailed, Reason: JoinAuthAEAD})
 }
 
@@ -762,7 +762,7 @@ func (s *Session) OpenHello(h join.Hello, f Framing, binding []byte) (*PeerJoin,
 		return nil, JoinClose
 	}
 	if m.keysPending {
-		s.stats.JoinPending++
+		s.pathStats().JoinPending++
 		return nil, JoinKeyWait
 	}
 	if !s.UsableSuite(h.Suite.ID) {
@@ -780,9 +780,9 @@ func (s *Session) OpenHello(h join.Hello, f Framing, binding []byte) (*PeerJoin,
 	if f == FramingRecords {
 		jf = join.Message
 	}
-	acc, pl, err := join.Accept(h, jf, psk, binding, func(g uint64) bool { return slices.Contains(m.usableGroups, g) }, s.feat.Hold)
+	acc, pl, err := join.Accept(h, jf, psk, binding, func(g uint64) bool { return slices.Contains(m.usableGroups, g) })
 	if err != nil || e == nil {
-		s.stats.JoinAuthFailures++
+		s.pathStats().JoinAuthFailures++
 		s.emit(Event{Kind: EvJoinAuthFailed, Reason: joinAuthReason(err)})
 		return nil, JoinClose
 	}
@@ -792,7 +792,7 @@ func (s *Session) OpenHello(h join.Hello, f Framing, binding []byte) (*PeerJoin,
 		return nil, JoinClose
 	}
 	if s.pipe(id) != nil || m.idRetired(id) {
-		s.stats.JoinReplays++
+		s.pathStats().JoinReplays++
 		return nil, JoinClose
 	}
 	return &PeerJoin{owner: s, epoch: e.n, authGeneration: s.authGeneration, Pipe: pl.Pipe, Mode: h.Mode, acc: acc, pl: pl}, JoinAccepted
@@ -810,7 +810,7 @@ func (s *Session) peerJoinKey(e *epoch, suite *join.Suite) ([]byte, error) {
 	if s.role == RoleInitiator {
 		peer = join.RoleResponder
 	}
-	if keys := e.keys[suite.ID]; keys != nil {
+	if keys := e.suiteKeys(suite.ID); keys != nil {
 		if peer == join.RoleResponder {
 			return keys.r, nil
 		}
@@ -857,7 +857,7 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 		return nil, JoinClose, nil
 	}
 	if s.pipe(pj.Pipe.ID) != nil || m.idRetired(pj.Pipe.ID) {
-		s.stats.JoinReplays++
+		s.pathStats().JoinReplays++
 		return nil, JoinClose, nil
 	}
 	id := pj.Pipe.ID
@@ -865,7 +865,7 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 	m.raise(id)
 	// The key exchange after the bit: a refused share leaves the ID used.
 	if err := pj.acc.Exchange(nil); err != nil {
-		s.stats.JoinAuthFailures++
+		s.pathStats().JoinAuthFailures++
 		s.emit(Event{Kind: EvJoinAuthFailed, Reason: joinAuthReason(err)})
 		return nil, JoinClose, nil
 	}
@@ -886,21 +886,29 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 	if _, padRoom, bounded := replyRoom(pj.Mode, received, w, 0); bounded {
 		room = min(room, padRoom)
 	}
+	// The Reply is the first outbound unit of the attachment it makes: its
+	// pipe accounts start with it.
+	if pj.acct == nil {
+		pj.acct = shapeacct.NewScope()
+		s.book().Attach(pj.acct)
+	}
 	padding := 0
 	if plan != nil {
-		room = shaping.HandshakeRoom(w, room, &plan.UnitPlan)
+		room = plan.room(s, pj.acct, w, room)
 		if v, ok := join.FitValue(room); ok {
 			rp.Padding, rp.PadEmpty = v, v == 0
 			padding = join.ItemSize(v)
 		}
 	}
-	plan.prepare(s, pj.Pipe.ID, padding, pj.acc.ReplyPayloadOffset())
+	plan.prepare(s, pj.Pipe.ID, pj.acct, padding, pj.acc.ReplyPayloadOffset())
 	reply, err = pj.acc.WriteReply(nil, rp)
 	if err != nil {
 		plan.Complete(0, false)
+		s.endJoinAccounts(pj)
 		return nil, JoinClose, nil
 	}
 	if dec == join.DecisionRefuse {
+		s.endJoinAccounts(pj)
 		return reply, JoinRefused, nil
 	}
 	return reply, JoinAccepted, s.holdPeerJoin(pj, c.Handoff)
@@ -944,6 +952,15 @@ func (pj *PeerJoin) Result() (*join.Result, error) { return pj.acc.Finish() }
 // ConfirmJoin confirms a verified peer join: the only place where a peer join moves a
 // pipe, the cap or a suspension.
 func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
+	// The accounts the Reply started end unless an outbound attachment
+	// takes them.
+	sc := pj.acct
+	pj.acct = nil
+	defer func() {
+		if sc != nil {
+			s.book().End(sc)
+		}
+	}()
 	if !s.DropPeerJoin(pj) {
 		return JoinClose
 	}
@@ -977,12 +994,13 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 	s.drawProbe(a, nil, false)
 	p.mp = a
 	if needIn {
-		p.in = &inDir{lanes: []*inLane{{info: c.In}}}
+		p.in = &inDir{lanes: []*inLane{{info: c.In.inbound()}}}
 		a.in = InOpen
 	}
 	if needOut {
-		p.out = &outDir{lanes: []*outLane{{info: c.Out, confirmed: true}}, sig: c.OutSig}
-		p.out.lo.offered = c.Out.Lanes && pj.Mode != join.Sealed
+		p.out = s.newOut(p, sc, c.Out, c.OutSig)
+		sc = nil
+		p.out.offerLanes(c.Out.Lanes && pj.Mode != join.Sealed)
 		a.out = OutActive
 		a.firstRecord = true
 		a.needPing = true
@@ -1267,8 +1285,7 @@ func (s *Session) UsableSuite(id uint64) bool {
 		return false
 	}
 	if s.mp.additionalPipes != nil {
-		_, ok := s.mp.suiteKeys(id)
-		return ok
+		return s.mp.suiteKeys(id) != nil
 	}
 	_, known := join.LookupSuite(id)
 	return known && slices.Contains(s.cfg.Local.SessionCrypto.Suites, id) && slices.Contains(s.peer.SessionCrypto.Suites, id)

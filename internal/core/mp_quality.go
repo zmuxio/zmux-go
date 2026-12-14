@@ -14,25 +14,21 @@ const (
 
 const pathQualityInterval = Second
 
-func (s *Session) qualityRTT(p *Pipe) (rtt, reference Duration, fresh bool) {
+func (s *Session) qualityRTT(p *Pipe) (rtt, reference Duration, fresh, hasReference bool) {
 	q := p.mp.quality
 	if q != nil {
-		reference = q.reference
-		if reference == 0 {
-			var known bool
-			reference, known = q.floor(s.now)
-			if !known {
-				reference = 0
-			}
+		reference, hasReference = q.reference, q.hasReference
+		if !hasReference {
+			reference, hasReference = q.floor(s.now)
 		}
 		fresh = q.freshRTT(s.now)
 	}
-	return p.mp.currentRTT(s.now), reference, fresh
+	return p.mp.currentRTT(s.now), reference, fresh, hasReference
 }
 
 func (s *Session) qualityElevated(p *Pipe) bool {
-	rtt, ref, fresh := s.qualityRTT(p)
-	return fresh && ref > 0 && rtt > 2*ref+50*Millisecond
+	rtt, ref, fresh, hasReference := s.qualityRTT(p)
+	return fresh && hasReference && rtt > 2*ref+50*Millisecond
 }
 
 func (s *Session) qualityLocalStall(p *Pipe) bool {
@@ -196,11 +192,11 @@ func (s *Session) pathQualityTimers(now Time, apply bool) Time {
 		if !s.qualityBad(p) {
 			q.pending = 0
 			if q.advice == 0 {
-				q.since, q.reference = 0, 0
+				q.since, q.hasReference = 0, false
 				continue
 			}
-			rtt, ref, fresh := s.qualityRTT(p)
-			if !fresh || ref != 0 && rtt > ref+ref/2+25*Millisecond {
+			rtt, ref, fresh, hasReference := s.qualityRTT(p)
+			if !fresh || hasReference && rtt > ref+ref/2+25*Millisecond {
 				q.recoverAt = 0
 				continue
 			}
@@ -214,8 +210,8 @@ func (s *Session) pathQualityTimers(now Time, apply bool) Time {
 		}
 		q.recoverAt = 0
 		if q.since == 0 {
-			_, ref, _ := s.qualityRTT(p)
-			q.since, q.reference = now, ref
+			_, ref, _, known := s.qualityRTT(p)
+			q.since, q.reference, q.hasReference = now, ref, known
 		}
 		reason := s.qualityReason(p)
 		if (reason == PathQualityHealthySibling || reason == PathQualityLocalStall) && !s.qualityHasDemand(p) {

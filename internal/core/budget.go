@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"math"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
@@ -13,8 +14,8 @@ import (
 var ErrMemoryBudget = errors.New("zmux: memory budget exhausted")
 
 const (
-	// Compact when queued backing exceeds twice the logical payload. The
-	// reservation covers both that backing and credit that is still in flight.
+	// One logical byte and one byte of backing slack. nextReceiveCredit
+	// debits live storage before making the remainder available as credit.
 	receiveCreditCost = 2
 	// A backing being published and one packed destination can coexist.
 	receiveWorkingSpace = 2 * RecvBlockSize
@@ -26,30 +27,66 @@ const (
 	joinFlightSpace = 3 * RecvBlockSize
 	// A full small-direction write can proceed independently of MAX_DATA.
 	sendWorkingSpace = (smallHeld / blockSize) * sendBlockCharge
+	// An implicit peer open allocates a Stream, a map entry and accept-queue
+	// storage. Reserve the fixed send index too, so an incoming open
+	// never depends on a later grant. Larger tables pay separately.
+	receiveSlotCost = directionIndexCost
 )
 
-// ReserveReceive computes the initial advertised window before any transport
-// parameters can leave. A listener and all of its sessions use the same
-// ledger. Standalone sessions have a private one.
+// A multipath direction may materialize its ACK index alongside the
+// send queue. Plain sessions cannot use that side storage.
+func (c *sessionSettings) slotCost() uint64 {
+	if c.Local.Has&wire.HasMultipath != 0 {
+		return receiveSlotCost + multipathIndexCost
+	}
+	return receiveSlotCost
+}
+
+func (c *Config) receiveOverhead() uint64 {
+	fixed := uint64(receiveWorkingSpace + receiveLoanFloor + sendWorkingSpace)
+	if c.Local.Has&wire.HasMultipath != 0 {
+		fixed += joinFlightSpace + uint64(historyFloor)
+	}
+	return fixed
+}
+
+// ReserveReceive funds the initial connection window and the first
+// MAX_STREAMS grants before any transport parameters can leave.
 func (c *Config) ReserveReceive() error {
 	if c.receiveHold != 0 {
 		return nil // reserved once, when the session was prepared
 	}
 	c.InitBudget()
-	if c.Budget == nil {
-		return nil
+	b := c.Budget
+	b.mu.Lock()
+	defer b.unlock()
+	overhead := c.receiveOverhead()
+	room := b.roomWithSpare(0)
+	if room < overhead {
+		return ErrMemoryBudget
 	}
-	overhead := uint64(receiveWorkingSpace + receiveLoanFloor + sendWorkingSpace)
-	if c.Local.Has&wire.HasMultipath != 0 {
-		c.joinHold = joinFlightSpace
-		overhead += c.joinHold
-	}
-	granted, ok := c.Budget.Reserve(overhead, receiveCreditCost, MinConnWindow, c.Local.InitialMaxData)
+	v, ok := c.requestedAdmission().fit(room-overhead, c.slotCost())
 	if !ok {
 		return ErrMemoryBudget
 	}
+	slots := [2]uint64{v.Bidi, v.Uni}
+	granted := v.Window
+	fixed := overhead + (v.Bidi+v.Uni)*c.slotCost()
+	b.reserves.workspace += overhead
+	b.reserves.credit += granted * receiveCreditCost
+	b.reserves.grantSlots(v.Bidi+v.Uni, c.slotCost())
+	b.chargeLocked(fixed + granted*receiveCreditCost)
+	if c.Local.Has&wire.HasMultipath != 0 {
+		c.joinHold = joinFlightSpace
+	}
+	c.receiveTargets = [2]uint64{c.Local.MaxStreamsBidi, c.Local.MaxStreamsUni}
+	if c.StagedUni {
+		c.receiveTargets[1] = max(c.receiveTargets[1], c.UniTarget)
+	}
+	c.Local.MaxStreamsBidi, c.Local.MaxStreamsUni = slots[0], slots[1]
 	c.Local.InitialMaxData = granted
 	c.receiveHold = overhead + receiveCreditCost*granted
+	c.receiveSlots = slots
 	return nil
 }
 
@@ -57,87 +94,159 @@ func (c *Config) ReserveReceive() error {
 // was prepared but never created.
 func (c *Config) ReleaseReserved() {
 	if c.receiveHold != 0 && c.Budget != nil {
-		c.Budget.Release(c.receiveHold)
+		b := c.Budget
+		b.mu.Lock()
+		slots := c.receiveSlots[0] + c.receiveSlots[1]
+		b.reserves.refundSlots(slots, c.slotCost())
+		b.reserves.workspace -= c.receiveOverhead()
+		b.reserves.credit -= c.receiveHold - c.receiveOverhead()
+		b.releaseLocked(c.receiveHold + slots*c.slotCost())
+		b.unlock()
 	}
 	c.receiveHold, c.joinHold = 0, 0
+	c.receiveSlots = [2]uint64{}
 }
 
 func (c *Config) InitBudget() {
-	if c.Budget == nil && c.MemoryBudget != 0 {
-		c.Budget = NewBudget(c.MemoryBudget)
+	if c.Budget == nil {
+		c.Budget = NewBudget(DefaultMemoryBudget)
 	}
 }
 
 // Budget tracks committed backing capacity, including reservations for work
 // that cannot be refused after admission. Updates never take a session lock.
-// Changed reports pressure transitions to the listener.
 type Budget struct {
-	Changed chan struct{} // capacity 1
-	mu      sync.Mutex    // serializes commitments with limit changes
-	limit   atomic.Uint64 // 0: unlimited
-	used    atomic.Int64
-	over    atomic.Bool
-	ingress uint64        // space kept available for first-record classification
-	freed   chan struct{} // closed by the next Release (mu)
+	*budgetLedger
+	receiveAdmission   uint64
+	receiveGrowthLimit int64
 }
 
-// Released returns a channel closed by the next release of charged bytes:
-// work refused for a transient shortage waits on it.
-func (b *Budget) Released() <-chan struct{} {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.freed == nil {
-		b.freed = make(chan struct{})
-	}
-	return b.freed
+const (
+	DefaultMemoryBudget = 1 << 30
+	UnlimitedBudget     = math.MaxUint64
+)
+
+// A listener has its own grant policy. All views share commitments,
+// notification generations, suspension tickets and pressure state.
+type budgetLedger struct {
+	// A drive may commit several physical grants before settling its
+	// logical balances. Only host snapshots exclude in-progress drives.
+	cut sync.RWMutex
+	// Pool returns can run outside a drive or nested within one.
+	returning             sync.RWMutex
+	mu                    ledgerMutex
+	limit                 atomic.Uint64
+	used                  atomic.Uint64
+	high, low, generation uint64
+	peak                  uint64 // high-water mark of published commitments
+	reserves              reserveTotals
+	logical               *logicalMemory
+	outstanding           uint64
+	*cacheDomain
+	dispatch, spare  *BudgetWait
+	purge, relieving bool
+	waiters          *BudgetWait
+	age, offered     uint64
+	notifications    *pressureNotifications
+	sequence         atomic.Uint64
+	suspended        map[Suspension]struct{}
+	turns            turnHeap
 }
 
 // room is what Reserve could still grant (unlimited: half the range).
 func (b *Budget) room() uint64 {
+	return b.roomWithSpare(0)
+}
+
+func (b *Budget) roomWithSpare(spare uint64) uint64 {
 	limit := b.Limit()
-	if limit == 0 {
-		return ^uint64(0) >> 1
+	if limit == UnlimitedBudget {
+		return math.MaxInt64
 	}
-	limit -= min(b.ingress, limit)
-	return limit - min(b.Used(), limit)
+	limit -= min(spare, limit)
+	return limit - min(b.used.Load(), limit)
 }
 
-// NewBudget returns a budget of limit bytes (0: unlimited).
+// NewBudget returns a budget of limit bytes.
 func NewBudget(limit uint64) *Budget {
-	b := &Budget{Changed: make(chan struct{}, 1)}
+	b := &Budget{budgetLedger: &budgetLedger{cacheDomain: new(cacheDomain)}}
 	b.limit.Store(limit)
+	b.over.Store(limit == 0)
 	return b
 }
 
-// NewListenerBudget keeps room to classify one more carrier when session
-// storage is full. Until it has a locator, the carrier cannot use a
-// session's Join reservation.
-func NewListenerBudget(limit uint64) *Budget {
-	b := NewBudget(limit)
-	b.ingress = joinFlightSpace
+// RegisterListener installs an independent receive growth policy.
+func (c *Config) RegisterListener(shared *Budget, growthLimit int64) *Budget {
+	b := &Budget{budgetLedger: shared.budgetLedger}
+	v := c.requestedAdmission()
+	b.receiveAdmission = c.receiveOverhead() + MinConnWindow*receiveCreditCost + (v.Bidi+v.Uni)*c.slotCost()
+	b.receiveGrowthLimit = growthLimit
 	return b
 }
 
-// Limit is the budget's size (0: unlimited).
+func (s *Session) grantSlots(minimum, want uint64) (granted uint64, paid bool, wait *BudgetWait) {
+	b := s.cfg.Budget
+	if b == nil || want == 0 {
+		return want, false, nil
+	}
+	b.mu.Lock()
+	defer b.unlock()
+	n := want
+	if b.Limit() != UnlimitedBudget {
+		n = min(n, b.roomWithSpare(0)/s.cfg.slotCost())
+	}
+	if n < minimum {
+		return 0, false, nil
+	}
+	if n == 0 {
+		return 0, false, b.subscribeLocked(&BudgetWait{need: s.cfg.slotCost()})
+	}
+	hi, lo := bits.Mul64(n, s.cfg.slotCost())
+	b.reserves.grantSlots(n, s.cfg.slotCost())
+	b.account(hi, lo, false)
+	return n, true, nil
+}
+
+// Limit is the current budget size.
 func (b *Budget) Limit() uint64 { return b.limit.Load() }
 
-// SetLimit refuses a limit below the bytes already charged.
+// SetLimit atomically changes the limits on future grants.
 func (b *Budget) SetLimit(limit uint64) bool {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if limit != 0 && limit < b.Used() {
+	defer b.unlock()
+	if limit != UnlimitedBudget && (b.high != 0 || limit < b.low) {
 		return false
 	}
+	old := b.Limit()
 	b.limit.Store(limit)
+	b.generation++
 	b.updatePressure()
+	if old != limit {
+		b.waiters.refresh()
+		b.signalRelease()
+	}
 	return true
 }
 
 // Used is the sum currently charged.
-func (b *Budget) Used() uint64 { return uint64(max(b.used.Load(), 0)) }
+func (b *Budget) Used() uint64 {
+	n := b.used.Load()
+	if t := b.mu.move.Load(); t != nil {
+		<-t.done
+		return b.Used()
+	}
+	return n
+}
 
-// Pressure reports whether the sum is above the budget.
-func (b *Budget) Pressure() bool { return b.over.Load() }
+// Pressure reports the host pressure state.
+func (b *Budget) Pressure() bool {
+	n := b.over.Load()
+	if t := b.mu.move.Load(); t != nil {
+		<-t.done
+		return b.Pressure()
+	}
+	return n
+}
 
 // Release returns bytes previously charged to the budget.
 func (b *Budget) Release(n uint64) bool {
@@ -145,69 +254,67 @@ func (b *Budget) Release(n uint64) bool {
 		return true
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if n > b.Used() {
+	defer b.unlock()
+	if b.high == 0 && n > b.low {
 		return false
 	}
-	b.used.Add(-int64(n))
-	b.updatePressure()
-	if b.freed != nil {
-		close(b.freed)
-		b.freed = nil
-	}
+	b.releaseLocked(n)
 	return true
+}
+
+func (b *Budget) releaseLocked(n uint64) {
+	if n != 0 {
+		b.account(0, n, true)
+	}
 }
 
 // Reserve grants up to want units at cost bytes per unit after reserving
 // the fixed overhead. If the minimum cannot fit, it leaves the ledger intact.
 func (b *Budget) Reserve(fixed, cost, minimum, want uint64) (uint64, bool) {
-	return b.reserve(fixed, cost, minimum, want, b.ingress)
+	return b.reserve(fixed, cost, minimum, want, 0)
 }
 
 func (b *Budget) reserve(fixed, cost, minimum, want, spare uint64) (uint64, bool) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	limit := b.Limit()
-	if limit == 0 {
-		limit = ^uint64(0) >> 1
-	} else {
-		limit -= min(spare, limit)
-	}
-	used := b.Used()
-	if used > limit || fixed > limit-used {
+	defer b.unlock()
+	return b.reserveLocked(fixed, cost, minimum, want, spare)
+}
+
+func (b *Budget) reserveLocked(fixed, cost, minimum, want, spare uint64) (uint64, bool) {
+	room := b.roomWithSpare(spare)
+	if fixed > room {
 		return 0, false
 	}
-	granted := min(want, (limit-used-fixed)/cost)
+	granted := min(want, (room-fixed)/cost)
 	if granted < minimum {
 		return 0, false
 	}
-	b.used.Add(int64(fixed + granted*cost))
-	b.updatePressure()
+	b.chargeLocked(fixed + granted*cost)
 	return granted, true
+}
+
+func (b *Budget) chargeLocked(n uint64) {
+	b.account(0, n, false)
+}
+
+// receiveGrowthRoom returns the remaining window growth in logical bytes.
+// The bootstrap grant and the current window are expressed in the same unit.
+func (b *Budget) receiveGrowthRoom(initial, current uint64) uint64 {
+	limit := b.receiveGrowthLimit
+	room := uint64(math.MaxInt64)
+	switch {
+	case limit > 0:
+		room = uint64(limit) / receiveCreditCost
+	case limit == 0 && b.Limit() != UnlimitedBudget:
+		room = b.Limit() / 4 / receiveCreditCost
+	}
+	room -= min(room, current-min(current, initial))
+	return room
 }
 
 func (b *Budget) TryCharge(n uint64) bool {
 	_, ok := b.reserve(n, 1, 0, 0, 0)
 	return ok
-}
-
-func (b *Budget) updatePressure() {
-	u, limit, over := b.Used(), b.Limit(), b.over.Load()
-	switch {
-	case !over && limit != 0 && u >= limit:
-		b.over.Store(true)
-		b.signal()
-	case over && (limit == 0 || u < limit-limit/4):
-		b.over.Store(false)
-		b.signal()
-	}
-}
-
-func (b *Budget) signal() {
-	select {
-	case b.Changed <- struct{}{}:
-	default:
-	}
 }
 
 // budgetAllowance applies separately reserved space to holdings that can
@@ -217,121 +324,103 @@ type budgetAllowance struct {
 	b         *Budget
 	available atomic.Int64
 	floor     int64
-	cache     int64
-	mu        sync.Mutex
+	credit    int64
+	kind      allowanceKind
+	blocks    blockPlan // immutable for the lifetime of the allowance
+	packets   *packetCharges
+
+	*writerGrants
+	mu sync.Mutex
 }
 
-func newBudgetAllowance(b *Budget, floor, cache int64) *budgetAllowance {
-	a := &budgetAllowance{b: b, floor: floor, cache: cache}
+// Only packet-bearing allowances need this split of live backing.
+type packetCharges struct {
+	capsule, descriptor int64
+}
+
+// Only an allowance with a waiter needs this dependency index and
+// in-progress grants. All its fields are protected by the ledger lock.
+type writerGrants struct {
+	held, granted uint64
+	claim         *BudgetWait
+	local         map[*BudgetWait]struct{}
+}
+
+func (a *budgetAllowance) heldBytes() uint64 {
+	if a.writerGrants == nil {
+		return 0
+	}
+	return a.held
+}
+
+func (a *budgetAllowance) claimed() *BudgetWait {
+	if a.writerGrants == nil {
+		return nil
+	}
+	return a.claim
+}
+
+func newBudgetAllowance(b *Budget, floor int64) *budgetAllowance {
+	a := &budgetAllowance{b: b, floor: floor, blocks: pooledBlocks}
 	a.available.Store(floor)
 	return a
 }
 
-const allowanceLocked = math.MinInt64
-
+// The allowance mutex serializes backing mutations. The ledger sees
+// the previous committed balance until replaceGrant publishes the next.
 func (a *budgetAllowance) lock() int64 {
 	a.mu.Lock()
-	return a.available.Swap(allowanceLocked)
+	return a.available.Load()
 }
 
-func (a *budgetAllowance) unlock(available int64) {
-	a.available.Store(available)
-	a.mu.Unlock()
-}
-
-func (a *budgetAllowance) adjust(d int64) bool {
-	return a.adjustReserved(d) || a.adjustSlow(d)
-}
-
-// adjustReserved takes or returns part of an existing reservation without
-// touching the shared ledger. Slow operations freeze this counter first.
-func (a *budgetAllowance) adjustReserved(d int64) bool {
+func (a *budgetAllowance) adjust(d int64) bool { return a.adjustBacking(d, false, 0) }
+func (a *budgetAllowance) adjustBacking(d int64, capsule bool, meta int64) bool {
 	if a == nil || d == 0 {
 		return true
 	}
-	for n := a.available.Load(); n >= 0 && d <= n; n = a.available.Load() {
-		if a.available.CompareAndSwap(n, n-d) {
-			return true
-		}
-	}
-	return false
-}
-
-func (a *budgetAllowance) adjustSlow(d int64) bool {
 	n := a.lock()
-	defer func() { a.unlock(n) }()
+	defer a.mu.Unlock()
 	if d > 0 && n < d-math.MaxInt64 {
 		return false
 	}
 	next := n - d
-	delta := max(-next, 0) - max(-n, 0)
-	if delta > 0 {
-		if n >= 0 && a.floor < a.cache {
-			// Grow the local allowance in one transaction. This avoids
-			// reacquiring the shared budget on every returned send block.
-			growth := min(a.cache-a.floor, max(DefaultBatch, a.floor))
-			extra, ok := a.b.Reserve(0, 1, uint64(delta), uint64(max(delta, growth)))
-			if !ok {
-				return false
-			}
-			a.floor += int64(extra)
-			next += int64(extra)
-		} else if _, ok := a.b.Reserve(uint64(delta), 1, 0, 0); !ok {
-			return false
-		}
-	} else if delta < 0 {
-		a.b.Release(uint64(-delta))
+	b := a.b
+	b.mu.Lock()
+	defer b.unlock()
+	prepaid, private, ok := a.spendGrant(n, d)
+	if !ok {
+		return false
 	}
-	n = next
+	if capsule || meta != 0 {
+		if a.packets == nil {
+			a.packets = new(packetCharges)
+		}
+		if capsule {
+			a.packets.capsule += d - meta
+			b.reserves.capsule += uint64(d - meta)
+		}
+		a.packets.descriptor += meta
+		b.reserves.descriptor += uint64(meta)
+		if a.kind == datagramAllowance {
+			b.reserves.datagram -= uint64(meta)
+		}
+	}
+	a.replaceGrant(n, next, a.floor, a.credit, prepaid, private)
 	return true
 }
 
-// changeLoanFloor adjusts replacement space for loans above the initial
-// reserve. The backing itself stays charged through its last holder.
-func (a *budgetAllowance) changeLoanFloor(change int64) bool {
+// shrinkReceive returns unused window backing. Live buffers and loans
+// exceeding the smaller floor keep their own charge on the ledger.
+func (s *Session) shrinkReceive(positions uint64) {
+	r := s.conn.rx.account
+	a := r.memory
+	change := int64(positions * receiveCreditCost)
 	n := a.lock()
-	defer func() { a.unlock(n) }()
-	if a.floor == 0 {
-		return true // a closed session has no more receive credit to replace
-	}
-	delta := max(n+change, 0) - max(n, 0)
-	if delta > 0 {
-		if _, ok := a.b.Reserve(uint64(delta), 1, 0, 0); !ok {
-			return false
-		}
-	} else if delta < 0 {
-		a.b.Release(uint64(-delta))
-	}
-	a.floor += change
-	n += change
-	return true
-}
-
-// grow grants as much of a window increase as the ledger can cover beyond
-// keep bytes, which growth leaves to required admissions.
-func (a *budgetAllowance) grow(want, keep uint64) uint64 {
-	n := a.lock()
-	defer func() { a.unlock(n) }()
-	covered := uint64(max(-n, 0))
-	wantBytes := want * receiveCreditCost
-	bytes := wantBytes
-	if wantBytes > covered {
-		paid, _ := a.b.reserve(0, receiveCreditCost, 0, (wantBytes-covered)/receiveCreditCost, a.b.ingress+keep)
-		bytes = covered + paid*receiveCreditCost
-	}
-	a.floor += int64(bytes)
-	n += int64(bytes)
-	return bytes / receiveCreditCost
-}
-
-// canFund reports whether adjust(n) would succeed now, without charging.
-func (a *budgetAllowance) canFund(n int64) bool {
-	if a == nil || n <= a.available.Load() {
-		return true
-	}
-	m := a.lock()
-	defer a.unlock(m)
-	return n <= m || uint64(n-max(m, 0)) <= a.b.room()
+	a.b.mu.Lock()
+	r.setTurn(s.turnCost(s.unpaidCapacity()))
+	a.replace(n, n-change, a.floor-change, a.credit-change)
+	a.b.unlock()
+	a.mu.Unlock()
 }
 
 func (a *budgetAllowance) charged() uint64 {
@@ -339,8 +428,8 @@ func (a *budgetAllowance) charged() uint64 {
 		return 0
 	}
 	n := a.lock()
-	used := a.floor + max(-n, 0)
-	a.unlock(n)
+	used := a.floor + debt(n)
+	a.mu.Unlock()
 	return uint64(used)
 }
 
@@ -350,39 +439,15 @@ func (a *budgetAllowance) close() {
 	}
 	n := a.lock()
 	floor := a.floor
-	a.floor, a.cache = 0, 0
-	a.b.Release(uint64(max(n, 0)))
-	a.unlock(n - floor)
-}
-
-// TrimSendReserve gives idle send work space back to the listener. Blocks
-// in a queue, a write loan or an in-flight batch still own their capacity.
-func (s *Session) TrimSendReserve() {
-	a := s.sendMemory
-	if a == nil || a.available.Load() <= sendWorkingSpace {
-		return
-	}
-	n := a.lock()
-	if n == a.floor && n > sendWorkingSpace {
-		free := n - sendWorkingSpace
-		a.b.Release(uint64(free))
-		a.floor, n = sendWorkingSpace, sendWorkingSpace
-	}
-	a.unlock(n)
-}
-
-// unsharedUsage estimates room for a standalone session with no shared ledger.
-func (s *Session) unsharedUsage() uint64 {
-	if s.state == StateClosed {
-		return 0
-	}
-	c := &s.conn
-	return c.rx.metadata() + c.sendHeld + c.win - min64(c.win, s.initConnWin)
+	a.b.mu.Lock()
+	a.replace(n, n-floor, 0, 0)
+	a.b.unlock()
+	a.mu.Unlock()
 }
 
 // Charged is the session's current charge on its budget.
 func (s *Session) Charged() uint64 {
-	return s.conn.rx.account.memory.charged() + s.sendMemory.charged() + s.flightMemory.charged() + s.datagramMemory.charged()
+	return s.Memory().Committed
 }
 
 // ReserveFlight claims space that stays live until the carrier reader exits.
@@ -400,4 +465,41 @@ func (s *Session) underPressure() bool {
 // (CONNECTION_REFUSED after its own parameters).
 func (s *Session) Refuse(reason string) {
 	s.closeTransport(&SessionError{Kind: CloseTransport, Code: wire.ConnectionRefused, Reason: reason})
+}
+
+// NetReleasable excludes pinned buffers and outstanding carrier callbacks.
+func (s *Session) NetReleasable() uint64 {
+	return s.Memory().NetReleasable
+}
+
+// AdjustCarrier accounts for adapters and provisional readers before a
+// session exists. Attaching changes attribution only, not the charge.
+func (b *Budget) AdjustCarrier(delta int64) bool {
+	b.mu.Lock()
+	defer b.unlock()
+	if delta > 0 {
+		if uint64(delta) > b.room() {
+			return false
+		}
+		b.reserves.carrier += uint64(delta)
+		b.chargeLocked(uint64(delta))
+	} else if delta < 0 {
+		n := uint64(-delta)
+		if n > b.reserves.carrier {
+			return false
+		}
+		b.reserves.carrier -= n
+		b.releaseLocked(n)
+	}
+	return true
+}
+
+func (s *Session) AttributeReader(n int64) {
+	a := s.flightMemory
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	s.externalReaders += n
+	a.mu.Unlock()
 }

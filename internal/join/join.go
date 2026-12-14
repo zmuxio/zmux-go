@@ -55,8 +55,7 @@ const (
 // context in BindingLen bytes.
 const ExporterLabel = "EXPORTER-zmux-join"
 
-// Payload item types of Join; the registry is shared with Establish. Type 4
-// is reserved: unknown in every message, so skipped (low bit 0).
+// Payload item types of Join; the registry is shared with Establish.
 const (
 	tlvPadding  = 0
 	tlvPipe     = 5
@@ -188,8 +187,7 @@ type Pipe struct {
 	Priority  uint64
 	Direction uint8 // 0 up, 1 down, 2 bidi
 	// Status is 0 available, 1 standby or 2 held (MULTIPATH.md Section
-	// 9.1); Accept refuses 2 unless holding is negotiated and the first
-	// batch is empty.
+	// 9.1); Accept refuses 2 with a first batch.
 	Status uint8
 }
 
@@ -912,10 +910,9 @@ type Acceptor struct {
 // Groups usable in the session. A Hello in Bound without a Binding is ErrAuth,
 // unopened; otherwise any disagreement fails as the AEAD does. Exchange then does
 // this end's side of the key exchange. In Bound, passing here is already
-// Confirmed. hold says whether holding is negotiated in the session: a join
-// pipe Status 2 is ErrBadField without it, and with a first batch. The
+// Confirmed. A join pipe Status 2 with a first batch is ErrBadField. The
 // payload aliases nothing of the input.
-func Accept(h Hello, f Framing, psk, binding []byte, usable func(group uint64) bool, hold bool) (*Acceptor, HelloPayload, error) {
+func Accept(h Hello, f Framing, psk, binding []byte, usable func(group uint64) bool) (*Acceptor, HelloPayload, error) {
 	if h.Suite == nil {
 		return nil, HelloPayload{}, fmt.Errorf("%w: suite", ErrInvalidConfig)
 	}
@@ -938,7 +935,7 @@ func Accept(h Hello, f Framing, psk, binding []byte, usable func(group uint64) b
 	if err != nil {
 		return nil, HelloPayload{}, err
 	}
-	if p.Pipe.Status == StatusHeld && (!hold || len(p.FirstBatch) > 0) {
+	if p.Pipe.Status == StatusHeld && len(p.FirstBatch) > 0 {
 		return nil, HelloPayload{}, ErrBadField
 	}
 	a.group, _ = LookupGroup(p.KeyShare.Group)

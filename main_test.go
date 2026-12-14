@@ -3,6 +3,7 @@ package zmux
 import (
 	"context"
 	"io"
+	"os"
 	"runtime"
 	"runtime/trace"
 	"sync"
@@ -23,9 +24,11 @@ var flight struct {
 // TestMain starts the flight recorder and fails the binary on goroutines
 // the tests leave behind.
 func TestMain(m *testing.M) {
-	fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: 5 * time.Second, MaxBytes: 32 << 20})
-	if fr.Start() == nil {
-		flight.fr = fr
+	if os.Getenv(cacheEvictionAllocChild) != "1" && os.Getenv("ZMUX_FOOTPRINT") == "" {
+		fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: 5 * time.Second, MaxBytes: 32 << 20})
+		if fr.Start() == nil {
+			flight.fr = fr
+		}
 	}
 	leakcheck.Main(m)
 }
@@ -80,7 +83,7 @@ func waitTestSignal(t *testing.T, signal <-chan struct{}, what string) {
 func waitStreamStop(ctx context.Context, s *Stream) error {
 	defer runtime.KeepAlive(s)
 	h := s.h
-	_, err := h.waitOn(ctx, &h.wsig, nil, h.wwait, func() (bool, error) {
+	_, err := h.waitOn(ctx, waitWrite, func() (bool, error) {
 		return false, h.c.s.WriteErrOf(h.st)
 	}, nil)
 	return err

@@ -47,6 +47,9 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 		replacement := startTestMember(t, tx, testMemberOpener(e))
 		rx, _ := e.client.Pipe(replacement.Pipes[1])
 		txPeer, _ := e.server.Pipe(replacement.Pipes[1])
+		// Drain delayed setup ACKs while the new member is still settling.
+		// Any record delivered after Revalidate is valid new receive proof.
+		advanceClock(clk, hold/2)
 		first, ok := rx.Health()
 		if !ok || first.Receive.Proof != PipeHealthProofRecord || first.AttachedAt.IsZero() ||
 			!first.Receive.StableSince.Equal(first.AttachedAt) || first.Receive.Settled {

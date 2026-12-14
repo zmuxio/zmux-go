@@ -103,11 +103,11 @@ func TestPacketQueueSharesBudgetWithDatagrams(t *testing.T) {
 	if ps.DroppedOverflow != 2 || s.stats.DatagramsDroppedSend != 1 || s.stats.CapsulesDroppedSend.QueueOverflow != 1 {
 		t.Fatalf("second eviction: %+v, %d, %+v", ps, s.stats.DatagramsDroppedSend, s.stats.CapsulesDroppedSend)
 	}
-	if done, _ := w.Done(); done || len(st.pkt.q) != 2 || st.pkt.q[0].wait != w {
-		t.Fatalf("blocking entry moved: %v, %d", done, len(st.pkt.q))
+	if done, _ := w.Done(); done || len(st.optional().pkt.q) != 2 || st.optional().pkt.q[0].wait != w {
+		t.Fatalf("blocking entry moved: %v, %d", done, len(st.optional().pkt.q))
 	}
 	// Z3-T10 (core): a cancelled blocking entry is removed and never sent.
-	if !s.CancelCapsule(st, w) || len(st.pkt.q) != 1 || s.CancelCapsule(st, w) {
+	if !s.CancelCapsule(st, w) || len(st.optional().pkt.q) != 1 || s.CancelCapsule(st, w) {
 		t.Fatal("cancel")
 	}
 }
@@ -141,7 +141,7 @@ func TestPacketQueueDeadlineAndClose(t *testing.T) {
 	if done, err := w.Done(); ps.DroppedClosed != 2 || !done || err == nil || s.stats.CapsulesDroppedSend.FlowClosed != 2 {
 		t.Fatalf("close: %+v, %v %v", ps, done, err)
 	}
-	if ps.PendingCapsuleBytes != 0 || len(st.pkt.q) != 0 || s.stats.DatagramsDroppedSend != 0 {
+	if ps.PendingCapsuleBytes != 0 || len(st.optional().pkt.q) != 0 || s.stats.DatagramsDroppedSend != 0 {
 		t.Fatalf("left: %+v", ps)
 	}
 	s.ReleaseSend(st)
@@ -173,5 +173,91 @@ func TestPacketQueueSessionClose(t *testing.T) {
 	}
 	if ps.PendingCapsuleBytes != 0 || len(s.pkts) != 0 || s.sendMemory.charged() > before {
 		t.Fatalf("left %+v, %d queues, memory %d -> %d", ps, len(s.pkts), before, s.sendMemory.charged())
+	}
+}
+
+func TestCapsulePrefixAtSmallStreamLimit(t *testing.T) {
+	s, st := packetSession(t, 100000)
+	const n = 48000
+	st.optional().pkt.maxPacket = n
+	st.optional().pkt.capCap = wire.MaxCapsuleLen(n)
+	s.SetSendBuffer(st, 16<<10)
+	if form := tryPacket(t, s, st, CapsuleOnly, n); form != PacketCapsule {
+		t.Fatalf("form %v", form)
+	}
+	if st.unsent() != 16384 || st.optional().pkt.suffix == nil || s.PacketStats(st).PendingCapsuleBytes != n {
+		t.Fatal("not staged")
+	}
+	if took, err := s.Write(st, []byte{1}, false); took != 0 || err != nil {
+		t.Fatal("interleaved")
+	}
+	if err := s.Finish(st); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		sp := &st.snd
+		if st.unsent() > 16384 {
+			t.Fatal("limit exceeded")
+		}
+		s.advanceFlight(st, sp.q.end)
+		s.DispatchCapsules()
+	}
+	if !st.snd.finWr || st.optional().pkt.suffix != nil || s.PacketStats(st).PendingCapsuleBytes != 0 || s.dg.capsuleBytes != 0 || st.snd.appWritten != uint64(n+wire.CapsuleHeaderLen(wire.CapsuleDatagram, 0, n)) {
+		t.Fatal("incorrect end of capsule")
+	}
+	st.snd.q.drop()
+}
+
+func TestSpliceCapsulesWaitForWholeGroup(t *testing.T) {
+	cfg := DefaultConfig()
+	b := NewBudget(8 << 20)
+	cfg.Budget = b
+	if err := cfg.ReserveReceive(); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := channelSessionWithConfig(t, cfg, nil, false)
+	defer s.finishClose()
+	s.loc[0].limit = 2
+	s.peer.MaxStreamDataBidiRem = 1 << 20
+	s.conn.sendMax = 1 << 20
+	st, err := s.OpenStream(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.EnablePacketStream(st, 1000)
+	if !s.sendMemory.adjust(sendWorkingSpace) {
+		t.Fatal("workspace")
+	}
+	defer s.sendMemory.adjust(-sendWorkingSpace)
+	start := b.Used()
+	if !b.SetLimit(start + 4096) {
+		t.Fatal("limit")
+	}
+	var wait *BudgetWait
+	r := DatagramRequest{Stream: st, Representation: CapsuleOnly, PacketMax: 1000, Funding: &wait}
+	members := []SpliceCapsuleMember{{Payload: []byte("a")}, {Payload: []byte("b")}}
+	single := uint64(capsuleCost) + uint64(wire.CapsuleHeaderLen(wire.CapsuleDatagram, 0, 1)) + 1
+	if !b.TryCharge(4096 - single) {
+		t.Fatal("reserve")
+	}
+	attempt := func() error { return s.StageSpliceCapsules(r, PacketEgressSelection{}, Never, members) }
+	if err := attempt(); !errors.Is(err, ErrMemoryBudget) || wait == nil || budgetReleased(wait.Done()) || b.Used() != start+4096-single || len(st.optional().pkt.q) != 0 {
+		t.Fatal(err, b.Used(), wait)
+	}
+	b.Release(single - 1)
+	if budgetReleased(wait.Done()) {
+		t.Fatal("partial funding woke group")
+	}
+	b.Release(1)
+	if !budgetReleased(wait.Done()) {
+		t.Fatal("missed full grant")
+	}
+	if !wait.Claim() {
+		t.Fatal("claim")
+	}
+	defer wait.Cancel()
+	wait = nil
+	if err := attempt(); err != nil || b.Used() != start+4096 || wait != nil {
+		t.Fatal(err, b.Used())
 	}
 }

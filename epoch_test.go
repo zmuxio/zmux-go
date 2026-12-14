@@ -170,7 +170,7 @@ func TestIdleWriterEpochExchange(t *testing.T) {
 		time.Sleep(2 * writerIdle) // synctest virtual time
 		synctest.Wait()
 		e.client.peek(func() {
-			if e.client.pipes[uint64(p.ID())].writer.running {
+			if e.client.pipes.get(uint64(p.ID())).writer.running {
 				t.Error("sealed pipe still has a writer")
 			}
 		})

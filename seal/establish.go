@@ -14,6 +14,7 @@ import (
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/join"
+	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/seal/proto"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -53,11 +54,6 @@ type Peer struct {
 // PSKIdentity is the handshake's PSK identity, nil without a PSK
 // (zmux.CarrierInfo.SealPSKIdentity).
 func (p *Peer) PSKIdentity() []byte { return p.Handle }
-
-// legacyClient makes Establish behave as a client from before
-// Payload.AcceptsFirstBytes, which neither offers to take the server's first
-// bytes in message 2 nor keeps them; only tests set it (export_test.go).
-var legacyClient bool
 
 // PeerOf returns the Peer of a carrier Establish returned.
 func PeerOf(p zmux.PipeIO) (*Peer, bool) {
@@ -100,8 +96,10 @@ type ClientConfig struct {
 	AllowedProfiles []proto.Profile
 	// ShapingLimits limit those plans.
 	ShapingLimits shaping.Limits
-	// ShapingProfile is the selected handshake profile.
-	ShapingProfile *shaping.ProfileLimits
+	// ShapingBudget is the direction budget the session the carrier joins
+	// sends under; its handshake charges pay the optional bytes of the
+	// messages. The zero Budget is Lightweight.
+	ShapingBudget shaping.Budget
 	// MaxAppData bounds the application data of a received message; zero is
 	// proto.DefaultMaxAppData, negative no bound beyond the message.
 	MaxAppData int
@@ -207,15 +205,15 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 	}
 	f := framingOf(p)
 	var writes shaping.HandshakeWrites
+	var acct shapeacct.Handshake
 	first := proto.Payload{}
 	if profile.HasPSK() {
-		first.AcceptsFirstBytes = !legacyClient // handled below (the reply's FirstBytes)
 		if first.AppData, err = askAppData(ctx, cfg.AppData, AppDataRequest{Message: 1}); err != nil {
 			return q, err
 		}
 	}
 	hs.SetHead(proto.HelloHeaderLen(f, profile))
-	if err := shape(ctx, cfg.Shaper, cfg.ShapingLimits, cfg.ShapingProfile, p, msgHello, hs, proto.HelloHeaderLen(f, profile), &first, &writes, 0); err != nil {
+	if err := shape(ctx, cfg.Shaper, cfg.ShapingLimits, cfg.ShapingBudget, p, msgHello, hs, proto.HelloHeaderLen(f, profile), &first, &writes, &acct, 0); err != nil {
 		return q, err
 	}
 	msg, err := hs.WriteMessage(nil, first)
@@ -267,7 +265,7 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 		return q, err
 	}
 	hs.SetHead(proto.FrameHeaderLen(f))
-	if err := shape(ctx, cfg.Shaper, cfg.ShapingLimits, cfg.ShapingProfile, p, msgFinish, hs, proto.FrameHeaderLen(f), &last, &writes, 1); err != nil {
+	if err := shape(ctx, cfg.Shaper, cfg.ShapingLimits, cfg.ShapingBudget, p, msgFinish, hs, proto.FrameHeaderLen(f), &last, &writes, &acct, 1); err != nil {
 		return q, err
 	}
 	finish, err := writeProof(ctx, hs, last, cfg.Signer)
@@ -287,7 +285,7 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 		return q, err
 	}
 	q = wrapResult(p, u, res, peer)
-	if len(pl.FirstBytes) > 0 && !legacyClient {
+	if len(pl.FirstBytes) > 0 {
 		// The server's first bytes (message 2 item 3) reach zmux before any
 		// later byte, and only now that the server is trusted and message 3
 		// is out (secure-carrier/SPEC.md Section 6.2): a record of a sealed
@@ -383,19 +381,16 @@ const (
 
 // shape asks for the plan of the next message, applies the limits, waits out the
 // delay and sets the padding of pl, whose message has head bytes before its
-// Noise message.
-func shape(ctx context.Context, s shaping.HandshakeShaper, l shaping.Limits, profile *shaping.ProfileLimits, p zmux.PipeIO, msg string, hs *proto.Handshake, head int, pl *proto.Payload, writes *shaping.HandshakeWrites, index int) error {
+// Noise message: what the plan asks for within the protocol's room and what
+// its charge admits after the messages before it.
+func shape(ctx context.Context, s shaping.HandshakeShaper, l shaping.Limits, budget shaping.Budget, p zmux.PipeIO, msg string, hs *proto.Handshake, head int, pl *proto.Payload, writes *shaping.HandshakeWrites, acct *shapeacct.Handshake, index int) error {
 	if s == nil {
 		return nil
 	}
-	if !profile.Valid() || !l.Profile.Valid() {
+	if budget.Validate() != nil || l.Validate() != nil {
 		return zmux.ErrInvalidConfig
 	}
-	if profile == nil {
-		def := shaping.Lightweight()
-		profile = &def
-	}
-	l = l.With(shaping.Budget{Profile: profile})
+	budget = budget.Resolved()
 	kind := ""
 	if p.Carrier != 0 {
 		kind = p.Carrier.String()
@@ -403,8 +398,10 @@ func shape(ctx context.Context, s shaping.HandshakeShaper, l shaping.Limits, pro
 	var plan shaping.UnitPlan
 	// Each handshake family has its own name: a plan made for the lengths of one
 	// is never applied to another.
-	_, _ = shaping.Ask(s, &shaping.HandshakeView{Kind: kind, Handshake: proto.HandshakeEstablish, Message: msg}, &plan)
-	shaping.ApplyLimits(&plan, &l)
+	_, _ = shaping.Ask(s, &shaping.HandshakeView{Kind: kind, Handshake: proto.HandshakeEstablish, Message: msg,
+		Charges: shaping.NewInstalled(budget)}, &plan)
+	inForce := l.InForce(budget)
+	shaping.ApplyLimits(&plan, &inForce)
 	if plan.Delay > 0 {
 		t := time.NewTimer(plan.Delay)
 		defer t.Stop()
@@ -417,8 +414,9 @@ func shape(ctx context.Context, s shaping.HandshakeShaper, l shaping.Limits, pro
 	}
 	noise := hs.EmptyMessageLen() + proto.PayloadLen(*pl)
 	w := head + noise + max(p.WriteOverhead, 0)
-	room := shaping.HandshakeRoom(w, join.HandshakeFloor-head-noise, &plan)
-	writes[index].Allowance = uint64(room)
+	admitted := acct.Allowance(budget, l, writes[:index], plan.Charge)
+	room := shaping.HandshakeRoom(w, int(min(uint64(max(join.HandshakeFloor-head-noise, 0)), admitted)), &plan)
+	writes[index].Allowance, writes[index].Charge = uint64(room), plan.Charge
 	if v, ok := join.FitValue(room); ok {
 		pl.Padding, pl.PadEmpty = v, v == 0
 		writes[index].Extra = uint64(join.ItemSize(v))

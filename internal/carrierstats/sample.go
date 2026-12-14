@@ -60,7 +60,6 @@ type Sampler struct {
 	queriedAt time.Time
 	read      func() Readout
 	firstDone chan struct{}
-	source    Source
 	last      Observation
 	baseline  Readout
 	mu        sync.Mutex
@@ -68,38 +67,33 @@ type Sampler struct {
 }
 
 var registry struct {
-	caches map[weak.Pointer[byte]]cacheEntry
+	caches map[weak.Pointer[byte]]*Sampler
 	sync.Mutex
-}
-
-type cacheEntry struct {
-	sampler *Sampler
-	source  Source
 }
 
 func cache(conn *byte, source Source, makeRead func() func() Readout) *Sampler {
 	key := weak.Make(conn)
 	registry.Lock()
 	defer registry.Unlock()
-	if entry, ok := registry.caches[key]; ok {
-		if entry.source == SourceUnknown && source != SourceUnknown {
-			entry.sampler.mu.Lock()
-			entry.sampler.read = makeRead()
-			entry.sampler.source = source
-			entry.sampler.last = Observation{ID: entry.sampler.last.ID, Source: source}
-			entry.sampler.queriedAt, entry.sampler.baseline = time.Time{}, Readout{}
-			entry.sampler.mu.Unlock()
-			registry.caches[key] = cacheEntry{entry.sampler, source}
+	if sampler := registry.caches[key]; sampler != nil {
+		// Only an upgrade changes last.Source after publication. It holds
+		// both locks, so a lookup can read that field under registry alone.
+		if sampler.last.Source == SourceUnknown && source != SourceUnknown {
+			sampler.mu.Lock()
+			sampler.read = makeRead()
+			sampler.last = Observation{ID: sampler.last.ID, Source: source}
+			sampler.queriedAt, sampler.baseline = time.Time{}, Readout{}
+			sampler.mu.Unlock()
 		}
-		return entry.sampler
+		return sampler
 	}
 	if registry.caches == nil {
-		registry.caches = make(map[weak.Pointer[byte]]cacheEntry)
+		registry.caches = make(map[weak.Pointer[byte]]*Sampler)
 	}
-	sampler := &Sampler{read: makeRead(), source: source, last: Observation{
+	sampler := &Sampler{read: makeRead(), last: Observation{
 		ID: NewCarrierID(), Source: source,
 	}}
-	registry.caches[key] = cacheEntry{sampler, source}
+	registry.caches[key] = sampler
 	runtime.AddCleanup(conn, func(key weak.Pointer[byte]) {
 		registry.Lock()
 		delete(registry.caches, key)
@@ -167,7 +161,7 @@ func (s *Sampler) prime(now func() time.Time) {
 			continue
 		}
 		s.inFlight = true
-		read, source := s.read, s.source
+		read, source := s.read, s.last.Source
 		s.mu.Unlock()
 		s.query(now, read, source)
 	}
@@ -187,13 +181,13 @@ func Sample(s *Sampler) Observation {
 func (s *Sampler) sample(now func() time.Time, start func(func())) Observation {
 	s.mu.Lock()
 	last := s.last
-	if s.inFlight || !s.queriedAt.IsZero() && (s.source == SourceWindowsSIOTCPInfo ||
-		s.source == SourceUnknown || now().Sub(s.queriedAt) < time.Second) {
+	if s.inFlight || !s.queriedAt.IsZero() && (s.last.Source == SourceWindowsSIOTCPInfo ||
+		s.last.Source == SourceUnknown || now().Sub(s.queriedAt) < time.Second) {
 		s.mu.Unlock()
 		return last
 	}
 	s.inFlight = true
-	read, source := s.read, s.source
+	read, source := s.read, s.last.Source
 	s.mu.Unlock()
 	start(func() { s.query(now, read, source) })
 	return last
@@ -213,12 +207,11 @@ func (s *Sampler) query(now func() time.Time, read func() Readout, source Source
 	at := now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if source != s.source {
+	if source != s.last.Source {
 		return // The provider was superseded during the query.
 	}
 	s.queriedAt = at
 	previous := s.last
-	s.last.Source = source
 	if next.Known {
 		raw := next
 		if s.baseline.Known {

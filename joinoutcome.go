@@ -206,7 +206,12 @@ func (o *joinOutcome) deliver(r JoinReport) {
 			delete(q.held, uint64(o.id))
 			o.keys = nil
 			for n := keys.queue.head; n != nil; n = n.next {
-				q.merge(n.key, n.ev)
+				if n.health != nil {
+					restored, _ := q.touch(n.key)
+					restored.health = n.health
+				} else {
+					q.merge(n.key, n.event())
+				}
 			}
 			if keys.retired {
 				q.foldRetired(uint64(o.id), keys.failed)

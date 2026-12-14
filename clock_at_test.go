@@ -1,7 +1,9 @@
 package zmux
 
 import (
+	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -44,30 +46,76 @@ func TestClockAfterFuncAt(t *testing.T) {
 	}
 }
 
-// TestDeadlineAtTarget checks the net.Conn deadline: a passed deadline closes
-// at once and a future one closes on the advance that reaches it exactly.
+// TestDeadlineAtTarget checks both directions, moving and clearing an
+// armed entry, and the absence of per-deadline notification channels.
 func TestDeadlineAtTarget(t *testing.T) {
-	fake := timeshim.NewFake(time.Unix(1000, 0))
-	var d deadline
-	at := fake.Now().Add(time.Second)
-	d.set(at, fake)
-	ch := d.wait()
-	fake.AdvanceTo(at.Add(-time.Nanosecond))
-	select {
-	case <-ch:
-		t.Fatal("closed before the deadline")
-	default:
-	}
-	fake.AdvanceTo(at)
-	select {
-	case <-ch:
-	default:
-		t.Fatal("not closed at the deadline")
-	}
-	d.set(at, fake)
-	select {
-	case <-d.wait():
-	default:
-		t.Fatal("passed deadline not closed at once")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fake := timeshim.NewFake(time.Unix(1000, 0))
+		cfg := fpConfig()
+		cfg.ClockDomain = NewClockDomain(fake)
+		a, b := net.Pipe()
+		c, _ := pair(t, a, b, cfg, cfg)
+		st, err := c.OpenStreamSync(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.CancelRead(0)
+		defer st.CancelWrite(0)
+		at := fake.Now().Add(time.Second)
+		synctest.Wait()
+		_ = st.SetDeadline(at)
+		_ = st.SetWriteDeadline(at.Add(time.Second))
+		h := st.h
+		fake.AdvanceTo(at.Add(-time.Nanosecond))
+		synctest.Wait() // Earlier ACK timers can publish input for this session.
+		if h.readDeadlinePassed() {
+			t.Fatal("early read expiry")
+		}
+		fake.AdvanceTo(at)
+		synctest.Wait() // Apply already announced input before observing expiry.
+		if !h.readDeadlinePassed() || h.writeDeadlinePassed() {
+			t.Fatal("wrong expiry at target")
+		}
+		_ = st.SetDeadline(time.Time{})
+		fake.Advance(time.Second)
+		if h.readDeadlinePassed() || h.writeDeadlinePassed() {
+			t.Fatal("stale expiry")
+		}
+		synctest.Wait()
+		slot := c.announceInput()
+		_ = st.SetDeadline(at)
+		if h.readDeadlinePassed() || h.writeDeadlinePassed() {
+			t.Fatal("expiry ran ahead of announced input")
+		}
+		_ = st.SetReadDeadline(time.Time{})
+		_ = st.SetWriteDeadline(fake.Now().Add(time.Second))
+		c.locked(func() { c.inputAppliedLocked(slot) })
+		if h.readDeadlinePassed() || h.writeDeadlinePassed() {
+			t.Fatal("deferred expiry used a stale generation")
+		}
+		_ = st.SetDeadline(at)
+		if !h.readDeadlinePassed() || !h.writeDeadlinePassed() {
+			t.Fatal("passed deadline did not fire")
+		}
+		c.peek(func() {
+			if h.rsig.C != nil || h.wsig.C != nil || c.streamTimers.Next() != core.Never {
+				t.Error("deadline resources still live")
+			}
+		})
+		due := fake.Now().Add(time.Hour)
+		_ = st.SetDeadline(due)
+		st.CancelRead(0)
+		_ = st.SetReadDeadline(at)
+		c.peek(func() {
+			if h.readDeadlinePassed() || c.streamTimers.Next() == core.Never {
+				t.Error("read cancel affected wrong direction")
+			}
+		})
+		st.CancelWrite(0)
+		c.peek(func() {
+			if c.streamTimers.Next() != core.Never {
+				t.Error("cancel left an armed deadline")
+			}
+		})
+	})
 }

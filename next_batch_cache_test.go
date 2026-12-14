@@ -45,10 +45,10 @@ func TestNextBatchHCarrierCache(t *testing.T) {
 	}
 	closeTo(score().Score, .125)
 	report(CacheUsable)
-	report(CachePerformance, CarrierObservation{At: start, RTT: 25 * time.Millisecond, Rate: 2_500_000})
+	report(CachePerformance, CarrierObservation{At: start, HasRTT: true, RTT: 25 * time.Millisecond, Rate: 2_500_000})
 	closeTo(score().Score, (2.0/3)*.25*2)
 	clk.Advance(59 * time.Second)
-	report(CachePerformance, CarrierObservation{At: start, RTT: time.Millisecond})
+	report(CachePerformance, CarrierObservation{At: start, HasRTT: true, RTT: time.Millisecond})
 	if score().Score < .3 {
 		t.Fatal("sample expired before its window")
 	}
@@ -102,7 +102,7 @@ func TestNextBatchHCachePerformanceAgeAcrossClockRollback(t *testing.T) {
 	start := time.Unix(1800000000, 0)
 	clock := timeshim.NewFake(start)
 	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clock)})
-	if err := cache.update(CarrierCacheKey{Key: "test", Kind: CarrierRaw}, CachePerformance, CarrierObservation{At: start, RTT: time.Millisecond}); err != nil {
+	if err := cache.update(CarrierCacheKey{Key: "test", Kind: CarrierRaw}, CachePerformance, CarrierObservation{At: start, HasRTT: true, RTT: time.Millisecond}); err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(39 * time.Second)
@@ -239,6 +239,22 @@ func TestCarrierCacheDefaultParams(t *testing.T) {
 	}
 }
 
+func TestCarrierCacheZeroRTT(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(1800000000, 0))
+	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clk)})
+	key := CarrierCacheKey{Key: "zero", Kind: CarrierRaw}
+	if err := cache.update(key, CachePerformance, CarrierObservation{HasRTT: true}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	if err := cache.update(key, CachePerformance, CarrierObservation{Rate: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if rtt := cache.Score(key.Key, key.Kind, key.Variant).RTT; rtt.Value != 0 || rtt.At.IsZero() || rtt.Age != time.Second {
+		t.Fatalf("zero RTT evidence: %+v", rtt)
+	}
+}
+
 func TestCarrierCacheQuantizesScoreRTT(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1800000000, 0))
 	bucket := func(d time.Duration) time.Duration { return d.Round(10 * time.Millisecond) }
@@ -248,7 +264,7 @@ func TestCarrierCacheQuantizesScoreRTT(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok, err := source.Report(1, CachePerformance, CarrierObservation{RTT: rtt, ValidFor: time.Minute}); !ok || err != nil {
+		if ok, err := source.Report(1, CachePerformance, CarrierObservation{HasRTT: true, RTT: rtt, ValidFor: time.Minute}); !ok || err != nil {
 			t.Fatalf("report = %v, %v", ok, err)
 		}
 		return cache.Score("key", CarrierRaw, "")

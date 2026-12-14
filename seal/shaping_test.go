@@ -36,8 +36,7 @@ func (c *writesConn) writes() []int {
 }
 
 func testHandshakeBudget() shaping.Budget {
-	light := shaping.Lightweight()
-	return shaping.Budget{Profile: &light}
+	return shaping.Lightweight()
 }
 
 func byName(want map[string]int) shaping.HandshakeShaper {
@@ -64,8 +63,8 @@ func TestEstablishWireLengths(t *testing.T) {
 	} {
 		f := newFixture(t)
 		f.client.AllowedProfiles = []proto.Profile{tc.profile}
-		f.client.ShapingProfile = testHandshakeBudget().Profile
-		f.server.ShapingProfile = f.client.ShapingProfile
+		f.client.ShapingBudget = testHandshakeBudget()
+		f.server.ShapingBudget = f.client.ShapingBudget
 		f.client.Shaper, f.server.Shaper = sh, sh
 		a, b := net.Pipe()
 		ca, cb := &writesConn{Conn: a}, &writesConn{Conn: b}
@@ -246,8 +245,9 @@ func TestJoinWireLengths(t *testing.T) {
 			if tc.mode != zmux.RecordBound && (len(cw) < 2 || cw[1] != 800) {
 				t.Fatalf("confirm: client %v", cw)
 			}
-			if st := c.ShapingMeters(); st.Handshake.ConsumedBytes == 0 || st.ConsumedBytes != 0 || st.WireSpent != 0 {
-				t.Fatalf("stats %+v", st)
+			st := c.ShapingReadings()
+			if _, cover := st.Accounts["cover"]; st.Accounts["handshake"].ConsumedBytes == 0 || st.Accounts["ongoing"].ConsumedBytes != 0 || cover {
+				t.Fatalf("readings %+v", st)
 			}
 		})
 	}
@@ -264,8 +264,8 @@ func TestEstablishShapingHidesAppData(t *testing.T) {
 	var first []int
 	for _, n := range []int{0, 1, 100, 256} {
 		f := newFixture(t)
-		f.client.ShapingProfile = testHandshakeBudget().Profile
-		f.server.ShapingProfile = testHandshakeBudget().Profile
+		f.client.ShapingBudget = testHandshakeBudget()
+		f.server.ShapingBudget = testHandshakeBudget()
 		f.client.Shaper, f.server.Shaper = sh, sh
 		data := func(context.Context, seal.AppDataRequest) ([]byte, error) { return bytes.Repeat([]byte{1}, n), nil }
 		f.client.AppData, f.server.AppData = data, data

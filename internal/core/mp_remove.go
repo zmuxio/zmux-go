@@ -32,7 +32,7 @@ func (s *Session) failPipeWithEvidence(p *Pipe, code uint64, cause error, fault 
 			sent += l.pos
 		}
 		a.bytesLost = sent - min64(sent, p.out.snd.cum)
-		s.stats.PipeFailures++
+		s.pathStats().PipeFailures++
 		p.out.failed = true
 		p.out.forgetLaneBindings()
 		s.dropDatagramCopies(p)
@@ -105,6 +105,7 @@ func (s *Session) makeSuspect(p *Pipe) {
 	a.out = OutSuspect
 	a.suspects++
 	a.suspectAt = s.now
+	a.recoveryAcked = false
 	a.suspHeld = true
 	a.suspFloor, a.suspDead = s.deadParams(a)
 	a.noSampleAt, a.noSample = s.now, true
@@ -237,7 +238,7 @@ func (s *Session) peerAbandon(p *Pipe, code uint64) {
 // joinRefused counts a refused local join and extends the refusal
 // backoff.
 func (s *Session) joinRefused() {
-	s.stats.JoinRefusals++
+	s.pathStats().JoinRefusals++
 	m := s.mp
 	m.backoffExp++
 	d := Second << min(m.backoffExp-1, 6)
@@ -250,8 +251,9 @@ func unackedStream(p *Pipe) bool {
 		return false
 	}
 	for _, l := range p.out.lanes {
-		for _, e := range l.log {
-			if e.d.kind == dStream && !e.reinjected {
+		for i := range l.log.n {
+			e := l.log.at(i)
+			if e.d.kind == dStream && !e.d.reinjected {
 				return true
 			}
 		}
@@ -318,6 +320,9 @@ func (s *Session) retire(p *Pipe, keepBackoff bool) {
 	// owed again (once per frame, so an earlier reinjection is not
 	// repeated), or a unilateral end would drop it with the log.
 	s.reinjectPipe(p)
+	s.releaseHistory(p)
+	s.releaseTiming(p)
+	s.releaseAckStorage(p)
 	s.dropDatagramCopies(p)
 	s.retireDatagramPath(p)
 	a.retired = true
@@ -327,16 +332,19 @@ func (s *Session) retire(p *Pipe, keepBackoff bool) {
 	if ps := p.sh; ps != nil {
 		ps.stop(false)
 	}
+	s.endOut(p)
 	s.removePathDeadlines(p)
 	s.mp.abandonQ.remove(p)
 	s.mp.statusQ.remove(p)
 	s.mp.pairAcks.remove(p)
 	if p.out != nil {
-		if pending := p.out.lo.pending; pending != nil {
-			s.laneTimers.Cancel(&pending.confirmTimer)
+		if p.out.lo != nil && p.out.lo.pending != nil {
+			s.laneTimers.Cancel(&p.out.lo.confirmTimer)
 		}
 		s.paceTimers.Cancel(&p.out.snd.pace)
-		s.qualityTimers.Cancel(&p.out.q.timer)
+		if q := p.out.q; q != nil {
+			s.qualityTimers.Cancel(&q.timer)
+		}
 	}
 	// A peer-parity ID stays used, pipe 0 of an initiator peer included:
 	// its later PIPE_ACK entries are ignored.
@@ -357,12 +365,8 @@ func (s *Session) retire(p *Pipe, keepBackoff bool) {
 		}
 	}
 	s.forgetObservedPeerLoss(p)
-	if !s.memberFeedback && !s.cfg.PathAdvice && len(s.pipes) == 1 {
+	if s.feedbackQueues == nil && !s.cfg.PathAdvice && len(s.pipes) == 1 {
 		s.pipes[0].mp.quality = nil
-	}
-	s.retiredPipes = append(s.retiredPipes, p.id)
-	if len(s.retiredPipes) > 64 {
-		s.retiredPipes = s.retiredPipes[1:]
 	}
 	s.mp.stateGen++
 	s.NotifyCapacity()

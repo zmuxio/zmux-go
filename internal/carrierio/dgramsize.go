@@ -8,7 +8,7 @@ import (
 
 // DatagramSizeRefresh bounds how stale a channel's maximum datagram may
 // be: the path MTU, and with it the maximum, may grow. A channel asks its
-// carrier at most this often (the QUIC, HTTP/3 and WebTransport channels
+// carrier at most this often (the QUIC and WebTransport channels
 // of zmuxquic and zmuxh3 alike); a probe sends nothing (an oversized
 // send the carrier refuses locally, or a read of the connection's state),
 // so a short refresh costs little and the maximum follows path MTU

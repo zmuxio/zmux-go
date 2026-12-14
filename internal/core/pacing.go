@@ -21,7 +21,7 @@ func backlogBound(p *Pipe) bool {
 // pipe of a multipath session, 128 KiB on a single pipe.
 func (s *Session) lowWaterFloor() uint64 {
 	if s.mp != nil {
-		return 32 << 10
+		return notsentLowat
 	}
 	return 128 << 10
 }
@@ -74,7 +74,8 @@ func (s *Session) heldBytes(p *Pipe) uint64 {
 	}
 	var unacked uint64
 	for _, l := range d.lanes {
-		for _, g := range l.segs {
+		for i := range l.segs.n {
+			g := l.segs.at(i)
 			unacked += g.end - max64(g.pos, min64(l.acked, g.end))
 		}
 	}
@@ -96,6 +97,14 @@ func (s *Session) limiterOf(p *Pipe) *limiter {
 	ps := &p.out.snd
 	if ps.lim == nil {
 		ps.lim = newLimiter(s.now)
+		// A bootstrap ping can precede the first data. Reuse its timestamp
+		// and sample without starting a limiter just for control traffic.
+		if p.id == 0 && s.ping.completed != 0 {
+			if _, ok := p.srtt(); !ok {
+				pp := s.limParams()
+				ps.lim.pingSample(s.ping.lastRTTAt, s.ping.lastRTT, &ps.re, s.srttOf(p), &pp)
+			}
+		}
 	}
 	return ps.lim
 }
@@ -132,6 +141,9 @@ func (s *Session) limHeld(p *Pipe) bool {
 
 // paceAck feeds an acknowledgement that advanced p's cumulative point.
 func (s *Session) paceAck(p *Pipe, ev *limAck) {
+	if p.out.snd.lim == nil {
+		return
+	}
 	l := s.limiterOf(p)
 	if l == nil {
 		return
@@ -167,10 +179,10 @@ func (s *Session) paceSent(p *Pipe, bytes uint64) {
 	s.trackPace(p, l)
 }
 
-// paceSample feeds the single pipe's first QX_PING round trip.
+// pacePing feeds the single pipe's first QX_PING round trip.
 func (s *Session) pacePing(rtt Duration) {
 	p := s.pipe(0)
-	if p == nil || p.out == nil {
+	if p == nil || p.out == nil || p.out.snd.lim == nil {
 		return
 	}
 	if _, ok := p.srtt(); ok {

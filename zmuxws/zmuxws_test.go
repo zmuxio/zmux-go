@@ -219,7 +219,8 @@ func TestSubprotocols(t *testing.T) {
 		{offer: []string{"qmux-02.chat"}, want: "qmux-02.chat"},
 		{offer: []string{"qmux-01.chat"}, want: "qmux-01.chat"},
 		{offer: []string{"moq-transport-18"}, want: "moq-transport-18"},
-		{offer: []string{"moq-transport-18", "qmux-01.chat"}, want: "qmux-01.chat"}, // the server's preference
+		{offer: []string{"moq-transport-18", "qmux-01.chat"}, want: "qmux-01.chat"},                 // the server's preference
+		{offer: []string{"moq-transport-18", "qmux-01.chat", "qmux-02.chat"}, want: "qmux-02.chat"}, // both forms: as it is
 		{offer: []string{"qmux-02"}, want: ""},
 		{offer: []string{"moq-transport-17"}, want: ""},
 	} {
@@ -239,8 +240,8 @@ func TestSubprotocols(t *testing.T) {
 		}
 		_ = wc.Close()
 	}
-	if n := decided.Load(); n != 4 {
-		t.Fatalf("%d decisions for 4 upgrades", n)
+	if n := decided.Load(); n != 5 {
+		t.Fatalf("%d decisions for 5 upgrades", n)
 	}
 	// A plain request.
 	resp, err := http.Get("http" + strings.TrimPrefix(u, "ws") + "/plain")
@@ -249,7 +250,7 @@ func TestSubprotocols(t *testing.T) {
 	}
 	b, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusTeapot || string(b) != "next /plain" || decided.Load() != 4 {
+	if resp.StatusCode != http.StatusTeapot || string(b) != "next /plain" || decided.Load() != 5 {
 		t.Fatalf("plain request: %d %q", resp.StatusCode, b)
 	}
 }
@@ -411,8 +412,11 @@ func TestCarrier(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := r.ReadMessage(zmux.MaxRecordSize)
-		if err != nil || !bytes.Equal(got.Bytes(), m) {
-			t.Fatalf("read %d bytes, %v", got.Len(), err)
+		if err != nil {
+			t.Fatalf("read message: %v", err)
+		}
+		if !bytes.Equal(got.Bytes(), m) {
+			t.Fatalf("read %d bytes", got.Len())
 		}
 		got.Release()
 	}
@@ -435,8 +439,11 @@ func TestCarrier(t *testing.T) {
 		}
 	}
 	got, err := lr.ReadMessage(64)
-	if err != nil || got.Len() != 64 {
-		t.Fatalf("read %d bytes, %v", got.Len(), err)
+	if err != nil {
+		t.Fatalf("read message: %v", err)
+	}
+	if got.Len() != 64 {
+		t.Fatalf("read %d bytes", got.Len())
 	}
 	got.Release()
 	if _, err := lr.ReadMessage(64); !errors.Is(err, zmux.ErrMessageTooLarge) {

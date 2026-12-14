@@ -4,7 +4,26 @@ import (
 	"math/bits"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// An idle block must not keep a listener, hook or budget alive. Pool
+// locks are leaves, so record both edges without taking the ledger lock.
+// Taking a stable pair also gives the snapshot its cache generation.
+type cacheDomain struct {
+	entered, left atomic.Uint64
+	over          atomic.Bool
+}
+
+func (d *cacheDomain) cacheCut() (idle, generation uint64) {
+	for {
+		in := d.entered.Load()
+		out := d.left.Load()
+		if d.entered.Load() == in {
+			return in - out, in + out
+		}
+	}
+}
 
 const (
 	idleBufShift  = 8
@@ -12,6 +31,9 @@ const (
 	RecvIdleSize  = 1 << idleBufShift
 	RecvBlockSize = 1 << maxBufShift // completes any legal byte-framed record
 	poolBytes     = 8 << 20
+	// RecvTrimPeriod is the receive pool's decay period: a block that stays
+	// in a class's shared list for a whole period is released.
+	RecvTrimPeriod = 5 * time.Second
 )
 
 // Each class has a lock-free single-slot cache. Further idle blocks share
@@ -22,6 +44,8 @@ type recvBin struct {
 	detached atomic.Pointer[Buf]
 	free     *Buf
 	size     int
+	nfree    int // blocks in free
+	low      int // fewest blocks in free since the last trim
 	mu       sync.Mutex
 }
 
@@ -69,6 +93,7 @@ func GetRecvBuf(n int) *Buf {
 		b = bin.takeFree()
 	}
 	if b != nil {
+		b.leaveCache()
 		b.Reuse()
 		return b
 	}
@@ -87,24 +112,57 @@ func GetRecvBuf(n int) *Buf {
 // A caller that took the bytes keeps the allocation. Retain at most one
 // empty descriptor per class for its replacement.
 func putDetachedBuf(b *Buf) {
+	b.idleOwner = nil
 	b.B = nil
 	b.pool.detached.CompareAndSwap(nil, b)
 }
 
+func (b *Buf) leaveCache() {
+	if o := b.idleOwner; o != nil {
+		o.left.Add(uint64(cap(b.B)))
+		b.idleOwner = nil
+	}
+}
 func putRecvBuf(b *Buf) {
+	o := b.idleOwner
+	if o != nil {
+		if o.over.Load() {
+			b.idleOwner = nil
+			return
+		}
+		o.entered.Add(uint64(cap(b.B)))
+	}
 	bin := b.pool
 	if bin.hot.CompareAndSwap(nil, b) {
+		if o != nil {
+			if o.over.Load() && bin.hot.CompareAndSwap(b, nil) {
+				b.leaveCache()
+			} else {
+				recvHotPending.Store(true)
+				armRecvTrim()
+			}
+		}
 		return
 	}
 	size := int64(bin.size)
 	for n := recvFreeBytes.Load(); n <= recvFreeLimit-size; n = recvFreeBytes.Load() {
-		if recvFreeBytes.CompareAndSwap(n, n+size) {
-			bin.mu.Lock()
-			b.poolNext, bin.free = bin.free, b
+		if !recvFreeBytes.CompareAndSwap(n, n+size) {
+			continue
+		}
+		bin.mu.Lock()
+		if o != nil && o.over.Load() {
+			b.leaveCache()
 			bin.mu.Unlock()
+			recvFreeBytes.Add(-size)
 			return
 		}
+		b.poolNext, bin.free = bin.free, b
+		bin.nfree++
+		bin.mu.Unlock()
+		armRecvTrim()
+		return
 	}
+	b.leaveCache()
 }
 
 func (bin *recvBin) takeFree() *Buf {
@@ -112,6 +170,8 @@ func (bin *recvBin) takeFree() *Buf {
 	b := bin.free
 	if b != nil {
 		bin.free, b.poolNext = b.poolNext, nil
+		bin.nfree--
+		bin.low = min(bin.low, bin.nfree)
 	}
 	bin.mu.Unlock()
 	if b != nil {
@@ -131,4 +191,70 @@ func (v Span) Detach() []byte {
 	}
 	v.Buf.Unref()
 	return out
+}
+
+// Budget-owned hot returns participate even if the shared lists are empty.
+// The flag records returns racing the sweep without inspecting a published Buf.
+var (
+	recvHotPending atomic.Bool
+	recvTrimArmed  atomic.Bool
+	recvTrimTimer  *time.Timer
+)
+
+func init() {
+	recvTrimTimer = time.AfterFunc(time.Duration(1<<63-1), recvTrimTick)
+}
+
+func armRecvTrim() {
+	if !recvTrimArmed.Load() && recvTrimArmed.CompareAndSwap(false, true) {
+		recvTrimTimer.Reset(RecvTrimPeriod)
+	}
+}
+
+// trimRecvPool releases the blocks each shared list kept unused since the
+// previous pass and budget-owned hot slots; it reports the bytes still listed.
+func trimRecvPool() int64 { return trimReceive(false) }
+func trimReceive(force bool) int64 {
+	var released int64
+	for _, bin := range recvBins {
+		bin.mu.Lock()
+		// Take exclusive ownership before inspecting idleOwner. Preserve
+		// the unowned single-block cache unless another return filled it.
+		if b := bin.hot.Swap(nil); b != nil {
+			if force || b.idleOwner != nil {
+				b.leaveCache()
+			} else {
+				bin.hot.CompareAndSwap(nil, b)
+			}
+		}
+		if force {
+			bin.low = bin.nfree
+		}
+		for ; bin.low > 0; bin.low-- {
+			b := bin.free
+			bin.free, b.poolNext = b.poolNext, nil
+			bin.nfree--
+			b.leaveCache()
+			released += int64(bin.size)
+		}
+		bin.low = bin.nfree
+		bin.mu.Unlock()
+	}
+	return recvFreeBytes.Add(-released)
+}
+
+func recvTrimTick() {
+	recvHotPending.Store(false)
+	if trimRecvPool() > 0 {
+		recvTrimTimer.Reset(RecvTrimPeriod)
+		return
+	}
+	finishRecvTrim()
+}
+
+func finishRecvTrim() {
+	recvTrimArmed.Store(false)
+	if recvHotPending.Load() || recvFreeBytes.Load() > 0 {
+		armRecvTrim()
+	}
 }

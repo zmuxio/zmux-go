@@ -10,7 +10,7 @@ func (s *Session) penalize(p *Pipe) {
 	a.penalized = true
 	s.relativeStallChanged()
 	s.wakePrefix()
-	s.stats.Penalties++
+	s.pathStats().Penalties++
 	a.penaltyEnd = p.out.snd.so
 	e := &p.out.snd.re
 	r := e.value()

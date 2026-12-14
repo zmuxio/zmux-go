@@ -90,21 +90,33 @@ func pendingHandshakes(p PipeIO) []handshakeCarrier {
 // complete, or the cause of ctx. A carrier without a handshake of its own
 // is complete.
 func awaitCarrierHandshake(ctx context.Context, p PipeIO) error {
-	for _, hc := range pendingHandshakes(p) {
-		var failed <-chan struct{}
+	// Either half can fail while the other is still negotiating. Waiting
+	// in order would hide that failure until the handshake deadline.
+	pending := pendingHandshakes(p)
+	var complete, failed [2]<-chan struct{}
+	for i, hc := range pending {
+		complete[i] = hc.HandshakeComplete()
 		if f, ok := hc.(interface{ HandshakeFailed() <-chan struct{} }); ok {
-			failed = f.HandshakeFailed()
+			failed[i] = f.HandshakeFailed()
 		}
+	}
+	for range pending {
+		i := 0
 		select {
-		case <-hc.HandshakeComplete():
-		case <-failed:
-			select {
-			case <-hc.HandshakeComplete(): // completed, then ended
-			default:
-				return ErrHandshakeFailed
-			}
+		case <-complete[0]:
+		case <-failed[0]:
+		case <-complete[1]:
+			i = 1
+		case <-failed[1]:
+			i = 1
 		case <-ctx.Done():
 			return context.Cause(ctx)
+		}
+		select {
+		case <-complete[i]: // completion wins over a subsequent close
+			complete[i], failed[i] = nil, nil
+		default:
+			return ErrHandshakeFailed
 		}
 	}
 	return nil
@@ -178,18 +190,16 @@ func decodeRemembered(b []byte) *wire.Params {
 		return nil
 	}
 	var p wire.Params
-	if wire.DecodeParams(b, &p) != nil || p.IsZmux() {
+	if wire.DecodeParams(b, &p) != nil || p.HasZmuxEvidence() {
 		return nil
 	}
 	return &p
 }
 
 // watchEarly follows the bootstrap carrier's early data (after Start).
-func (c *Conn) watchEarly(p PipeIO) {
-	if ec, ok := earlyCarrier(p, &c.cfg.EarlyData); ok {
-		c.side.add()
-		labels.Go(c.lctx, "early-verdict", func() { c.earlyVerdict(ec, p) })
-	}
+func (c *Conn) watchEarly(p PipeIO, ec EarlyClientCarrier) {
+	c.side.add()
+	labels.Go(c.sessionLabels(), "early-verdict", func() { c.earlyVerdict(ec, p) })
 }
 
 // earlyIn is the bootstrap carrier of a server whose streams arriving in
@@ -212,7 +222,7 @@ func earlyCarrier(p PipeIO, e *EarlyData) (EarlyClientCarrier, bool) {
 func (c *Conn) failRestartLocked(old *pipeDrv, reason string) {
 	c.s.EarlyDiscarded()
 	c.s.FailInternal(reason)
-	if old != nil && !old.dead && c.pipes[0] == old {
+	if old != nil && !old.dead && c.pipes.get(0) == old {
 		old.wstop = false
 		c.queuePipeWriterLocked(old)
 	}
@@ -259,7 +269,7 @@ func (c *Conn) earlyVerdict(ec EarlyClientCarrier, boot PipeIO) {
 	var old *pipeDrv
 	var wdone chan struct{}
 	c.locked(func() {
-		old = c.pipes[0]
+		old = c.pipes.get(0)
 		if old != nil && !old.dead {
 			old.wstop = true
 			old.writer.wake.FireLocked()
@@ -330,7 +340,7 @@ func (c *Conn) earlyVerdict(ec EarlyClientCarrier, boot PipeIO) {
 		}
 	}()
 	c.locked(func() {
-		if c.closing || old == nil || old.retiring || c.pipes[0] != old {
+		if c.closing || old == nil || old.retiring || c.pipes.get(0) != old {
 			discard = true
 			return
 		}

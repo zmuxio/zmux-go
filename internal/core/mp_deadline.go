@@ -2,7 +2,7 @@ package core
 
 import "github.com/zmuxio/zmux-go/internal/wire"
 
-type pathDeadlineKind uint8
+type pathDeadlineKind int
 
 const (
 	pathHealth pathDeadlineKind = iota
@@ -20,14 +20,9 @@ const (
 	pathDeadlineCount
 )
 
-type pathDeadline struct {
-	pipe *Pipe
-	kind pathDeadlineKind
-}
-
 type pathClock struct {
-	due                      DeadlineQueue[pathDeadline]
-	rtts, ptos               DeadlineQueue[*Pipe]
+	due                      DeadlineQueue[*Pipe] // Order is the pathDeadlineKind
+	rtts, ptos               DeadlineQueue[struct{}]
 	inOnly, unilateral, ping pathControls
 	inbound, activeOut       int
 	ackWork                  int
@@ -51,6 +46,8 @@ func (s *Session) refreshPathTopology() {
 	if s.workProbe != nil {
 		s.workProbe.pathScans++
 	}
+	previous := c.inbound
+	changed := false
 	c.inbound, c.activeOut = 0, 0
 	clear(c.inOnly)
 	clear(c.unilateral)
@@ -60,6 +57,11 @@ func (s *Session) refreshPathTopology() {
 		a := p.mp
 		if a == nil || a.retired {
 			continue
+		}
+		measuring := p.in != nil && a.in == InOpen
+		if a.measuring != measuring {
+			changed = true
+			a.measuring = measuring
 		}
 		if p.in != nil && (a.in == InOpen || a.in == InJoining) {
 			c.inbound++
@@ -75,6 +77,9 @@ func (s *Session) refreshPathTopology() {
 		}
 		s.indexPathRTT(p)
 	}
+	if previous != c.inbound || changed {
+		s.pathChange()
+	}
 	for _, p := range s.pipes {
 		s.refreshPathDeadlines(p)
 	}
@@ -88,7 +93,6 @@ func (s *Session) indexPathRTT(p *Pipe) {
 		c.ptos.Cancel(&a.ptoIndex)
 		return
 	}
-	a.rttIndex.Value, a.ptoIndex.Value = p, p
 	c.rtts.Set(&a.rttIndex, -Time(a.rtt.smoothed))
 	c.ptos.Set(&a.ptoIndex, -Time(s.pto(a)))
 }
@@ -173,10 +177,16 @@ func (s *Session) armPathDeadline(p *Pipe, kind pathDeadlineKind) {
 }
 
 func (s *Session) indexPathDeadline(p *Pipe, kind pathDeadlineKind) {
-	t := &p.mp.deadlines[kind]
-	t.Value = pathDeadline{p, kind}
-	t.Order = int(kind)
-	s.mp.clock.due.Set(t, s.pathDeadlineAt(p, kind))
+	at := s.pathDeadlineAt(p, kind)
+	t := p.mp.deadlines[kind]
+	if t == nil {
+		if at == Never {
+			return
+		}
+		t = &Deadline[*Pipe]{Value: p, Order: int(kind)}
+		p.mp.deadlines[kind] = t
+	}
+	s.mp.clock.due.Set(t, at)
 }
 
 func (s *Session) removePathDeadlines(p *Pipe) {
@@ -187,8 +197,10 @@ func (s *Session) removePathDeadlines(p *Pipe) {
 		c.ackWork--
 	}
 	s.relativeStallChanged()
-	for i := range p.mp.deadlines {
-		c.due.Cancel(&p.mp.deadlines[i])
+	for _, t := range p.mp.deadlines {
+		if t != nil {
+			c.due.Cancel(t)
+		}
 	}
 	c.rtts.Cancel(&p.mp.rttIndex)
 	c.ptos.Cancel(&p.mp.ptoIndex)
@@ -324,15 +336,15 @@ func (s *Session) expirePathDeadlines(now Time) {
 		if t == nil {
 			return
 		}
-		if t.Value.kind == pathStall && t.Value.pipe.mp.out == OutActive {
+		if pathDeadlineKind(t.Order) == pathStall && t.Value.mp.out == OutActive {
 			// The heap orders wakeups by time. At a cut, commit due active
 			// stalls along the same cost order used to resolve references.
 			for _, path := range s.mp.clock.stallOrder {
-				candidate := &path.mp.deadlines[pathStall]
+				candidate := path.mp.deadlines[pathStall]
 				if candidate == t {
 					break
 				}
-				if candidate.index != 0 && candidate.at <= now {
+				if candidate != nil && candidate.index != 0 && candidate.at <= now {
 					q.Set(t, t.at)
 					q.Cancel(candidate)
 					t = candidate
@@ -340,7 +352,7 @@ func (s *Session) expirePathDeadlines(now Time) {
 				}
 			}
 		}
-		p, kind := t.Value.pipe, t.Value.kind
+		p, kind := t.Value, pathDeadlineKind(t.Order)
 		at := s.pathDeadlineAt(p, kind)
 		if at != Never && at <= now {
 			out := p.mp.out

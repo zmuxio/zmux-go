@@ -53,7 +53,9 @@ func TestStreamOpenInjects(t *testing.T) {
 		s, p := channelSession(t, nil, false)
 		s.peerZmux = true
 		s.feat.Preamble = false
-		s.cfg.ShapeBudget = shaping.Budget{Wire: &shaping.Account{Ceiling: tc.ceiling, Initial: tc.ceiling}}
+		if !s.SetShapeBudget(withCover(openBudget(), shaping.Account{Ceiling: tc.ceiling, Initial: tc.ceiling})) {
+			t.Fatal("budget refused")
+		}
 		s.peer.MaxStreamDataBidiRem = 1 << 40
 		s.loc[0].limit = 10
 		s.conn.sendMax = 1 << 40
@@ -93,29 +95,31 @@ func TestStreamOpenInjects(t *testing.T) {
 		if stream < 0 {
 			t.Fatalf("no STREAM frame: %v", kinds)
 		}
-		st2 := s.ShapingStats()
+		st2, c := s.ShapingStats(), account(s, "cover")
 		if tc.ok {
-			if o.accepted != 1 || pad < stream || s.shp.acct.left() != 499 || st2.WireSpent != 501 {
-				t.Fatalf("accepted %d frames %v left %d spent %d", o.accepted, kinds, s.shp.acct.left(), st2.WireSpent)
+			if o.accepted != 1 || pad < stream || c.Left != 499 || c.ConsumedBytes != 501 || c.ReservedBytes != 0 {
+				t.Fatalf("accepted %d frames %v cover %+v", o.accepted, kinds, c)
 			}
 			continue
 		}
-		if o.rejected != 1 || o.reason != shaping.ReasonInsufficientCoverCredit || pad >= 0 ||
-			s.shp.acct.left() != tc.ceiling || st2.WireSpent != 0 || st2.Injections.Accepted != 0 {
-			t.Fatalf("rejected %d (%v) frames %v left %d spent %d", o.rejected, o.reason, kinds, s.shp.acct.left(), st2.WireSpent)
+		if o.rejected != 1 || o.reason != shaping.ReasonInsufficientCredit || pad >= 0 ||
+			c.Left != tc.ceiling || c.ConsumedBytes != 0 || c.ReservedBytes != 0 || st2.Injections.Accepted != 0 {
+			t.Fatalf("rejected %d (%v) frames %v cover %+v", o.rejected, o.reason, kinds, c)
 		}
 	}
 }
 
 // injectOpenSession is a confirmed channel session shaped by o with a
-// funded cover account; profile, when set, bounds the overhead.
-func injectOpenSession(t *testing.T, o *openInject, profile *shaping.ProfileLimits) (*Session, *Pipe) {
+// funded cover account added to base, which pays the records.
+func injectOpenSession(t *testing.T, o *openInject, base shaping.Budget) (*Session, *Pipe) {
 	t.Helper()
 	s, p := channelSession(t, nil, false)
 	s.peerZmux = true
 	s.feat.Preamble = false
 	s.role, s.roleKnown = RoleInitiator, true
-	s.cfg.ShapeBudget = shaping.Budget{Wire: &shaping.Account{Ceiling: 1000, Initial: 1000}, Profile: profile}
+	if !s.SetShapeBudget(withCover(base, shaping.Account{Ceiling: 1000, Initial: 1000})) {
+		t.Fatal("budget refused")
+	}
 	s.peer.MaxStreamDataBidiRem = 1 << 40
 	s.peer.MaxStreamDataBidiLoc = 1 << 40
 	s.peer.MaxStreamDataUni = 1 << 40
@@ -152,7 +156,7 @@ func hasKind(rec []wire.Kind, k wire.Kind) bool { return slices.Contains(rec, k)
 // and no cover follows.
 func TestStreamOpenInjectDoesNotFit(t *testing.T) {
 	o := &openInject{pad: 500}
-	s, p := injectOpenSession(t, o, &shaping.ProfileLimits{WindowSeconds: 10, ExtraBytesPPM: 1, FloorBytes: 1, MaxAddedDelay: 2 * time.Millisecond})
+	s, p := injectOpenSession(t, o, windowBudget(10, 1, 1, 2*time.Millisecond))
 	st, err := s.OpenStream(true)
 	if err != nil {
 		t.Fatal(err)
@@ -165,11 +169,11 @@ func TestStreamOpenInjectDoesNotFit(t *testing.T) {
 			t.Fatalf("cover sent: %v", rec)
 		}
 	}
-	st2 := s.ShapingStats()
+	st2, c := s.ShapingStats(), account(s, "cover")
 	if o.rejected != 1 || o.reason != shaping.ReasonOverheadLimit || o.accepted != 0 ||
 		st2.Injections.Rejected != 1 || st2.Injections.ByReason(shaping.ReasonOverheadLimit) != 1 ||
-		st2.WireSpent != 0 || s.shp.acct.left() != 1000 {
-		t.Fatalf("rejected %d (%v) accepted %d stats %+v left %d", o.rejected, o.reason, o.accepted, st2, s.shp.acct.left())
+		c.ConsumedBytes != 0 || c.ReservedBytes != 0 || c.Left != 1000 {
+		t.Fatalf("rejected %d (%v) accepted %d stats %+v cover %+v", o.rejected, o.reason, o.accepted, st2, c)
 	}
 }
 
@@ -177,7 +181,7 @@ func TestStreamOpenInjectDoesNotFit(t *testing.T) {
 // carries our first frame on it, sent later, with no timer.
 func TestStreamOpenInjectPeerBidi(t *testing.T) {
 	o := &openInject{pad: 100}
-	s, p := injectOpenSession(t, o, nil)
+	s, p := injectOpenSession(t, o, openBudget())
 	if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: 1, Data: []byte("hi")}); err != nil {
 		t.Fatal(err)
 	}
@@ -205,8 +209,8 @@ func TestStreamOpenInjectPeerBidi(t *testing.T) {
 			merged = true
 		}
 	}
-	if !merged || o.accepted != 1 || o.rejected != 0 || s.ShapingStats().WireSpent == 0 {
-		t.Fatalf("merged %v accepted %d rejected %d stats %+v", merged, o.accepted, o.rejected, s.ShapingStats())
+	if c := account(s, "cover"); !merged || o.accepted != 1 || o.rejected != 0 || c.ConsumedBytes == 0 {
+		t.Fatalf("merged %v accepted %d rejected %d cover %+v", merged, o.accepted, o.rejected, c)
 	}
 }
 
@@ -214,7 +218,7 @@ func TestStreamOpenInjectPeerBidi(t *testing.T) {
 // rejected or charged.
 func TestStreamOpenInjectPeerUni(t *testing.T) {
 	o := &openInject{pad: 100}
-	s, p := injectOpenSession(t, o, nil)
+	s, p := injectOpenSession(t, o, openBudget())
 	if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: 3, Data: []byte("hi")}); err != nil {
 		t.Fatal(err)
 	}
@@ -226,15 +230,15 @@ func TestStreamOpenInjectPeerUni(t *testing.T) {
 			t.Fatalf("cover sent: %v", rec)
 		}
 	}
-	st := s.ShapingStats()
-	if o.accepted+o.rejected != 0 || st.Injections.Rejected != 0 || st.Injections.Accepted != 0 || st.WireSpent != 0 || s.shp.acct.left() != 1000 {
-		t.Fatalf("accepted %d rejected %d stats %+v", o.accepted, o.rejected, st)
+	st, c := s.ShapingStats(), account(s, "cover")
+	if o.accepted+o.rejected != 0 || st.Injections.Rejected != 0 || st.Injections.Accepted != 0 || c.ConsumedBytes != 0 || c.ReservedBytes != 0 || c.Left != 1000 {
+		t.Fatalf("accepted %d rejected %d stats %+v cover %+v", o.accepted, o.rejected, st, c)
 	}
 }
 
 func TestStreamOpenInjectPeerBidiClosedBeforeWrite(t *testing.T) {
 	o := &openInject{pad: 100}
-	s, p := injectOpenSession(t, o, nil)
+	s, p := injectOpenSession(t, o, openBudget())
 	if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: 1, Data: []byte("hi")}); err != nil {
 		t.Fatal(err)
 	}
@@ -247,26 +251,26 @@ func TestStreamOpenInjectPeerBidiClosedBeforeWrite(t *testing.T) {
 			t.Fatalf("cover after close: %v", rec)
 		}
 	}
-	stats := s.ShapingStats()
+	stats, c := s.ShapingStats(), account(s, "cover")
 	if o.rejected != 1 || o.rejectedID != 1 || o.rejectedCost != 0 || o.reason != shaping.ReasonClippedRoom ||
-		stats.Injections.Rejected != 1 || stats.Injections.Accepted != 0 || stats.WireSpent != 0 {
-		t.Fatalf("rejected %d (%v), stats %+v", o.rejected, o.reason, stats)
+		stats.Injections.Rejected != 1 || stats.Injections.Accepted != 0 || c.ConsumedBytes != 0 || c.ReservedBytes != 0 {
+		t.Fatalf("rejected %d (%v), stats %+v cover %+v", o.rejected, o.reason, stats, c)
 	}
 }
 
 func TestStreamOpenInjectReplacementRejectsFirst(t *testing.T) {
 	o := &openInject{pad: 100}
-	s, p := injectOpenSession(t, o, nil)
+	s, p := injectOpenSession(t, o, openBudget())
 	for _, id := range []uint64{1, 5} {
 		if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: id, Data: []byte("hi")}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	s.HandleTimeout(s.now)
-	stats := s.ShapingStats()
+	stats, c := s.ShapingStats(), account(s, "cover")
 	if o.rejected != 1 || o.rejectedID != 1 || o.rejectedCost != 0 || o.reason != shaping.ReasonClippedRoom ||
-		stats.Injections.Rejected != 1 || stats.Injections.Accepted != 0 || stats.WireSpent != 0 {
-		t.Fatalf("rejected %d (%v), stats %+v", o.rejected, o.reason, stats)
+		stats.Injections.Rejected != 1 || stats.Injections.Accepted != 0 || c.ConsumedBytes != 0 || c.ReservedBytes != 0 {
+		t.Fatalf("rejected %d (%v), stats %+v cover %+v", o.rejected, o.reason, stats, c)
 	}
 	for _, wantCover := range []bool{false, true} {
 		st, ok := s.AcceptStream(true)

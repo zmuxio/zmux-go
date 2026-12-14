@@ -46,32 +46,50 @@ func (s *Session) TakePollRequests() []PollRequest {
 	return requests
 }
 
-// Signal is a single-waiter wake-up slot.
-// The core queues it when the waiter's condition may have become true; the
-// driver delivers it after releasing the lock. Its channel has capacity one
-// so a signal sent before the waiter selects is never lost.
+// Signal carries one buffered token. A lazy slot is armed under the
+// session lock after testing the condition. A queued delivery covers all
+// later changes until the next test, even across unlocks.
 type Signal struct {
-	C chan struct{}
-	// Hook, when set, is called by the driver after the token, outside the
-	// session lock: a callback reader of the slot (a readiness
-	// notification) that selects on no channel. It is set before the slot
-	// is handed to the core and never changed. Like the token it needs the
-	// channel: a callback reader makes it (Make) before it relies on the
-	// Hook. FireLocked never calls it.
-	Hook   func()
-	queued bool
+	C          chan struct{}
+	Hook       atomic.Pointer[func()] // pending readability callback, delivered outside the lock
+	waiters    atomic.Int32
+	queued     bool
+	armed      bool
+	continuous bool
 }
 
-// NewSignal returns a ready slot.
-func NewSignal() *Signal { return &Signal{C: make(chan struct{}, 1)} }
+// NewSignal returns a subscription for the lifetime of a dedicated slot.
+func NewSignal() *Signal {
+	s := new(Signal)
+	s.Watch()
+	return s
+}
 
-// Drain removes a stale token; called under the session lock when the
-// waiter registers. A zero Signal is lazy: Drain makes its channel, so a
-// slot that never waited holds none (the core never queues a slot
-// without one, and the channel never changes once made).
+// Watch subscribes a consumer that polls several conditions between
+// receives (e.g. a splice relay). It does not rearm before each select.
+func (s *Signal) Watch() {
+	s.makeChannel()
+	s.continuous = true
+	s.waiters.Add(1)
+}
+
+// Arm subscribes one select under the lock. Concurrent readers pass
+// their token on after rechecking the condition.
+func (s *Signal) Arm() {
+	s.Drain()
+	s.continuous = false
+	s.waiters.Add(1)
+}
+
+// Leave withdraws an Arm or Watch, including cancellation or a different
+// select case winning. It does not need the session lock.
+func (s *Signal) Leave() { s.waiters.Add(-1) }
+
+// Drain discards a token for changes already observed under the lock.
 func (s *Signal) Drain() {
+	s.armed = true
 	if s.C == nil {
-		s.C = make(chan struct{}, 1)
+		s.makeChannel()
 		return
 	}
 	select {
@@ -80,26 +98,29 @@ func (s *Signal) Drain() {
 	}
 }
 
-// Make gives a lazy slot its channel, keeping a token it holds; under the
-// session lock.
-func (s *Signal) Make() {
+// makeChannel initializes a channel under the session lock.
+func (s *Signal) makeChannel() {
 	if s.C == nil {
 		s.C = make(chan struct{}, 1)
 	}
 }
 
-// Fire delivers the token without blocking (outside the session lock).
-func (s *Signal) Fire() { s.fire() }
-
-// FireLocked delivers the token under the session lock; a lazy slot that
-// never waited has no waiter to wake.
-func (s *Signal) FireLocked() {
-	if s.C != nil {
+// Fire delivers a token only while a subscriber remains. A hook may be
+// the only observer and needs no channel.
+func (s *Signal) Fire() {
+	if s.waiters.Load() != 0 {
 		s.fire()
 	}
 }
 
-// fire delivers the token without blocking.
+// FireLocked wakes a parked lane writer once per Drain.
+func (s *Signal) FireLocked() {
+	if s.armed {
+		s.armed = false
+		s.fire()
+	}
+}
+
 func (s *Signal) fire() {
 	select {
 	case s.C <- struct{}{}:
@@ -107,14 +128,20 @@ func (s *Signal) fire() {
 	}
 }
 
-// wake queues sig for delivery after the unlock.
 func (s *Session) wake(sig *Signal) {
-	if sig == nil || sig.queued || sig.C == nil {
+	if sig == nil || sig.queued {
 		return
 	}
+	if (!sig.armed && !sig.continuous || sig.waiters.Load() == 0) && sig.Hook.Load() == nil {
+		return
+	}
+	sig.armed = false
 	sig.queued = true
 	s.wakes = append(s.wakes, sig)
 }
+
+// HasWakes reports whether the driver needs a signal buffer.
+func (s *Session) HasWakes() bool { return len(s.wakes) != 0 }
 
 // TakeWakes returns the queued signals and clears their queued flags. The
 // caller fires them, and calls their Hooks, after unlocking.
@@ -127,3 +154,7 @@ func (s *Session) TakeWakes(dst []*Signal) []*Signal {
 	s.wakes = s.wakes[:0]
 	return dst
 }
+
+// WakeSignal schedules a driver deadline wake with the other notifications
+// of this turn, including the readability hook after unlocking.
+func (s *Session) WakeSignal(sig *Signal) { s.wake(sig) }

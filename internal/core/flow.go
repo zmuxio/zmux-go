@@ -1,7 +1,13 @@
 package core
 
+import (
+	"math"
+	"math/bits"
+)
+
 // connFlow is the session-level flow control.
 type connFlow struct {
+	preQueued uint64
 	// Receiving.
 	tune *tuner
 	rx   recvMemory
@@ -10,24 +16,28 @@ type connFlow struct {
 	sent            uint64 // sum of the highest offsets sent
 	blocked         uint64 // limit+1 at which DATA_BLOCKED was queued
 	blockedReported uint64
-	sendHeld        uint64 // written, not yet released bytes (send_buffer)
-	creditAt        Time   // when credit last arrived while data waited for it
+	creditAt        Time // when credit last arrived while data waited for it
 	// Send-buffer water-filling.
+	leased    uint64
 	smallHeld uint64 // bytes held by small directions
 	bigCount  int    // directions that are not small
 	win       uint64 // window W
+	funded    uint64 // reserved window, including previously advertised credit
+	growTo    uint64 // approved increase waiting for its physical backing
+	growWait  *BudgetWait
 	adv       uint64 // advertised limit L
 	rel       uint64 // released credit (C = rel + win)
 	recv      uint64 // sum over streams of max(highest, final)
 	settled   uint64 // a consumed byte or one that can no longer occupy storage
 	buffered  uint64 // unread buffered bytes
+	turnWait  *BudgetWait
 	held      uint64 // received at or above the cap, credit not released
 	blockSeen uint64 // largest DATA_BLOCKED limit reported
 	peerBlock bool   // DATA_BLOCKED at the current limit received
 }
 
 func (c *connFlow) initRecv(w uint64) {
-	c.win, c.adv = w, w
+	c.win, c.adv, c.funded = w, w, w
 }
 
 // sessionWindowCapFloor is the 96 MiB floor of the default cap.
@@ -40,9 +50,24 @@ func (s *Session) bufferCap() uint64 {
 		c = s.cfg.ConnWindowCap
 	}
 	l := &s.cfg.Local
-	sum := s.rem[0].initial*l.MaxStreamDataBidiRem + s.rem[1].initial*l.MaxStreamDataUni
-	sum += s.openLocalBidiRecv * l.MaxStreamDataBidiLoc
-	return max64(c, sum)
+	hiB, loB := bits.Mul64(s.rem[0].initial, l.MaxStreamDataBidiRem)
+	hiU, loU := bits.Mul64(s.rem[1].initial, l.MaxStreamDataUni)
+	if hiB|hiU|s.localRecvHigh != 0 {
+		return math.MaxUint64
+	}
+	return max(c, satAdd(satAdd(loB, loU), s.localRecvLow))
+}
+
+// Keep the exact sum so a later close can undo even a saturated cap.
+func (s *Session) localWindowChanged(st *Stream, old, next uint64) {
+	if !st.local || !st.bidi || !st.idSet || !st.hasR || old == next {
+		return
+	}
+	lo, borrow := bits.Sub64(s.localRecvLow, old, 0)
+	lo, carry := bits.Add64(lo, next, 0)
+	s.localRecvLow = lo
+	s.localRecvHigh += carry - borrow
+	s.receiveCapacityChanged()
 }
 
 func (s *Session) compactReceives(current *Buf) {
@@ -57,15 +82,9 @@ func (s *Session) bufAdd(n uint64) {
 		return
 	}
 	c := &s.conn
-	cp := s.bufferCap()
-	if held := c.rx.resident(); held < cp && !s.underPressure() {
-		r := min64(n, cp-held)
-		c.rel += r
-		c.held += n - r
-	} else {
-		c.held += n
-	}
 	c.buffered += n
+	c.held += n
+	s.releaseOnReceipt()
 	s.connCreditChanged()
 }
 
@@ -82,17 +101,37 @@ func (s *Session) bufSub(n uint64) {
 	s.compactReceives(nil)
 	c.buffered -= n
 	c.settled += n
-	if c.held > 0 {
-		if c.rx.resident() < s.bufferCap() && !s.underPressure() {
-			c.rel += c.held
-			c.held = 0
-		} else {
-			r := min64(n, c.held)
-			c.rel += r
-			c.held -= r
-		}
+	// Held positions settle first. Each additional consumed byte had
+	// already bought a replacement and returns that extra reservation.
+	d := min(n, c.held)
+	c.held -= d
+	c.rel += d
+	if n > d && s.cfg.receiveHold != 0 {
+		s.shrinkReceive(n - d)
 	}
+	s.releaseOnReceipt()
 	s.connCreditChanged()
+}
+
+// releaseOnReceipt buys replacement positions before earning credit.
+// The funded amount above W is exactly buffered-held, so neither
+// compaction nor a later limit change can revoke a mandatory update.
+func (s *Session) releaseOnReceipt() {
+	c := &s.conn
+	c.turnWait.Cancel()
+	c.turnWait = nil
+	if c.held == 0 || s.state >= StateClosing {
+		return
+	}
+	n := min(c.held, s.unpaidCapacity())
+	if n == 0 {
+		return
+	}
+	if s.cfg.receiveHold != 0 {
+		n, c.turnWait = s.fundPositions(windowWait{rx: c.rx.account, initial: s.initConnWin}, n, true)
+	}
+	c.held -= n
+	c.rel += n
 }
 
 // releaseUnbuffered releases session credit for bytes that are never
@@ -106,9 +145,9 @@ func (s *Session) releaseUnbuffered(n uint64) {
 	s.connCreditChanged()
 }
 
-// updateThreshold is min(W/4, max(W/16, 256 KiB)).
+// Round fractional update thresholds up to whole bytes.
 func updateThreshold(w uint64) uint64 {
-	return min64(w/4, max64(w/16, 256<<10))
+	return min64((w+3)/4, max64((w+15)/16, 256<<10))
 }
 
 // creditDue decides whether a scope's released credit must be sent now.
@@ -133,6 +172,7 @@ func creditDue(c, l, w, received uint64, blockedFrame bool) bool {
 // connCreditChanged queues MAX_DATA when due.
 func (s *Session) connCreditChanged() {
 	c := &s.conn
+	s.reclaimReceiveWindow()
 	if creditDue(s.nextReceiveCredit(), c.adv, c.win, c.recv, c.peerBlock) {
 		s.pend.maxData = true
 		s.wakeAllWriters()
@@ -143,15 +183,13 @@ func (s *Session) nextReceiveCredit() uint64 {
 	c := &s.conn
 	v := c.rel + c.win
 	if s.cfg.receiveHold != 0 {
-		// Highest stream offsets include fillable holes. Account only
-		// for settled bytes and those whose backing is actually present.
-		// Dense queued data can use less space than its in-flight reserve.
-		physical := max64(c.rx.queued, c.buffered)
-		space := 2*c.win - min64(physical, 2*c.win)
-		v = min64(v, c.settled+c.buffered+space/2)
+		// A high offset does not settle an unfilled gap.
+		v = min(v, c.settled+c.funded+(c.buffered-c.held))
 	}
 	return max64(v, c.adv)
 }
+
+func (r *recvPart) blockedAtLimit() bool { return r.blockSeen != 0 && r.blockSeen == r.adv }
 
 // streamCreditChanged queues MAX_STREAM_DATA when due.
 func (s *Session) streamCreditChanged(st *Stream) {
@@ -159,7 +197,7 @@ func (s *Session) streamCreditChanged(st *Stream) {
 	if r.finKnown || r.stopped || r.reset {
 		return
 	}
-	if creditDue(r.readOff+r.window, r.adv, r.window, r.highest, r.blockSeen == r.adv && r.blockSeen > 0) {
+	if creditDue(r.readOff+r.window, r.adv, r.window, r.highest, r.blockedAtLimit()) {
 		s.queueCtl(st, ctlMaxStreamData)
 	}
 }

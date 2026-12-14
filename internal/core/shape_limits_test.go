@@ -57,12 +57,16 @@ func recordSizes(b *Batch) []int {
 	return out
 }
 
-func injectSession(t *testing.T, lim shaping.Limits, n int) (*Session, *Pipe, *injectShaper) {
+// injectSession shapes a pipe under the limits lim and a budget whose cover
+// pays from a balance of ceiling bytes, full at the start.
+func injectSession(t *testing.T, lim shaping.Limits, ceiling uint64, n int) (*Session, *Pipe, *injectShaper) {
 	t.Helper()
 	s, p := channelSession(t, nil, false)
 	s.peerZmux = true
-	s.cfg.ShapeLimits = lim
-	s.cfg.ShapeBudget.Wire = lim.Wire
+	b := withCover(openBudget(), shaping.Account{Ceiling: ceiling, Initial: ceiling})
+	if !s.setShapeLimits(lim, &b) {
+		t.Fatal("limits refused")
+	}
 	sh := &injectShaper{n: n}
 	s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return sh })
 	return s, p, sh
@@ -93,7 +97,7 @@ func feedbackTurn(s *Session) {
 // NoInjection and NoPadding allow no injection at all.
 func TestShapingNoInjection(t *testing.T) {
 	for _, lim := range []shaping.Limits{{NoInjection: true}, {NoPadding: true}} {
-		s, p, sh := injectSession(t, lim, 1000)
+		s, p, sh := injectSession(t, lim, 5000, 1000)
 		now := Time(Second)
 		s.HandleTimeout(now)
 		poll(t, s, p, DefaultBatch, now)
@@ -106,7 +110,7 @@ func TestShapingNoInjection(t *testing.T) {
 // An injection that does not fit the room left in a batch that already
 // holds records waits for the next batch, which it leads at full length.
 func TestShapingInjectWaitsForBatchRoom(t *testing.T) {
-	s, p, sh := injectSession(t, shaping.Limits{Wire: &shaping.Account{Ceiling: 5000, Initial: 5000}}, 4000)
+	s, p, sh := injectSession(t, shaping.Limits{}, 5000, 4000)
 	s.peer.MaxStreamDataBidiRem = 1 << 20
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
@@ -132,16 +136,28 @@ func TestShapingInjectWaitsForBatchRoom(t *testing.T) {
 	}
 }
 
-// SetShapeLimits carries the account over: what was spent stays spent.
-func TestShapingSetLimitsRuntime(t *testing.T) {
-	s, _, _ := injectSession(t, shaping.Limits{Wire: &shaping.Account{Ceiling: 1000, Initial: 1000}}, 0)
-	s.shp.acct.spend(500)
-	s.SetShapeLimits(shaping.Limits{Wire: &shaping.Account{Ceiling: 100, Initial: 100}})
-	if l := s.shp.acct.left(); l != 100 {
-		t.Fatalf("left %d", l)
+// A local account required for cover adds a chain: the cover pays from
+// both, and the smaller one refuses it; both carry over a replacement of
+// the limits.
+func TestShapingLocalLimitAddsChain(t *testing.T) {
+	local := shaping.Limits{Accounts: map[string]shaping.Account{"host": {Kind: shaping.KindBalance, Ceiling: 100, Initial: 100}},
+		Require: []shaping.Requirement{{Account: "host", Classes: []shaping.UnitClass{shaping.ClassCover}}}}
+	s, p, sh := injectSession(t, local, 1000, 500)
+	now := Time(Second)
+	s.HandleTimeout(now)
+	poll(t, s, p, DefaultBatch, now)
+	if len(sh.injected) != 0 || s.ShapingStats().Injections.InsufficientCredit != 1 {
+		t.Fatalf("injected %v, stats %+v", sh.injected, s.ShapingStats().Injections)
 	}
-	s.SetShapeLimits(shaping.Limits{Wire: &shaping.Account{Ceiling: 300, Initial: 300}})
-	if l := s.shp.acct.left(); l != 100 || s.shp.acct.spent != 500 {
-		t.Fatalf("left %d spent %d", l, s.shp.acct.spent)
+	if r := s.ShapeReadings(); r.Local["host"].Left != 100 || r.Accounts["cover"].Left != 1000 || r.Accounts["cover"].ShortBytes != 0 {
+		t.Fatalf("readings %+v", r)
+	}
+	local.Accounts["host"] = shaping.Account{Kind: shaping.KindBalance, Ceiling: 600, Initial: 600}
+	if !s.SetShapeLimits(local) {
+		t.Fatal("limits refused")
+	}
+	// The account continues under its new ceiling: Initial is not given again.
+	if r := s.ShapeReadings(); r.Local["host"].Left != 100 || r.Accounts["cover"].Left != 1000 {
+		t.Fatalf("readings %+v", r)
 	}
 }

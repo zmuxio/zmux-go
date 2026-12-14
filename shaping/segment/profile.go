@@ -24,15 +24,16 @@ type Range struct {
 	Plan   shaping.UnitPlan
 }
 
-// Profile is an immutable bounds and segment table installation.
+// Profile is an immutable budget and segment table installation.
 type Profile struct {
-	limits shaping.ProfileLimits
+	budget shaping.Budget
 	native []Range
 }
 
-// Compile validates the entire table before it can replace a live profile.
-func Compile(limits shaping.ProfileLimits, ranges []Range) (*Profile, error) {
-	if !limits.Valid() {
+// Compile validates the budget and the entire table before either can
+// replace a live profile.
+func Compile(budget shaping.Budget, ranges []Range) (*Profile, error) {
+	if budget.Validate() != nil {
 		return nil, ErrRange
 	}
 	var previous int
@@ -48,11 +49,11 @@ func Compile(limits shaping.ProfileLimits, ranges []Range) (*Profile, error) {
 		}
 		previous = r.Hi
 	}
-	return &Profile{limits: limits, native: slices.Clone(ranges)}, nil
+	return &Profile{budget: budget.Clone(), native: slices.Clone(ranges)}, nil
 }
 
-// Limits returns a value copy of the compiled hard bounds.
-func (p *Profile) Limits() shaping.ProfileLimits { return p.limits }
+// Budget returns a copy of the compiled budget.
+func (p *Profile) Budget() shaping.Budget { return p.budget.Clone() }
 
 // Plan returns the compiled native plan for a reachable encoded length.
 func (p *Profile) Plan(length int) shaping.UnitPlan {

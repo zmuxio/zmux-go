@@ -89,7 +89,7 @@ func TestStreamDatagramsFollowUnackedOpening(t *testing.T) {
 	s, _ := statsMP()
 	s.peerSeen, s.bootSetup, s.state = true, true, StateActive
 	s.peerMaxDgram, s.peerMaxRecord = 65535, 65535
-	s.feat = Features{DatagramFamily: true, Multipath: true}
+	s.feat = Features{Family: true, Multipath: true}
 	prim, _ := s.primary()
 	var open *Pipe
 	for _, p := range s.pipes {
@@ -104,6 +104,7 @@ func TestStreamDatagramsFollowUnackedOpening(t *testing.T) {
 	open.out.lanes[0].confirmed = true
 	prim.out.lanes[0].confirmed = true
 	st := &Stream{id: 4, idSet: true, bidi: true, local: true, opened: true, hasS: true}
+	s.ensureStreamIndex()
 	s.streams[st.id] = st
 	m := st.snd.mpState()
 	m.openPipe, m.openSet = open.id, true

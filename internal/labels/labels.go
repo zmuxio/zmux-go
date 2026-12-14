@@ -19,7 +19,11 @@ var taskContexts sync.Map // map[string]context.Context
 // of base, which it keeps (context.Background() or nil for none). Without
 // base labels, goroutines share the task's label set.
 func Go(base context.Context, task string, f func()) {
-	ctx := taskContext(base, task)
+	GoLabeled(taskContext(base, task), f)
+}
+
+// GoLabeled starts f with a fully assembled set of labels.
+func GoLabeled(ctx context.Context, f func()) {
 	go func() {
 		pprof.SetGoroutineLabels(ctx)
 		f()

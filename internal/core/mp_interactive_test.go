@@ -33,10 +33,10 @@ func TestSpreadETAInteractive(t *testing.T) {
 	m.established()
 	fast, peer := m.end[0], m.end[1]
 	var ids []uint64
-	for range 8 {
+	for range 2 {
 		ids = append(ids, m.join())
 	}
-	high, impaired := ids[6], ids[7]
+	high, impaired := ids[0], ids[1]
 	m.run(500*Millisecond, func() bool { return false })
 
 	var arrivals []rrArrival
@@ -223,8 +223,21 @@ func gapsAsDurations(gaps []Duration) []time.Duration {
 	return out
 }
 
-// The gap charge is the same for interactive and bulk sends: serialization
-// of a real ready tail can pay the cost of sending on the slower pipe.
+// Freeze the gate inputs independently of the estimator warmup.
+func setSpreadEstimates(s *Session, d *decision, fast *Pipe) {
+	s.mp.owdFloorValid = false
+	d.fastest = fast
+	s.gateQuality(d.g)
+	for i, p := range d.g.pipes {
+		eta := 0.054
+		if p == fast {
+			eta = 0.050
+		}
+		d.g.quality[i] = pathEstimate{arrival: eta, delay: eta, rate: 1e6}
+	}
+}
+
+// The full beta margin applies even to a single chunk.
 func TestSpreadETAOrderedBudget(t *testing.T) {
 	s, g := mpBenchSession(2)
 	s.cfg.Policy = PolicySpreadETA
@@ -239,16 +252,28 @@ func TestSpreadETAOrderedBudget(t *testing.T) {
 	for _, x := range []struct {
 		want  *Pipe
 		ready uint64
-	}{{ready: 256, want: fast}, {ready: 256 << 10, want: slow}} {
+	}{{ready: 256, want: slow}, {ready: 256 << 10, want: slow}} {
 		st.snd.q.end = x.ready
 		s.sched.ensure(st)
 		var d decision
 		s.newDecision(&d, slow)
+		setSpreadEstimates(s, &d, fast)
 		if got := s.onPipe(&d, st); got != (x.want == slow) {
 			t.Fatalf("%d ready bytes: slow pipe allowed=%v, want pipe %d", x.ready, got, x.want.id)
 		}
 	}
-	for range 20 {
+	// With a 16 KiB chunk, subtracting ETA would need only 4 KB.
+	// Subtracting propagation alone needs over 20 KB.
+	st.snd.maxData = 12000
+	var limited decision
+	s.newDecision(&limited, slow)
+	setSpreadEstimates(s, &limited, fast)
+	if s.onPipe(&limited, st) {
+		t.Fatal("BLEST discounted serialization")
+	}
+	st.snd.maxData = 1 << 20
+	for round := uint64(1); round <= 20; round++ {
+		slow.out.snd.re.advance(round, round)
 		slow.out.snd.re.sample(12, true, true, 0, s.now, slow.mp.quality)
 	}
 	var d decision
@@ -271,6 +296,7 @@ func TestSpreadETAAckStall(t *testing.T) {
 	}
 	s.refreshPathTopology()
 	a := impaired.mp
+	impaired.out.lanes[0].log.seed(retained{end: 1, sent: a.oldestAt, d: frameDesc{kind: dStream, n: 1}})
 	if etaOf(s, impaired) >= etaOf(s, fast) {
 		t.Fatal("before ACK delay, the initially faster pipe has a worse ETA")
 	}
@@ -286,7 +312,7 @@ func TestSpreadETAAckStall(t *testing.T) {
 	}
 }
 
-func TestSpreadETAOtherBacklogCannotDelaySingleChunk(t *testing.T) {
+func TestSpreadETASingleChunkUsesLevelBacklog(t *testing.T) {
 	s, g := mpBenchSession(2)
 	s.cfg.Policy = PolicySpreadETA
 	fast, slow := g.pipes[0], g.pipes[1]
@@ -301,8 +327,11 @@ func TestSpreadETAOtherBacklogCannotDelaySingleChunk(t *testing.T) {
 	s.sched.ensure(rr)
 	var d decision
 	s.newDecision(&d, slow)
-	if s.onPipe(&d, rr) || !s.onPipe(&d, bulk) {
-		t.Fatal("other-stream backlog changed single-chunk placement or blocked useful bulk spreading")
+	fast.mp.rtt.min = 100 * Millisecond
+	slow.mp.rtt.min = 108 * Millisecond
+	setSpreadEstimates(s, &d, fast)
+	if !s.onPipe(&d, rr) || !s.onPipe(&d, bulk) {
+		t.Fatal("eligible short tail or bulk blocked")
 	}
 }
 
@@ -311,24 +340,24 @@ func TestSpreadETAQueuesAndACKDelayHaveOneAccountingEntry(t *testing.T) {
 	s.ack = newAckState(s)
 	s.SetNow(Time(Second))
 	observePath(s, p, 100*Millisecond, 1e6)
-	p.mp.quality.rtt = 200 * Millisecond
+	p.mp.quality.rtt, p.mp.quality.hasRTT = 200*Millisecond, true
 	p.mp.quality.minRTT = 100 * Millisecond
 	pr, _ := p.mp.effPrio()
 	tops := s.fastestOf(pr)
-	got := s.estimate(p, &tops, 50_000, 0)
+	got := s.estimate(p, &tops, 50_000)
 	if got.arrival != .1 {
 		t.Fatalf("RTT and queue overlap counted twice: %.6f", got.arrival)
 	}
 	s.ack.peerDelay = 10 * Millisecond
-	if again := s.estimate(p, &tops, 50_000, 0); again != got {
+	if again := s.estimate(p, &tops, 50_000); again != got {
 		t.Fatal("ETA subtracted ACK delay from an already adjusted observation")
 	}
 	s.SetNow(Time(5 * Second))
-	if idle := s.estimate(p, &tops, 50_000, 0); idle.arrival != got.arrival {
+	if idle := s.estimate(p, &tops, 50_000); idle.arrival != got.arrival {
 		t.Fatal("idle time counted as unacknowledged data")
 	}
-	p.mp.unacked = true
-	if pending := s.estimate(p, &tops, 50_000, 0); pending.arrival <= got.arrival {
+	p.out.lanes[0].log.seed(retained{end: 1, sent: Time(Second), d: frameDesc{kind: dStream, n: 1}})
+	if pending := s.estimate(p, &tops, 50_000); pending.arrival <= got.arrival {
 		t.Fatal("pending data with no ACK made no difference")
 	}
 }
@@ -341,7 +370,7 @@ func TestStreamSpreadETAUsesTierSnapshot(t *testing.T) {
 	s.pipes[2].mp.sendPrio = new(uint64(1))
 	for _, p := range s.pipes {
 		observePath(s, p, 100*Millisecond, 1000)
-		p.out.snd.re.r = 1e8 // protocol pacing peak is unrelated to ETA
+		p.mp.quality.rate = 1e8 // host advice cannot override the scheduler maximum
 	}
 	s.conn.sendMax = 1 << 20
 	st := &Stream{hasS: true}
@@ -355,5 +384,262 @@ func TestStreamSpreadETAUsesTierSnapshot(t *testing.T) {
 	q0, q1 := g.quality[0], g.quality[1]
 	if g.affinityOnly || g.tiers[0].r != q0.rate+q1.rate || g.last != 1 {
 		t.Fatalf("stream ETA override did not drive tier overflow: %+v", g.tiers)
+	}
+}
+
+func TestSustainedRefill(t *testing.T) {
+	s, g := mpBenchSession(2)
+	if g == nil {
+		t.Fatal("no usable pipe")
+	}
+	const size = 4 << 20
+	s.cfg.SendBuffer = size
+	for _, p := range g.pipes {
+		p.mp.rtt = rttEst{has: true, min: 70 * Millisecond, smoothed: 70 * Millisecond}
+		measuredRate(p, 125e6)
+	}
+	st := &Stream{hasS: true}
+	sp := &st.snd
+	sp.q.end = size
+	sp.pending = 1
+	s.WaitWrite(st)
+	s.noteWrite(st, 0)
+	for range 10 {
+		s.noteWrite(st, 0)
+	}
+	if s.expectedBytes(st) != size {
+		t.Fatal("prediction without progress")
+	}
+	for i := 1; i <= 2; i++ {
+		s.now = s.now.Add(4 * Millisecond)
+		s.advanceFlight(st, sp.sent+500000)
+		sp.q.end += 500000
+		s.syncUnsent(st)
+		s.noteWrite(st, 500000)
+		if i == 1 && s.expectedBytes(st) != size {
+			t.Fatal("one refill")
+		}
+	}
+	t.Logf("queue %d demand %d", st.unsent(), s.expectedBytes(st))
+	if s.expectedBytes(st) != size+1000000 {
+		t.Fatal("refill prediction")
+	}
+	s.EndWaitWrite(st)
+	if s.expectedBytes(st) != size {
+		t.Fatal("stale demand")
+	}
+}
+
+// A rejected opportunity never reaches chunkSent, and probes never send
+// at all. Both reuse storage but must see the new backlog and sharers.
+func TestSpreadETARefreshAfterRejection(t *testing.T) {
+	for _, probe := range []bool{false, true} {
+		s, slow := statsMP()
+		s.cfg.Policy = PolicySpreadETA
+		s.conn.sendMax = 8 << 20
+		s.workProbe = &workProbe{}
+		observePath(s, s.pipes[0], 70*Millisecond, 80e6)
+		observePath(s, slow, 90*Millisecond, 35e6)
+		st := &Stream{urgency: 3, incr: true, hasS: true}
+		st.snd.maxData, st.snd.q.end = 4<<20, uint64(s.cfg.SpreadChunk)
+		s.sched.ensure(st)
+		var d decision
+		allowed := func() bool {
+			s.newDecision(&d, slow)
+			d.probe = probe
+			return s.onPipe(&d, st)
+		}
+		if allowed() || s.workProbe.ecfRejected != 1 {
+			t.Fatal("one chunk should wait for the fast pipe")
+		}
+		st.snd.q.end = 1 << 20
+		if !allowed() {
+			t.Fatalf("probe=%v: ECF ignored refill after rejection", probe)
+		}
+
+		// F is about 1.64 MB. One stream cannot cover it, two can.
+		st.snd.maxData = 1 << 20
+		if allowed() || s.workProbe.blestRejected != 1 {
+			t.Fatal("one stream must cover all the credit")
+		}
+		other := &Stream{urgency: 3, incr: true, hasS: true}
+		other.snd.maxData, other.snd.q.end = 1<<20, 1<<20
+		s.sched.ensure(other)
+		if !allowed() {
+			t.Fatalf("probe=%v: BLEST ignored new sharer", probe)
+		}
+		s.sched.remove(other)
+		if allowed() {
+			t.Fatalf("probe=%v: BLEST counted departed sharer", probe)
+		}
+	}
+}
+
+func TestBLESTCommonResidual(t *testing.T) {
+	s, slow := statsMP()
+	s.cfg.Policy = PolicySpreadETA
+	s.workProbe = &workProbe{}
+	fast := s.pipes[0]
+	for i, minimum := range []Duration{2 * Millisecond, 5 * Millisecond} {
+		p := s.pipes[i]
+		p.mp.rtt = rttEst{has: true, min: minimum, smoothed: minimum + 14*Millisecond}
+		measuredRate(p, 125e6)
+	}
+	const credit = 8 << 20
+	st := &Stream{urgency: 3, incr: true, hasS: true}
+	s.conn.sendMax, st.snd.maxData = credit, credit
+	st.snd.q.end = 4 << 20
+	s.sched.ensure(st)
+	check := func(name string, want bool) {
+		t.Helper()
+		var d decision
+		s.newDecision(&d, slow)
+		before := s.workProbe.blestRejected
+		got := s.onPipe(&d, st)
+		if got != want || s.workProbe.blestRejected-before != b2i(!want) {
+			t.Fatalf("%s: admitted=%v, want %v, probe %+v", name, got, want, s.workProbe)
+		}
+	}
+
+	// F is 2141384 B, but only 391384 B can overtake (budget 1516384 B).
+	check("common 14 ms", true)
+	st.snd.q.end = uint64(s.cfg.SpreadChunk)
+	check("absolute ETA for ECF at the tail", true)
+	st.snd.q.end = 4 << 20
+	s.conn.sendMax = 2e6
+	check("session credit", false)
+	s.conn.sendMax, st.snd.maxData = credit, 2e6
+	check("stream credit", false)
+	st.snd.maxData = credit
+
+	slow.out.lanes[0].unsent = 250000
+	check("visible 2 ms leaves 12 ms common", false)
+	slow.out.lanes[0].unsent = 0
+	s.cfg.OverflowDelay = Second
+	third := capacityExtra(s)
+	third.mp.peerPrio = 1
+	third.mp.rtt = rttEst{has: true, min: 17 * Millisecond, smoothed: 17 * Millisecond}
+	check("zero residual in another tier", false)
+	third.mp.peerStandby = true
+	check("standby", true)
+	third.mp.peerStandby, third.mp.penalized = false, true
+	check("penalized", true)
+
+	fast.mp.rtt.smoothed, slow.mp.rtt.smoothed = 7*Millisecond, 7500*Microsecond
+	check("only 2.5 ms of the fast pipe's 5 ms cancels", false)
+	if budget, common := s.reorderBudget(&gate{}, credit); common != 0 || budget != float64(s.cfg.SpreadChunk) {
+		t.Fatalf("empty gate: budget %g, common %g", budget, common)
+	}
+}
+
+func TestSpreadETAResidual(t *testing.T) {
+	s, p := statsMP()
+	s.ack = newAckState(s)
+	s.ack.peerDelay = 25 * Millisecond
+	s.now = Time(4 * Second)
+	fast := s.pipes[0]
+	for _, q := range s.pipes {
+		observePath(s, q, 277*Millisecond, 2e6)
+	}
+	p.mp.rtt.min, p.mp.rtt.smoothed = 295*Millisecond, 2770*Millisecond
+	tops := s.fastestOf(0)
+	check := func(queue float64, arrival, delay Duration) {
+		t.Helper()
+		e := s.estimate(p, &tops, queue)
+		if Duration(e.arrival*1e9+.5) != arrival || Duration(e.delay*1e9+.5) != delay {
+			t.Fatalf("queue %g arrival %.9f T %.9f", queue, e.arrival, e.delay)
+		}
+	}
+	check(0, 2631500*Microsecond, 2631500*Microsecond)
+	check(2e6, 2631500*Microsecond, 1631500*Microsecond)
+	check(6e6, 3156500*Microsecond, 156500*Microsecond)
+	p.mp.rtt = fast.mp.rtt
+	s.conn.sendMax = 1 << 30
+	g := &gate{pipes: []*Pipe{fast, p}, quality: []pathEstimate{s.estimate(fast, &tops, 0), s.estimate(p, &tops, 2e6)}}
+	if n, _ := s.reorderBudget(g, s.conn.sendMax); n != float64(s.cfg.SpreadChunk) {
+		t.Fatal("queue inflated spread", n)
+	}
+	x := p.out.lanes[0]
+	y := &outLane{lane: 1}
+	p.out.lanes = append(p.out.lanes, y)
+	x.log.seed(retained{end: 1, d: frameDesc{kind: dMaxData}})
+	check(0, 138500*Microsecond, 138500*Microsecond)
+	for i, l := range []*outLane{y, x} {
+		l.log.seed(retained{sent: Time(Duration(i+1) * Second), end: 2, d: frameDesc{kind: dStream, n: 10}})
+	}
+	check(0, 2836500*Microsecond, 2836500*Microsecond)
+	s.ackLog(y, 2)
+	check(0, 1836500*Microsecond, 1836500*Microsecond)
+	p.mp.noSample, p.mp.noSampleAt = true, Time(2*Second)
+	check(0, 138500*Microsecond, 138500*Microsecond)
+	s.ackLog(x, 2)
+	p.mp.noSample = false
+	check(0, 138500*Microsecond, 138500*Microsecond)
+}
+
+func TestRateInflation(t *testing.T) {
+	s, p := statsMP()
+	s.now = Time(Second)
+	observePath(s, p, 100*Millisecond, 2e6)
+	e := &p.out.snd.re
+	q := p.mp.quality
+	x := &sample{stream: true, bubble: true}
+	feed := func(rate float64, onTime bool) {
+		t.Helper()
+		if e.delivery(s, p, x, s.now, rate, 600*Millisecond, true, onTime, q) != 0 {
+			t.Fatal("app-limited sample reached limiter")
+		}
+	}
+	feed(12, true)
+	if e.value() != 2e6 {
+		t.Fatal("healthy sample lowered rate")
+	}
+	p.mp.rtt.smoothed = 500 * Millisecond
+	fast := s.pipes[0]
+	tops := s.fastestOf(0)
+	if s.placementRate(fast, &tops) != initialRate {
+		t.Fatal("inflated lender")
+	}
+	x.stream = false
+	feed(3e6, true)
+	x.stream = true
+	feed(12, false)
+	x.ahead.bytes = 400000
+	feed(12, true)
+	if e.value() != 2e6 {
+		t.Fatal("probe, late or queued observation changed rate")
+	}
+	x.ahead.bytes = 0
+	feed(12, true)
+	if e.value() != 12 || len(e.samples) != 0 {
+		t.Fatal("stale samples retained", e)
+	}
+	measuredRate(fast, 10e6)
+	e.measured = false
+	tops = s.fastestOf(0)
+	if s.placementRate(p, &tops) != 12 {
+		t.Fatal("inflated borrower")
+	}
+	p.mp.rtt.smoothed = p.mp.rtt.min
+	feed(4e6, true)
+	if e.value() != 4e6 {
+		t.Fatal("recovery", e.value())
+	}
+}
+
+func TestRoundRobinLazyEstimate(t *testing.T) {
+	s, g := mpBenchSession(2)
+	s.cfg.Policy = PolicySpreadRoundRobin
+	var d decision
+	s.newDecision(&d, g.pipes[0])
+	st := &Stream{hasS: true}
+	st.snd.q.end, st.snd.maxData = 1<<20, 1<<20
+	if !s.onPipe(&d, st) || len(d.g.quality) != 0 {
+		t.Fatal("round robin should only need weights")
+	}
+	s.cfg.Policy = PolicySpreadETA
+	s.onPipe(&d, st)
+	if d.fastest == nil || len(d.g.quality) != 2 {
+		t.Fatal("ETA placement did not populate the snapshot")
 	}
 }

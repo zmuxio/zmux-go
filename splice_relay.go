@@ -33,6 +33,7 @@ type spliceRelay struct {
 	reliableDone                      func()
 	pause                             *SplicePause
 	waitRead, waitWrite, waitDG       <-chan struct{}
+	waitBudget                        *core.BudgetWait
 	current                           *spliceGroup
 	clock                             clock
 	sourceTag, targetTag              string
@@ -61,6 +62,7 @@ type spliceRelay struct {
 	preferSource, preferInputDatagram bool
 	reverse, packet                   bool
 	fin, finished, stopped, dgEnded   bool
+	packetPolicy                      PacketPolicy
 	commandOpen                       bool
 	currentReady                      bool
 	flush                             bool
@@ -69,16 +71,19 @@ type spliceRelay struct {
 
 func (d *spliceRelay) run(ctx context.Context) SpliceDirection {
 	d.input.c.peek(func() {
-		d.input.rsig.Make()
-		d.input.dsig.Make()
+		d.input.rsig.Watch()
+		d.input.datagramSignalLocked().Watch()
 		d.waitRead, d.waitDG = d.input.rsig.C, d.input.dsig.C
 	})
 	d.target.c.peek(func() {
-		d.target.wsig.Make()
+		d.target.wsig.Watch()
 		d.waitWrite = d.target.wsig.C
 		d.output = d.target.c.s.SpliceWriteOffset(d.target.st)
 		d.streamCapsules = d.packet && d.target.c.s.SpliceResetAt()
 	})
+	defer d.input.rsig.Leave()
+	defer d.input.dsig.Leave()
+	defer d.target.wsig.Leave()
 	d.complete = d.output
 	d.initialOutput = d.output
 	d.commandOpen = d.control != nil
@@ -203,13 +208,13 @@ func (d *spliceRelay) observe(ctx context.Context) bool {
 	case werr != nil:
 		d.result.Cause = werr
 		d.end(ctx, spliceEnd(ctx, werr, true))
-	case spliceSignalReady(d.target.wwait()):
-		d.end(ctx, SpliceEnd{Kind: SpliceDownstreamLost})
+	case d.target.writeDeadlinePassed():
+		d.end(ctx, SpliceEnd{Kind: SpliceDownstreamLost, Code: d.target.lostCode()})
 	case rerr != nil:
 		d.result.Cause = rerr
 		d.end(ctx, spliceEnd(ctx, rerr, false))
-	case spliceSignalReady(d.input.rwait()):
-		d.end(ctx, SpliceEnd{Kind: SpliceUpstreamLost})
+	case d.input.readDeadlinePassed():
+		d.end(ctx, SpliceEnd{Kind: SpliceUpstreamLost, Code: d.input.lostCode()})
 	case d.source.Reset != nil && !d.flush:
 		d.sealReliableForReset(ctx)
 	case d.source.FIN:
@@ -615,26 +620,20 @@ func (g *spliceGroup) runnable(now core.Time) bool {
 }
 
 func (d *spliceRelay) wait(ctx context.Context) {
-	cases := make([]reflect.SelectCase, 0, 12)
-	add := func(ch <-chan struct{}) {
-		if ch != nil {
-			cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ch)})
-		}
-	}
-	add(ctx.Done())
-	add(d.bothFinished)
+	// Keep the fixed wake set on the stack. Only a variable number of
+	// resume or permit subscriptions needs reflect.Select.
+	var read, write, budget, dg, slots, permit, timerC <-chan struct{}
+	var commands <-chan *spliceCommand
 	if !d.finished {
-		add(d.waitRead)
-		add(d.waitWrite)
-		add(d.input.rwait())
-		add(d.target.wwait())
+		read, write, budget = d.waitRead, d.waitWrite, d.waitBudget.Done()
 	}
 	if !d.dgEnded {
-		add(d.waitDG)
+		dg = d.waitDG
 	}
 	if d.commandOpen {
-		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(d.control.cmd)})
+		commands = d.control.cmd
 	}
+	var extra []<-chan struct{}
 	next := core.Never
 	// Subscribe to the conditions the owner actually found pending. A
 	// timer or resume may become ready between that probe and select.
@@ -650,11 +649,9 @@ func (d *spliceRelay) wait(ctx context.Context) {
 			next = min(next, g.ready)
 			return
 		}
-		for _, ch := range g.resumes {
-			add(ch)
-		}
+		extra = append(extra, g.resumes...)
 		if g.permit != nil {
-			add(g.permit.done)
+			extra = append(extra, g.permit.done)
 		}
 	}
 	if !d.flush {
@@ -667,10 +664,10 @@ func (d *spliceRelay) wait(ctx context.Context) {
 		}
 	}
 	if d.reliableSlots != nil {
-		add(d.reliableSlots.wake)
+		slots = d.reliableSlots.wake
 	}
 	if d.writer.permit != nil {
-		add(d.writer.permit.done)
+		permit = d.writer.permit.done
 	}
 	if next != core.Never {
 		ch := make(chan struct{})
@@ -682,7 +679,32 @@ func (d *spliceRelay) wait(ctx context.Context) {
 		if d.clock.now() >= next {
 			return
 		}
-		add(ch)
+		timerC = ch
+	}
+	if len(extra) == 0 {
+		select {
+		case <-ctx.Done():
+		case <-d.bothFinished:
+		case <-read:
+		case <-write:
+		case <-budget:
+		case <-dg:
+		case <-slots:
+		case <-permit:
+		case <-timerC:
+		case cmd := <-commands:
+			d.handleCommand(ctx, cmd)
+		}
+		return
+	}
+	cases := make([]reflect.SelectCase, 0, len(extra)+10)
+	if commands != nil {
+		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(commands)})
+	}
+	for _, ch := range append([]<-chan struct{}{ctx.Done(), d.bothFinished, read, write, budget, dg, slots, permit, timerC}, extra...) {
+		if ch != nil {
+			cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ch)})
+		}
 	}
 	cases, stop := spliceSelectCases(cases)
 	defer stop()
@@ -801,9 +823,6 @@ func (d *spliceRelay) end(ctx context.Context, e SpliceEnd) {
 	case SpliceReset:
 		d.input.c.locked(func() { d.input.released(d.input.c.s.ReleaseRecv(d.input.st)) })
 		d.target.cancelWrite(e.Code)
-	case SplicePacketError, SpliceHookReset:
-		d.input.cancelRead(e.Code)
-		d.target.cancelWrite(e.Code)
 	case SpliceHookFailed, SpliceLimiterFailed, SpliceWaitTimeout:
 		if e.Kind == SpliceWaitTimeout {
 			d.result.Cause = context.DeadlineExceeded
@@ -820,9 +839,9 @@ func (d *spliceRelay) end(ctx context.Context, e SpliceEnd) {
 		}
 		d.input.cancelRead(stop)
 		d.target.cancelWrite(e.Code)
-	default:
-		d.input.cancelRead(StreamCarrierFailed)
-		d.target.cancelWrite(StreamCarrierFailed)
+	default: // SplicePacketError, SpliceHookReset, SpliceUpstreamLost, SpliceDownstreamLost
+		d.input.cancelRead(e.Code)
+		d.target.cancelWrite(e.Code)
 	}
 	d.clearWriter()
 	d.releaseCurrent(&e)
@@ -837,6 +856,8 @@ func (d *spliceRelay) end(ctx context.Context, e SpliceEnd) {
 		d.pendingDG = nil
 	}
 	d.target.c.locked(func() {
+		d.waitBudget.Recycle()
+		d.waitBudget = nil
 		d.target.c.s.CancelCapacityWait(d.target.st)
 		d.target.c.s.EndWaitWrite(d.target.st)
 	})
@@ -1088,14 +1109,10 @@ func (d *spliceRelay) streamStep(ctx context.Context) bool {
 		}
 		return false
 	}
-	var g *spliceGroup
-	direct := len(hooks.Stream) == 0 && d.mirror == nil
-	if direct {
-		g = &d.directGroup
-		d.initGroup(g, SpliceStream, SpliceReceived, d.source.Offset, 0, 0)
-	} else {
-		g = d.admit(SpliceStream, SpliceReceived, d.source.Offset, 0, 0)
-	}
+	// Only one received stream unit can be current. Hooks borrow its
+	// descriptors until return. A replacement owns its captured copies.
+	g := &d.directGroup
+	d.initGroup(g, SpliceStream, SpliceReceived, d.source.Offset, 0, 0)
 	g.sourceEnd = d.source.Offset + uint64(len(ch.Data))
 	if ch.buf != nil && cap(ch.buf.B) > d.limits.BackingBytes {
 		p := make([]byte, len(ch.Data))
@@ -1103,15 +1120,14 @@ func (d *spliceRelay) streamStep(ctx context.Context) bool {
 		ch.Release()
 		ch = ownedSpliceChunk(p)
 	}
-	if direct {
-		d.directPart[0] = ch
-		d.directMember[0] = spliceMember{parts: d.directPart[:], n: len(ch.Data)}
-		g.parts = d.directMember[:]
+	d.directPart[0] = ch
+	d.directMember[0] = spliceMember{parts: d.directPart[:], n: len(ch.Data)}
+	g.parts = d.directMember[:]
+	if len(hooks.Stream) == 0 && d.mirror == nil {
 		d.current, d.currentReady = g, true
 		d.writeGroup(ctx)
 		return true
 	}
-	g.parts = []spliceMember{{parts: []spliceChunk{ch}, n: len(ch.Data)}}
 	d.current = g
 	d.currentReady = d.decide(ctx, g)
 	if !d.currentReady && d.current == g {
@@ -1132,9 +1148,28 @@ func (d *spliceRelay) capacity(ctx context.Context) uint64 {
 		if n = c.s.SendCapacity(h.st); n == 0 {
 			c.s.WaitSendCapacity(h.st, 1)
 		}
-		if room, err := c.s.WritableRoom(h.st); err == nil {
+		// Keep the offer until the actual write after the source read.
+		// The capacity query alone must not consume or lose its grant.
+		claimed := d.waitBudget.Claim()
+		room, err := c.s.WritableRoom(h.st)
+		if claimed {
+			d.waitBudget.Unclaim()
+			if n > 0 && room > 0 && err == nil {
+				n = min(n, room)
+				return
+			}
+		}
+		if d.waitBudget != nil {
+			d.waitBudget.Recycle()
+			d.waitBudget = nil
+		}
+		if err == nil {
 			if room == 0 {
-				c.s.WaitWrite(h.st)
+				if n > 0 {
+					d.waitBudget = c.s.WaitWriteRoom(h.st, nil)
+				} else {
+					c.s.WaitWrite(h.st)
+				}
 			}
 			n = min(n, room)
 		} else {
@@ -1148,7 +1183,7 @@ func (d *spliceRelay) write(ctx context.Context, ch spliceChunk, n int) (int, er
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
-	if spliceSignalReady(d.target.wwait()) {
+	if d.target.writeDeadlinePassed() {
 		return 0, os.ErrDeadlineExceeded
 	}
 	var took int
@@ -1160,6 +1195,7 @@ func (d *spliceRelay) write(ctx context.Context, ch spliceChunk, n int) (int, er
 			return
 		}
 		c.s.SetNow(now)
+		defer claimFunding(&d.waitBudget).Recycle()
 		if g := d.current; g.downgraded && g.disposition.Bytes == 0 {
 			switch {
 			case now >= g.hopDeadline || d.clock.now() >= g.expiry:
@@ -1198,6 +1234,11 @@ func (d *spliceRelay) write(ctx context.Context, ch spliceChunk, n int) (int, er
 			if part != nil {
 				d.prefix.accept(part, took)
 			}
+		}
+		if took == 0 && err == nil {
+			// The backing can cost more than one block, or another
+			// session may have spent the grant since capacity().
+			d.waitBudget = c.s.WaitWriteRoom(h.st, ch.buf)
 		}
 	})
 	return took, apiErr(err)

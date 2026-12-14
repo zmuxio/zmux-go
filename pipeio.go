@@ -328,11 +328,52 @@ func closePipe(p PipeIO) {
 // is next (nil: none); false: it was closed already.
 func releasePipe(p PipeIO, next func()) bool { return p.own == nil || p.own.Release(next) }
 
+// carrierHalves is the I/O needed after the carrier has been configured.
+type carrierHalves struct {
+	R io.ReadCloser
+	W io.WriteCloser
+}
+
+func (h carrierHalves) pipe() PipeIO { return PipeIO{R: h.R, W: h.W} }
+
+type halfSources struct{ send, receive CarrierHalfSource }
+type activeIO struct {
+	carrierHalves
+	Variant          string
+	sources          *halfSources
+	handshake        *shaping.HandshakeWrites
+	Liveness         PipeLiveness
+	Carrier          CarrierKind
+	LanesShareSource bool
+}
+
+func (h *activeIO) sendSource() CarrierHalfSource {
+	if h.sources != nil {
+		return h.sources.send
+	}
+	return CarrierHalfSource{}
+}
+func (h *activeIO) receiveSource() CarrierHalfSource {
+	if h.sources != nil {
+		return h.sources.receive
+	}
+	return CarrierHalfSource{}
+}
+func (h *activeIO) takeHandshake() shaping.HandshakeWrites {
+	if h.handshake == nil {
+		return shaping.HandshakeWrites{}
+	}
+	w := *h.handshake
+	h.handshake = nil
+	return w
+}
+
 // halfCloser closes the halves of a carrier exactly once each, also when R
 // and W are the same object. It owns them from take on; until then the
 // setup's closer (PipeIO.own) does.
 type halfCloser struct {
-	io      PipeIO
+	io      activeIO
+	owner   atomic.Pointer[carrierio.Closer]
 	same    bool
 	rOnce   sync.Once
 	wOnce   sync.Once   // the write side's graceful end
@@ -343,23 +384,37 @@ type halfCloser struct {
 
 func newHalfCloser(p PipeIO) *halfCloser {
 	same := p.R != nil && p.W != nil && carrierio.SameHalf(p.R, p.W)
-	return &halfCloser{io: p, same: same}
+	h := &halfCloser{io: activeIO{carrierHalves: carrierHalves{p.R, p.W}, Carrier: p.Carrier, Variant: p.Variant, Liveness: p.Liveness, LanesShareSource: p.LanesShareSource}, same: same}
+	h.owner.Store(p.own)
+	if p.HandshakeWrites != (shaping.HandshakeWrites{}) {
+		writes := p.HandshakeWrites
+		h.io.handshake = &writes
+	}
+	if p.SendSource != (CarrierHalfSource{}) || p.ReceiveSource != (CarrierHalfSource{}) {
+		h.io.sources = &halfSources{p.SendSource, p.ReceiveSource}
+	}
+	return h
 }
 
 // setupClose closes the halves through the setup's closer while it owns
 // them (before take), and reports whether it did.
 func (h *halfCloser) setupClose() bool {
-	return h.io.own != nil && !h.io.own.CloseUnreleased()
+	owner := h.owner.Load()
+	return owner != nil && !owner.CloseUnreleased()
 }
 
 // take makes h the owner of the halves as the attachment starts; a later
 // close through the setup's closer is next. Halves the setup closed
 // already are not closed again.
 func (h *halfCloser) take(next func()) {
-	if !releasePipe(h.io, next) {
+	if owner := h.owner.Load(); owner != nil && !owner.Release(next) {
 		h.rOnce.Do(func() {})
 		h.wClose.Do(func() {})
+		return
 	}
+	// A concurrent close that loaded owner before this point observes
+	// Released. Future closes go directly to the halves.
+	h.owner.Store(nil)
 }
 
 // recordCloseCode passes the session's close code to the halves that take

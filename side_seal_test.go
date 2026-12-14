@@ -11,7 +11,7 @@ func TestWaitCoversEverySideGoroutine(t *testing.T) {
 	a, b := tcpPair(t)
 	c, _ := pair(t, a, b, nil, nil)
 	release := make(chan struct{})
-	if !c.goSide(c.lctx, "test", func() { <-release }) {
+	if !c.goSide(c.sessionLabels(), "test", func() { <-release }) {
 		t.Fatal("goSide refused on a live session")
 	}
 	_ = c.Close()
@@ -24,7 +24,7 @@ func TestWaitCoversEverySideGoroutine(t *testing.T) {
 	default:
 	}
 	ran := false
-	if c.goSide(c.lctx, "late", func() { ran = true }) {
+	if c.goSide(c.sessionLabels(), "late", func() { ran = true }) {
 		t.Fatal("goSide started a goroutine after the end was published")
 	}
 	close(release)

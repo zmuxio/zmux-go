@@ -287,7 +287,7 @@ func startSplice(ctx context.Context, a, b *Stream, opts *SpliceOptions, packet,
 	if a == nil || b == nil || a.h == nil || b.h == nil {
 		return nil, net.ErrClosed
 	}
-	o, err := normalizeSplice(a.h, b.h, opts)
+	o, err := normalizeSplice(a.h, b.h, opts, packet)
 	if err != nil {
 		return nil, err
 	}
@@ -317,12 +317,10 @@ func startSplice(ctx context.Context, a, b *Stream, opts *SpliceOptions, packet,
 	closed := make(chan struct{})
 	for i, reverse := range [...]bool{false, true} {
 		r, w, lim, dg, source, target, mirror := a, b, o.AtoB, o.DatagramAtoB, o.TagA, o.TagB, o.MirrorAtoB
+		packetPolicy, onEvent := o.PacketPolicyAtoB, o.OnEventAtoB
 		if reverse {
 			r, w, lim, dg, source, target, mirror = b, a, o.BtoA, o.DatagramBtoA, o.TagB, o.TagA, o.MirrorBtoA
-		}
-		onEvent := o.OnEventAtoB
-		if reverse {
-			onEvent = o.OnEventBtoA
+			packetPolicy, onEvent = o.PacketPolicyBtoA, o.OnEventBtoA
 		}
 		var control *SpliceControl
 		if controlled {
@@ -343,7 +341,7 @@ func startSplice(ctx context.Context, a, b *Stream, opts *SpliceOptions, packet,
 		if reverse {
 			route = SpliceBtoA
 		}
-		d := &spliceRelay{progress: newSpliceProgress(route, o.OnProgress), input: r.h, target: w.h, packet: packet, limit: lim, options: dg,
+		d := &spliceRelay{progress: newSpliceProgress(route, o.OnProgress), input: r.h, target: w.h, packet: packet, packetPolicy: packetPolicy, limit: lim, options: dg,
 			onEvent: onEvent, control: control, hooks: hooks[i], generation: 1, reverse: reverse, sourceTag: source, targetTag: target,
 			clock: r.h.c.clk, limits: limits, sizes: sizes, mirror: mirror, bothFinished: closed, reliableDone: func() {
 				if reliable.Add(-1) == 0 {
@@ -393,7 +391,7 @@ func unbindSplice(a, b *handle) {
 	spliceOwners.Unlock()
 }
 
-func normalizeSplice(a, b *handle, opts *SpliceOptions) (SpliceOptions, error) {
+func normalizeSplice(a, b *handle, opts *SpliceOptions, packet bool) (SpliceOptions, error) {
 	var o SpliceOptions
 	if a == b {
 		return o, errSpliceSelf
@@ -424,6 +422,14 @@ func normalizeSplice(a, b *handle, opts *SpliceOptions) (SpliceOptions, error) {
 	for _, dg := range [...]DatagramSendOptions{o.DatagramAtoB, o.DatagramBtoA} {
 		if err := dg.validate(); err != nil {
 			return o, err
+		}
+	}
+	for _, policy := range [...]PacketPolicy{o.PacketPolicyAtoB, o.PacketPolicyBtoA} {
+		if policy > PacketDatagramOnly {
+			return o, fmt.Errorf("%w: unknown splice packet policy %d", ErrInvalidConfig, policy)
+		}
+		if !packet && policy != PacketPreferDatagram {
+			return o, fmt.Errorf("%w: packet policies require a packet splice", ErrInvalidConfig)
 		}
 	}
 	return o, nil

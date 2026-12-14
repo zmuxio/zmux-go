@@ -98,7 +98,7 @@ func TestWriteSpaceTailReleased(t *testing.T) {
 	b := GetBatch()
 	defer PutBatch(b)
 	drainLent(t, s, p, b, nil) // sends and releases the 100 bytes
-	if st.snd.q.tail != nil {
+	if st.snd.q.sendSegments != nil {
 		t.Fatal("tail kept after release")
 	}
 	copy(buf, "xyz")
@@ -135,6 +135,82 @@ func TestWriteSpaceRoom(t *testing.T) {
 	buf, err := s.WriteSpace(st, 1<<20)
 	if err != nil || len(buf) != 0 {
 		t.Fatalf("WriteSpace on a full buffer: %d, %v", len(buf), err)
+	}
+}
+
+func TestReserveWritePrefix(t *testing.T) {
+	s, _, st := lentSession(t)
+	budget := NewBudget(3 * sendBlockCharge)
+	s.cfg.Budget = budget
+	s.sendMemory = newBudgetAllowance(budget, 0)
+	st.snd.q.budget = s.sendMemory
+	for _, minimum := range []int{1, 74} {
+		got, blocks := prefixForBlocks(100, minimum, 9, 2, 32)
+		want, wantBlocks := 73, 2
+		if minimum > want {
+			want, wantBlocks = 0, 0
+		}
+		if got != want || blocks != wantBlocks {
+			t.Fatalf("minimum %d: grant %d bytes in %d blocks", minimum, got, blocks)
+		}
+	}
+
+	const tail, want = 9, 9 + 2*blockSize
+	fillLent(t, s, st, blockSize-tail, blockSize, 'a')
+	p, err := s.ReserveWritePrefix(st, 3*blockSize, want+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Len() != 0 || budget.Used() != sendBlockCharge || s.conn.leased != 0 {
+		t.Fatalf("short request: grant %d, used %d, leased %d", p.Len(), budget.Used(), s.conn.leased)
+	}
+	p, err = s.ReserveWritePrefix(st, 3*blockSize, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Len() != want || budget.Used() != 3*sendBlockCharge || s.conn.leased != want {
+		t.Fatalf("grant %d, used %d, leased %d", p.Len(), budget.Used(), s.conn.leased)
+	}
+	var sizes []int
+	for b := range p.Buffers {
+		sizes = append(sizes, len(b))
+		b[0] = 'b'
+	}
+	if len(sizes) != 3 || sizes[0] != tail || sizes[1] != blockSize || sizes[2] != blockSize {
+		t.Fatalf("reservation spans %v", sizes)
+	}
+	if err := s.CommitWrite(st, tail+1); err != nil {
+		t.Fatal(err)
+	}
+	if st.unsent() != blockSize+1 || s.conn.leased != 0 || budget.Used() != 2*sendBlockCharge {
+		t.Fatalf("commit: queued %d, leased %d, used %d", st.unsent(), s.conn.leased, budget.Used())
+	}
+	st.snd.q.drop()
+	if budget.Used() != 0 {
+		t.Fatalf("release left %d bytes charged", budget.Used())
+	}
+}
+
+func TestWriteQuoteIgnoresSharedBacking(t *testing.T) {
+	s, _, st := lentSession(t)
+	budget := NewBudget(sendBlockCharge)
+	s.cfg.Budget = budget
+	s.sendMemory = newBudgetAllowance(budget, 0)
+	st.snd.q.budget = s.sendMemory
+	root := NewBuf(make([]byte, sendBlockCharge))
+	defer root.Unref()
+	defer st.snd.q.drop()
+	if !root.charge(s.sendMemory) {
+		t.Fatal("could not fund the shared root")
+	}
+	if room, err := s.WritableRoom(st); err != nil || room != 0 {
+		t.Fatalf("ordinary copy quote = %d, %v", room, err)
+	}
+	if n, err := s.WriteChunk(st, root.B[:1], root, false); err != nil || n != 1 {
+		t.Fatalf("shared write = %d, %v", n, err)
+	}
+	if budget.Used() != sendBlockCharge {
+		t.Fatal("the shared root was charged twice")
 	}
 }
 
@@ -181,5 +257,52 @@ func TestWriteSpaceNoAlloc(t *testing.T) {
 	t.Logf("256 KiB x 20: WriteSpace %d, Write %d allocations", l, w)
 	if l >= 20 || w >= 20 {
 		t.Fatalf("256 KiB x 20: WriteSpace %d, Write %d allocations", l, w)
+	}
+}
+
+func TestSendIndexReplacementAndLoan(t *testing.T) {
+	s := capacitySession()
+	b := NewBudget(1 << 24)
+	s.cfg.Budget = b
+	s.sendMemory = newBudgetAllowance(b, 0)
+	st := s.newStream(true, true)
+	q := &st.snd.q
+	s.SetSendBuffer(st, 64*blockSize)
+	const blocks = fifoPage - 1
+	payload := make([]byte, blocks*blockSize)
+	if n, err := s.Write(st, payload, false); n != len(payload) || err != nil {
+		t.Fatal(n, err)
+	}
+	old := indexBytes(len(q.arr))
+	if old == 0 || b.Used() != blocks*sendBlockCharge+old {
+		t.Fatal("unfunded index", b.Used())
+	}
+	cost := q.indexGrowth(1)
+	limit := b.Used() + cost + sendBlockCharge
+	if !b.SetLimit(limit - 1) {
+		t.Fatal("limit")
+	}
+	if n, err := s.Write(st, []byte{1}, false); n != 0 || err != nil || b.Used() != blocks*sendBlockCharge+old {
+		t.Fatal("old index erroneously available", n, err)
+	}
+	b.SetLimit(limit)
+	prefix, err := s.ReserveWritePrefix(st, blockSize, blockSize)
+	if err != nil || prefix.Len() != blockSize || b.Used() != limit-old {
+		t.Fatal("replacement", err, b.Used())
+	}
+	// ACK may consume the entire original queue before the loan commits.
+	q.release(q.end)
+	if b.Used() != cost+sendBlockCharge {
+		t.Fatal("lost loan coverage")
+	}
+	if err := s.CommitWrite(st, 1); err != nil {
+		t.Fatal(err)
+	}
+	if b.Used() != sendBlockCharge {
+		t.Fatal("small prefix retained high water", b.Used())
+	}
+	q.drop()
+	if b.Used() != 0 {
+		t.Fatal("index leak")
 	}
 }

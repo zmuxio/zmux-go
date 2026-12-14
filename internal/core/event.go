@@ -168,6 +168,9 @@ type Action struct {
 
 func (s *Session) act(a Action) { s.actions = append(s.actions, a) }
 
+// HasActions reports whether the driver needs a carrier command buffer.
+func (s *Session) HasActions() bool { return len(s.actions) != 0 }
+
 // TakeActions returns and clears queued carrier commands.
 func (s *Session) TakeActions(dst []Action) []Action {
 	dst = append(dst, s.actions...)

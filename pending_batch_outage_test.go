@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -96,7 +95,7 @@ func confirmedBatchOutage(t *testing.T, growth bool) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
-		env.client.peek(func() { env.client.pipes[0].hc.io.Carrier = CarrierRaw })
+		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		base, err := env.client.MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
@@ -204,7 +203,7 @@ func TestOutageEndsAPendingGrowthWhoseMemberDropped(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
-		env.client.peek(func() { env.client.pipes[0].hc.io.Carrier = CarrierRaw })
+		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		sc, err := ctl.Manage(env.client, SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "main",
 			Quotas: []MemberQuota{{ID: "member", Count: 2, Directions: Both, Candidates: []TargetCandidate{{ID: "split"}}}},
 		}}}, ManageOptions{BootstrapCandidate: "repair"})
@@ -233,7 +232,7 @@ func TestOutageEndsAPendingGrowthWhoseMemberDropped(t *testing.T) {
 // state, and lets the session settle.
 func abortAllPipes(env *mpEnv) {
 	env.client.locked(func() {
-		for _, id := range slices.Collect(maps.Keys(env.client.pipes)) {
+		for id := range env.client.pipes.all {
 			_ = env.client.s.RemovePipe(id, false)
 		}
 	})

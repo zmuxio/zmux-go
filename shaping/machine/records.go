@@ -64,7 +64,7 @@ func copyRecordState(d, s *shaper) {
 	next.pk = copySlice(d.pk, s.pk)
 	next.pset = copySlice(d.pset, s.pset)
 	next.resets = copySlice(d.resets, s.resets)
-	next.grants = copySlice(d.grants, s.grants)
+	next.transfers = copySlice(d.transfers, s.transfers)
 	next.q = copySlice(d.q, s.q)
 	next.dues = copySlice(d.dues, s.dues)
 	*d = next

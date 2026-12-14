@@ -29,6 +29,21 @@ func (d dgramView) unref() {
 	}
 }
 
+// nativeBacking prepends the carrier header in unused prefix space.
+// A receipt pins the original storage. A second dispatch sharing that
+// storage, a split view or a larger padding request takes the copy path.
+func (d dgramView) nativeBacking(ch ChannelUse, pad, n int) ([]byte, *Buf) {
+	b := d.storage
+	if b == nil || d.buf != nil || b.Refs() != 1 || len(b.B) < n || len(d.payload) == 0 ||
+		&d.payload[len(d.payload)-1] != &b.B[len(b.B)-1] {
+		return nil, nil
+	}
+	frame := b.B[len(b.B)-n:]
+	wire.AppendPaddedChannelDatagram(frame[:0], ch.HasID, ch.ID, nil, pad)
+	b.Ref()
+	return frame, b
+}
+
 // channelDatagram builds the native transport's final contiguous message.
 func (d dgramView) channelDatagram(ch ChannelUse, pad int) []byte {
 	b := make([]byte, 0, wire.ChannelDatagramLen(ch.HasID, ch.ID, d.len())+pad)

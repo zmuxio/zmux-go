@@ -2,6 +2,11 @@ package core
 
 import "testing"
 
+// Standalone estimator fixtures have no admission budget.
+func (e *rateEst) sample(r float64, bubble, proven bool, epoch uint64, now Time, q *pathQuality) float64 {
+	return e.recordRate(&Session{}, r, bubble, proven, epoch, now, q)
+}
+
 // TestRateWindow checks the delivery-rate window: R_p is the largest bottleneck
 // sample of the last 10 round trips, a round's largest sample expiring 10 s
 // after it was taken; a round keeps only its largest sample.

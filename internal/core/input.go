@@ -182,10 +182,8 @@ func (s *Session) checkFirstRecord(b wire.Parts) *wire.Error {
 	if !fits {
 		return wire.NewError(wire.ProtocolViolation, "not a zmux or QMux peer", "value", size)
 	}
-	for i := 0; i < 8 && n+i < len(prefix); i++ {
-		if prefix[n+i] != tpTypeBytes[i] {
-			return wire.ErrProto("not a zmux or QMux peer")
-		}
+	if wire.FirstRecordKind(prefix, s.cfg.Local.MaxRecordSize, false) == wire.FirstReject {
+		return wire.ErrProto("not a zmux or QMux peer")
 	}
 	return nil
 }
@@ -265,19 +263,9 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 			s.failLocal(wire.ErrProto("frame before transport parameters"))
 			return RecordProtocolInvalid
 		}
-		if s.carrierEarlyIn {
-			switch f.Kind {
-			case wire.KindStream:
-				if s.peerZmux {
-					s.failLocal(wire.ErrProto("application data outside a plain QMux resumption context"))
-					return RecordProtocolInvalid
-				}
-			case wire.KindDatagram, wire.KindDatagramAck:
-				s.failLocal(wire.ErrProto("datagram in carrier early data"))
-				return RecordProtocolInvalid
-			default:
-				// Control frames retain their normal checks.
-			}
+		if s.carrierEarlyIn && !s.earlyFrameAllowed(f.Kind) {
+			s.failLocal(wire.ErrProto("application frame in carrier early data outside a plain QMux resumption context"))
+			return RecordProtocolInvalid
 		}
 		if ge := wire.CheckGate(&f, &s.gates); ge != nil {
 			s.failLocal(ge)
@@ -479,9 +467,6 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 			}
 		}
 		s.conn.blockSeen = max64(s.conn.blockSeen, f.Value)
-		if t := s.conn.tune; t != nil {
-			t.blockedAt(f.Value)
-		}
 		if f.Value == s.conn.adv {
 			s.conn.peerBlock = true
 			s.connCreditChanged()
@@ -506,9 +491,6 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 			s.charge()
 		}
 		st.rcv.blockSeen = max64(st.rcv.blockSeen, f.Value)
-		if t := st.rcv.tune; t != nil {
-			t.blockedAt(f.Value)
-		}
 		s.streamCreditChanged(st)
 	case wire.KindStreamsBlocked:
 		t := typeIndex(f.Bidi)

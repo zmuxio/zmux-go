@@ -1,0 +1,73 @@
+{
+  "platform": "linux/amd64 go1.27.5",
+  "abi": "v1",
+  "parallelism": 4,
+  "idle": 1500000000,
+  "precise": false,
+  "pairs": 200,
+  "streams": 10000,
+  "method": "heapalloc-3gc-tcp-pipe-standby-v1",
+  "bytes": {
+    "idle multipath session pair, two TCP pipes": 9640192,
+    "idle session pair, loopback TCP": 3381728,
+    "idle stream (both ends)": 14752400
+  },
+  "variation": {
+    "idle multipath session pair, two TCP pipes": 42808,
+    "idle session pair, loopback TCP": 14576,
+    "idle stream (both ends)": 15632
+  },
+  "calibration": [
+    {
+      "idle multipath session pair, two TCP pipes": 9642448,
+      "idle session pair, loopback TCP": 3388256,
+      "idle stream (both ends)": 14744648
+    },
+    {
+      "idle multipath session pair, two TCP pipes": 9641728,
+      "idle session pair, loopback TCP": 3381664,
+      "idle stream (both ends)": 14750800
+    },
+    {
+      "idle multipath session pair, two TCP pipes": 9678368,
+      "idle session pair, loopback TCP": 3388952,
+      "idle stream (both ends)": 14751704
+    },
+    {
+      "idle multipath session pair, two TCP pipes": 9682152,
+      "idle session pair, loopback TCP": 3381288,
+      "idle stream (both ends)": 14745720
+    },
+    {
+      "idle multipath session pair, two TCP pipes": 9677520,
+      "idle session pair, loopback TCP": 3381776,
+      "idle stream (both ends)": 14745688
+    },
+    {
+      "idle multipath session pair, two TCP pipes": 9645248,
+      "idle session pair, loopback TCP": 3389056,
+      "idle stream (both ends)": 14751064
+    },
+    {
+      "idle multipath session pair, two TCP pipes": 9675576,
+      "idle session pair, loopback TCP": 3374480,
+      "idle stream (both ends)": 14751200
+    },
+    {
+      "idle multipath session pair, two TCP pipes": 9640776,
+      "idle session pair, loopback TCP": 3380160,
+      "idle stream (both ends)": 14737160
+    },
+    {
+      "idle multipath session pair, two TCP pipes": 9642744,
+      "idle session pair, loopback TCP": 3374648,
+      "idle stream (both ends)": 14744504
+    },
+    {
+      "idle multipath session pair, two TCP pipes": 9683584,
+      "idle session pair, loopback TCP": 3381760,
+      "idle stream (both ends)": 14752792
+    }
+  ],
+  "reference": "24e76a05e49f5c33fe0be4ddef37c578be021c9d"
+}
