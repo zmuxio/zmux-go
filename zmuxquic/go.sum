@@ -10,8 +10,8 @@ github.com/quic-go/quic-go v0.66.0 h1:NCsBBGZrI2HZC6aKt4I89T5i4Crt39EYNqkh0w2Wgm
 github.com/quic-go/quic-go v0.66.0/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/zmuxio/zmux-go v1.6.10 h1:9t4at8KyVCwzNfjBUh6vfbQXtHsWiCWyoYq1tUiKeH4=
-github.com/zmuxio/zmux-go v1.6.10/go.mod h1:8LQS9vwbUUNzpj/OuzDZm5Gq173QZ3wOJm0SS8332Ik=
+github.com/zmuxio/zmux-go v1.6.11 h1:NLom/NmQIakO4I2C6W469j2xzJW3BHXYzh2yddHiRbA=
+github.com/zmuxio/zmux-go v1.6.11/go.mod h1:8LQS9vwbUUNzpj/OuzDZm5Gq173QZ3wOJm0SS8332Ik=
 go.uber.org/mock v0.6.0 h1:hyF9dfmbgIX5EfOdasqLsWD6xqpNZlXblLB/Dbnwv3Y=
 go.uber.org/mock v0.6.0/go.mod h1:KiVJ4BqZJaMj4svdfmHM0AUx4NJYO8ZNpPnZn1Z+BBU=
 go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
