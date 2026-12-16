@@ -306,7 +306,6 @@ func (a *ackSpace[T]) release(s *Session, q *fifo[T]) {
 
 func (s *Session) releaseAckStorage(p *Pipe) {
 	if a := p.mp; a != nil {
-		a.deliverySpace.release(s, &a.deliveryEnds)
 		releaseObservations(s, &a.pingEnds)
 		a.pingThrough, a.combinedPings = 0, 0
 	}
@@ -316,6 +315,7 @@ func (s *Session) releaseAckStorage(p *Pipe) {
 	ps := &p.out.snd
 	releaseObservations(s, &ps.re.samples)
 	ps.sampleSpace.release(s, &ps.samples)
+	ps.deliverySpace.release(s, &ps.deliveryEnds)
 	for _, l := range p.out.lanes {
 		l.activitySpace.release(s, &l.activity)
 	}

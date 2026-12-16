@@ -355,6 +355,7 @@ func (h *hooks) window() {
 	allow := false
 	safeLog(h.log, "Config.AllowConnectionWindowIncrease", func() { allow = h.allow(delta) })
 	c.locked(func() {
+		c.s.SetNow(c.clk.now())
 		c.s.ApplyWindowProposal(w, allow)
 	})
 }

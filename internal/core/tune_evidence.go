@@ -39,12 +39,12 @@ func (d *deliveryEvidence) data(now Time, off, n, w uint64) {
 	d.reference = rate
 }
 
-func (t *tuner) grew(w uint64, trial bool) {
+func (t *tuner) grew(w uint64, trial bool, now Time) {
 	d := &t.delivery
 	if trial {
 		d.trial, d.validating = d.reference, true
 	}
-	d.at = t.last
+	d.at = now
 	d.reference, d.window, d.bytes, d.cut = 0, w, 0, t.advertised
 	t.fresh = false
 	t.exhaustions = 0

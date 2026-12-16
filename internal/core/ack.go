@@ -58,6 +58,8 @@ type pipeSend struct {
 	deliveryRestrictedThrough uint64
 	pace                      Deadline[*Pipe]
 	lim                       *limiter // carrier queue limiter; nil when not paced
+	deliverySpace             ackSpace[uint64]
+	deliveryEnds              fifo[uint64] // outstanding eliciting record ends in send order
 	sampleSpace               ackSpace[sample]
 	samples                   fifo[sample] // per ack-eliciting batch in flight (ends in send order)
 	re                        rateEst
@@ -465,7 +467,7 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 	}
 	if w.anyElic {
 		if p.mp != nil {
-			p.mp.sentDeliveryRecords(a.s, so, w.b.recs)
+			ps.sentDeliveryRecords(a.s, so, w.b.recs)
 		}
 		// Send order up to the end of the last ack-eliciting record.
 		end := so + uint64(w.elicEnd)
@@ -493,10 +495,45 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 			last := ps.samples.at(k - 1)
 			last.end, last.rest, last.coarse = smp.end, smp.rest, true
 		}
+		// On a single pipe only earlier record ends can add evidence.
+		// Fund the batch's timing state first.
+		if p.mp == nil && w.b != nil && len(w.b.recs) > 1 {
+			ps.sentDeliveryRecords(a.s, so, w.b.recs[:len(w.b.recs)-1])
+		}
 	} else if k := ps.samples.n; k > 0 && n != 0 {
 		t := ps.samples.at(k - 1)
 		t.tailStart, t.tailEnd, t.tailSent = so, ps.so, now
 	}
+}
+
+func (ps *pipeSend) sentDeliveryRecords(s *Session, pos uint64, records []recMark) {
+	for _, record := range records {
+		pos += uint64(recordPositionBytes(record.size))
+		if !record.eliciting {
+			continue
+		}
+		if n := ps.deliveryEnds.n; n == ackKeepMany || !ps.deliverySpace.push(s, &ps.deliveryEnds, pos) {
+			// A coarser entry can delay evidence, but never credits an
+			// acknowledgement for an ack-eliciting record it did not cover.
+			if n != 0 {
+				*ps.deliveryEnds.at(n - 1) = pos
+			}
+		}
+	}
+}
+
+func (ps *pipeSend) ackedDeliveryRecords(s *Session, cum uint64) uint64 {
+	i := 0
+	for i < ps.deliveryEnds.n && *ps.deliveryEnds.at(i) <= cum {
+		i++
+	}
+	if i == 0 {
+		return 0
+	}
+	end := *ps.deliveryEnds.at(i - 1)
+	ps.deliveryEnds.drop(i)
+	ps.deliverySpace.settle(s, &ps.deliveryEnds)
+	return end
 }
 
 func (ol *outLane) mapSendOrder(start, so uint64) {
@@ -632,6 +669,14 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			last = ps.samples.at(i)
 			i++
 		}
+		covered := ps.ackedDeliveryRecords(s, cum)
+		if i == 0 && covered != 0 && ps.samples.n != 0 {
+			// A prompt ACK can cover an eliciting record within the write.
+			// Borrow its delivery state, leaving the write in flight.
+			if prefix := ps.samples.at(0); !prefix.coarse && covered > prefix.end-prefix.lead {
+				last = prefix
+			}
+		}
 		if last != nil && last.coarse {
 			ps.prevOK = false
 			last = nil
@@ -654,7 +699,7 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			// had none for 1 s or has never had one. Under multipath the
 			// attachment's estimator counts: pipe 0 starts it afresh.
 			late := ad > a.peerDelay && r.has && now.Sub(r.latestAt) < Second
-			if known && rtt >= 0 && !late && (p.sampleOK(last.sent) || last.probe && ps.paced(i, now)) {
+			if i != 0 && known && rtt >= 0 && !late && (p.sampleOK(last.sent) || last.probe && ps.paced(i, now)) {
 				quiet := p.mp != nil && s.quiet()
 				minBefore, minAtBefore, hadRTT := r.min, r.minAt, r.has
 				ev.rtt = r.update(rtt, minD(ad, a.peerDelay), a.peerDelay, now, quiet)
@@ -711,9 +756,9 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 					s.rememberBacklog(p)
 				}
 			}
-			ps.firstSentAt = last.sent
 		}
-		if last != nil {
+		if i != 0 && last != nil {
+			ps.firstSentAt = last.sent
 			ps.prevSent, ps.prevAckAt, ps.prevOK = last.sent, now, true
 		}
 		ps.samples.drop(i)
@@ -724,7 +769,7 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			s.qualitySample(p)
 		}
 		if p.mp != nil {
-			s.mpAdvanced(p, ol, ps, now, p.mp.ackedDeliveryRecords(a.s, cum))
+			s.mpAdvanced(p, ol, ps, now, covered > p.mp.health.send.startPosition)
 		}
 	} else if p.mp != nil {
 		s.mpLaneAdvanced(p, ol)

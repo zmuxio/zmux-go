@@ -41,16 +41,17 @@ func TestTuneOutOfOrder(t *testing.T) {
 	}
 }
 
-// TestTuneStaleMinimumRTT grows a session window whose base RTT is a
-// minimum from before the path grew longer (0.6 ms; the path now takes
-// 200 or 400 ms at 25 MB/s). Blocked at each limit, the sender delivers one window
-// per round trip; the blocked credit-loop samples raise the RTT the window
-// targets, so the window reaches the path's BDP instead of holding the
-// rate at one window per round trip.
+// After a path change the carrier still reports a 0.6 ms minimum. Model a
+// blocked sender delivering one window per RTT at a single clock tick.
+// Only offsets advance, so even multi-GiB BDPs need no payload allocation.
 func TestTuneStaleMinimumRTT(t *testing.T) {
-	for _, ms := range []int{200, 400} {
-		checkTuneRecovery(t, Duration(ms)*Millisecond, uint64(ms)*25_000)
-	}
+	checkTuneRecovery(t, 200*Millisecond, 5_000_000)
+	checkTuneRecovery(t, 400*Millisecond, 10_000_000)
+	checkTuneRecovery(t, 600*Millisecond, 75_000_000)    // 1 Gbit/s
+	checkTuneRecovery(t, 5*Second, 62_500_000)           // 100 Mbit/s
+	checkTuneRecovery(t, 5*Second, 6_250_000_000)        // 10 Gbit/s
+	checkTuneRecovery(t, Millisecond, 100_000_000)       // 800 Gbit/s
+	checkTuneRecovery(t, 100*Millisecond, 5_000_000_000) // 400 Gbit/s
 }
 
 func checkTuneRecovery(t *testing.T, rtt Duration, bdp uint64) {
@@ -60,22 +61,41 @@ func checkTuneRecovery(t *testing.T, rtt Duration, bdp uint64) {
 	c := &s.conn
 	c.win = 1 << 20
 	c.tune = &tuner{}
-	var off uint64
-	now := Time(0)
-	for range 20 {
-		blocked := c.win <= bdp
-		c.tune.sent(s, off, off+1, now, blocked, false)
-		s.now = now
+	off := c.win
+	sampleTune(s, c.tune, off)
+	for i := 0; i < 20 && c.win < bdp; i++ {
+		c.tune.sent(s, off, off+c.win, s.now, true, false)
+		s.now = s.now.Add(rtt)
+		off += c.win
 		sampleTune(s, c.tune, off)
-		now = now.Add(rtt)
-		off += min64(c.win, bdp)
-		s.now = now
-		sampleTune(s, c.tune, off)
-		c.win = s.tuneGrow(c.tune, c.win, 0, ^uint64(0))
+		s.applyConnWindow(s.tuneGrow(c.tune, c.win, 0, ^uint64(0)))
 	}
 	t.Logf("RTT %d ms, window %d B, BDP %d B", rtt/Millisecond, c.win, bdp)
 	if c.win < bdp {
 		t.Fatalf("window %d after 20 round trips, below the path BDP %d", c.win, bdp)
+	}
+}
+
+// Time waiting for approval precedes the trial. Credit waits after the
+// larger window is granted count towards its measured delivery rate.
+func TestTuneDelayedGrowthMeasurement(t *testing.T) {
+	const w = 1 << 20
+	s := &Session{}
+	s.conn.win = w
+	u := &tuner{trial: true}
+	s.conn.tune = u
+	u.delivery.reference = 10 * w
+	s.cfg.WindowPredicate = true
+	s.growConnWindow(2 * w)
+	proposal, _, ok := s.WindowProposal()
+	if !ok || proposal != 2*w {
+		t.Fatal("missing growth proposal")
+	}
+	s.now = Time(500 * Millisecond)
+	s.ApplyWindowProposal(proposal, true)
+	u.delivery.data(s.now.Add(100*Millisecond), 2*w, 2*w, 2*w)
+	if u.delivery.validating || u.delivery.plateau || u.delivery.best != 20*w {
+		t.Fatalf("trial measured from before approval: %+v", u.delivery)
 	}
 }
 
@@ -389,7 +409,7 @@ func TestTunePlateauAndPathChange(t *testing.T) {
 		t.Fatal(u.delivery)
 	}
 	rate(5)
-	u.grew(next, true)
+	u.grew(next, true, u.delivery.at)
 	rate(6)
 	for range 3 {
 		rate(5)
@@ -425,6 +445,16 @@ func TestTunePredicateReplacement(t *testing.T) {
 	s.ApplyWindowProposal(w, true)
 	if s.conn.win != 1<<20 || !s.HasWindowProposal() {
 		t.Fatal("stale approval", s.conn.win)
+	}
+	// The replacement can ask for the same size at the same instant.
+	// Only its own approval should consume the proposal and grow credit.
+	fresh, delta, ok := s.WindowProposal()
+	if !ok || fresh != w || delta != w-s.conn.win {
+		t.Fatal("replacement proposal", fresh, delta, ok)
+	}
+	s.ApplyWindowProposal(fresh, true)
+	if s.conn.win != w || s.HasWindowProposal() {
+		t.Fatal("fresh approval", s.conn.win)
 	}
 }
 

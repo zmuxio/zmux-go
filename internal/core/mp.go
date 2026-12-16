@@ -173,9 +173,7 @@ type attach struct {
 	copyQ                      []*copyRec
 	selfCopyQ                  []*copyRec // copies for p's own copy lane (a single-pipe tier)
 	pingEnds                   []uint64   // outbound positions after unanswered PIPE_PINGs
-	deliverySpace              ackSpace[uint64]
 	pingThrough, combinedPings uint64
-	deliveryEnds               fifo[uint64]       // send-order ends of unacknowledged ack-eliciting records
 	rttIndex, ptoIndex         Deadline[struct{}] // only the maximum durations are queried
 	deadlines                  [pathDeadlineCount]*Deadline[*Pipe]
 	health                     pipeHealth

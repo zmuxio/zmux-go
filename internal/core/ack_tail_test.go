@@ -148,3 +148,60 @@ func TestAckSteady(t *testing.T) {
 		t.Fatalf("ACK steady state: %v allocations", n)
 	}
 }
+
+// A short transfer can fit in one write. The first record gets a prompt
+// ACK and the second waits for the peer's timer.
+func TestDeliveryRateBeforeBatchEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func() *Session
+	}{
+		{"single", capacitySession},
+		{"multipath", capacityMP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.setup()
+			a, p := newAckState(s), s.pipes[0]
+			ol, ps := p.out.lanes[0], &p.out.snd
+			n := uint64(recordPositionBytes(8015))
+			ol.pos = 2 * n
+			w := recWriter{b: &Batch{recs: []recMark{{size: 8015, eliciting: true}, {size: 8015, eliciting: true}}}, anyElic: true, elicEnd: int(ol.pos)}
+			a.onSent(p, ol, 0, &w, 0, aheadSnap{})
+			ack := func(pos uint64, at Duration) {
+				ol.acked = pos
+				a.advanced(p, ol, wire.AckEntry{Position: pos}, Time(at))
+			}
+			ack(n, 4*Millisecond)
+			want := float64(n) * 250
+			if ps.re.value() != want || ps.samples.n != 1 || p.rtt().has || ps.prevOK {
+				t.Fatalf("prefix rate %v, want %v, pending %d, RTT %v, previous %v", ps.re.value(), want, ps.samples.n, p.rtt().has, ps.prevOK)
+			}
+			ack(2*n, 30*Millisecond)
+			if ps.re.value() != want || ps.samples.n != 0 || !p.rtt().has {
+				t.Fatalf("final rate %v, pending %d, RTT %v", ps.re.value(), ps.samples.n, p.rtt().has)
+			}
+		})
+	}
+}
+
+func TestNoDeliveryFromUnqualifiedPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		eliciting bool
+		elapsed   Duration
+	}{
+		{false, 4 * Millisecond}, {true, 0},
+	} {
+		s := capacitySession()
+		a, p := newAckState(s), s.pipes[0]
+		ol := p.out.lanes[0]
+		n := uint64(recordPositionBytes(8015))
+		ol.pos = 2 * n
+		w := recWriter{b: &Batch{recs: []recMark{{size: 8015, eliciting: tc.eliciting}, {size: 8015, eliciting: true}}}, anyElic: true, elicEnd: int(ol.pos)}
+		a.onSent(p, ol, 0, &w, 0, aheadSnap{})
+		ol.acked = n
+		a.advanced(p, ol, wire.AckEntry{Position: n}, Time(tc.elapsed))
+		if p.out.snd.re.hasSample || p.out.snd.samples.n != 1 {
+			t.Fatalf("invalid sample for %+v", tc)
+		}
+	}
+}

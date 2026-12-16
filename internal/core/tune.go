@@ -298,7 +298,7 @@ func (s *Session) tuneGrow(t *tuner, window, maxWindow, allowance uint64) uint64
 	if ceiling > window {
 		t.trial = target < float64(ceiling)
 		if t != s.conn.tune {
-			t.grew(ceiling, t.trial)
+			t.grew(ceiling, t.trial, s.now)
 		}
 	}
 	return max(window, ceiling)
@@ -508,7 +508,7 @@ func (s *Session) applyConnWindow(w uint64) {
 	if w > c.win {
 		c.win = w
 		if t := c.tune; t != nil {
-			t.grew(w, t.trial)
+			t.grew(w, t.trial, s.now)
 		}
 	}
 	s.connCreditChanged()

@@ -92,11 +92,11 @@ func TestBudgetObservationLifetimes(t *testing.T) {
 	b := NewBudget(1 << 20)
 	s.cfg.Budget = b
 	records := []recMark{{size: 12, eliciting: true}, {size: 12, eliciting: true}}
-	a.sentDeliveryRecords(s, 0, records)
-	if a.deliverySpace.paid != a.deliverySpace.price(1) || b.Used() != a.deliverySpace.paid {
+	p.out.snd.sentDeliveryRecords(s, 0, records)
+	if p.out.snd.deliverySpace.paid != p.out.snd.deliverySpace.price(1) || b.Used() != p.out.snd.deliverySpace.paid {
 		t.Fatal("delivery page")
 	}
-	if !a.ackedDeliveryRecords(s, 2*uint64(recordPositionBytes(12))) || b.Used() != a.deliverySpace.price(1) {
+	if p.out.snd.ackedDeliveryRecords(s, 2*uint64(recordPositionBytes(12))) == 0 || b.Used() != p.out.snd.deliverySpace.price(1) {
 		t.Fatal("delivery burst")
 	}
 	s.TrimIdleWriter(p.id, 0)
@@ -124,17 +124,17 @@ func TestBudgetObservationLifetimes(t *testing.T) {
 	if a.pingsAnswered != 2 {
 		t.Fatal("group never settled")
 	}
-	a.sentDeliveryRecords(s, 0, records)
-	if a.deliveryEnds.n != 0 || b.Used() != 0 {
+	p.out.snd.sentDeliveryRecords(s, 0, records)
+	if p.out.snd.deliveryEnds.n != 0 || b.Used() != 0 {
 		t.Fatal("unfunded delivery")
 	}
 	if !b.SetLimit(1 << 20) {
 		t.Fatal("limit")
 	}
 	s.recordPing(a, 3)
-	a.sentDeliveryRecords(s, 0, records)
+	p.out.snd.sentDeliveryRecords(s, 0, records)
 	p.out.snd.re.recordRate(s, 1e8, false, true, 0, 0, nil)
-	if b.Used() != 8+a.deliverySpace.price(1)+uint64(unsafe.Sizeof(rateSmp{})) {
+	if b.Used() != 8+p.out.snd.deliverySpace.price(1)+uint64(unsafe.Sizeof(rateSmp{})) {
 		t.Fatal("rate charge", b.Used())
 	}
 	s.releaseAckStorage(p)

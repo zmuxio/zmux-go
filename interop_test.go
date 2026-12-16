@@ -266,8 +266,18 @@ var interopPSK = []byte("zmux interop pre-shared key 0123")
 
 func interopAnyMode(RecordPolicyInput, RecordMode, any) bool { return true }
 
+const interopSpreadTurn = 1 << 20
+
 func interopMPConfig() *Config {
-	return &Config{EnableDatagrams: true, SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{PSK: interopPSK, EndToEnd: true}, AllowRecordMode: interopAnyMode}
+	return &Config{
+		EnableDatagrams: true,
+		SessionPolicy:   SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}},
+		PipeAuth:        PipeAuth{PSK: interopPSK, EndToEnd: true},
+		AllowRecordMode: interopAnyMode,
+		// A paced pipe can miss later turns. Give each pipe a full turn
+		// at the initial rate, without duplicating the first chunk.
+		SchedulerParams: SchedulerParams{SpreadChunk: interopSpreadTurn, Redundancy: SwitchOff},
+	}
 }
 
 // spreadCheck sends bulk with round-robin spreading and checks that every
@@ -289,9 +299,10 @@ func spreadCheck(t *testing.T, ctx context.Context, c *Conn) {
 		})
 	}
 	c.SetScheduler(SchedulerSpreadRoundRobin())
-	before := map[uint64]uint64{}
+	defer c.SetScheduler(nil)
+	before := map[PipeID]uint64{}
 	for _, p := range c.PipeStats() {
-		before[uint64(p.PipeID)] = p.BytesSent
+		before[p.PipeID] = p.BytesSent
 	}
 	msg := make([]byte, 16<<20)
 	_, _ = rand.Read(msg)
@@ -299,15 +310,15 @@ func spreadCheck(t *testing.T, ctx context.Context, c *Conn) {
 		t.Fatal("multipath echo mismatch")
 	}
 	ps := c.PipeStats()
-	if len(ps) < 2 {
-		t.Fatalf("pipes: %d", len(ps))
+	if len(ps) < 2 || len(ps) != len(before) {
+		t.Fatalf("pipes changed during echo: before %v, after %+v", before, ps)
 	}
 	for _, p := range ps {
-		if p.BytesSent-before[uint64(p.PipeID)] < 1<<20 {
-			t.Fatalf("pipe %d carried %d bytes; stats: %+v", p.PipeID, p.BytesSent-before[uint64(p.PipeID)], ps)
+		prior, ok := before[p.PipeID]
+		if !ok || p.BytesSent < prior || p.BytesSent-prior < interopSpreadTurn {
+			t.Fatalf("pipe %d did not carry a full turn: before %v, after %+v", p.PipeID, before, ps)
 		}
 	}
-	c.SetScheduler(nil)
 }
 
 func TestInteropMultipathClient(t *testing.T) {

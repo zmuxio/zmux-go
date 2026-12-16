@@ -199,9 +199,7 @@ func (s *Session) TrimIdleWriter(pipe, lane uint64) {
 		return
 	}
 	p.out.snd.sampleSpace.park(s, &p.out.snd.samples)
-	if p.mp != nil {
-		p.mp.deliverySpace.park(s, &p.mp.deliveryEnds)
-	}
+	p.out.snd.deliverySpace.park(s, &p.out.snd.deliveryEnds)
 	if l := p.out.lane(lane); l != nil {
 		if l.log.n == 0 && l.frozen == nil {
 			l.log.release()
@@ -238,6 +236,7 @@ func (s *Session) trimPeak() {
 	for _, p := range s.pipes {
 		if p.out != nil {
 			p.out.snd.sampleSpace.reclaim(s, &p.out.snd.samples)
+			p.out.snd.deliverySpace.reclaim(s, &p.out.snd.deliveryEnds)
 			for _, l := range p.out.lanes {
 				l.segs.reclaim()
 				if l.log.n == 0 && l.frozen == nil {
@@ -246,9 +245,6 @@ func (s *Session) trimPeak() {
 				l.answers.reclaim()
 				l.activitySpace.reclaim(s, &l.activity)
 			}
-		}
-		if p.mp != nil {
-			p.mp.deliverySpace.reclaim(s, &p.mp.deliveryEnds)
 		}
 	}
 	if m := s.mp; m != nil && len(m.gaps.refs) == 0 {

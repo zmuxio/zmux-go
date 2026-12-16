@@ -37,36 +37,6 @@ func (s *Session) activeStallDeadline(p *Pipe) Time {
 	return minT(s.ackStallDeadline(p), p.mp.writeDue)
 }
 
-func (a *attach) sentDeliveryRecords(s *Session, pos uint64, records []recMark) {
-	for _, record := range records {
-		pos += uint64(recordPositionBytes(record.size))
-		if !record.eliciting {
-			continue
-		}
-		if n := a.deliveryEnds.n; n == ackKeepMany || !a.deliverySpace.push(s, &a.deliveryEnds, pos) {
-			// A coarser entry can delay evidence, but never credits an
-			// acknowledgement for an ack-eliciting record it did not cover.
-			if n != 0 {
-				*a.deliveryEnds.at(n - 1) = pos
-			}
-		}
-	}
-}
-
-func (a *attach) ackedDeliveryRecords(s *Session, cum uint64) bool {
-	i := 0
-	for i < a.deliveryEnds.n && *a.deliveryEnds.at(i) <= cum {
-		i++
-	}
-	if i == 0 {
-		return false
-	}
-	current := *a.deliveryEnds.at(i - 1) > a.health.send.startPosition
-	a.deliveryEnds.drop(i)
-	a.deliverySpace.settle(s, &a.deliveryEnds)
-	return current
-}
-
 // deliveryUntil is the half-open window of current cumulative ACK evidence.
 // A path waiting for local carrier capacity can still prove delivery.
 func (s *Session) deliveryUntil(p *Pipe) Time {
