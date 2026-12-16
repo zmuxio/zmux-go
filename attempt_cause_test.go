@@ -42,7 +42,7 @@ func wantCause(t *testing.T, seen <-chan causeRecord, cause AttemptCause, stage 
 // TestOpenRequestCausePerPath checks the cause each start path hands to
 // the opener (audit item 4).
 func TestOpenRequestCausePerPath(t *testing.T) {
-	setup := func(t *testing.T, edit func(*Config)) (*mpEnv, func(time.Duration)) {
+	setup := func(t *testing.T, edit func(*Config)) *mpEnv {
 		t.Helper()
 		clk, client, server := fakeConfigs(func(c *Config) {
 			c.MaxIdleTimeout = -1
@@ -52,7 +52,7 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
-		return env, func(d time.Duration) { advanceClock(clk, d) }
+		return env
 	}
 	controller := func(t *testing.T, env *mpEnv, cache *CarrierCache, open CarrierOpener) *SessionController {
 		t.Helper()
@@ -72,7 +72,7 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 
 	t.Run("bootstrap", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			env, _ := setup(t, nil)
+			env := setup(t, nil)
 			seen := make(chan causeRecord, 4)
 			ctl := controller(t, env, nil, causeOpener(env, seen, nil))
 			c, _, err := ctl.Open(t.Context(), &Config{ClockDomain: env.client.clk.domain, PipeAuth: mpConfig().PipeAuth}, SessionTarget{})
@@ -85,7 +85,7 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 	})
 	t.Run("growth", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			env, _ := setup(t, nil)
+			env := setup(t, nil)
 			cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: env.client.clk.domain})
 			seen := make(chan causeRecord, 4)
 			ctl := controller(t, env, cache, causeOpener(env, seen, errors.New("refused")))
@@ -98,7 +98,7 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 	})
 	t.Run("recovery", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			env, _ := setup(t, func(c *Config) { c.ResumeTimeout = time.Minute })
+			env := setup(t, func(c *Config) { c.ResumeTimeout = time.Minute })
 			dropBootstrapSend(t, env)
 			synctest.Wait()
 			seen := make(chan causeRecord, 4)
@@ -111,7 +111,7 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 	})
 	t.Run("replace", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			env, _ := setup(t, nil)
+			env := setup(t, nil)
 			seen := make(chan causeRecord, 4)
 			ctl := controller(t, env, nil, causeOpener(env, seen, nil))
 			target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q", Count: 1, Directions: Both, Candidates: []TargetCandidate{{ID: "c"}}}}}}}
@@ -131,7 +131,7 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 	})
 	t.Run("manual", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			env, _ := setup(t, nil)
+			env := setup(t, nil)
 			seen := make(chan causeRecord, 4)
 			tx := testChange(t, env.client, []MemberSpec{testMemberSpec("", Both)})
 			a, err := tx.StartMember(0, causeOpener(env, seen, nil))
