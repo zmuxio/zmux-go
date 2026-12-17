@@ -39,6 +39,7 @@ type Config struct {
 	// session: a client sends early streams in carrier early data under
 	// them; nil: none.
 	EarlyRemembered *wire.Params
+	ShapeFactory    Factory // initial factory, installed with ShapeBudget
 	SessionPolicy   SessionPolicy
 	// Test hooks; never set from production configuration.
 	Test TestHooks

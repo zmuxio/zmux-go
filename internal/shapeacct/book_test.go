@@ -251,6 +251,8 @@ func TestEvictedAccountEndsAttachmentShares(t *testing.T) {
 	sc := NewScope()
 	b.Attach(sc)
 	x := balanceBudget("x", shaping.Account{Ceiling: 100, Initial: 100})
+	x.Accounts["pipe"] = shaping.Account{Scope: shaping.ScopePipe, Kind: shaping.KindBalance, Ceiling: 100, Initial: 100}
+	x.Charges["x"] = append(x.Charges["x"], []string{"pipe"})
 	b.Install(&x, &l)
 	var pm Payment
 	b.Pay(&pm, sc, b.Charge(shaping.ClassRecord, 0), 10)
@@ -265,6 +267,15 @@ func TestEvictedAccountEndsAttachmentShares(t *testing.T) {
 			many.Charges[name] = [][]string{{name}}
 		}
 		b.Install(&many, &l)
+	}
+	pipe := shaping.Budget{Accounts: map[string]shaping.Account{}}
+	for i := range shaping.MaxAccounts {
+		pipe.Accounts[fmt.Sprintf("p%d", i)] = shaping.Account{Scope: shaping.ScopePipe, Kind: shaping.KindOpen}
+	}
+	b.Install(&pipe, &l)
+	b.Install(nil, &l)
+	if _, ok := b.Readings(nil).Accounts["pipe"]; ok {
+		t.Error("evicted pipe account still has a session reading")
 	}
 	b.Install(&x, &l)
 	if got := b.Readings(sc).Accounts["x"]; got.ConsumedBytes != 0 {
@@ -380,5 +391,119 @@ func TestReplacementKeepsUnchangedCharge(t *testing.T) {
 	b.Install(&moved, &l)
 	if b.Charge(shaping.ClassRecord, 0) == c {
 		t.Fatal("a charge of another account kept its identity")
+	}
+}
+
+func TestEstablishChargeAcrossBudgets(t *testing.T) {
+	from := headBudget()
+	var h Handshake
+	writes := shaping.HandshakeWrites{}
+	c, _ := shaping.NewInstalled(from).Charge("head")
+	h.Allowance(from, shaping.Limits{}, writes[:1], c)
+	writes[0].At, writes[0].Charge, writes[0].Extra = time.Unix(1, 0), c, 40
+	to := from.Clone()
+	to.Accounts["aaa"] = shaping.Account{Kind: shaping.KindOpen}
+	to.Charges["aaa"] = [][]string{{"aaa"}}
+	var b Book
+	b.Install(&to, &shaping.Limits{})
+	sc := NewScope()
+	b.Attach(sc)
+	if !b.TransferHandshake(sc, writes[:], func(*shaping.HandshakeWrite) int64 { return 0 }) {
+		t.Fatal("charge with a different handle should transfer")
+	}
+	if a := b.Readings(nil).Accounts; a["head"].ConsumedBytes != 40 || a["handshake"].ConsumedBytes != 0 {
+		t.Fatalf("paid by handle instead of charge: %+v", a)
+	}
+}
+
+func TestFrozenReadingsAcrossReplacements(t *testing.T) {
+	var b Book
+	l := shaping.Limits{}
+	sc := NewScope()
+	b.Attach(sc)
+	b.StartLightweight()
+	at := func(*shaping.HandshakeWrite) int64 { return 0 }
+	writes := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Extra: 248}}
+	if !b.TransferHandshake(sc, writes, at) {
+		t.Fatal("handshake refused")
+	}
+	balance := balanceBudget("handshake", shaping.Account{Initial: 100000, Ceiling: 100000})
+	b.Install(&balance, &l)
+	for _, scope := range []*Scope{nil, sc} {
+		r := b.Readings(scope).Accounts
+		if r["handshake"].ConsumedBytes != 0 || r["handshake.direction.open"].ConsumedBytes != 248 {
+			t.Errorf("after replacement: %+v", r)
+		}
+	}
+	pipe := balanceBudget("handshake", shaping.Account{Scope: shaping.ScopePipe, Initial: 100, Ceiling: 100})
+	b.Install(&pipe, &l)
+	writes[0].Extra = 40
+	if !b.TransferHandshake(sc, writes, at) {
+		t.Fatal("pipe handshake refused")
+	}
+	b.Install(nil, &l)
+	r := b.Readings(nil).Accounts
+	if r["handshake"].ConsumedBytes != 40 || r["handshake.direction.open"].ConsumedBytes != 248 ||
+		r["handshake.direction.balance"].Balance != 100000 || r["handshake.direction.balance"].Left != 0 {
+		t.Errorf("disabled: %+v", r)
+	}
+	light := shaping.Lightweight()
+	b.Install(&light, &l)
+	for _, scope := range []*Scope{nil, sc} {
+		r := b.Readings(scope).Accounts
+		if _, duplicate := r["handshake.direction.open"]; duplicate || r["handshake"].ConsumedBytes != 248 ||
+			r["handshake.pipe.balance"].ConsumedBytes != 40 {
+			t.Errorf("after thaw: %+v", r)
+		}
+	}
+}
+
+// A default is a selection too. A different session default must not
+// redirect it, and a missing or changed second charge rolls back both.
+func TestEstablishDefaultAndRedirect(t *testing.T) {
+	from := headBudget()
+	var h Handshake
+	var writes shaping.HandshakeWrites
+	explicit, _ := shaping.NewInstalled(from).Charge("handshake")
+	for i, c := range []shaping.Charge{0, explicit} {
+		w := &writes[i]
+		w.Allowance = h.Allowance(from, shaping.Limits{}, writes[:i+1], c)
+		w.At, w.Charge, w.Extra = time.Unix(1, 0), c, 20
+	}
+	to := from.Clone()
+	to.Defaults[shaping.ClassHandshake] = "ongoing"
+	l := shaping.Limits{Accounts: map[string]shaping.Account{"cap": {Initial: 50, Ceiling: 50}},
+		Require: []shaping.Requirement{{Account: "cap"}}}
+	var b Book
+	b.Install(&to, &l)
+	sc := NewScope()
+	b.Attach(sc)
+	at := func(*shaping.HandshakeWrite) int64 { return 0 }
+	if !b.TransferHandshake(sc, writes[:], at) {
+		t.Fatal("compatible charges refused")
+	}
+	r := b.Readings(nil)
+	if r.Accounts["head"].ConsumedBytes != 20 || r.Accounts["handshake"].ConsumedBytes != 20 ||
+		r.Accounts["ongoing"].ConsumedBytes != 0 || r.Local["cap"].ConsumedBytes != 40 {
+		t.Fatalf("changed default: %+v", r)
+	}
+	for _, chains := range [][][]string{{{"ongoing"}}, nil} {
+		if chains == nil {
+			delete(to.Charges, "handshake")
+		} else {
+			to.Charges["handshake"] = chains
+		}
+		var receiver Book
+		receiver.Install(&to, &l)
+		sc := NewScope()
+		receiver.Attach(sc)
+		if receiver.TransferHandshake(sc, writes[:], at) {
+			t.Fatalf("accepted changed charge %v", chains)
+		}
+		r := receiver.Readings(nil)
+		if r.Accounts["head"].CreditedBytes != 0 || r.Accounts["ongoing"].ConsumedBytes != 0 ||
+			r.Local["cap"].Left != 50 || receiver.Readings(sc).Accounts != nil {
+			t.Fatalf("partial transfer: %+v", r)
+		}
 	}
 }

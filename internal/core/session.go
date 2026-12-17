@@ -356,6 +356,7 @@ func New(cfg Config, now Time) *Session {
 	} else {
 		s.installAccounts()
 	}
+	s.installFactory(cfg.ShapeFactory, nil)
 	if s.cfg.Local.MaxRecordSize == 0 {
 		s.cfg.Local.MaxRecordSize = wire.DefaultMaxRecordSize
 	}

@@ -286,3 +286,105 @@ func TestEstablishShapingHidesAppData(t *testing.T) {
 		}
 	}
 }
+
+func establishBudget() shaping.Budget {
+	balance := shaping.Account{Kind: shaping.KindBalance, Initial: 100000, Ceiling: 100000}
+	return shaping.Budget{
+		Accounts: map[string]shaping.Account{"wire": balance, "handshake": balance},
+		Charges:  map[string][][]string{"wire": {{"wire"}}, "handshake": {{"handshake"}}},
+		Defaults: map[shaping.UnitClass]string{
+			shaping.ClassRecord: "wire", shaping.ClassDatagram: "wire",
+			shaping.ClassCover: "wire", shaping.ClassHandshake: "handshake",
+		},
+	}
+}
+
+type firstRecordPadding struct{}
+
+func (firstRecordPadding) Capabilities() shaping.Caps               { return shaping.CapPlan }
+func (firstRecordPadding) OnEvent(*shaping.Event, *shaping.Effects) {}
+func (firstRecordPadding) BeginRecords() shaping.RecordCursor {
+	return shaping.RecordFunc(func(v shaping.RecordView) (p shaping.RecordPlan) {
+		if v.Seq == 0 {
+			p.Pad = 113
+		}
+		return p
+	})
+}
+
+func TestEstablishSessionBudget(t *testing.T) {
+	t.Run("same", func(t *testing.T) { checkEstablishBudget(t, false) })
+	t.Run("reordered", func(t *testing.T) { checkEstablishBudget(t, true) })
+}
+
+func checkEstablishBudget(t *testing.T, reordered bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	f := newFixture(t)
+	sh := byName(map[string]int{"establish/hello": 1500, "establish/reply": 1450, "establish/finish": 800})
+	f.client.Shaper, f.server.Shaper = sh, sh
+	f.client.ShapingBudget, f.server.ShapingBudget = establishBudget(), establishBudget()
+	if reordered {
+		// Handle 2 in seal selects handshake, but in the session it
+		// selects wire. The session must resolve the original selection.
+		f.client.ShapingBudget.Charges["extra"] = [][]string{{"wire"}}
+		f.client.Shaper = func(v *shaping.HandshakeView, p *shaping.UnitPlan) bool {
+			p.Charge, _ = v.Charges.Charge("handshake")
+			return sh(v, p)
+		}
+	}
+	cfg := &zmux.Config{Shaping: &zmux.ShapingPolicy{
+		Factory:         func(zmux.ShapedPipe) shaping.Shaper { return firstRecordPadding{} },
+		DirectionBudget: func(zmux.Role) func() shaping.Budget { return establishBudget },
+	}}
+	reply := make(chan shaping.HandshakeWrites, 1)
+	// Exercise both a stable selection and a one-shot selection. A
+	// second lookup would lose the latter after the FirstBytes offer.
+	selected := cfg
+	l, addr := listen(t, ctx, &zmux.ListenerConfig{
+		SessionConfig: func(context.Context, *zmux.CarrierInfo, any) (*zmux.Config, error) {
+			c := selected
+			if !reordered {
+				selected = nil
+			}
+			return c, nil
+		},
+		WrapPipe: zmux.WrapPipeFunc(func(ctx context.Context, p zmux.PipeIO, h zmux.PipeHint) (zmux.PipeIO, error) {
+			q, err := f.server.WrapPipe(ctx, p, h)
+			reply <- q.HandshakeWrites
+			return q, err
+		}),
+	})
+	p, err := seal.Establish(ctx, zmux.NetPipe(dial(t, addr)), &f.client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := zmux.Start(ctx, p, zmux.RoleClient, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Abort(0, "")
+	server, err := l.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Abort(0, "")
+	// A round trip after the first records ensures both writers have
+	// settled their own record padding.
+	if _, err := client.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check := func(side string, c *zmux.Conn, writes shaping.HandshakeWrites) {
+		t.Helper()
+		want := writes[0].Extra + writes[1].Extra
+		a := c.ShapingReadings().Accounts
+		if _, ongoing := a["ongoing"]; ongoing || len(a) != 2 || want == 0 || a["handshake"].ConsumedBytes != want ||
+			a["handshake"].CreditedBytes != 100000 || a["handshake"].Left != 100000-want ||
+			a["wire"].CreditedBytes != 100000 || a["wire"].ConsumedBytes != 113 {
+			t.Errorf("%s: want handshake %d and wire 113, got %+v", side, want, a)
+		}
+	}
+	check("server", server, <-reply)
+	check("client", client, p.HandshakeWrites)
+}

@@ -433,6 +433,25 @@ type HandshakeWrite struct {
 	Allowance, Extra uint64
 	Delay            time.Duration
 	Charge           Charge
+	// Binding identifies the charge across budget installations. Without
+	// one, Charge must already belong to the receiving session.
+	Binding *HandshakeCharge
+}
+
+// HandshakeCharge identifies the budget charge selected for an Establish
+// message, including a default selected by the sender. Its handle may differ
+// at attachment. The session must have the same named charge and account
+// chains, and applies its own balances and local limits.
+type HandshakeCharge struct {
+	Name   string
+	Chains [][]AccountIdentity
+}
+
+// AccountIdentity identifies an account across budget installations.
+type AccountIdentity struct {
+	Name  string
+	Scope AccountScope
+	Kind  AccountKind
 }
 
 // HandshakeWrites holds the at most two outbound messages of an Establish.
@@ -600,6 +619,10 @@ type Meters struct {
 }
 
 // Readings are the account readings of a session or of one pipe.
+// In both maps a name selects the current account, or the last one frozen
+// if there is no current account. Other retained instances of the same
+// name use "name.scope.kind" (for example "handshake.direction.open").
+// Each instance appears once. Dots are not valid in account names.
 type Readings struct {
 	Accounts map[string]AccountMeters // the budget's accounts, by name
 	Local    map[string]AccountMeters // the accounts of the local limits

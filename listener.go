@@ -1067,9 +1067,15 @@ func (l *Listener) classify(ctx context.Context, hint PipeHint, wait *attachment
 				l.countSetupFailure()
 				return err
 			}
-			if carried {
+			switch {
+			case carried:
 				wait.boot = bp
-			} else {
+			case !bp.taken:
+				// A shaped first record stays with the session. The layer
+				// already selected its configuration and drew its budget.
+				wait.boot = bp
+				l.present(ctx, p, bp, false)
+			default:
 				bp.release()
 			}
 		}

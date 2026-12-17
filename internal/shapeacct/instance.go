@@ -110,7 +110,7 @@ func newScope(pipe bool) *Scope {
 // inst is one account of one scope instance.
 type inst struct {
 	sc     *Scope
-	sum    *counts // a pipe account: the session's sum over attachments
+	sum    *pipeSum // a pipe account: the session's sum over attachments
 	key    key
 	def    shaping.Account // the parameters in force, or those it was frozen with
 	m      counts
@@ -139,23 +139,27 @@ type inst struct {
 func (a *inst) add(i int, n uint64) {
 	a.m[i] = satAdd(a.m[i], n)
 	if a.sum != nil {
-		a.sum[i] = satAdd(a.sum[i], n)
+		a.sum.counts[i] = satAdd(a.sum.counts[i], n)
 	}
 }
 
 func (a *inst) sub(i int, n uint64) {
 	a.m[i] -= min(n, a.m[i])
 	if a.sum != nil {
-		a.sum[i] -= min(n, a.sum[i])
+		a.sum.counts[i] -= min(n, a.sum.counts[i])
 	}
 }
 
 // dropSum takes what the instance counted out of the session's sum over
 // attachments: its readings end.
-func (a *inst) dropSum() {
+func (a *inst) dropSum(b *Book) {
 	if a.sum != nil {
 		for i, n := range a.m {
-			a.sum[i] -= min(n, a.sum[i])
+			a.sum.counts[i] -= min(n, a.sum.counts[i])
+		}
+		a.sum.instances--
+		if a.sum.instances == 0 {
+			delete(b.sums, a.key)
 		}
 		a.sum = nil
 	}

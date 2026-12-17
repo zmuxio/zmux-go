@@ -98,7 +98,9 @@ type ClientConfig struct {
 	ShapingLimits shaping.Limits
 	// ShapingBudget is the direction budget the session the carrier joins
 	// sends under; its handshake charges pay the optional bytes of the
-	// messages. The zero Budget is Lightweight.
+	// messages. The zero Budget is Lightweight. When attaching, a padded
+	// message requires the same charge name and account chains, even for
+	// a default charge. The session applies its own credit and limits.
 	ShapingBudget shaping.Budget
 	// MaxAppData bounds the application data of a received message; zero is
 	// proto.DefaultMaxAppData, negative no bound beyond the message.
@@ -414,7 +416,7 @@ func shape(ctx context.Context, s shaping.HandshakeShaper, l shaping.Limits, bud
 	}
 	noise := hs.EmptyMessageLen() + proto.PayloadLen(*pl)
 	w := head + noise + max(p.WriteOverhead, 0)
-	admitted := acct.Allowance(budget, l, writes[:index], plan.Charge)
+	admitted := acct.Allowance(budget, l, writes[:index+1], plan.Charge)
 	room := shaping.HandshakeRoom(w, int(min(uint64(max(join.HandshakeFloor-head-noise, 0)), admitted)), &plan)
 	writes[index].Allowance, writes[index].Charge = uint64(room), plan.Charge
 	if v, ok := join.FitValue(room); ok {

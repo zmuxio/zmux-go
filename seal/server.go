@@ -133,7 +133,9 @@ type ServerConfig struct {
 	ShapingLimits shaping.Limits
 	// ShapingBudget is the direction budget the session the carrier joins
 	// sends under; its handshake charges pay the optional bytes of the
-	// messages. The zero Budget is Lightweight.
+	// messages. The zero Budget is Lightweight. When attaching, a padded
+	// message requires the same charge name and account chains, even for
+	// a default charge. The session applies its own credit and limits.
 	ShapingBudget shaping.Budget
 	// HandshakeLimits limits concurrent reply construction. Nil uses a limit
 	// for this configuration of max(GOMAXPROCS, 2). Half the total, rounded

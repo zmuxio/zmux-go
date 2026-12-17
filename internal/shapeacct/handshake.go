@@ -44,7 +44,7 @@ func (b *Book) reserveHandshake(sc *Scope, writes []shaping.HandshakeWrite, pms 
 	}
 	for i := from; i < len(writes); i++ {
 		u := &writes[i]
-		if u.At.IsZero() || u.Extra == 0 || b.Pay(&pms[i], sc, b.Charge(shaping.ClassHandshake, u.Charge), u.Extra) == u.Extra {
+		if u.At.IsZero() || u.Extra == 0 || b.Pay(&pms[i], sc, b.handshakeCharge(u), u.Extra) == u.Extra {
 			continue
 		}
 		for j := i; j >= 0; j-- {
@@ -54,6 +54,45 @@ func (b *Book) reserveHandshake(sc *Scope, writes []shaping.HandshakeWrite, pms 
 		return false
 	}
 	return true
+}
+
+// handshakeCharge resolves a sender's selection in this installation. A
+// missing or redirected charge cannot pay. Local chains belong to the
+// receiving session and follow the budget chains.
+func (b *Book) handshakeCharge(u *shaping.HandshakeWrite) *Charge {
+	src := u.Binding
+	if src == nil {
+		return b.Charge(shaping.ClassHandshake, u.Charge)
+	}
+	h, ok := b.names.Charge(src.Name)
+	if !ok {
+		return nil
+	}
+	c := b.Charge(shaping.ClassHandshake, h)
+	chains := c.policyChains()
+	if len(chains) != len(src.Chains) {
+		return nil
+	}
+	for i, ch := range chains {
+		if len(src.Chains[i]) != len(ch.accounts) {
+			return nil
+		}
+		for j, r := range ch.accounts {
+			if b.defs[policyTable][r.idx].identity() != src.Chains[i][j] {
+				return nil
+			}
+		}
+	}
+	return c
+}
+
+func (c *Charge) policyChains() []chain {
+	for i, ch := range c.chains {
+		if ch.accounts[0].table == localTable {
+			return c.chains[:i]
+		}
+	}
+	return c.chains
 }
 
 // Handshake is what the messages of one Establish pay before the session
@@ -67,17 +106,39 @@ type Handshake struct {
 }
 
 // Allowance is what the charge c admits for the optional bytes of the next
-// message, after the completed messages in prior. budget and l are those
-// of the Establish: the first message starts its accounts under them.
-func (h *Handshake) Allowance(budget shaping.Budget, l shaping.Limits, prior []shaping.HandshakeWrite, c shaping.Charge) uint64 {
+// message, after the completed messages in writes. A final unwritten
+// message receives the charge binding for transfer to the session.
+func (h *Handshake) Allowance(budget shaping.Budget, l shaping.Limits, writes []shaping.HandshakeWrite, c shaping.Charge) uint64 {
 	if h.sc == nil {
 		h.sc = NewScope()
 		h.b.Attach(h.sc)
 		h.b.Install(&budget, &l)
 	}
+	prior := writes
+	if n := len(writes); n > 0 && writes[n-1].At.IsZero() {
+		prior = writes[:n-1]
+	}
 	if len(prior) > len(h.held) || !h.b.reserveHandshake(h.sc, prior, h.held[:len(prior)], h.reserved) {
 		return 0
 	}
 	h.reserved = max(h.reserved, len(prior))
-	return h.b.Room(h.sc, h.b.Charge(shaping.ClassHandshake, c))
+	charge := h.b.Charge(shaping.ClassHandshake, c)
+	room := h.b.Room(h.sc, charge)
+	if room != 0 && len(prior) < len(writes) {
+		name := budget.Resolved().Defaults[shaping.ClassHandshake]
+		if c != 0 {
+			name = h.b.names.Charges()[c-1]
+		}
+		chains := charge.policyChains()
+		binding := &shaping.HandshakeCharge{Name: name, Chains: make([][]shaping.AccountIdentity, len(chains))}
+		for i, ch := range chains {
+			ids := make([]shaping.AccountIdentity, len(ch.accounts))
+			for j, r := range ch.accounts {
+				ids[j] = h.b.defs[policyTable][r.idx].identity()
+			}
+			binding.Chains[i] = ids
+		}
+		writes[len(prior)].Binding = binding
+	}
+	return room
 }

@@ -34,6 +34,13 @@ const (
 
 type counts [countN]uint64
 
+// pipeSum stays readable while any attachment, retired ones included,
+// contributes an instance. Discard and frozen eviction remove instances.
+type pipeSum struct {
+	counts
+	instances int
+}
+
 // use is what the units of one attachment paid from a direction account.
 type use struct {
 	reserved, consumed, unresolved, short uint64
@@ -58,6 +65,10 @@ type key struct {
 type def struct {
 	name string
 	a    shaping.Account
+}
+
+func (d *def) identity() shaping.AccountIdentity {
+	return shaping.AccountIdentity{Name: d.name, Scope: d.a.Scope, Kind: d.a.Kind}
 }
 
 // ident is the account a name reads when no budget defines it.
@@ -86,7 +97,7 @@ type Charge struct{ chains []chain }
 
 type accountTables struct {
 	names   *shaping.Installed
-	sums    map[key]*counts
+	sums    map[key]*pipeSum
 	last    [tables]map[string]ident
 	defs    [tables][]def
 	charges [shaping.UnitClasses][]*Charge // 0: the class default; then by shaping.Charge
@@ -297,7 +308,7 @@ func (b *Book) same(old *[tables][]def, o, c *Charge) bool {
 				return false
 			}
 			dx, dy := &old[x[j].table][x[j].idx], &b.defs[y[j].table][y[j].idx]
-			if dx.name != dy.name || dx.a.Kind != dy.a.Kind || dx.a.Scope != dy.a.Scope {
+			if dx.identity() != dy.identity() {
 				return false
 			}
 		}
@@ -395,12 +406,13 @@ func (b *Book) installScope(sc *Scope) {
 				if sc.pipe {
 					a.sum = b.sums[k]
 					if a.sum == nil {
-						a.sum = new(counts)
+						a.sum = new(pipeSum)
 						if b.sums == nil {
-							b.sums = make(map[key]*counts)
+							b.sums = make(map[key]*pipeSum)
 						}
 						b.sums[k] = a.sum
 					}
+					a.sum.instances++
 				}
 				if sc.all == nil {
 					sc.all = make(map[key]*inst)
@@ -446,15 +458,21 @@ func (b *Book) installScope(sc *Scope) {
 			delete(sc.all, oldest.key)
 			sc.frozen[t]--
 			oldest.end(b)
-			oldest.dropSum()
-			if !sc.pipe {
+			scope := shaping.ScopeDirection
+			if sc.pipe {
+				oldest.dropSum(b)
+				if b.sums[oldest.key] != nil {
+					continue
+				}
+				scope = shaping.ScopePipe
+			} else {
 				// What the attachments paid from it ends with it too.
 				for _, x := range b.scopes {
 					delete(x.uses, oldest.key)
 				}
-				if id, ok := b.last[t][oldest.key.name]; ok && id.kind == oldest.key.kind && id.scope == shaping.ScopeDirection {
-					delete(b.last[t], oldest.key.name)
-				}
+			}
+			if b.last[t][oldest.key.name] == (ident{scope, oldest.key.kind}) {
+				delete(b.last[t], oldest.key.name)
 			}
 		}
 	}
@@ -492,7 +510,7 @@ func (b *Book) Discard(sc *Scope) {
 	b.scopes = slices.DeleteFunc(b.scopes, func(x *Scope) bool { return x == sc })
 	for _, a := range sc.all {
 		a.live, a.ended = false, true
-		a.dropSum()
+		a.dropSum(b)
 	}
 	clear(sc.all)
 	clear(sc.uses)
@@ -888,16 +906,15 @@ func (b *Book) Readings(sc *Scope) shaping.Readings {
 	}
 	for t := range b.defs {
 		m := make(map[string]shaping.AccountMeters)
-		read := func(name string, id ident, defined bool) {
-			k := key{name, id.kind, t == localTable}
+		read := func(name string, k key, scope shaping.AccountScope, defined bool) {
 			switch {
-			case id.scope == shaping.ScopeDirection && sc == nil:
+			case scope == shaping.ScopeDirection && sc == nil:
 				if a := b.dir.all[k]; a != nil {
 					m[name] = a.reading(b)
 				}
-			case id.scope == shaping.ScopeDirection:
+			case scope == shaping.ScopeDirection:
 				// A pipe reports what its own units paid.
-				r := shaping.AccountMeters{Scope: id.scope, Kind: id.kind}
+				r := shaping.AccountMeters{Scope: scope, Kind: k.kind}
 				if u := sc.uses[k]; u != nil && (defined || u.paid) {
 					r.ReservedBytes, r.ConsumedBytes, r.UnresolvedBytes, r.ShortBytes = u.reserved, u.consumed, u.unresolved, u.short
 				} else if !defined {
@@ -906,7 +923,7 @@ func (b *Book) Readings(sc *Scope) shaping.Readings {
 				m[name] = r
 			case sc == nil:
 				// The sum over the attachments, retired ones included.
-				r := shaping.AccountMeters{Scope: id.scope, Kind: id.kind}
+				r := shaping.AccountMeters{Scope: scope, Kind: k.kind}
 				if sum := b.sums[k]; sum != nil {
 					sum.into(&r)
 				} else if !defined {
@@ -920,11 +937,34 @@ func (b *Book) Readings(sc *Scope) shaping.Readings {
 			}
 		}
 		for _, d := range b.defs[t] {
-			read(d.name, ident{d.a.Scope, d.a.Kind}, true)
+			read(d.name, key{d.name, d.a.Kind, t == localTable}, d.a.Scope, true)
 		}
-		for name, id := range b.last[t] {
-			if defIndex(b.defs[t], name) < 0 {
-				read(name, id, false)
+		// A replacement can hide more than one retained instance. Read
+		// them from their owners so later settlement and eviction apply.
+		if len(b.last[t]) != 0 {
+			frozen := func(k key, scope shaping.AccountScope) {
+				if k.local != (t == localTable) {
+					return
+				}
+				current, defined := m[k.name]
+				if defined && current.Scope == scope && current.Kind == k.kind {
+					return
+				}
+				name := k.name
+				if defined || b.last[t][name] != (ident{scope, k.kind}) {
+					name += "." + scope.String() + "." + k.kind.String()
+				}
+				read(name, k, scope, false)
+			}
+			for k := range b.dir.all {
+				frozen(k, shaping.ScopeDirection)
+			}
+			keys := maps.Keys(b.sums)
+			if sc != nil {
+				keys = maps.Keys(sc.all)
+			}
+			for k := range keys {
+				frozen(k, shaping.ScopePipe)
 			}
 		}
 		if t == policyTable {

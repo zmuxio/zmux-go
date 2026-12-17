@@ -1266,11 +1266,11 @@ func newConn(cfg *Config, cc core.Config, clk clock) *Conn {
 	c.id = nextSessionID()
 
 	cc.ClockOrigin = c.clk.base
-	c.s = core.New(cc, c.clk.now())
 	if cfg.Shaping != nil {
 		c.handshakeShaper = cfg.Shaping.Handshake
-		c.s.ConfigureShaper(c.coreFactory(cfg.Shaping.Factory), cc.ShapeBudget)
+		cc.ShapeFactory = c.coreFactory(cfg.Shaping.Factory)
 	}
+	c.s = core.New(cc, c.clk.now())
 	c.chInMax = c.s.Config().DgramRecvQ
 	c.hk = newHooks(c, nil)
 	if cfg.Tracer != nil {
