@@ -1,7 +1,7 @@
 github.com/djylb/lifecycle v0.0.0-20261214061345-f58d1a511b48 h1:aV5/Gi0rOGL6xq83pTLwxjJmrVrMQ4nt0gJn/X0r8qk=
 github.com/djylb/lifecycle v0.0.0-20261214061345-f58d1a511b48/go.mod h1:V6Mt7I7V2sFuVzqgTZ/3hfP90cxceQwqEEufgcn1rC8=
-github.com/djylb/netx v0.0.0-20261214061559-190be26529a4 h1:dHh90xcksZLbXo99v7NnVXTSNgl006QcCNXCPHJl1qs=
-github.com/djylb/netx v0.0.0-20261214061559-190be26529a4/go.mod h1:hxCBnYGCFF6XDOQ5KEQqBid2IkiHOJhuaSe3xhrNsRA=
+github.com/djylb/netx v0.0.0-20261218222247-449793302f6f h1:iWpqLg1V3qv79/Qd+0+RRj9SMI2wY1Yq6cc4P6yuF94=
+github.com/djylb/netx v0.0.0-20261218222247-449793302f6f/go.mod h1:hxCBnYGCFF6XDOQ5KEQqBid2IkiHOJhuaSe3xhrNsRA=
 github.com/djylb/timeshim v0.0.0-20261210142930-56de6c86212d h1:c2WWat9ebtynI9WT8zGcR0XLtJoCTgwvLvI+WF6hoFc=
 github.com/djylb/timeshim v0.0.0-20261210142930-56de6c86212d/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=
@@ -12,10 +12,10 @@ github.com/quic-go/quic-go v0.66.0 h1:NCsBBGZrI2HZC6aKt4I89T5i4Crt39EYNqkh0w2Wgm
 github.com/quic-go/quic-go v0.66.0/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/zmuxio/zmux-go v1.6.12 h1:hshx9pXUs0ElMMm7w/kVlECP2KAB2boX5s191K/b2c4=
-github.com/zmuxio/zmux-go v1.6.12/go.mod h1:8LQS9vwbUUNzpj/OuzDZm5Gq173QZ3wOJm0SS8332Ik=
-github.com/zmuxio/zmux-go/zmuxquic v1.6.12 h1:LU6i/cR+hXSailDY9kRS9Qyc8Zv8MBk+ZeRGu/iBsMs=
-github.com/zmuxio/zmux-go/zmuxquic v1.6.12/go.mod h1:w5UpiRP6j8Xz8O+l3PuQ0z31ZOY6cch82PJyoHIeg5M=
+github.com/zmuxio/zmux-go v1.6.13 h1:QSZARD1nY5zOOvriTagzX2DJVIqD6PZI0TXzCkKPbxU=
+github.com/zmuxio/zmux-go v1.6.13/go.mod h1:LUgW3taFEnSC7J+OUCYJ36kotf5+oS2x/ruQ8HL19CU=
+github.com/zmuxio/zmux-go/zmuxquic v1.6.13 h1:4ku0V8XK9Esb3s/EhsCkBxzfphJKFJuNGCWodPemiYw=
+github.com/zmuxio/zmux-go/zmuxquic v1.6.13/go.mod h1:4DHxZDqv8Qg2naJWq1a8Q113WYl+5et9K5viX5HFsp8=
 go.uber.org/mock v0.6.0 h1:hyF9dfmbgIX5EfOdasqLsWD6xqpNZlXblLB/Dbnwv3Y=
 go.uber.org/mock v0.6.0/go.mod h1:KiVJ4BqZJaMj4svdfmHM0AUx4NJYO8ZNpPnZn1Z+BBU=
 go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
