@@ -378,6 +378,7 @@ type nopWriteCloser struct{}
 
 func (nopWriteCloser) Write(b []byte) (int, error) { return len(b), nil }
 func (nopWriteCloser) Close() error                { return nil }
+func (nopWriteCloser) WriteMessage([]byte) error   { return nil }
 
 // AdmitFirst owns the wait for a deferred decision's carrier and counts
 // how it ends: PeekTimedOut at the deferral's deadline, Closed when the

@@ -43,7 +43,7 @@ func (s *Session) beginCapacityBatch(revision, minEpoch uint64, deadline Time, a
 	if s.isClosing() {
 		return nil, s.err
 	}
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return nil, ErrNotNegotiated
 	}
 	if revision != s.policy.Revision {
@@ -94,7 +94,7 @@ func (s *Session) beginCapacityBatch(revision, minEpoch uint64, deadline Time, a
 // ReplacementJoinRoom is the number of local attachments a replacement
 // batch draining drain may add now: the rule BeginCapacityBatch applies.
 func (s *Session) ReplacementJoinRoom(drain []MemberID) int {
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return 0
 	}
 	return s.replacementRoom(s.drainedJoins(drain))

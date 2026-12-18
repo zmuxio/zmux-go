@@ -251,7 +251,7 @@ func (s *Session) routeEnqueuedDatagrams(f *datagramFlow, first int) {
 // notifying us. A new head without a native route can request a channel
 // observation even when it has a record fallback.
 func (s *Session) checkNativeCapacity(f *datagramFlow) {
-	if f.route.channel || !s.feat.CarrierDatagrams || len(f.queue) == 0 {
+	if f.route.channel || !s.Established() || !s.feat.CarrierDatagrams || len(f.queue) == 0 {
 		return
 	}
 	o := &f.queue[0]
@@ -270,7 +270,7 @@ func (s *Session) checkNativeCapacity(f *datagramFlow) {
 // The registration also identifies the frame that consumer may dispatch.
 func (s *Session) routeDatagram(f *datagramFlow) {
 	var next datagramPath
-	if len(f.queue) != 0 && s.peerSeen && s.state < StateClosing {
+	if len(f.queue) != 0 && s.Established() && s.state < StateClosing {
 		o := &f.queue[0]
 		if ready, _ := o.ready(); ready && o.deadline > s.now {
 			next = s.datagramPathFor(o, true)
@@ -420,7 +420,7 @@ func (d *dgramState) releaseDatagramFlow(f *datagramFlow) {
 // the winning flow after dispatch gives peers at the same level equal turns.
 func (s *Session) nextDatagram(p *Pipe, channel bool, urgency uint8) *datagramFlow {
 	d := s.dg
-	if d == nil || d.sendCount == 0 || !s.peerSeen || s.state >= StateClosing {
+	if d == nil || d.sendCount == 0 || !s.Established() || s.state >= StateClosing {
 		return nil
 	}
 	var best *datagramFlow
@@ -463,6 +463,8 @@ func (s *Session) pruneDatagramHeads() {
 		case dead:
 			s.dropDatagram(f, DatagramDropFlowClosed)
 			continue
+		case !s.Established() || o.st != nil && !o.st.idSet:
+			// The provisional header is still reserved at its maximum width.
 		case s.datagramExhausted():
 			s.dropDatagram(f, DatagramDropSequenceExhausted)
 			continue

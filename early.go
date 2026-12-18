@@ -39,11 +39,10 @@ type EarlyClientCarrier interface {
 // that arrived in the carrier's early data report Stream.Replayable.
 //
 // zmux reads nothing of a carrier whose half has HandshakeComplete before
-// that channel is closed (SPEC.md Section 6.1, carrier handshake
-// completion): the carrier holds its early bytes within its own early-data
+// that channel is closed (the carrier-handshake completion rule): the carrier holds its early bytes within its own early-data
 // limit until then. A carrier may add HandshakeFailed() <-chan struct{},
 // closed when the handshake can no longer complete, so that the wait ends
-// at once rather than at Config.HandshakeTimeout, and ReadEarly() bool,
+// at once rather than at the listener's HandshakeTimeout, and ReadEarly() bool,
 // which reports whether what the last Read returned arrived before
 // completion; without it only what the first Read returns counts as early
 // data.
@@ -84,21 +83,48 @@ func pendingHandshakes(p PipeIO) []handshakeCarrier {
 	return out
 }
 
-// awaitCarrierHandshake is the one gate on carrier input (SPEC.md Section
-// 6.1, carrier handshake completion, rule 1): it returns once every half of
+type handshakeSignals struct {
+	complete, failed <-chan struct{}
+}
+
+func pendingSignals(p PipeIO) []handshakeSignals {
+	pending := pendingHandshakes(p)
+	signals := make([]handshakeSignals, 0, len(pending))
+	for _, hc := range pending {
+		h := handshakeSignals{complete: hc.HandshakeComplete()}
+		if f, ok := hc.(interface{ HandshakeFailed() <-chan struct{} }); ok {
+			h.failed = f.HandshakeFailed()
+		}
+		signals = append(signals, h)
+	}
+	return signals
+}
+
+func (h handshakeSignals) failedBeforeCompletion() bool {
+	select {
+	case <-h.failed:
+		select {
+		case <-h.complete:
+		default:
+			return true
+		}
+	default:
+	}
+	return false
+}
+
+// awaitCarrierHandshake is the one gate on carrier input
+// (the carrier-handshake completion rule): it returns once every half of
 // p has completed its handshake, ErrHandshakeFailed once one can no longer
 // complete, or the cause of ctx. A carrier without a handshake of its own
 // is complete.
 func awaitCarrierHandshake(ctx context.Context, p PipeIO) error {
 	// Either half can fail while the other is still negotiating. Waiting
 	// in order would hide that failure until the handshake deadline.
-	pending := pendingHandshakes(p)
+	pending := pendingSignals(p)
 	var complete, failed [2]<-chan struct{}
-	for i, hc := range pending {
-		complete[i] = hc.HandshakeComplete()
-		if f, ok := hc.(interface{ HandshakeFailed() <-chan struct{} }); ok {
-			failed[i] = f.HandshakeFailed()
-		}
+	for i, h := range pending {
+		complete[i], failed[i] = h.complete, h.failed
 	}
 	for range pending {
 		i := 0
@@ -169,12 +195,12 @@ func (e *earlyEnd) ended() bool {
 // RememberedParameters returns the plain QMux peer's parameters for a
 // later carrier resumption. Store them with that resumption context.
 func (c *Conn) RememberedParameters() []byte {
-	if c == nil {
+	if !c.ok() {
 		return nil
 	}
 	return lockedValue(c, func() []byte {
 		p, ok := c.s.PeerParams()
-		if !ok || p.IsZmux() {
+		if !ok || !c.s.Established() || p.IsZmux() {
 			return nil
 		}
 		b, err := wire.AppendParams(nil, p)
@@ -332,7 +358,7 @@ func (c *Conn) earlyVerdict(ec EarlyClientCarrier, boot PipeIO) {
 		c.locked(func() { c.failRestartLocked(old, "early carrier memory") })
 		return
 	}
-	defer func() { flight.release() }()
+	defer flight.Release()
 	var discard bool
 	defer func() {
 		if discard {
@@ -377,7 +403,9 @@ func (c *Conn) earlyVerdict(ec EarlyClientCarrier, boot PipeIO) {
 		old.accountSegment.retire()
 		pd.end = old.end // a handle of pipe 0 follows the restart
 		pd.end.drv.Store(pd)
-		c.startPipeLocked(pd, true, true, a.carrier, &flight)
+		if err := c.startBootstrapLocked(a, &flight); err != nil {
+			c.s.EndInternal(err.Error())
+		}
 		old.worker("early-close", old.closeAll) // its reader ends with its carrier
 	})
 }

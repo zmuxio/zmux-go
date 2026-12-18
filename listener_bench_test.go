@@ -37,11 +37,17 @@ func BenchmarkListenerConcurrentAccept(b *testing.B) {
 			var a [4]byte
 			binary.BigEndian.PutUint32(a[:], 10<<24|next.Add(1))
 			hint := PipeHint{Source: netip.AddrPortFrom(netip.AddrFrom4(a), 1)}
-			go func() { _ = l.HandlePipe(ctx, NetPipe(sn), hint) }()
+			// Wait for the server's setup too: unbounded setups in flight
+			// would measure the pending-carrier bound, not accepting.
+			srv := make(chan error, 1)
+			go func() { srv <- l.HandlePipe(ctx, NetPipe(sn), hint) }()
 			c, err := Client(ctx, cn, nil)
 			if err != nil {
 				b.Error(err)
 				return
+			}
+			if err := <-srv; err != nil {
+				b.Error(err)
 			}
 			_ = c.Close()
 			_ = c.Wait()

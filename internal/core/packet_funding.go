@@ -24,10 +24,10 @@ func (s *Session) fixedBeside(a *budgetAllowance) uint64 {
 		fixed -= sendWorkingSpace
 	}
 	fixed += (s.rem[0].slots + s.rem[1].slots) * s.cfg.slotCost()
-	if f := s.flightMemory; f != nil {
-		f.mu.Lock()
-		fixed += uint64(max(0, s.externalReaders))
-		f.mu.Unlock()
+	if b := s.cfg.Budget; b != nil {
+		b.mu.Lock()
+		fixed += uint64(s.readers.bootstrap)
+		b.unlock()
 	}
 	return fixed
 }

@@ -804,7 +804,7 @@ type SessionControl struct {
 	view      ControllerSnapshot
 	dialAfter map[CandidateID]time.Time
 	demand    controllerDemand
-	lastGroup GroupID // written by run after a grant
+	lastGroup GroupID // the group of the last change that began; written by run
 	// recoveryTable is the candidate table whose keys hold the recovery
 	// demand for recoveryNeed.
 	recoveryTable *candidateRegistry

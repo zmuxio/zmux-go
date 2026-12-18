@@ -7,11 +7,11 @@
 // explicit configuration of both ends.
 //
 // Client: Establish wraps a dialled carrier into a PipeIO for zmux.Start; give it a
-// context with a time limit, since a server says nothing about a refused handshake
-// (ErrNoReply). Server: set ListenerConfig.WrapPipe to a *ServerConfig, which
-// zmux.NewListener validates. Join is not this package's concern:
-// the session handles it on every further carrier, and the transform passes a carrier
-// whose first byte is 02 on untouched.
+// context with a time limit, since the server silently refuses a Hello (ErrNoReply).
+// Server: set ListenerConfig.WrapPipe to a *ServerConfig, which zmux.NewListener
+// validates. The transform passes a Join or lane to the existing session.
+// Once Finish verifies for a Reply carrying parameters, the listener reports
+// a refusal or cancellation with CONNECTION_CLOSE on the completed carrier.
 //
 // Who the peer is, is the host's decision. An Anchor (ClientConfig.Anchor,
 // ServerConfig.ClientAnchor) judges the peer once per handshake from a VerifyInput: the
@@ -24,7 +24,8 @@
 // matching ErrVerifyUnavailable is temporary; both end the handshake. A Gate
 // finds the pre-shared key of a Handle and, optionally, the static key its
 // clients pin (Gate.Resolve; ErrUnknownHandle for a Handle it does not know), supplies
-// the node's credential and accepts the client (Gate.Commit, the last step that can fail).
+// the node's credential and accepts the client (Gate.Commit). The listener
+// selects and admits the session after Establish succeeds.
 //
 // Each end can carry opaque application data in its messages through an AppDataSource:
 // the client in message 1 (Profiles with a pre-shared key) and message 3, the server in

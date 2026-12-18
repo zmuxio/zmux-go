@@ -17,7 +17,7 @@ type ackState struct {
 	qualitySource carrierstats.Source
 	// qualityLossEnd is the end of the latest carrier interval whose loss
 	// pair was reported, per carrier and counter generation: a later report
-	// never repeats counts below it (MULTIPATH.md Section 6.7).
+	// never repeats counts below it.
 	qualityLossEnd map[qualityScope]Time
 	ackTime        uint64   // the AckTime of the PIPE_ACK being processed (timed)
 	threshold      uint64   // own zmux_ack_threshold
@@ -87,8 +87,8 @@ type sendSeg struct {
 }
 
 // laneTop returns one past the send-order number of byte pos-1 of the lane,
-// the byte from whose arrival the peer counts the entry's ACK Delay
-// (MULTIPATH.md Section 6.2); not known outside the map or inside a coarse
+// the byte from whose arrival the peer counts the entry's ACK Delay;
+// not known outside the map or inside a coarse
 // segment.
 func laneTop(ol *outLane, pos uint64) (uint64, bool) {
 	for i := range ol.segs.n {
@@ -108,8 +108,8 @@ type sample struct {
 	firstSentAt Time
 	epoch       uint64    // rateEst.blockEpoch at send
 	ahead       aheadSnap // when it was handed over
-	// The batch carries the PIPE_PING sent because the pipe became suspect
-	// (MULTIPATH.md Section 7.2 step 3): its RTT sample is taken despite a
+	// The batch carries the PIPE_PING sent because the pipe became suspect:
+	// its RTT sample is taken despite a
 	// suspicion since its sending when the path delivered it at its own
 	// pace (paced).
 	coarse bool // multiple unpriced handoffs, no timing or rate estimate
@@ -132,7 +132,7 @@ type sample struct {
 
 // byteSent returns the send time of the byte before send-order number top
 // from the samples in flight: the byte whose arrival the peer's ACK Delay
-// counts from (MULTIPATH.md Section 6.2). Bytes that elicit nothing after an
+// counts from. Bytes that elicit nothing after an
 // ack-eliciting batch (an acknowledgement the endpoint sent after a
 // PIPE_PING) arrive later than it, so the batch's own send time would
 // overstate the RTT by the gap. The time is unknown when the byte was in an
@@ -284,8 +284,8 @@ func (ps *pipeSend) paced(i int, now Time) bool {
 }
 
 // deadline is the latest time the pending acknowledgement may be sent:
-// own zmux_max_ack_delay after the first ack-eliciting byte it covers
-// (MULTIPATH.md Section 6.3), the one bound that a shaping delay of the
+// own zmux_max_ack_delay after the first ack-eliciting byte it covers,
+// the one bound that a shaping delay of the
 // record carrying it never passes; Never when none is pending.
 func (a *ackState) deadline() Time { return a.at }
 
@@ -651,8 +651,7 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 	}
 	ps := &p.out.snd
 	// The entry's ACK Delay counts from its own lane's newest byte, top-1
-	// in send order: the RTT sample is that byte's (MULTIPATH.md Section
-	// 6.2). Without lanes it is the last byte below the cumulative point.
+	// in send order: the RTT sample is that byte's. Without lanes it is the last byte below the cumulative point.
 	top, topKnown := laneTop(ol, e.Position)
 	cum := cumPoint(p.out, ol)
 	if len(p.out.lanes) < 2 {

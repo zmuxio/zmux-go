@@ -27,8 +27,8 @@ func pollKinds(t *testing.T, s *Session, p *Pipe, rounds int) []wire.Kind {
 	return all
 }
 
-// A stream that got its identifier but no opening STREAM frame (no
-// session credit) sends its reset at once: the frame carries the right ID
+// A pinned stream cancelled before the writer polls sends its reset
+// at once: the frame carries the right ID
 // and opens the stream at the peer.
 func TestResetAfterAllocWithoutOpen(t *testing.T) {
 	s, p := channelSession(t, nil, false)
@@ -38,7 +38,9 @@ func TestResetAfterAllocWithoutOpen(t *testing.T) {
 	s.conn.sendMax = 0
 	st, _ := s.OpenStream(true)
 	_, _ = s.Write(st, []byte("data"), false)
-	pollKinds(t, s, p, 2)
+	if _, err := s.PinID(st); err != nil {
+		t.Fatal(err)
+	}
 	if !st.idSet || st.opened {
 		t.Fatalf("idSet=%v opened=%v", st.idSet, st.opened)
 	}
@@ -202,7 +204,7 @@ func TestRestartPreambleBlocked(t *testing.T) {
 	if !st.opened {
 		t.Fatal("not opened before the restart")
 	}
-	s.peerSeen = false
+	s.exchange, s.state = awaitingBoth, StateEstablishing
 	if !s.RestartEarly(CarrierInfo{}, nil, false, Time(Second)) {
 		t.Fatal("RestartEarly refused")
 	}
@@ -217,7 +219,7 @@ func TestRestartPreambleBlocked(t *testing.T) {
 	}
 	enc, _ := wire.AppendParams(nil, &peer)
 	record(wire.AppendTransportParams(nil, enc))
-	if !s.peerSeen || s.state != StateActive {
+	if !s.hasPeer() || s.state != StateActive {
 		t.Fatalf("peer parameters not taken: state=%v %v", s.state, s.err)
 	}
 	s.loc[0].limit = 10
@@ -308,7 +310,7 @@ func TestRestartEarlyRequeuesPriority(t *testing.T) {
 	if k := pollKinds(t, s, p, 2); !slices.Contains(k, wire.KindPriorityUpdate) || st.ctl&ctlPrio != 0 {
 		t.Fatalf("PRIORITY_UPDATE not written: %v", k)
 	}
-	s.peerSeen = false
+	s.exchange, s.state = awaitingBoth, StateEstablishing
 	if !s.RestartEarly(CarrierInfo{}, nil, false, Time(Second)) {
 		t.Fatal("RestartEarly refused")
 	}

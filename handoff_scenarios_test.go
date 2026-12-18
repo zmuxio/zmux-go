@@ -292,7 +292,7 @@ func TestShutdownBacklogCloseCode(t *testing.T) {
 func TestSplitHalfWithdrawal(t *testing.T) {
 	for _, expire := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			l := mustNewListener(&ListenerConfig{Config: &Config{HandshakeTimeout: time.Second, ClockDomain: NewClockDomain(timeshim.Real)}})
+			l := mustNewListener(&ListenerConfig{HandshakeTimeout: time.Second, Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}})
 			defer func() { _ = l.Close() }()
 			const token = "AAAAAAAAAAAAAAAAAAAAAA"
 			for _, up := range []bool{true, false} {
@@ -363,10 +363,8 @@ func TestListenerStopBeforeRefusalClaim(t *testing.T) {
 		cfg.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; out <- err }
 		e := newMemMPEnv(t, mpConfig(), cfg)
 		x, y := net.Pipe()
-		// The first four identity reads (its physical keys, its identity and
-		// its sampler) are the session's the listener makes for the carrier
-		// before its class is known; the gated one is the join's.
-		r := &gatedIdentity{y, make(chan struct{}), make(chan struct{}), e.server, 4}
+		// Only the Join samples the carrier identity.
+		r := &gatedIdentity{y, make(chan struct{}), make(chan struct{}), e.server}
 		w := &countedReply{Conn: y}
 		server, client := make(chan error, 1), make(chan error, 1)
 		go func() { server <- e.lst.HandlePipe(t.Context(), PipeIO{R: r, W: w}, PipeHint{}) }()
@@ -432,7 +430,7 @@ func TestPairedSetupSurvivesOneWithdrawal(t *testing.T) {
 			cfg := mpConfig()
 			cfg.ClockDomain = NewClockDomain(timeshim.Real)
 			entered, release := make(chan struct{}), make(chan struct{})
-			l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *CarrierInfo, any) (*Config, error) { close(entered); <-release; return cfg, nil }})
+			l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) { close(entered); <-release; return cfg, nil }})
 			defer func() { _ = l.Close() }()
 			a, b := net.Pipe()
 			c, d := net.Pipe()
@@ -518,6 +516,7 @@ func TestLaneCompletesWithinLivePipe(t *testing.T) {
 		key := new(int)
 		e.server.locked(func() { e.server.s.SetCarrierConn(0, key) })
 		a := newAttachment(e.lst, true)
+		a.clock.outerComplete(e.lst.clk.Now()) // the carrier handshake completed
 		x, y := net.Pipe()
 		_, err := e.server.acceptLane(t.Context(), owned(PipeIO{R: y}), key, 0, 1, a)
 		a.release()
@@ -584,11 +583,17 @@ func TestShutdownInterruptsProvisionalHandshake(t *testing.T) {
 	// Enter directly after bootstrap classification, so a read gate can hold
 	// the peer's parameters while its side receives the server flight.
 	owner := newAttachment(e.lst, true)
+	owner.clock.outerComplete(e.lst.clk.Now()) // the carrier handshake completed
 	c := &gatedHandshakeRead{TCPConn: y.(*net.TCPConn), signal: sync.OnceFunc(func() { close(read) }), release: release}
 	setup := make(chan error, 1)
 	go func() {
 		defer owner.release()
-		setup <- e.lst.startSession(ctx, NetPipe(c), nil, nil, netip.AddrPort{}, owner)
+		owner.boot = e.lst.newBootstrap(owner)
+		if err := owner.boot.prepare(ctx, CarrierIdentity{}); err != nil {
+			setup <- err
+			return
+		}
+		setup <- e.lst.startSession(ctx, NetPipe(c), nil, nil, owner)
 	}()
 	peer, err := Client(ctx, x, mpConfig())
 	if err != nil {
@@ -607,9 +612,9 @@ func TestShutdownInterruptsProvisionalHandshake(t *testing.T) {
 		t.Fatal("provisional handshake outlived shutdown cutoff")
 	}
 	resume()
-	var ae *ApplicationError
+	var te *TransportError
 	err = peer.Wait()
-	if !errors.As(err, &ae) || ae.ErrorCode != 0 {
+	if !errors.As(err, &te) || !te.Remote || te.ErrorCode != TransportNoError {
 		t.Fatalf("provisional peer close %v", err)
 	}
 	select {

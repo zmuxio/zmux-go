@@ -92,7 +92,7 @@ func (s *Session) deadParams(a *attach) (f, dt Duration) {
 
 // stallDeathOff reports whether a stall never fails a: its DeadTimeout in
 // force (the one it turned suspect under, while suspect) is off. The pipe
-// still turns suspect, is avoided and probed (Section 7.2), and fails on
+// still turns suspect, is avoided and probed, and fails on
 // its carrier's error or end, at the drain deadline and on removal.
 func (s *Session) stallDeathOff(a *attach) bool {
 	dt := a.suspDead
@@ -353,11 +353,7 @@ func (s *Session) srttMaxOut() Duration {
 // ---- suspension ----
 
 func (s *Session) suspend(cause error) {
-	if s.state == StateSuspended {
-		return
-	}
 	s.mp.suspendCause = cause
-	s.preSuspend = s.state
 	s.state = StateSuspended
 	s.joinHoldChanged()
 	s.suspendedAt = s.now
@@ -422,10 +418,7 @@ func (s *Session) checkResumed() {
 		s.releaseTuner(&st.rcv.tune)
 		st.snd.forgetDemand()
 	}
-	s.state = s.preSuspend
-	if s.ga.sent || s.ga.received {
-		s.state = StateDraining
-	}
+	s.enterService()
 	s.timers.grace = Never
 	s.noteActivity(s.now)
 	s.emit(Event{Kind: EvResumed})
@@ -447,6 +440,9 @@ func (s *Session) CloseResumeTimeout() {
 // LiveDirections reports whether the session has a live outbound and a
 // live inbound pipe.
 func (s *Session) LiveDirections() (out, in bool) {
+	if !s.Established() {
+		return false, false
+	}
 	if s.mp == nil {
 		return s.state < StateClosing, s.state < StateClosing
 	}

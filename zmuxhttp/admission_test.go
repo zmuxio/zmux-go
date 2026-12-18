@@ -383,9 +383,8 @@ func TestListenerStatsIdentity(t *testing.T) {
 		carrierio.Linger(0):     make(chan struct{}, 1),
 	}}
 	scfg := mpConfig()
-	scfg.HandshakeTimeout = statsHandshakeTimeout
 	scfg.ClockDomain = zmux.NewClockDomain(clock)
-	lst := mustNewListener(&zmux.ListenerConfig{FirstRecordTimeout: statsFirstRecordTimeout, Config: scfg})
+	lst := mustNewListener(&zmux.ListenerConfig{FirstRecordTimeout: statsFirstRecordTimeout, HandshakeTimeout: statsHandshakeTimeout, Config: scfg})
 	defer func() { _ = lst.Close() }()
 	hh, err := NewHandler(lst, nil)
 	if err != nil {

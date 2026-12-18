@@ -7,7 +7,7 @@ import (
 )
 
 // DefaultMaxUnconfirmed is the default per-session bound on Unconfirmed
-// carriers (MULTIPATH.md Section 5.6).
+// carriers.
 const DefaultMaxUnconfirmed = 4
 
 // holdPeerJoin records the claimed Hello and identifies evictions for the

@@ -78,7 +78,7 @@ func (s *Session) SetSessionPolicy(next SessionPolicy, revokeJoinAuthorization b
 	if revokeJoinAuthorization {
 		s.authGeneration++
 	}
-	if s.mp != nil {
+	if s.multipathActive() {
 		if next.Limits.SteadyAttachments < current.Limits.SteadyAttachments ||
 			next.Limits.Envelope() < current.Limits.Envelope() {
 			s.trimJoinReservations()
@@ -140,7 +140,7 @@ func (s *Session) WatchCapacity() (uint64, <-chan struct{}) {
 }
 
 func (s *Session) ProtocolCapacity() (own, peer, reserved, envelope int) {
-	if s.mp == nil {
+	if !s.multipathActive() {
 		if s.role == RoleResponder {
 			return 0, len(s.pipes), 0, s.envelope
 		}
@@ -211,7 +211,7 @@ func (s *Session) drainAttachments(ids []uint64, admit func([]uint64) error) err
 	if s.isClosing() {
 		return s.err
 	}
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return ErrNotNegotiated
 	}
 	for i, id := range ids {

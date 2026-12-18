@@ -59,21 +59,21 @@ func boundedAttemptDeadline(ctx context.Context, origin, reservedAt time.Time, t
 	end := core.Time(reservedAt.Sub(origin)).Add(core.Duration(timeout))
 	deadline := origin.Add(time.Duration(min(end, latest)))
 	if caller, ok := ctx.Deadline(); ok {
-		deadline = earliest(deadline, caller)
+		deadline = earlierDeadline(deadline, caller)
 	}
 	return deadline
 }
 
 func (c *Conn) attemptDeadlineLocked(tx *CapacityChange, reservedAt time.Time) (time.Time, error) {
 	now := c.clk.source().Now()
-	if reservedAt.IsZero() {
-		reservedAt = now
+	due := boundedAttemptDeadline(tx.ctx, c.clk.base, reservedAt, tx.trialTimeout)
+	if tx.cause != AttemptRecovery {
+		due = earlierDeadline(due, tx.deadline)
 	}
-	due := earliest(boundedAttemptDeadline(tx.ctx, c.clk.base, reservedAt, tx.trialTimeout), tx.deadline)
 	if grace := c.s.RecoveryGraceDeadline(); grace != core.Never {
-		due = earliest(due, c.clk.wall(grace.Add(-core.Duration(c.clk.domain.resolution()))))
+		due = earlierDeadline(due, c.clk.wall(grace.Add(-core.Duration(c.clk.domain.resolution()))))
 	}
-	if due.IsZero() || !due.After(now) {
+	if !due.After(now) {
 		return time.Time{}, context.DeadlineExceeded
 	}
 	return due, nil
@@ -134,4 +134,11 @@ func (c *Conn) tightenAttemptDeadlinesLocked(grace core.Time) {
 			a.armDeadlineLocked()
 		}
 	}
+}
+
+func earlierDeadline(d, limit time.Time) time.Time {
+	if limit.Before(d) {
+		return limit
+	}
+	return d
 }

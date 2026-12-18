@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"runtime"
 	"sync"
 
@@ -28,6 +29,9 @@ type PipeStreamOptions struct {
 // before the nested session writes its first record. When the peer does not
 // use the preamble, o must be empty.
 func (c *Conn) OpenPipeStream(ctx context.Context, o *PipeStreamOptions) (PipeIO, error) {
+	if !c.ok() {
+		return PipeIO{}, net.ErrClosed
+	}
 	s, err := c.OpenStreamSync(ctx)
 	if err != nil {
 		return PipeIO{}, err

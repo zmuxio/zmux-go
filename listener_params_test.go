@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -129,43 +130,53 @@ func waitPending(t *testing.T, l *Listener, n int) {
 	t.Fatal("the carrier never reached the listener")
 }
 
-// A per-peer SessionConfig picks the configuration by SNI: the parameters
-// the listener writes first are the chosen configuration's (crypto/tls
-// writes nothing before completion, so they are its first bytes after it).
-func TestListenerParamsFollowSNIConfig(t *testing.T) {
+// decodeParamsRecord decodes a byte-stream parameters record.
+func decodeParamsRecord(t *testing.T, rec []byte) wire.Params {
+	t.Helper()
+	var p wire.Params
+	_, n := varint.ConsumeVarint(rec)
+	body := rec[n:]
+	_, n = varint.ConsumeVarint(body)
+	size, m := varint.ConsumeVarint(body[n:])
+	if err := wire.DecodeParams(body[n+m:n+m+int(size)], &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// OfferConfig selects the standalone record's parameters per carrier,
+// by what is known before classification: the SNI and the Source.
+func TestListenerParamsFollowOfferConfig(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	srvTLS, cliTLS := selfSignedTLS(t)
 	pick := func(n int64) *Config { c := mpConfig(); c.MaxIncomingStreams = n; return c }
-	l := mustNewListener(&ListenerConfig{Config: mpConfig(), SessionConfig: func(_ context.Context, info *CarrierInfo, _ any) (*Config, error) {
-		if info.TLS != nil && info.TLS.ServerName == "chosen.test" {
-			return pick(7), nil
+	vip := netip.MustParseAddrPort("192.0.2.7:1")
+	l := mustNewListener(&ListenerConfig{Config: mpConfig(), OfferConfig: func(_ context.Context, r *OfferRequest) *Config {
+		switch {
+		case r.Info.Source == vip:
+			return pick(5)
+		case r.Info.TLS != nil && r.Info.TLS.ServerName == "chosen.test":
+			return pick(7)
 		}
-		return pick(9), nil
+		return pick(9)
 	}})
 	defer func() { _ = l.Close() }()
-	for _, sni := range []string{"chosen.test", "other.test"} {
+	for _, tc := range []struct {
+		sni  string
+		src  netip.AddrPort
+		want uint64
+	}{{"chosen.test", netip.AddrPort{}, 7}, {"other.test", netip.AddrPort{}, 9}, {"chosen.test", vip, 5}} {
+		sni := tc.sni
 		a, b := tcpPair(t)
-		go func() { _ = l.HandlePipe(ctx, NetPipe(tls.Server(b, srvTLS)), PipeHint{}) }()
+		go func() { _ = l.HandlePipe(ctx, NetPipe(tls.Server(b, srvTLS)), PipeHint{Source: tc.src}) }()
 		cc := cliTLS.Clone()
 		cc.ServerName, cc.InsecureSkipVerify = sni, true
 		c := tls.Client(a, cc)
 		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-		rec := readParamsRecord(t, c)
-		var p wire.Params
-		_, n := varint.ConsumeVarint(rec)
-		body := rec[n:]
-		_, n = varint.ConsumeVarint(body)
-		size, m := varint.ConsumeVarint(body[n:])
-		if err := wire.DecodeParams(body[n+m:n+m+int(size)], &p); err != nil {
-			t.Fatal(err)
-		}
-		want := uint64(9)
-		if sni == "chosen.test" {
-			want = 7
-		}
-		if p.MaxStreamsBidi != want {
-			t.Fatalf("SNI %s: initial_max_streams_bidi %d, want %d", sni, p.MaxStreamsBidi, want)
+		p := decodeParamsRecord(t, readParamsRecord(t, c))
+		if p.MaxStreamsBidi != tc.want {
+			t.Fatalf("SNI %s, source %v: initial_max_streams_bidi %d, want %d", sni, tc.src, p.MaxStreamsBidi, tc.want)
 		}
 		_ = c.Close()
 	}

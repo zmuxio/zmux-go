@@ -255,7 +255,8 @@ func TestBodyPipe(t *testing.T) {
 func TestSplitJoinHandlerLifetime(t *testing.T) {
 	t.Parallel()
 	scfg, ccfg := atkConfig(), atkConfig()
-	lst := mustNewListener(&zmux.ListenerConfig{Config: scfg})
+	ccfg.HandshakeTimeout = atkHandshake
+	lst := mustNewListener(&zmux.ListenerConfig{Config: scfg, HandshakeTimeout: atkHandshake})
 	defer func() { _ = lst.Close() }()
 	hh, err := NewHandler(lst, nil)
 	if err != nil {
@@ -331,7 +332,7 @@ func settledCall() *httpCall {
 // A send-only joiner can finish its downlink before the origin reads the
 // Confirm on the uplink. Cancel the GET as the origin writes its Reply.
 func TestSplitJoinDownlinkEndsBeforeConfirm(t *testing.T) {
-	lst := mustNewListener(&zmux.ListenerConfig{Config: atkConfig()})
+	lst := mustNewListener(&zmux.ListenerConfig{Config: atkConfig(), HandshakeTimeout: atkHandshake})
 	defer func() { _ = lst.Close() }()
 	h, err := NewHandler(lst, nil)
 	if err != nil {
@@ -353,7 +354,9 @@ func TestSplitJoinDownlinkEndsBeforeConfirm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := zmux.Start(ctx, base, zmux.RoleClient, atkConfig())
+	ccfg := atkConfig()
+	ccfg.HandshakeTimeout = atkHandshake
+	c, err := zmux.Start(ctx, base, zmux.RoleClient, ccfg)
 	if err != nil {
 		t.Fatal(err)
 	}

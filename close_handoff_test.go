@@ -226,6 +226,7 @@ func TestCloseThenExitBeforePublication(t *testing.T) {
 		}()
 		owner := newAttachment(l, false)
 		defer owner.release()
+		l.newBootstrap(owner)
 		server, err := startCore(ctx, NetPipe(b), cfg, cc, l, nil, nil, owner)
 		if err != nil {
 			t.Fatal(err)

@@ -289,6 +289,10 @@ const (
 	PairReject                   // close the carrier
 )
 
+// Waiting returns the half still available for pairing. The caller can
+// withdraw an expired wait before offering another half under the same lock.
+func (sp *SplitPairing) Waiting(token [16]byte) any { return sp.wait[token].carrier }
+
 // Offer presents a carrier with its pairing token and direction (up: the
 // initiator writes on it). On PairDone it returns the partner's carrier
 // value.

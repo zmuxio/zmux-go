@@ -53,7 +53,7 @@ func TestServeConnDialled(t *testing.T) {
 			qc, err := ln.Accept(ctx)
 			acc <- res{qc, err}
 		}()
-		qc, err := quic.DialAddr(ctx, ln.Addr().String(), cli, QUICConfig(nil))
+		qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -154,7 +154,7 @@ func TestServeConnRefused(t *testing.T) {
 	_ = lst.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	qc, err := quic.DialAddr(ctx, ln.Addr().String(), cli, QUICConfig(nil))
+	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestQUICFirstReservationEndsWithServeScope(t *testing.T) {
 	defer cancel()
 	for _, end := range []string{"context", "listener", "deadline", "connection"} {
 		t.Run(end, func(t *testing.T) {
-			qc, err := quic.DialAddr(ctx, ln.Addr().String(), cli, QUICConfig(nil))
+			qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -191,20 +191,20 @@ func TestQUICFirstReservationEndsWithServeScope(t *testing.T) {
 			}
 			defer func() { _ = peer.CloseWithError(0, "") }()
 			clk := timeshim.NewFake(time.Now())
-			l := mustNewListener(&zmux.ListenerConfig{MaxPending: 1, Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk), HandshakeTimeout: time.Second}})
+			l := mustNewListener(&zmux.ListenerConfig{HandshakeTimeout: time.Second, MaxPending: 1, Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}})
 			setup, stop := context.WithCancel(ctx)
 			service, err := AdoptConn(setup, l, peer)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := clk.WaitDeadline(ctx, clk.Now().Add(time.Second)); err != nil {
+			if err := clk.WaitDeadline(ctx, clk.Now().Add(l.Adapter().FirstRecordTimeout())); err != nil {
 				t.Fatal(err)
 			}
 			switch end {
 			case "listener":
 				_ = l.Close()
 			case "deadline":
-				clk.Advance(time.Second)
+				clk.Advance(l.Adapter().FirstRecordTimeout())
 			case "connection":
 				_ = qc.CloseWithError(0, "")
 			default:
@@ -245,8 +245,9 @@ func TestLaneFirstRecordAfterHandshake(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			clk := timeshim.NewFake(time.Unix(1, 0))
-			cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(clk), HandshakeTimeout: 10 * time.Second}
-			l := mustNewListener(&zmux.ListenerConfig{Config: cfg, FirstRecordTimeout: time.Second})
+			cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}
+			const handshake = 10 * time.Second
+			l := mustNewListener(&zmux.ListenerConfig{Config: cfg, FirstRecordTimeout: time.Second, HandshakeTimeout: handshake})
 			defer func() { _ = l.Close() }()
 			x, y := net.Pipe()
 			defer func() { _ = y.Close() }()
@@ -255,7 +256,7 @@ func TestLaneFirstRecordAfterHandshake(t *testing.T) {
 			r.complete, r.failed = complete, failed
 			done := make(chan error, 1)
 			go func() { done <- l.HandlePipe(ctx, zmux.PipeIO{R: r, Carrier: zmux.CarrierQUIC}, zmux.PipeHint{}) }()
-			if err := clk.WaitDeadline(ctx, clk.Now().Add(cfg.HandshakeTimeout)); err != nil {
+			if err := clk.WaitDeadline(ctx, clk.Now().Add(handshake)); err != nil {
 				t.Fatal(err)
 			}
 			clk.Advance(3 * time.Second)

@@ -80,7 +80,7 @@ func TestABidirectionalOpenerRetriesAfterTheBudgetReleases(t *testing.T) {
 func TestOpenFundingSurvivesFullBudget(t *testing.T) {
 	s, b := openFundingSession(t, 8<<20)
 	s.feat.Preamble = true
-	s.peerSeen = true
+	s.exchange = awaitingLocal
 	s.loc[0].limit = 1
 	st, err := s.OpenStream(true)
 	if err != nil {

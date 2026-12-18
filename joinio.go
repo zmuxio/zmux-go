@@ -23,8 +23,7 @@ import (
 // from strongest to weakest.
 type RecordMode uint8
 
-// The record modes; the values are those of the Mode field of a Join
-// (secure-carrier Section 11).
+// The record modes; the values are those of the Mode field of a Join.
 const (
 	// RecordSealed protects records with the handshake's keys.
 	RecordSealed RecordMode = 0
@@ -57,7 +56,7 @@ func (m RecordMode) String() string {
 // errRefusalSent is a join refused with a Reply that was written: its
 // carrier is closed gracefully so that the joiner reads the refusal.
 var (
-	errRefusalSent      = fmt.Errorf("%w: refusal sent", errRefused)
+	errRefusalSent      = fmt.Errorf("%w: %w: refusal sent", errRefused, ErrJoinRefused)
 	errJoinDenied       = fmt.Errorf("%w: join denied by policy", errRejected)
 	errPeerJoinCapacity = fmt.Errorf("%w: pending peer Join capacity", errRefused)
 )
@@ -167,7 +166,7 @@ func IsCarrierSecure(p PipeIO) bool {
 
 func secureFirstMode(p PipeIO) (RecordMode, bool) {
 	for _, x := range []any{p.W, p.R} {
-		if s, ok := x.(CarrierRecordMode); ok {
+		if s, ok := unprefixed(x).(CarrierRecordMode); ok {
 			return s.RecordMode(), true
 		}
 	}
@@ -228,10 +227,7 @@ func (c *Conn) writeJoin(p PipeIO, b []byte, plan *core.JoinWrite) error {
 	var err error
 	if len(b) != 0 {
 		if p.Framing == FramingRecords {
-			err = observeWrite(func() error { return carrierio.WriteUnit(p.W, true, b) })
-			if err == nil {
-				n = len(b)
-			}
+			n, err = writeMessageUnit(p.W, b)
 		} else {
 			n, err = writeSuffix(p.W, b, nil)
 		}
@@ -286,7 +282,7 @@ func (c *Conn) joinCarrier(ctx context.Context, pd *pipeDrv, p PipeIO, dir Direc
 	if err != nil {
 		return c.joinIOFailed(ctx, pd.id, err)
 	}
-	defer func() { flight.release() }()
+	defer flight.Release()
 	ctx, cancel := context.WithCancel(ctx) // AddPipe set the join deadline
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -414,7 +410,7 @@ func (c *Conn) joinCarrier(ctx context.Context, pd *pipeDrv, p PipeIO, dir Direc
 			var err error
 			c.locked(func() {
 				c.s.SetNow(c.clk.now())
-				confirm, res, err = c.s.JoinFinish(pd.id, p.WriteOverhead, &plan)
+				confirm, res, err = c.s.JoinConfirm(pd.id, p.WriteOverhead, &plan)
 			})
 			if err != nil {
 				closePipe(p)
@@ -453,15 +449,26 @@ func (c *Conn) joinCarrier(ctx context.Context, pd *pipeDrv, p PipeIO, dir Direc
 					gone = err
 					return
 				}
-				if ended := c.closing || c.s.State() >= core.StateClosing; ended || pd.retiring || pd.dead || c.pipes.get(pd.id) != pd || !c.joinedAlive(pd.id) {
+				if ended := c.closing || c.s.State() >= core.StateClosing; ended || pd.retiring || pd.dead || c.pipes.get(pd.id) != pd {
 					gone = fmt.Errorf("zmux: pipe %d not joined: %w", pd.id, ErrPipeGone)
 					if ended {
 						gone = c.errLocked()
 					}
 					return
 				}
-				pd.hc, pd.framing, pd.maxRec = hc, q.Framing, maxRec
-				c.s.ConfirmJoinOwnBytes(pd.id, helloOwn, c.clk.now())
+				c.s.SetNow(c.clk.now())
+				payment := core.HandshakePayment{Writes: p.HandshakeWrites, WallNow: time.Now()}
+				switch c.s.ActivateJoin(pd.id, payment) {
+				case core.JoinPaymentFailed:
+					gone = pd.end.join.settleLocked(errHandshakePayment)
+					return
+				case core.JoinAccepted:
+					pd.hc, pd.framing, pd.maxRec = hc, q.Framing, maxRec
+				default:
+					gone = fmt.Errorf("zmux: pipe %d not joined: %w", pd.id, ErrPipeGone)
+					return
+				}
+				c.s.ConfirmJoinOwnBytes(pd.id, helloOwn, c.s.Now())
 				c.startPipeLocked(pd, dir != DirectionSendOnly, dir != DirectionReceiveOnly, carrier, &flight)
 			})
 			if gone != nil {
@@ -486,16 +493,6 @@ func (c *Conn) joinCarrier(ctx context.Context, pd *pipeDrv, p PipeIO, dir Direc
 			return c.joinIOFailed(ctx, pd.id, err)
 		}
 	}
-}
-
-// joinedAlive reports that a pipe whose Join finished is still attached (under the
-// lock).
-func (c *Conn) joinedAlive(id uint64) bool {
-	out, in, ok := c.s.PipeState(id)
-	if !ok || out == core.OutFailed || out == core.OutClosed || out == core.OutRetired {
-		return false
-	}
-	return in != core.InEnded && in != core.InRetired
 }
 
 // joinPlan asks the handshake shaper for the plan of a Join message, applies the
@@ -600,7 +597,7 @@ func (h *heldJoin) evict() {
 }
 
 // acceptHello authenticates and confirms a Hello that named this session.
-func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, binding []byte, admitted any, wait *attachment, deadline time.Time) error {
+func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, admitted any, wait *attachment, deadline time.Time) error {
 	// Establishment, keys, authorization and confirmation share the
 	// deadline fixed at Hello classification.
 	parent := ctx
@@ -608,43 +605,67 @@ func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, binding 
 	defer cancel()
 	stopEnd := context.AfterFunc(c.ctx, cancel) // the session's end ends the handshake
 	defer stopEnd()
-	stopCarrier := context.AfterFunc(ctx, func() { closePipe(p) })
+	stopCarrier := sync.OnceValue(interruptOnCancel(ctx, func() { closePipe(p) }))
 	defer stopCarrier()
 	// The setup owner watches the listener and parent. This bound also
 	// interrupts the provisional carrier during the confirmation handshake.
+	// The Join found the session published.
+	check := func(err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
+		return wait.joinReason(parent, deadline, err)
+	}
+	var binding []byte
+	if h.Mode == join.Bound {
+		var err error
+		binding, err = joinBinding(p)
+		if stopped := check(nil); stopped != nil {
+			return stopped
+		}
+		if err != nil {
+			c.helloWithoutBinding()
+			return errRejected
+		}
+	}
 	var pj *core.PeerJoin
 	var authorize JoinAuthorizer
 	var authorizedWork bool
 	for pj == nil {
 		var res core.JoinResult
-		closing := false
+		var stopped error
 		c.locked(func() {
-			if closing = c.closing; closing {
+			if c.closing || c.s.Err() != nil {
+				stopped = errRefused
 				return
 			}
 			c.s.SetNow(c.clk.now())
+			if !c.clk.wall(c.s.Now()).Before(deadline) {
+				stopped = ErrJoinTimeout
+				return
+			}
 			pj, res = c.s.OpenHello(h, core.Framing(p.Framing), binding)
 			if res == core.JoinAccepted {
 				authorize = c.authorizeJoin
 				authorizedWork = c.s.BeginPeerAuthorization(pj)
 			}
 		})
-		if closing {
-			return errRefused
+		if stopped != nil {
+			return stopped
 		}
 		switch res {
 		case core.JoinAccepted:
 		case core.JoinHold:
-			if err := c.waitEstablished(ctx, nil); err != nil {
+			if err := check(c.waitEstablished(ctx, nil)); err != nil {
 				return err
 			}
 		case core.JoinKeyWait:
-			if err := c.waitJoinKeys(ctx); err != nil {
+			if err := check(c.waitJoinKeys(ctx)); err != nil {
 				return err // the caller closes p silently
 			}
 		case core.JoinUnknownSuite:
 			return errUnknownSuite
-		case core.JoinClose, core.JoinRefused, core.JoinAuthorizationChanged:
+		case core.JoinClose, core.JoinRefused, core.JoinAuthorizationChanged, core.JoinPaymentFailed:
 			return errRejected
 		}
 	}
@@ -665,7 +686,7 @@ func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, binding 
 	}
 	authInput.FirstBatch = JoinFirstBatch(pj.FirstBatchInfo())
 	if err := c.authorizeHello(ctx, p, authorize, authInput); err != nil {
-		return err
+		return check(err)
 	}
 	out := c.newJoinOutcome(parent, authInput.PipeID, true, deadline, authInput.Ref)
 	out.admitted = admitted
@@ -676,16 +697,14 @@ func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, binding 
 	err := hostCall(c.cfg.Logger, "authorized join", func() error {
 		return c.confirmHello(ctx, p, pj, admitted, wait, held, out, h, stopCarrier)
 	})
-	c.locked(func() {
-		if !out.settled {
-			reason := err
-			if err != nil {
-				reason = fmt.Errorf("%w: %w", ErrJoinRefused, err)
-			}
-			_ = out.settleLocked(reason)
-		}
-	})
-	return err
+	// The arming context, eviction and confirmation race for one result.
+	// Only a successfully written refusal needs a graceful carrier close.
+	var result error
+	c.locked(func() { result = out.settleLocked(err) })
+	if errors.Is(err, errRefusalSent) && errors.Is(result, ErrJoinRefused) {
+		return errRefusalSent
+	}
+	return result
 }
 
 func (c *Conn) authorizeHello(ctx context.Context, p PipeIO, authorize JoinAuthorizer, req JoinAuthorization) error {
@@ -720,23 +739,17 @@ func (c *Conn) authorizeHello(ctx context.Context, p PipeIO, authorize JoinAutho
 }
 
 func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, admitted any, wait *attachment, held *heldJoin, out *joinOutcome, h join.Hello, stopCarrier func() bool) error {
-	flight, err := c.reserveReceiveFlight(p.R)
+	flight, err := c.takeReceiveFlight(wait, p.R)
 	if err != nil {
 		return err
 	}
-	defer func() { flight.release() }()
+	defer flight.Release()
 	var edge *nestEdge
 	defer func() { edge.drop() }()
-	ended := func(err error) error {
-		if ctx.Err() != nil {
-			return errRefused
-		}
-		return err
-	}
 	dirIn, dirOut := pj.Pipe.Direction != 1, pj.Pipe.Direction != 0
 	plan, err := c.joinPlan(ctx, p, core.JoinMsgReply)
 	if err != nil {
-		return errRefused // the wait was cancelled or the session ended
+		return err
 	}
 	var outer outerRef
 	var physical core.CarrierKeys
@@ -756,7 +769,7 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 		defer l.mu.RUnlock()
 		c.s.SetNow(c.clk.now())
 		if !out.settled {
-			if reason := out.reasonAtLocked(nil, c.clk.wall(c.s.Now())); reason != nil {
+			if reason := out.reasonDueLocked(nil, !c.clk.wall(c.s.Now()).Before(out.deadline)); reason != nil {
 				out.publishLocked(reason)
 			}
 		}
@@ -802,7 +815,7 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 		return errRejected
 	}
 	if err := c.writeJoin(p, reply, &plan); err != nil {
-		return ended(errRejected)
+		return err
 	}
 	if res == core.JoinRefused {
 		return errRefusalSent
@@ -812,7 +825,7 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 	var used int
 	if pj.Mode != join.Bound {
 		if err := u.more(); err != nil {
-			return ended(errRejected)
+			return err
 		}
 	}
 	for {
@@ -825,7 +838,7 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 			break
 		}
 		if err := u.more(); err != nil {
-			return ended(errRejected)
+			return err
 		}
 	}
 	result, err := pj.Result()
@@ -840,7 +853,7 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 	confirmed, hold := false, c.cfg.BeforeActive != nil
 	attachment, err := c.preparePipe(id, q, p, multiLowWater)
 	if err != nil {
-		return errRejected
+		return err
 	}
 	pd, ci := attachment.pd, attachment.info
 	switch {
@@ -854,8 +867,21 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 	if !stopCarrier() {
 		return errRefused
 	}
-	if err := c.waitPublication(ctx); err != nil {
-		return errRefused
+	shared := wait.boot.takeShared()
+	startLocked := func() {
+		pd.nest, edge = edge, nil // the pipe's end now drops the edge
+		wait.attach(pd)
+		c.pipes.set(id, pd)
+		wait.boot.transferChannel(pd)
+		c.startPipeLocked(pd, dirIn, dirOut, attachment.carrier, &flight)
+		if pd.accountSegment != nil && shared != nil {
+			h := pd.accountWrite
+			if h == nil {
+				h = pd.accountSegment.startHalf(pd.hc.io.sendSource(), true, 0)
+			}
+			h.add(shared.totals, !dirOut)
+		}
+		c.lst.pipeAttachedLocked(c, id, pd.end)
 	}
 	c.locked(func() {
 		if out.settled {
@@ -863,17 +889,22 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 		}
 		if !wait.commitCarrier(ctx, func() bool {
 			c.s.SetNow(c.clk.now())
-			if reason := out.reasonAtLocked(nil, c.clk.wall(c.s.Now())); reason != nil {
+			if reason := out.reasonDueLocked(nil, !c.clk.wall(c.s.Now()).Before(out.deadline)); reason != nil {
 				out.publishLocked(reason)
 				return false
 			}
-			res = c.s.ConfirmJoin(pj, core.Carrier{HasIn: dirIn, HasOut: dirOut, In: ci, Out: ci,
+			res = c.s.ConfirmJoin(pj, core.Carrier{
+				Payment: core.HandshakePayment{Writes: attachment.writes, Offer: shared.record(), WallNow: time.Now()},
+				HasIn:   dirIn, HasOut: dirOut, In: ci, Out: ci,
 				OutSig: &pd.writer.poll, Kind: uint8(p.Carrier), Refuse: !c.s.CanAcquireCarriers(physical), HoldActive: hold})
 			return res == core.JoinAccepted
 		}) {
-			if res == core.JoinAuthorizationChanged {
-				_ = out.settleLocked(ErrJoinAuthorizationChanged)
-			} else {
+			switch res {
+			case core.JoinPaymentFailed:
+				out.publishLocked(errHandshakePayment)
+			case core.JoinAuthorizationChanged:
+				_ = out.settleLocked(fmt.Errorf("%w: %w", errRefused, ErrJoinAuthorizationChanged))
+			default:
 				_ = out.settleLocked(ErrJoinRefused)
 			}
 			return
@@ -887,15 +918,15 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 			confirmed = true
 			return
 		}
-		pd.nest, edge = edge, nil // the session's now: its pipe's end drops the edge
-		wait.attach(pd)
-		c.startPipeLocked(pd, dirIn, dirOut, attachment.carrier, &flight)
-		c.lst.pipeAttachedLocked(c, id, pd.end)
+		startLocked()
 		out.publishLocked(nil)
 		confirmed = true
 	})
 	if res == core.JoinAuthorizationChanged {
 		return fmt.Errorf("%w: %w", errRefused, ErrJoinAuthorizationChanged)
+	}
+	if res == core.JoinPaymentFailed {
+		return errHandshakePayment
 	}
 	if !confirmed {
 		return errRefused
@@ -916,16 +947,13 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 		case !c.s.ReleaseActive(id):
 			out.err = ErrPipeGone
 		default:
-			pd.nest, edge = edge, nil
-			wait.attach(pd)
-			c.startPipeLocked(pd, dirIn, dirOut, attachment.carrier, &flight)
-			c.lst.pipeAttachedLocked(c, id, pd.end)
+			startLocked()
 			released = true
 		}
 		out.releaseLocked()
 	})
 	if !released {
-		// The session never took the carrier: the caller closes it.
+		// Activation failed before the driver took ownership.
 		return errRefused
 	}
 	return nil
@@ -1289,7 +1317,7 @@ func (w *sealedWriter) writeRecords(ms [][]byte, batch *core.Batch, progress fun
 	}
 	for _, m := range ms {
 		if len(m) > join.MaxMessage-w.s.Overhead() {
-			return ErrMessageTooLarge
+			return &recordWriteError{cause: ErrMessageTooLarge}
 		}
 	}
 	// A quiet pipe must not pin its largest sealed batch.
@@ -1312,6 +1340,10 @@ func (w *sealedWriter) writeRecords(ms [][]byte, batch *core.Batch, progress fun
 		}
 		out, w.writeErr = w.s.Seal(out, m)
 		if w.writeErr != nil {
+			// A single record failed before reaching the lower writer.
+			if len(ms) == 1 {
+				w.writeErr = &recordWriteError{cause: w.writeErr}
+			}
 			return w.writeErr
 		}
 		*scratch = out[:0]

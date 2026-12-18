@@ -141,7 +141,7 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 	if p.out != nil {
 		d := p.out
 		for _, l := range d.lanes {
-			pi.BytesSent += l.pos
+			pi.BytesSent += s.sentPosition(p, l)
 		}
 		pi.LanesOut = uint64(len(d.lanes))
 		for _, l := range d.lanes {
@@ -149,12 +149,12 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 				pi.LanesRefused++
 			}
 		}
-		pi.BytesAcked = d.snd.cum
+		pi.BytesAcked = min64(d.snd.cum, pi.BytesSent)
 		pi.RecordsSent = d.records
 		pi.BytesInFlight = d.snd.so - min64(d.snd.so, d.snd.cum)
 		pi.DeliveryRate = d.snd.re.value()
 		pi.QueuedBytes, _ = s.carrierUnsent(p)
-		pi.Writable = !d.lanes[0].notWritable && !d.lanes[0].writing && !s.limHeld(p)
+		pi.Writable = s.Established() && !d.lanes[0].notWritable && !d.lanes[0].writing && !s.limHeld(p)
 		if _, ok := p.srtt(); ok {
 			r := p.rtt()
 			pi.SmoothedRTT, pi.MinRTT, pi.RTTVar, pi.LatestRTT, pi.HasRTT = r.smoothed, r.min, r.rttvar, r.latest, r.has
@@ -178,10 +178,14 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 			pi.RecordsReceived += l.recs
 		}
 	}
-	pi.Lanes = laneInfos(p, s.feat.Acked())
+	pi.Lanes = s.laneInfos(p)
+	if !s.Established() {
+		return pi, true
+	}
 	a := p.mp
 	if a == nil {
 		pi.Local, pi.PeerAttached = s.role == RoleInitiator, true
+		pi.AttachedFor = s.now.Sub(s.establishedAt)
 		return pi, true
 	}
 	pi.Epoch, pi.EpochKnown = a.joinEpoch, a.joinEpochKnown
@@ -230,9 +234,18 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 	return pi, true
 }
 
+// sentPosition excludes the standalone record's ordering reservation.
+// An ACK can race the writer's return, but cannot prove a write result.
+func (s *Session) sentPosition(p *Pipe, l *outLane) uint64 {
+	if p.id == 0 && l.lane == 0 && s.pendingParams != nil {
+		return 0
+	}
+	return l.pos
+}
+
 // laneInfos returns the positions of p's lanes, nil for a pipe without
 // lanes (lane 0 alone and none offered).
-func laneInfos(p *Pipe, acked bool) []LaneInfo {
+func (s *Session) laneInfos(p *Pipe) []LaneInfo {
 	offered := p.out != nil && (p.out.lo != nil || len(p.out.lanes) > 1) || p.in != nil && len(p.in.lanes) > 1
 	if !offered {
 		return nil
@@ -250,9 +263,9 @@ func laneInfos(p *Pipe, acked bool) []LaneInfo {
 	if p.out != nil {
 		for _, l := range p.out.lanes {
 			li := at(l.lane)
-			li.HasOut, li.PositionSent = true, l.pos
-			if acked {
-				li.HasAck, li.PositionAcked = true, l.acked
+			li.HasOut, li.PositionSent = true, s.sentPosition(p, l)
+			if s.feat.Acked() {
+				li.HasAck, li.PositionAcked = true, min64(l.acked, li.PositionSent)
 			}
 		}
 	}
@@ -297,7 +310,7 @@ func (s *Session) Gauges() SessionGauges {
 				g.PipesActive++
 			}
 		}
-	} else if p := s.pipe(0); p != nil && p.out != nil && !p.out.failed && s.state < StateClosed {
+	} else if p := s.pipe(0); s.Established() && p != nil && p.out != nil && !p.out.failed && s.state < StateClosed {
 		g.PipesActive = 1
 	}
 	if src != nil {

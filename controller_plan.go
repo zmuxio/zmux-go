@@ -16,11 +16,23 @@ type targetSlot struct {
 	quota *MemberQuota
 }
 
+// groupChoice is one short group a growth or replacement may fill, with
+// the quota's slot and its affinity choice.
+type groupChoice struct {
+	group    *GroupTarget
+	quota    *MemberQuota
+	affinity *affinityChoice
+}
+
 type reconcilePlan struct {
 	eligibility eligibilityStamp
 	next        time.Time
 	group       *GroupTarget
 	quota       *MemberQuota
+	// choices are the short groups in rotation order, the first one after
+	// the last started group first; group, quota and affinity hold the one
+	// being tried. Empty when the plan's group is fixed by a member.
+	choices     []groupChoice
 	upgrade     CandidateID
 	affinity    *affinityChoice
 	anchors     map[CandidateID]bool
@@ -146,15 +158,29 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views m
 	for i, slot := range slots {
 		if !filled[i] {
 			p.deficit++
-			if p.group == nil || p.group.ID <= sc.lastGroup && slot.group.ID > sc.lastGroup {
-				p.quota, p.group = slot.quota, slot.group
+			if !slices.ContainsFunc(p.choices, func(c groupChoice) bool { return c.group == slot.group }) {
+				p.choices = append(p.choices, groupChoice{group: slot.group, quota: slot.quota})
 			}
 		}
+	}
+	// Rotation order: the groups after the last started one, then the rest.
+	after := func(c groupChoice) bool { return c.group.ID > sc.lastGroup }
+	slices.SortStableFunc(p.choices, func(a, b groupChoice) int {
+		if after(a) != after(b) {
+			if after(a) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.group.ID, b.group.ID)
+	})
+	if len(p.choices) != 0 {
+		p.group, p.quota = p.choices[0].group, p.choices[0].quota
 	}
 	if p.need != 0 {
 		// Recovery can use any registered member that supplies a missing
 		// direction. Quotas are considered again once coverage returns.
-		p.quota, p.group, p.drain, p.epoch = nil, nil, nil, 0
+		p.quota, p.group, p.choices, p.drain, p.epoch = nil, nil, nil, nil, 0
 		p.anchors = affinityAnchors(views)
 		return p
 	}
@@ -190,8 +216,17 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views m
 	if p.quota == nil && len(p.drain) == 0 && len(views) != 0 {
 		sc.planAffinity(&p, views, target)
 	}
-	if p.quota != nil && p.affinity == nil && p.upgrade == "" {
-		// Growth and rotation replacements start the quota's one choice.
+	for i := range p.choices {
+		// Growth starts the quota's one choice.
+		c := &p.choices[i]
+		if view, ok := views[quotaKey{c.group.ID, c.quota.ID}]; ok {
+			c.affinity = sc.ctl.growthChoice(quotaKey{c.group.ID, c.quota.ID}, view)
+		}
+	}
+	if len(p.choices) != 0 {
+		p.affinity = p.choices[0].affinity
+	} else if p.quota != nil && p.affinity == nil && p.upgrade == "" {
+		// A rotation replacement starts the quota's one choice.
 		if view, ok := views[quotaKey{p.group.ID, p.quota.ID}]; ok {
 			p.affinity = sc.ctl.growthChoice(quotaKey{p.group.ID, p.quota.ID}, view)
 		}
@@ -683,9 +718,8 @@ func (sc *SessionControl) run() {
 			// After a failed attempt the next group may try at once. When the
 			// plan comes back to the same group (no other one is short), the
 			// pass waits for the attempt's retry time like any other.
-			if p := plan.group; p != nil && p.ID == sc.lastGroup && firedAttempt(err) && len(target.Groups) > 1 &&
-				(rotated == nil || *rotated != p.ID) {
-				id := p.ID
+			if firedAttempt(err) && len(target.Groups) > 1 && (rotated == nil || *rotated != sc.lastGroup) {
+				id := sc.lastGroup
 				rotated = &id
 				continue
 			}
@@ -772,6 +806,86 @@ func (sc *SessionControl) finish() {
 	sc.ctl.finishLocked()
 }
 
+// groupPick is the start pickGroup picked: the plan of the chosen group
+// and how many members of it the change adds.
+type groupPick struct {
+	plan      reconcilePlan
+	candidate Candidate
+	work      *controllerWork
+	size      int
+}
+
+// pickGroup picks the start of the plan's group choices in rotation order.
+// A choice whose starts are all gated (cooldown, in flight, avoidance,
+// degradation, retry, join room) passes on to the next short group in the
+// same pass; when every choice is gated, the pass waits for the earliest of
+// their retries.
+func (sc *SessionControl) pickGroup(revision uint64, p reconcilePlan, replace bool) (groupPick, time.Time, error) {
+	choices := p.choices
+	if len(choices) == 0 {
+		choices = []groupChoice{{group: p.group, quota: p.quota, affinity: p.affinity}}
+	}
+	var wake time.Time
+	var first error
+	for _, c := range choices {
+		p.group, p.quota, p.affinity = c.group, c.quota, c.affinity
+		candidate, work, next, err := sc.pick(p, nil)
+		size := 1
+		if err == nil && replace {
+			size = sc.replaceBatch(p, candidate)
+			if size == 0 {
+				work.releaseKey()
+				work.releaseWork()
+				work.releaseCleanup()
+				sc.suppressCurrentStart(revision, candidate, ErrNoJoinCapacity)
+				err = ErrNoJoinCapacity
+			}
+		}
+		if err == nil {
+			return groupPick{plan: p, candidate: candidate, work: work, size: size}, time.Time{}, nil
+		}
+		if !groupGate(err) {
+			return groupPick{}, next, err
+		}
+		wake = earliest(wake, next)
+		if first == nil {
+			first = err
+		}
+	}
+	return groupPick{}, wake, first
+}
+
+// groupGate reports whether err blocks only the group a start was picked
+// for, so that another short group may still start in the same pass.
+func groupGate(err error) bool {
+	return !errors.Is(err, errEligibilityChanged) && !errors.Is(err, ErrStaleBinding) && !sharedControllerBlock(err) &&
+		!errors.Is(err, ErrControllerQueueFull) && !errors.Is(err, net.ErrClosed)
+}
+
+// replaceBatch is how many drained members one replacement with candidate
+// replaces at once, zero when the join room admits none.
+func (sc *SessionControl) replaceBatch(p reconcilePlan, candidate Candidate) int {
+	var count int
+	for _, quota := range p.group.Quotas {
+		count += quota.Count
+	}
+	missing := p.quota.Count
+	for _, match := range p.preferences {
+		if match.slot.quota == p.quota {
+			missing--
+		}
+	}
+	size := min(max(1, p.group.MaxReplaceBatch), max(1, count/2+count%2), max(1, missing), len(p.drain))
+	// The room depends on the drained prefix: only local
+	// attachments of drained members return a steady slot.
+	sc.c.peek(func() {
+		for size > 0 && sc.c.s.ReplacementJoinRoom(p.drain[:size]) < size*len(candidate.Attachments) {
+			size--
+		}
+	})
+	return size
+}
+
 func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, p reconcilePlan) (time.Time, error) {
 	req := ChangeRequest{PolicyRevision: capacity.PolicyRevision, Observed: capacity.Observed, Timeout: sc.ctl.opts.Limits.AttemptTimeout, Drain: p.drain, MinEpoch: p.epoch}
 	if p.epoch != 0 {
@@ -802,51 +916,19 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 	var candidate Candidate
 	var work *controllerWork
 	if p.quota != nil {
-		var next time.Time
-		var err error
-		candidate, work, next, err = sc.pick(p, nil)
+		picked, next, err := sc.pickGroup(revision, p, cause == AttemptReplace)
 		if err != nil {
 			return next, err
 		}
-		size := 1
-		if cause == AttemptReplace {
-			var count int
-			for _, quota := range p.group.Quotas {
-				count += quota.Count
-			}
-			missing := p.quota.Count
-			for _, match := range p.preferences {
-				if match.slot.quota == p.quota {
-					missing--
-				}
-			}
-			size = min(max(1, p.group.MaxReplaceBatch), max(1, count/2+count%2), max(1, missing), len(req.Drain))
-			// The room depends on the drained prefix: only local
-			// attachments of drained members return a steady slot.
-			sc.c.peek(func() {
-				for size > 0 && sc.c.s.ReplacementJoinRoom(req.Drain[:size]) < size*len(candidate.Attachments) {
-					size--
-				}
-			})
-			if size == 0 {
-				work.releaseKey()
-				work.releaseWork()
-				work.releaseCleanup()
-				sc.suppressCurrentStart(revision, candidate, ErrNoJoinCapacity)
-				return time.Time{}, ErrNoJoinCapacity
-			}
-			req.Drain = req.Drain[:size]
-		}
-		for range size {
+		p, candidate, work = picked.plan, picked.candidate, picked.work
+		req.Drain = req.Drain[:min(picked.size, len(req.Drain))]
+		for range picked.size {
 			spec := applyPreference(candidate, p.quota)
 			if p.quota.PrimaryPercent != 0 {
 				// A new member serves as standby until the ratio admits it.
 				spec = withStandby(spec)
 			}
 			req.Add = append(req.Add, spec)
-		}
-		if p.group != nil {
-			sc.lastGroup = p.group.ID
 		}
 	}
 	tx, err := sc.c.beginChange(sc.ctx, req, cause, sc, revision)
@@ -865,6 +947,10 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		return next, err
 	}
 	defer func() { _ = tx.Cancel() }()
+	if p.group != nil {
+		// The rotation moves past a group only once its change began.
+		sc.lastGroup = p.group.ID
+	}
 	for i := range req.Add {
 		if i != 0 {
 			var next time.Time
@@ -877,7 +963,7 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 				return next, err
 			}
 		}
-		a, err := tx.startMember(i, work.reservedAt, func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+		a, err := tx.startMember(i, func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 			defer work.releaseWork()
 			return openCandidate(ctx, req, candidate)
 		}, func(expired bool) error { return sc.checkOpenerStart(revision, candidate, work, expired) }, work)

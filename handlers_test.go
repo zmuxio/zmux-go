@@ -23,8 +23,7 @@ func handlerConfig() *Config {
 }
 
 func TestHandlerRegistration(t *testing.T) {
-	var c *Conn
-	for _, err := range []error{c.HandleStreams(nil, 0), c.HandleUniStreams(nil, 0), c.HandleEvents(nil)} {
+	for _, err := range []error{(*Conn)(nil).HandleStreams(nil, 0), (*Conn)(nil).HandleUniStreams(nil, 0), (*Conn)(nil).HandleEvents(nil)} {
 		if !errors.Is(err, net.ErrClosed) {
 			t.Fatal(err)
 		}
@@ -107,7 +106,7 @@ func TestHandleStreamQueue(t *testing.T) {
 			t.Fatal(err)
 		}
 		in := <-got
-		if in.StreamID() != first.StreamID() {
+		if testStreamID(t, in) != testStreamID(t, first) {
 			t.Fatal("wrong first stream")
 		}
 		last := offerBidi(t, client)
@@ -121,7 +120,7 @@ func TestHandleStreamQueue(t *testing.T) {
 		}
 		release <- struct{}{}
 		in = <-got
-		if in.StreamID() != reset.StreamID() {
+		if testStreamID(t, in) != testStreamID(t, reset) {
 			t.Fatal("lost reset stream")
 		}
 		var b [1]byte
@@ -132,7 +131,7 @@ func TestHandleStreamQueue(t *testing.T) {
 		}
 		release <- struct{}{}
 		in = <-got
-		if in.StreamID() != last.StreamID() {
+		if testStreamID(t, in) != testStreamID(t, last) {
 			t.Fatal("wrong final stream")
 		}
 		close(release)
@@ -414,13 +413,13 @@ func TestHandleStreamsTwoSlots(t *testing.T) {
 		gates := map[StreamID]chan struct{}{}
 		for range 4 {
 			st := offerBidi(t, client)
-			id := st.StreamID()
+			id := testStreamID(t, st)
 			ids = append(ids, id)
 			gates[id] = make(chan struct{})
 		}
 		started := make(chan StreamID, 4)
 		err := server.HandleStreams(func(st *Stream) {
-			id := st.StreamID()
+			id := testStreamID(t, st)
 			started <- id
 			<-gates[id]
 			if id == ids[0] {
@@ -461,7 +460,7 @@ func TestHandleStreamsTwoSlots(t *testing.T) {
 func TestHandleStreamsCloseAfterClaim(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := bubblePair(t, handlerConfig)
-		first := offerBidi(t, client).StreamID()
+		first := testStreamID(t, offerBidi(t, client))
 		offerBidi(t, client)
 		var calls []StreamID
 		var claimed []func()
@@ -469,7 +468,7 @@ func TestHandleStreamsCloseAfterClaim(t *testing.T) {
 		server.locked(func() {
 			h := &server.handlersLocked().bidi
 			h.limit = 1
-			h.call = func(h *handle) { st := newStream(h); calls = append(calls, st.StreamID()) }
+			h.call = func(h *handle) { st := newStream(h); calls = append(calls, testStreamID(t, st)) }
 			claimed = server.collectStreamsLocked()
 		})
 		if len(claimed) != 1 {

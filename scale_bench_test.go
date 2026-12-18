@@ -40,7 +40,7 @@ func BenchmarkLifecycle100k(b *testing.B) {
 				c.id = SessionID(i + 1)
 				var loc [16]byte
 				binary.BigEndian.PutUint64(loc[8:], uint64(i+1))
-				l.register(c, loc[:])
+				l.register(c, nil, loc[:])
 			}
 			b.StartTimer()
 			parallel(func(i int) { l.sessionClosed(&cs[i]) })

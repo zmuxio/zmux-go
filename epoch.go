@@ -8,7 +8,7 @@ import "net"
 // with ErrNotNegotiated when multipath is not in use and with ErrJoinPending
 // before the session has its join keys.
 func (c *Conn) AdvanceEpoch() error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
 	}
 	return lockedError(c, func() error {
@@ -19,7 +19,7 @@ func (c *Conn) AdvanceEpoch() error {
 
 // Epoch is the epoch new local joins use.
 func (c *Conn) Epoch() uint64 {
-	if c == nil {
+	if !c.ok() {
 		return 0
 	}
 	return lockedValue(c, func() uint64 {

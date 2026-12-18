@@ -98,16 +98,21 @@ func TestExporterWaitsForEarlyHandshake(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		c, sc, ch := exporterEarlyPair(t, ctx, earlyServerConfig())
-		if err := c.waitEstablished(ctx, nil); err != nil {
-			t.Fatalf("client parameters: %v", err)
-		}
 		synctest.Wait()
+		var received bool
+		c.peek(func() { _, received = c.s.PeerParams() })
+		if !received {
+			t.Fatal("server parameters held behind exporter")
+		}
 		select {
 		case <-ch:
 			t.Fatal("established before the handshake gave the exporter")
 		default:
 		}
 		sc.completeHandshake()
+		if err := c.waitEstablished(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
 		s := <-ch
 		if s == nil {
 			t.Fatal("server start failed")

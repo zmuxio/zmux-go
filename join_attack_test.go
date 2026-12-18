@@ -119,7 +119,7 @@ func atkRelay(t *testing.T, h func(net.Conn)) string {
 
 func atkConfig() *Config {
 	return &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{PSK: atkPSK, EndToEnd: true}, ResumeTimeout: 60 * time.Second,
-		HandshakeTimeout: 30 * time.Second, SchedulerParams: SchedulerParams{Probation: -1},
+		SchedulerParams: SchedulerParams{Probation: -1},
 		AllowRecordMode: func(RecordPolicyInput, RecordMode, any) bool { return true }}
 }
 
@@ -143,14 +143,16 @@ func newAtkEnv(t *testing.T, o atkOpts) *atkEnv {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	t.Cleanup(cancel)
+	// Real sockets: allow both ends a generous handshake.
 	ccfg, scfg := atkConfig(), atkConfig()
+	ccfg.HandshakeTimeout, scfg.HandshakeTimeout = 30*time.Second, 30*time.Second
 	if o.client != nil {
 		o.client(ccfg)
 	}
 	if o.server != nil {
 		o.server(scfg)
 	}
-	lc := &ListenerConfig{Config: scfg}
+	lc := listenerFor(scfg)
 	if o.listener != nil {
 		o.listener(lc)
 	}
@@ -492,7 +494,7 @@ func TestJoinThirdParty(t *testing.T) {
 				}
 				var answer []byte
 				if at.answer != nil {
-					answer = at.answer(uint64(st.StreamID()))
+					answer = at.answer(uint64(testStreamID(t, st)))
 				}
 				addr, a, hello := e.rogue(answer)
 				ctx, cancel := context.WithCancel(e.ctx)
@@ -723,7 +725,7 @@ func startTampered(t *testing.T, cfg func() *Config, f func(*wire.Params)) (*Lis
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
-	lst := mustNewListener(&ListenerConfig{Config: cfg()})
+	lst := mustNewListener(listenerFor(cfg()))
 	t.Cleanup(func() { _ = lst.Close() })
 	ck, sk := kmPair("s0")
 	go func() { _ = lst.HandlePipe(ctx, PipeIO{R: sk, W: sk}, PipeHint{}) }()
@@ -1448,7 +1450,7 @@ func TestWeakestRecordModeSecure(t *testing.T) {
 		return &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, SchedulerParams: SchedulerParams{Probation: -1},
 			AllowRecordMode: func(RecordPolicyInput, RecordMode, any) bool { return true }}
 	}
-	lst := mustNewListener(&ListenerConfig{Config: cfg()})
+	lst := mustNewListener(listenerFor(cfg()))
 	defer func() { _ = lst.Close() }()
 	ck, sk := kmPair("s0")
 	sf, cf := sealedFirst{sk}, sealedFirst{ck}
@@ -1549,7 +1551,7 @@ func TestJoinStallListenerTimeout(t *testing.T) {
 		server := atkConfig()
 		server.JoinTimeout = stall
 		env := newMemMPEnvOn(t, atkConfig(), &ListenerConfig{Config: server,
-			SessionConfig: func(context.Context, *CarrierInfo, any) (*Config, error) {
+			SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 				c := server.Clone()
 				c.JoinTimeout = time.Minute
 				return c, nil
@@ -1624,14 +1626,21 @@ func TestJoinMemoryPressureRejects(t *testing.T) {
 	if _, err := e.s.Ping(e.ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Occupy the session's prepaid join flight. Leave the listener just
-	// enough room to classify the next Hello and reach the reject policy.
+	// Occupy the session's prepaid join flight. Leave the listener room
+	// to classify the next Hello and reach the reject policy, plus slack
+	// for the live session's own bookkeeping (a deferred ACK's delivery
+	// records are charged after Ping returns). The join's flight still
+	// needs at least a whole receive block beyond the classifier.
 	flight, err := e.s.reserveReceiveFlight(e.first)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer flight.release()
-	full := e.lst.budget.Limit() - e.lst.budget.Used() - uint64(receiveFlightSize(nil))
+	defer flight.Release()
+	const slack = core.RecvBlockSize / 2
+	if receiveFlightSize(e.first)-classificationSpace <= slack {
+		t.Fatal("slack would fund the join")
+	}
+	full := e.lst.budget.Limit() - e.lst.budget.Used() - classificationSpace - slack
 	if !e.lst.budget.TryCharge(full) {
 		t.Fatal("failed to fill the listener budget")
 	}
@@ -1644,6 +1653,9 @@ func TestJoinMemoryPressureRejects(t *testing.T) {
 	case r := <-got:
 		if r != "memory_pressure" {
 			t.Fatalf("reason %q", r)
+		}
+		if st := e.lst.Stats(); st.Refused != 1 || st.Rejected != 0 || st.Joins != 0 {
+			t.Fatalf("memory limit should count as one refusal: %+v", st)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no OnReject")

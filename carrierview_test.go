@@ -228,7 +228,7 @@ func TestCarrierViewForwarding(t *testing.T) {
 // carrier whose sending half is w.
 func takeoverOwnedWriter(w io.WriteCloser) any {
 	p := PipeIO{W: w}
-	q, _ := takeoverPipe(p, nil, newHalfOwner(p))
+	q := takeoverPipe(p, nil, newHalfOwner(p))
 	return q.W
 }
 
@@ -254,8 +254,7 @@ func TestCarrierViewStatsForWriterOnly(t *testing.T) {
 	defer cancel()
 	p := NetPipe(a)
 	p.W = &ownedWriter{
-		sendCaps: sendCaps{viewOf(struct{ io.Writer }{a})},
-		o:        newHalfOwner(p),
+		sendCaps: sendCaps{viewOf(struct{ io.Writer }{a}), newHalfOwner(p)},
 	}
 	read, release := make(chan struct{}), make(chan struct{})
 	openRead := sync.OnceFunc(func() { close(release) })
@@ -275,7 +274,7 @@ func TestCarrierViewStatsForWriterOnly(t *testing.T) {
 		}
 	}()
 	defer func() { openRead(); cancel(); <-done }()
-	c, err := Start(ctx, p, RoleClient, nil)
+	c, err := Start(ctx, p, RoleClient, &Config{ReturnBeforeEstablished: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,6 +289,9 @@ func TestCarrierViewStatsForWriterOnly(t *testing.T) {
 	openRead()
 	err = <-serve
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.waitEstablished(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	if stats := c.PipeStats(); len(stats) != 1 || stats[0].CarrierSample != nil {

@@ -10,6 +10,19 @@ import (
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
+type identifiedStream interface {
+	StreamID() (StreamID, error)
+}
+
+func testStreamID(t testing.TB, s identifiedStream) StreamID {
+	t.Helper()
+	id, err := s.StreamID()
+	if err != nil {
+		t.Errorf("StreamID: %v", err)
+	}
+	return id
+}
+
 // Streams open lazily: the peer cannot accept a stream opened but not yet
 // written. After a ping round trip, which the peer answers after every
 // frame sent before it, the stream is still not there; one byte, a Flush
@@ -38,7 +51,7 @@ func TestStreamOpensWithItsFirstFrame(t *testing.T) {
 	for _, open := range []func(*Stream) error{
 		func(st *Stream) error { _, err := st.Write([]byte{1}); return err },
 		func(st *Stream) error { return st.Flush() },
-		func(st *Stream) error { _ = st.StreamID(); return nil },
+		func(st *Stream) error { _, err := st.StreamID(); return err },
 	} {
 		st, err := c.OpenStreamSync(ctx)
 		if err != nil {

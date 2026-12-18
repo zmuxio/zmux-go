@@ -110,7 +110,7 @@ func subprotocols(protocols []string, interleave bool) (out []string, none bool)
 // Nothing is answered before a request is accepted: a request that is not
 // a valid WebSocket upgrade or offers no accepted subprotocol is served by
 // o.Next, and an upgrade request then passes l's admission
-// (zmux.Listener.AdmitUpgrade, decided on the request head, without a
+// (zmux.ListenerAdapter.AdmitUpgrade, decided on the request head, without a
 // prefix). An accepted request is answered with 101 and its connection is
 // handed to the listener (zmux.Arrival.HandlePipe), with
 // the request's source (o.Trusted). A head decision of zmux.VerdictDefer

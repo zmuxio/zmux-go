@@ -542,13 +542,13 @@ func TestWebTransportUpgradeStopScope(t *testing.T) {
 				}
 				clk := timeshim.NewFake(time.Now())
 				sc := cfg()
-				sc.HandshakeTimeout = time.Second
+				const handshake = time.Second
 				sc.MaxLanes = 1
 				sc.ClockDomain = zmux.NewClockDomain(clk)
 				called := make(chan struct{}, 1)
 				// Allow the warm setup and the gated upgrade to overlap on separate connections.
 				const slots = 2
-				policy := &zmux.ListenerConfig{Config: sc, MaxPending: slots, Admission: &zmux.Admission{PeekTimeout: time.Second / 4, Decide: func(_ context.Context, info zmux.CarrierInfo, _ []byte) zmux.Decision {
+				policy := &zmux.ListenerConfig{Config: sc, HandshakeTimeout: handshake, MaxPending: slots, Admission: &zmux.Admission{PeekTimeout: time.Second / 4, Decide: func(_ context.Context, info zmux.CarrierInfo, _ []byte) zmux.Decision {
 					v := zmux.VerdictAccept
 					if info.Stage == zmux.StageHead && info.Request.Header.Get("X-Gate") != "" {
 						switch end {
@@ -569,7 +569,7 @@ func TestWebTransportUpgradeStopScope(t *testing.T) {
 				}
 				tls := tr.TLSClientConfig.Clone()
 				tls.NextProtos = []string{http3.NextProtoH3}
-				qc, err := quic.DialAddr(ctx, address.Host, tls, &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true})
+				qc, err := dialLoopback(ctx, address.Host, tls, &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -619,7 +619,7 @@ func TestWebTransportUpgradeStopScope(t *testing.T) {
 						if dialErr == nil || rsp == nil || rsp.StatusCode != http.StatusNotFound {
 							t.Fatalf("CONNECT with full pending quota: response %v, error %v", rsp, dialErr)
 						}
-						if after := l.Stats(); after.Rejected != before.Rejected+1 || after.Admission != before.Admission {
+						if after := l.Stats(); after.Refused != before.Refused+1 || after.Admission != before.Admission {
 							t.Fatalf("full pending quota changed admission: before %+v, after %+v", before, after)
 						}
 					}()
@@ -671,14 +671,22 @@ func TestWebTransportUpgradeStopScope(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("upgrade did not reach gate")
 				}
-				switch end {
-				case "listener":
-					_ = l.Close()
-				case "write-error": // no deadline or stop is needed
-				case "defer-timeout":
-					clk.Advance(sc.HandshakeTimeout / 4)
-				default:
-					clk.Advance(sc.HandshakeTimeout)
+				if phase == "first-stream" && (end == "accept-timeout" || end == "takeover-timeout") {
+					due := clk.Now().Add(l.Adapter().FirstRecordTimeout())
+					if err := clk.WaitDeadline(ctx, due); err != nil {
+						t.Fatal(err)
+					}
+					clk.AdvanceTo(due)
+				} else {
+					switch end {
+					case "listener":
+						_ = l.Close()
+					case "write-error": // no deadline or stop is needed
+					case "defer-timeout":
+						clk.Advance(handshake / 4)
+					default:
+						clk.Advance(handshake)
+					}
 				}
 				select {
 				case ownership := <-ended:

@@ -155,6 +155,9 @@ func attachmentDirection(mask Directions) Direction {
 
 // BeginChange reserves the complete layout and claims the affected drain set.
 func (c *Conn) BeginChange(ctx context.Context, req ChangeRequest) (*CapacityChange, error) {
+	if !c.ok() {
+		return nil, net.ErrClosed
+	}
 	return c.beginChange(ctx, req, AttemptManual, nil, 0)
 }
 
@@ -243,7 +246,7 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 		queues.changes = append(queues.changes, tx)
 		tx.stopEnd = context.AfterFunc(c.ctx, func() { cancel(context.Canceled) })
 		tx.stop = context.AfterFunc(setup, func() { _ = tx.Cancel() })
-		if !deadline.IsZero() {
+		if cause != AttemptRecovery {
 			tx.armDeadlineLocked()
 		}
 		c.events.push(Event{Kind: EventBatchReserved, BindingGeneration: tx.generation, Batch: tx.id, Revision: tx.targetRevision})
@@ -494,22 +497,22 @@ type Attempt struct {
 
 // StartMember invokes an opener once for the indexed layout.
 func (tx *CapacityChange) StartMember(index int, open CarrierOpener) (*Attempt, error) {
-	return tx.startMember(index, time.Time{}, open, nil, nil)
+	return tx.startMember(index, open, nil, nil)
 }
 
 // beforeStart is an internal fence evaluated by the session owner before
 // publishing an attempt or invoking any user work.
-func (tx *CapacityChange) startMember(index int, reservedAt time.Time, open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
+func (tx *CapacityChange) startMember(index int, open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
 	if tx == nil {
 		return nil, net.ErrClosed
 	}
 	if open == nil || index < 0 || index >= len(tx.plans) {
 		return nil, ErrInvalidConfig
 	}
-	return tx.startAttempt(index, tx.plans[index], core.ChangeMember{}, reservedAt, open, beforeStart, work)
+	return tx.startAttempt(index, tx.plans[index], core.ChangeMember{}, open, beforeStart, work)
 }
 
-func (tx *CapacityChange) startAlternative(plan MemberSpec, reservedAt time.Time, open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
+func (tx *CapacityChange) startAlternative(plan MemberSpec, open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
 	if tx.cause != AttemptRecovery {
 		return nil, errControllerBatchLayout
 	}
@@ -517,15 +520,15 @@ func (tx *CapacityChange) startAlternative(plan MemberSpec, reservedAt time.Time
 	if err != nil {
 		return nil, err
 	}
-	return tx.startAttempt(0, plan, ready, reservedAt, open, beforeStart, work)
+	return tx.startAttempt(0, plan, ready, open, beforeStart, work)
 }
 
-func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.ChangeMember, reservedAt time.Time,
+func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.ChangeMember,
 	open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
 	var a *Attempt
 	var err error
 	driveErr := tx.c.drive(func() bool {
-		a, err = tx.startLocked(index, len(plan.Attachments), alt, reservedAt, work)
+		a, err = tx.startLocked(index, len(plan.Attachments), alt, work)
 		if a == nil && work != nil && work.round != nil && work.round.refusalWatch == nil && !errors.Is(err, errRecoveryNoLongerNeeded) {
 			// Observe capacity at the refusal, before the controller refunds
 			// its reservations and parks the recovery round.
@@ -555,7 +558,7 @@ func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.Chan
 	return a, nil
 }
 
-func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMember, reservedAt time.Time, work *controllerWork) (attempt *Attempt, err error) {
+func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMember, work *controllerWork) (attempt *Attempt, err error) {
 	c := tx.c
 	c.s.SetNow(c.clk.now())
 	if !tx.currentLocked() {
@@ -563,6 +566,10 @@ func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMem
 	}
 	if tx.ctx.Err() != nil {
 		return nil, context.Cause(tx.ctx)
+	}
+	reservedAt := c.clk.wall(c.s.Now())
+	if work != nil {
+		reservedAt = work.reservedAt
 	}
 	deadline, err := c.attemptDeadlineLocked(tx, reservedAt)
 	if err != nil {

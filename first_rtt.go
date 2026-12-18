@@ -51,7 +51,7 @@ func (c *Conn) endFirstRTTLocked() {
 // without PIPE_ACK never has a sample: the call fails at once with
 // ErrNotNegotiated.
 func (p *Pipe) WaitFirstRTT(ctx context.Context) error {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return net.ErrClosed
 	}
 	if p.end == goneEnd {

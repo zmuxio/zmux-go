@@ -44,7 +44,7 @@ func channelSessionWithConfig(t testing.TB, cfg Config, ch *testChannel, negotia
 		t.Fatal("zmux_carrier_datagrams not sent with a channel")
 	}
 	p.out.lanes[0].tpSent = true
-	s.peerSeen, s.bootSetup = true, true
+	s.exchange = exchanged
 	s.state = StateActive
 	s.peerMaxDgram = 65535
 	s.peerMaxRecord = 65535
@@ -196,7 +196,7 @@ func TestChannelReceive(t *testing.T) {
 	}
 	t.Run("before the peer's parameters", func(t *testing.T) {
 		s, p := channelSession(t, &testChannel{hasID: true, max: 1200}, true)
-		s.peerSeen = false
+		s.exchange = awaitingBoth
 		s.ReceiveChannelDatagram(p.id, frame("hi"), 0)
 		if s.Err() != nil || s.SessionStats().DatagramsDroppedRecv != 1 {
 			t.Fatal("not dropped and counted")

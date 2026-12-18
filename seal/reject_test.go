@@ -67,9 +67,10 @@ func TestReplyKexRejected(t *testing.T) {
 				const stallBound = time.Second
 				got := make(chan zmux.RejectInfo, 1)
 				l, err := zmux.NewListener(&zmux.ListenerConfig{
-					Config:   &zmux.Config{HandshakeTimeout: stallBound},
-					WrapPipe: &seal.ServerConfig{StaticKey: key, Gate: &gate{}, AcceptedProfiles: []proto.Profile{4}},
-					OnReject: func(i zmux.RejectInfo) zmux.RejectAction { got <- i; return zmux.RejectStall },
+					HandshakeTimeout: stallBound,
+					Config:           &zmux.Config{},
+					WrapPipe:         &seal.ServerConfig{StaticKey: key, Gate: &gate{}, AcceptedProfiles: []proto.Profile{4}},
+					OnReject:         func(i zmux.RejectInfo) zmux.RejectAction { got <- i; return zmux.RejectStall },
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -197,7 +198,7 @@ func TestBindingMismatch(t *testing.T) {
 				f := newFixture(t)
 				f.server.AllowRecordMode = anyMode
 				got := make(chan zmux.RejectInfo, 1)
-				lc := &zmux.ListenerConfig{WrapPipe: &f.server, Config: &zmux.Config{HandshakeTimeout: stallBound}}
+				lc := &zmux.ListenerConfig{HandshakeTimeout: stallBound, WrapPipe: &f.server, Config: &zmux.Config{}}
 				if tc.delay == 0 {
 					lc.OnReject = func(i zmux.RejectInfo) zmux.RejectAction { got <- i; return zmux.RejectClose }
 				}

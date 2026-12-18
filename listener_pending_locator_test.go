@@ -31,9 +31,10 @@ func (h *heldRead) Read(p []byte) (int, error) {
 // pendingEnv starts a client session on a listener carrier whose first
 // record the listener has not read yet: the client established from the
 // listener's early parameters, which carry the Locator.
-func pendingEnv(t *testing.T, cfg *Config, fail bool) (*Listener, *heldRead, func() (*Pipe, error)) {
+func pendingEnv(t *testing.T, lc ListenerConfig, fail bool) (*Listener, *heldRead, func() (*Pipe, error)) {
 	t.Helper()
-	l := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: time.Hour})
+	lc.FirstRecordTimeout = time.Hour
+	l := mustNewListener(&lc)
 	t.Cleanup(func() { _ = l.Close() })
 	ctx := t.Context()
 	a, b := tcpPair(t)
@@ -58,9 +59,7 @@ func pendingEnv(t *testing.T, cfg *Config, fail bool) (*Listener, *heldRead, fun
 // yet (its session's first record unread) waits for the registration and
 // then succeeds (SPEC.md Section 6.1, after rule 4).
 func TestJoinWaitsForPresentedLocator(t *testing.T) {
-	cfg := mpConfig()
-	cfg.HandshakeTimeout = time.Minute
-	l, h, join := pendingEnv(t, cfg, false)
+	l, h, join := pendingEnv(t, ListenerConfig{Config: mpConfig(), HandshakeTimeout: time.Minute}, false)
 	res := make(chan error, 1)
 	go func() { _, err := join(); res <- err }()
 	waitPendingJoin(t, l)
@@ -78,9 +77,7 @@ func TestJoinWaitsForPresentedLocator(t *testing.T) {
 // A presentation dropped (the first record never arrives) refuses the
 // joins that wait for it at once, not at their handshake timeout.
 func TestJoinRefusedWhenPresentationDropped(t *testing.T) {
-	cfg := mpConfig()
-	cfg.HandshakeTimeout = time.Minute
-	l, h, join := pendingEnv(t, cfg, true)
+	l, h, join := pendingEnv(t, ListenerConfig{Config: mpConfig(), HandshakeTimeout: time.Minute}, true)
 	res := make(chan error, 1)
 	go func() { _, err := join(); res <- err }()
 	waitPendingJoin(t, l)
@@ -95,17 +92,17 @@ func TestJoinRefusedWhenPresentationDropped(t *testing.T) {
 	}
 }
 
-// A pending Locator consumes the target's JoinTimeout, independent of
-// the much longer handshake timeout.
+// A pending Locator consumes the listener's PendingJoinTimeout, independent
+// of the much longer handshake timeout and of the session's JoinTimeout.
 func TestJoinPendingLocatorTimesOut(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
 	cfg := mpConfig()
 	cfg.ClockDomain = NewClockDomain(clk)
-	cfg.HandshakeTimeout = 30 * time.Second
-	cfg.JoinTimeout = 3 * time.Second
-	l, h, join := pendingEnv(t, cfg, false)
+	cfg.JoinTimeout = time.Minute
+	const pending = 3 * time.Second
+	l, h, join := pendingEnv(t, ListenerConfig{Config: cfg, HandshakeTimeout: 30 * time.Second, PendingJoinTimeout: pending}, false)
 	defer close(h.release)
-	due := clk.Now().Add(cfg.JoinTimeout) // the waiting join's deadline
+	due := clk.Now().Add(pending) // the waiting join's deadline
 	res := make(chan error, 1)
 	go func() { _, err := join(); res <- err }()
 	waitPendingJoin(t, l)
@@ -115,7 +112,7 @@ func TestJoinPendingLocatorTimesOut(t *testing.T) {
 		t.Fatalf("the join's timer is not armed: %v", err)
 	}
 	armed := atDeadline(clk, due)
-	clk.Advance(cfg.JoinTimeout - time.Nanosecond)
+	clk.Advance(pending - time.Nanosecond)
 	// The tick is taken: the timers due by then ran within Advance (some
 	// re-arm to the same deadline), and the join's is still pending at its
 	// deadline, its wait not ended.
@@ -143,7 +140,7 @@ func TestJoinDeadlineSurvivesPublication(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
 	cfg := mpConfig()
 	cfg.ClockDomain = NewClockDomain(clk)
-	cfg.JoinTimeout = 3 * time.Second
+	const pending = 3 * time.Second
 	authorized := make(chan time.Time, 1)
 	cfg.SessionPolicy.AuthorizeJoin = func(ctx context.Context, _ JoinAuthorization) (JoinVerdict, error) {
 		due, _ := ctx.Deadline()
@@ -151,8 +148,8 @@ func TestJoinDeadlineSurvivesPublication(t *testing.T) {
 		<-ctx.Done()
 		return JoinDeny, ctx.Err()
 	}
-	l, h, join := pendingEnv(t, cfg, false)
-	due := clk.Now().Add(cfg.JoinTimeout)
+	l, h, join := pendingEnv(t, ListenerConfig{Config: cfg, PendingJoinTimeout: pending}, false)
+	due := clk.Now().Add(pending)
 	result := make(chan error, 1)
 	go func() { _, err := join(); result <- err }()
 	waitPendingJoin(t, l)

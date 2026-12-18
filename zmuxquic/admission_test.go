@@ -112,7 +112,7 @@ func TestServeAdmissionInvalidTokenStalls(t *testing.T) {
 	adm.PeekTimeout, adm.StallMin, adm.StallMax = -1, stall, stall
 	lst, addr, cli, ctx := serveAdmissionFixture(t, conf, adm)
 
-	qc, err := quic.DialAddr(ctx, addr, cli, QUICConfig(nil))
+	qc, err := dialLoopback(ctx, addr, cli, QUICConfig(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,14 +173,14 @@ func TestServeAdmissionRejectsEarlyData(t *testing.T) {
 	go func() { _ = Serve(ctx, lst, ln); close(done) }()
 	defer func() { cancel(); _ = ln.Close(); _ = lst.Close(); <-done }()
 
-	warm, err := quic.DialAddr(ctx, ln.Addr().String(), cli, QUICConfig(nil))
+	warm, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitTicket(t, ctx, cli)
 	_ = warm.CloseWithError(0, "")
 
-	early, err := quic.DialAddrEarly(ctx, ln.Addr().String(), cli, QUICConfig(nil))
+	early, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func TestServeAdmissionMore(t *testing.T) {
 	done := make(chan struct{})
 	go func() { _ = Serve(ctx, lst, ln); close(done) }()
 	defer func() { cancel(); _ = ln.Close(); _ = lst.Close(); <-done }()
-	qc, err := quic.DialAddr(ctx, ln.Addr().String(), cli, QUICConfig(nil))
+	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestQUICFirstStreamPeekDeadline(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			clk := timeshim.NewFake(time.Unix(1, 0))
-			cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(clk), HandshakeTimeout: 10 * time.Second}
+			cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)} // the default 10s handshake
 			entered := make(chan time.Time, 1)
 			adm := &zmux.Admission{Peek: 1, PeekTimeout: 2 * time.Second, Decide: func(ctx context.Context, _ zmux.CarrierInfo, _ []byte) zmux.Decision {
 				dl, _ := ctx.Deadline()
@@ -282,7 +282,7 @@ func TestQUICFirstStreamPeekDeadline(t *testing.T) {
 				return zmux.Decision{}
 			}}
 			l, addr, cli, ctx := serveAdmissionFixture(t, cfg, adm)
-			qc, err := quic.DialAddr(ctx, addr, cli, QUICConfig(nil))
+			qc, err := dialLoopback(ctx, addr, cli, QUICConfig(nil), false)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -95,7 +95,7 @@ func NewServer(addr string, tlsConf *tls.Config, qconf *quic.Config, h http.Hand
 // NewHandler returns an http.Handler that serves WebTransport carriers of l
 // through s. Set the handler on s.H3 before calling Server.Serve.
 // Each request passes l's admission on
-// its head (zmux.Listener.AdmitUpgrade; the body is not read), or defers
+// its head (zmux.ListenerAdapter.AdmitUpgrade; the body is not read), or defers
 // it to the session's first bidirectional stream (zmux.VerdictDefer;
 // zmux.Arrival.AdmitFirst bounds the wait for that stream), is upgraded
 // to a WebTransport session; nothing else of the session is handed on
@@ -121,37 +121,45 @@ func NewHandler(l *zmux.Listener, o *zmuxhttp.Options, s *Server) (http.Handler,
 		if !ok {
 			return
 		}
-		// The first bidirectional stream is the session's first carrier:
-		// nothing else of it is handed on before it is decided, and
-		// AdmitFirst bounds the wait for it while the decision is deferred.
+		// The successful CONNECT starts the session handshake clock.
+		// A deferred admission retains its original peek deadline.
 		var sess *Session
 		var abortResponse bool
-		p, ok := a.AdmitFirst(r.Context(), func(ctx context.Context) (zmux.PipeIO, error) {
+		err := a.PrepareCarrier(r.Context(), func(ctx context.Context) error {
 			var err error
 			var response upgradeState
 			sess, response, err = upgradeWithin(ctx, s, w, r)
-			if err == nil {
-				var first *Stream
-				first, err = sess.AcceptStream(ctx)
-				if err == nil {
-					return StreamPipe(sess, first), nil
+			if err != nil && !response.started && response.taken == nil {
+				if ctx.Err() == nil {
+					o.Fallback(w, r)
+				} else {
+					abortResponse = true
 				}
 			}
-			switch {
-			case sess != nil:
-				// Finish this CONNECT inside the arrival's reservation.
-				_ = sess.CloseWithError(0, "")
-				sess = nil
-			case !response.started && response.taken == nil && ctx.Err() == nil:
-				o.Fallback(w, r)
-			default:
-				abortResponse = response.taken == nil && !response.started
-			}
-			return zmux.PipeIO{}, err
+			return err
 		})
-		if abortResponse {
-			panic(http.ErrAbortHandler)
+		if err != nil {
+			if a.SetupStopped(r.Context()) {
+				a.Release()
+			} else {
+				a.HandshakeFailed()
+			}
+			if sess != nil {
+				_ = sess.CloseWithError(0, "")
+			}
+			if abortResponse {
+				panic(http.ErrAbortHandler)
+			}
+			return
 		}
+		p, ok := a.AdmitFirst(r.Context(), func(ctx context.Context) (zmux.PipeIO, error) {
+			first, err := sess.AcceptStream(ctx)
+			if err != nil {
+				// Closing CONNECT also cancels its request. Settle admission first.
+				return zmux.PipeIO{}, err
+			}
+			return StreamPipe(sess, first), nil
+		})
 		if !ok {
 			if sess != nil && !a.Detached() { // a detached takeover leaves the session to the host
 				_ = sess.CloseWithError(0, "")

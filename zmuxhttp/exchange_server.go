@@ -296,17 +296,18 @@ func (h *ExchangeHandler) readBody(ctx context.Context, a *zmux.Arrival, w http.
 }
 
 // readDeadline ends the reads of the request at deadline, on the
-// listener's clock; stop reports whether it had not fired.
+// listener's clock. A delayed timer cannot extend the read interval.
 func (h *ExchangeHandler) readDeadline(w http.ResponseWriter, deadline time.Time) (stop func() bool) {
 	rc := http.NewResponseController(w)
 	done := make(chan struct{})
-	t := timeshim.AfterFuncAt(h.l.Adapter().Clock(), deadline, func() {
+	clk := h.l.Adapter().Clock()
+	t := timeshim.AfterFuncAt(clk, deadline, func() {
 		defer close(done)
 		_ = rc.SetReadDeadline(time.Now())
 	})
 	return func() bool {
 		if t.Stop() {
-			return true
+			return clk.Now().Before(deadline)
 		}
 		<-done // the deadline it set is cleared after it, not before
 		_ = rc.SetReadDeadline(time.Time{})

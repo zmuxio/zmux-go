@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/core"
@@ -12,10 +13,12 @@ import (
 // it runs; ListenerConfig embeds them for their initial values.
 //
 // The other settings are fixed for the listener's life: Backlog (the
-// capacity of the accept queue), InstanceID, the callbacks and Config, whose HandshakeTimeout bounds the carriers.
+// capacity of the accept queue), InstanceID, the callbacks and Config.
 // The bounds of a session itself are its Config: SessionConfig, called for
 // every new session, returns the Config current at the time; an established
-// session keeps the Config it started with.
+// session keeps the Config it started with. The setup of an inbound carrier
+// and its session is the listener's: HandshakeTimeout, FirstRecordTimeout
+// and PendingJoinTimeout are fixed for a carrier on its arrival.
 type ListenerLimits struct {
 	// MaxSuspended bounds the suspended sessions it holds. Zero is 1024;
 	// the longest-suspended are closed with ZMUX_RESUME_TIMEOUT.
@@ -42,9 +45,34 @@ type ListenerLimits struct {
 	// until the pair is complete.
 	MaxPendingPerSource int
 	// FirstRecordTimeout closes a carrier whose first record does not
-	// arrive in time after carrier establishment, including any WrapPipe
-	// handshake. Zero is 2 s; a negative value is no timeout.
+	// arrive in time after the last handshake phase, the admission or
+	// split pairing. WrapPipe shares the interval unless it runs a
+	// handshake phase: an ordinary transform that only inspects the
+	// carrier does not widen it. Zero selects 2 s, negative disables it.
 	FirstRecordTimeout time.Duration
+	// HandshakeTimeout bounds the setup of an inbound carrier and of the
+	// session it makes. Measured from arrival, it bounds every handshake
+	// phase: the outer handshake (TLS, an HTTP upgrade, QUIC), a secure
+	// Establish from its identification until Commit, and the handshake
+	// the listener runs on a half that WrapPipe introduces (such as an
+	// unstarted *tls.Conn). The end of a handshake phase restarts the
+	// first-record interval. Measured from the end of the last handshake
+	// phase or from split pairing, it bounds a split half's wait for its
+	// partner and the new session's parameter exchange, including
+	// SessionConfig and shaping delays. Zero selects 10 s; a negative value
+	// disables it. Outgoing sessions use Config.HandshakeTimeout instead,
+	// which the listener's Config and every Config that OfferConfig or
+	// SessionConfig returns must leave zero.
+	HandshakeTimeout time.Duration
+	// PendingJoinTimeout bounds a Join whose locator names a session this
+	// listener has offered but not yet published, from classification of
+	// the Join to its confirmation. A Join to a published session uses that
+	// session's Config.JoinTimeout. Which one applies is fixed when the
+	// Join looks up its locator: a Join that waits for a session keeps
+	// PendingJoinTimeout after that session is published. Zero selects DefaultJoinTimeout (10 s);
+	// it cannot be no timeout, so a negative value is invalid, and so is one
+	// above the maximum join deadline of 60 s.
+	PendingJoinTimeout time.Duration
 	// SessionReceiveGrowthLimit bounds how many physical bytes a session
 	// may add to its receive window reservation after admission. Zero uses
 	// a quarter of the current MemoryBudget, or no cap if it is unlimited.
@@ -102,6 +130,16 @@ func (r ListenerLimits) resolve() (ListenerLimits, error) {
 	} else if r.FirstRecordTimeout < 0 {
 		r.FirstRecordTimeout = -1
 	}
+	if r.HandshakeTimeout == 0 {
+		r.HandshakeTimeout = time.Duration(core.DefaultHandshakeTimeout)
+	} else if r.HandshakeTimeout < 0 {
+		r.HandshakeTimeout = -1
+	}
+	if r.PendingJoinTimeout == 0 {
+		r.PendingJoinTimeout = DefaultJoinTimeout
+	} else if r.PendingJoinTimeout < 0 || r.PendingJoinTimeout > time.Duration(core.MaxJoinDeadline) {
+		return r, fmt.Errorf("%w: PendingJoinTimeout beyond 0..%v", ErrInvalidConfig, time.Duration(core.MaxJoinDeadline))
+	}
 	var ok4, ok6 bool
 	r.SourcePrefixV4, ok4 = resolvePrefix(r.SourcePrefixV4, defaultSourcePrefixV4, 32)
 	r.SourcePrefixV6, ok6 = resolvePrefix(r.SourcePrefixV6, defaultSourcePrefixV6, 128)
@@ -120,12 +158,28 @@ func (r ListenerLimits) firstRecord() time.Duration {
 	return setting.Timeout(r.FirstRecordTimeout, DefaultFirstRecordTimeout)
 }
 
+// handshake is the effective HandshakeTimeout of resolved limits.
+func (r ListenerLimits) handshake() time.Duration {
+	return setting.Timeout(r.HandshakeTimeout, time.Duration(core.DefaultHandshakeTimeout))
+}
+
+// pendingJoin is the effective PendingJoinTimeout of resolved limits.
+func (r ListenerLimits) pendingJoin() time.Duration {
+	if r.PendingJoinTimeout <= 0 {
+		return DefaultJoinTimeout
+	}
+	return r.PendingJoinTimeout
+}
+
 // Limits returns the limits in effect, defaults filled in: a zero count
 // or timeout reads as its default, no timeout as -1, unlimited
 // MaxPending as -1, a nil source prefix as its length, so that a changed
 // copy keeps the others' meaning. SessionReceiveGrowthLimit retains zero
 // for the budget-relative default. The prefix pointers are the caller's own.
 func (l *Listener) Limits() ListenerLimits {
+	if !l.ok() {
+		return ListenerLimits{}
+	}
 	r := *l.lim.Load()
 	r.SourcePrefixV4, _ = resolvePrefix(r.SourcePrefixV4, 0, 32)
 	r.SourcePrefixV6, _ = resolvePrefix(r.SourcePrefixV6, 0, 128)
@@ -140,9 +194,14 @@ func (l *Listener) Limits() ListenerLimits {
 // displace new carriers until the count is below them, but close no
 // carrier already held; a lowered MaxSuspended closes the
 // longest-suspended sessions beyond it with ZMUX_RESUME_TIMEOUT; a changed
-// FirstRecordTimeout applies to future carriers. A lower receive growth
-// cap leaves their existing receive grants intact.
+// FirstRecordTimeout, HandshakeTimeout or PendingJoinTimeout applies to
+// carriers that arrive afterwards; a carrier keeps the values in effect on
+// its arrival. A lower receive growth cap leaves their existing receive
+// grants intact.
 func (l *Listener) SetLimits(lim ListenerLimits) error {
+	if !l.ok() {
+		return net.ErrClosed
+	}
 	r, err := lim.resolve()
 	if err != nil {
 		return err

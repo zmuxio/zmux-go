@@ -3,6 +3,7 @@ package zmux
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -35,7 +36,8 @@ const (
 	// DefaultFirstRecordTimeout is the default ListenerConfig.FirstRecordTimeout,
 	// and the time HandleLane waits for a lane's header.
 	DefaultFirstRecordTimeout = time.Duration(core.DefaultFirstRecordTimeout)
-	// DefaultJoinTimeout is the default Config.JoinTimeout.
+	// DefaultJoinTimeout is the default Config.JoinTimeout and
+	// ListenerConfig.PendingJoinTimeout.
 	DefaultJoinTimeout = time.Duration(core.DefaultHandshakeTimeout)
 	// DefaultMinBackoff is the first wait for ordinary retries.
 	// Each wait doubles up to DefaultMaxBackoff.
@@ -174,11 +176,12 @@ type Config struct {
 	// SchedulerParams tune the scheduler and failure detection.
 	SchedulerParams SchedulerParams
 	Accounting      AccountingPolicy
-	// HandshakeTimeout bounds the handshake, which completes only once the
-	// local transport parameters are written and the peer's are processed.
-	// Established can be reported before that, so a HandshakeTimeout may
-	// still follow Established. Zero is 10 s; a negative value is no
-	// timeout. It does not bound joins (JoinTimeout).
+	// HandshakeTimeout bounds the handshake of an outgoing session (Dial,
+	// Client, Start), which completes only once the local transport
+	// parameters are written and the peer's are processed. Zero selects
+	// 10 s. A negative value disables the timeout. JoinTimeout bounds joins
+	// separately. Inbound sessions take ListenerConfig.HandshakeTimeout; a
+	// listener's Config and a SessionConfig result leave this zero.
 	HandshakeTimeout time.Duration
 	// JoinTimeout is the deadline of every join: a pipe this endpoint adds
 	// (a Join without a context deadline), a pipe or
@@ -308,7 +311,8 @@ type Config struct {
 	JoinEarlyHello int
 	// PeerQuality negotiates peer reports of receive-direction quality.
 	PeerQuality bool
-	// ReturnBeforeEstablished returns the bootstrap handle while current peer parameters are pending.
+	// ReturnBeforeEstablished allows Start to return during the parameter
+	// exchange. A listener always waits for both directions before publication.
 	ReturnBeforeEstablished bool
 	EpochAfterFirstPipe     Switch
 	EpochAfterResume        Switch
@@ -357,8 +361,7 @@ type EarlyData struct {
 	// it is the evidence for early data the carrier accepted
 	// (EarlyServerCarrier): without it every application frame of that
 	// early data closes the session with PROTOCOL_VIOLATION, and with it
-	// only STREAM frames of a plain QMux peer are taken (SPEC.md Section
-	// 6.1.2).
+	// only STREAM frames of a plain QMux peer are taken.
 	PlainQMux bool
 	// Replayable permits carrier early data to be replayed.
 	Replayable bool
@@ -482,6 +485,8 @@ func checkLimits(l *shaping.Limits) error {
 	return nil
 }
 
+var errConfigPanic = errors.New("configuration callback panicked")
+
 // resolve draws the direction budget before entering the session owner: the
 // budget in force, Lightweight for none.
 func (p *ShapingPolicy) resolve(l *slog.Logger, transport core.Role) (shaping.Budget, error) {
@@ -497,11 +502,11 @@ func (p *ShapingPolicy) resolve(l *slog.Logger, transport core.Role) (shaping.Bu
 		case core.RoleAuto: // the direction is not known yet
 		}
 		if role != 0 && !safeLog(l, "ShapingPolicy.DirectionBudget", func() { draw = p.DirectionBudget(role) }) {
-			return b, fmt.Errorf("%w: shaping direction budget callback failed", ErrInvalidConfig)
+			return b, fmt.Errorf("%w: shaping direction budget callback failed: %w", ErrInvalidConfig, errConfigPanic)
 		}
 	}
 	if draw != nil && !safeLog(l, "ShapingPolicy.Budget", func() { b = draw() }) {
-		return b, fmt.Errorf("%w: shaping budget callback failed", ErrInvalidConfig)
+		return b, fmt.Errorf("%w: shaping budget callback failed: %w", ErrInvalidConfig, errConfigPanic)
 	}
 	if err := b.Validate(); err != nil {
 		return b, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
@@ -512,8 +517,20 @@ func (p *ShapingPolicy) resolve(l *slog.Logger, transport core.Role) (shaping.Bu
 // coreConfig validates c and resolves it for the core.
 func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	if c == nil {
-		return (&Config{}).coreConfig(role, transport)
+		return new(Config).coreConfig(role, transport)
 	}
+	cc, err := c.coreSettings(role, transport)
+	if err != nil {
+		return cc, err
+	}
+	randomizeParams(&cc.Local)
+	err = c.configureShaping(&cc)
+	return cc, err
+}
+
+// coreSettings resolves the static session settings, including local limits.
+// The listener can offer them before the session's shaping policy is known.
+func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	cc := core.DefaultConfig()
 	cc.Role, cc.TransportRole = role, transport
 	if c.RTTEvidenceValidity < 0 || c.MinRTTEvidenceValidity < 0 {
@@ -544,6 +561,12 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 		p.OverflowDelay < 0 ||
 		p.SpreadChunk < 0 {
 		return cc, fmt.Errorf("%w: negative Config count, size or duration", ErrInvalidConfig)
+	}
+	if uint64(c.MaxLanes) > varint.MaxVarint || c.InitialStreamReceiveWindow > varint.MaxVarint || c.InitialConnectionReceiveWindow > varint.MaxVarint {
+		return cc, fmt.Errorf("%w: lane count or initial receive window exceeds the wire limit", ErrInvalidConfig)
+	}
+	if !validScheduler(c.Scheduler) || !validScheduler(c.ReceiveScheduler) {
+		return cc, fmt.Errorf("%w: unsupported scheduler", ErrInvalidConfig)
 	}
 	if p.SpreadChunk > math.MaxInt32 {
 		return cc, fmt.Errorf("%w: SpreadChunk %d above %d", ErrInvalidConfig, p.SpreadChunk, math.MaxInt32)
@@ -610,8 +633,7 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 		cc.StagedUni, l.MaxStreamsUni = false, uint64(c.MaxIncomingUniStreams)
 	}
 	// The preamble limit: 4096, or the initial stream window when smaller
-	// (EXTENSIONS.md Section 4.1: at most the sender's own initial stream
-	// windows).
+	// (at most the sender's own initial stream windows).
 	l.Preamble = min(l.Preamble, l.MaxStreamDataBidiRem, l.MaxStreamDataUni)
 	if c.DatagramFrameSize < 0 || c.DatagramFrameSize > wire.MaxRecordSize {
 		return cc, fmt.Errorf("%w: DatagramFrameSize outside the protocol limit", ErrInvalidConfig)
@@ -681,9 +703,6 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	if c.MaxLanes > 0 {
 		l.MaxLanes = uint64(c.MaxLanes)
 	}
-	if _, err := rand.Read(l.LaneKey[:]); err != nil {
-		return cc, err
-	}
 	policy, err := c.SessionPolicy.resolve()
 	if err != nil {
 		return cc, err
@@ -700,25 +719,6 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	cc.Redundancy = p.Redundancy.On()
 	if p.SpreadChunk > 0 {
 		cc.SpreadChunk = int(p.SpreadChunk)
-	}
-	if err := checkLimits(&c.ShapingLimits); err != nil {
-		return cc, err
-	}
-	cc.ShapeLimits = c.ShapingLimits.Clone()
-	cc.ShapeBudget = shapeacct.LightweightBudget()
-	if c.Shaping != nil {
-		budget, err := c.Shaping.resolve(c.Logger, transport)
-		if err != nil {
-			return cc, err
-		}
-		cc.ShapeBudget = &budget
-	}
-	checked := *cc.ShapeBudget
-	if cc.Local.Has&wire.HasPreamble != 0 {
-		checked = checked.WithPreamble(wire.MaxPreambleSize)
-	}
-	if !checked.Fits(cc.ShapeLimits) || cc.ShapeBudget.Boundary > shaping.BoundaryCarrierInterface {
-		return cc, fmt.Errorf("%w: invalid shaping budget", ErrInvalidConfig)
 	}
 	if c.Scheduler != nil {
 		cc.Policy = c.Scheduler.policy()
@@ -743,9 +743,6 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 		if len(a.PSK) > 0 || a.DeferredPSK {
 			l.SecretFlags |= wire.SecretPSK
 		}
-		if _, err := rand.Read(l.SessionNonce[:]); err != nil {
-			return cc, err
-		}
 		if cc.Resume > 0 {
 			l.Has |= wire.HasResume
 			l.ResumeGrace = wireMilliseconds(c.ResumeTimeout)
@@ -754,23 +751,7 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	if role == core.RoleAuto {
 		l.Has |= wire.HasRole
 		l.Role = wire.RoleAuto
-		var b [8]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			return cc, err
-		}
-		for _, x := range b {
-			l.RoleNonce = l.RoleNonce<<8 | uint64(x)
-		}
 	}
-	// The GREASE transport parameter.
-	var g [3]byte
-	if _, err := rand.Read(g[:]); err != nil {
-		return cc, err
-	}
-	n := uint64(g[0])<<8 | uint64(g[1])
-	l.GreaseID = 31*n + 27
-	l.GreaseValue = make([]byte, int(g[2])%17)
-	_, _ = rand.Read(l.GreaseValue)
 	cc.DgramRecvLimited = c.DatagramLimiter.Receive != nil
 	if c.EarlyData.PlainQMux && c.EarlyData.Replayable {
 		cc.EarlyPlainQMux = true
@@ -783,7 +764,51 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 		}
 		cc.HoldFirstFlight = true
 	}
-	return cc, nil
+	return cc, checkLimits(&c.ShapingLimits)
+}
+
+func (c *Config) configureShaping(cc *core.Config) error {
+	cc.ShapeLimits = c.ShapingLimits.Clone()
+	cc.ShapeBudget = shapeacct.LightweightBudget()
+	selected := cc.ShapeBudget
+	if c.Shaping != nil {
+		budget, err := c.Shaping.resolve(c.Logger, cc.TransportRole)
+		if err != nil {
+			return err
+		}
+		selected = &budget
+	}
+	checked := *selected
+	if cc.Local.Has&wire.HasPreamble != 0 {
+		checked = checked.WithPreamble(wire.MaxPreambleSize)
+	}
+	if !checked.Fits(cc.ShapeLimits) || selected.Boundary > shaping.BoundaryCarrierInterface {
+		return fmt.Errorf("%w: invalid shaping budget", ErrInvalidConfig)
+	}
+	cc.ShapeBudget = selected
+	return nil
+}
+
+// randomizeParams draws each session's keys, nonces and GREASE once.
+func randomizeParams(l *wire.Params) {
+	_, _ = rand.Read(l.LaneKey[:])
+	if l.Has&wire.HasMultipath != 0 {
+		_, _ = rand.Read(l.SessionNonce[:])
+	}
+	if l.Role == wire.RoleAuto {
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		for _, x := range b {
+			l.RoleNonce = l.RoleNonce<<8 | uint64(x)
+		}
+	}
+	// The GREASE transport parameter.
+	var g [3]byte
+	_, _ = rand.Read(g[:])
+	n := uint64(g[0])<<8 | uint64(g[1])
+	l.GreaseID = 31*n + 27
+	l.GreaseValue = make([]byte, int(g[2])%17)
+	_, _ = rand.Read(l.GreaseValue)
 }
 
 // wireMilliseconds rounds up without adding to the configured duration.

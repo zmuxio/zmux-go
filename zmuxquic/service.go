@@ -77,9 +77,36 @@ func registerReceiver(qc *quic.Conn) bool {
 // AdoptConn starts accepting pipe streams from qc. admitCtx bounds admission,
 // including the first carrier and pending reservations. The lifetime of lanes
 // follows the established attachments and the connection. A detached fallback
-// retains qc and its streams.
+// retains qc and its streams. Stopping admission leaves a caller-supplied
+// connection open. A refusal at a listener limit closes it.
 func AdoptConn(admitCtx context.Context, l *zmux.Listener, qc *quic.Conn) (*ConnService, error) {
-	if l == nil || qc == nil {
+	return adoptConn(admitCtx, l, qc, false)
+}
+
+// The accept loop transfers this owner to the stream service on success.
+// A supplied connection is borrowed unless admission explicitly refuses it.
+type pendingConn struct {
+	qc    *quic.Conn
+	owned bool
+}
+
+func (p *pendingConn) close() {
+	if p.owned {
+		_ = p.qc.CloseWithError(0, "")
+	}
+}
+
+func adoptConn(admitCtx context.Context, l *zmux.Listener, qc *quic.Conn, accepted bool) (_ *ConnService, err error) {
+	if qc == nil {
+		return nil, zmux.ErrInvalidConfig
+	}
+	pending := &pendingConn{qc: qc, owned: accepted}
+	defer func() {
+		if err != nil {
+			pending.close()
+		}
+	}()
+	if l == nil {
 		return nil, zmux.ErrInvalidConfig
 	}
 	if err := admitCtx.Err(); err != nil {
@@ -96,14 +123,16 @@ func AdoptConn(admitCtx context.Context, l *zmux.Listener, qc *quic.Conn) (*Conn
 	}
 	a, err := l.Adapter().Arrive(netip.AddrPort{}, addrPort(qc.RemoteAddr()))
 	if err != nil {
-		_ = qc.CloseWithError(0, "")
+		pending.owned = true
 		if errors.Is(err, net.ErrClosed) {
 			return nil, err
 		}
+		pending.close()
 		done := make(chan struct{})
 		close(done)
 		return &ConnService{stopAdmission: func() {}, stopLanes: func() {}, done: done}, nil
 	}
+	a.HandshakePending(qc.HandshakeComplete())
 	setup, stopAdmission := a.SetupContext(admitCtx)
 	lanes, stopLanes := context.WithCancel(context.WithoutCancel(admitCtx))
 	s := &ConnService{stopAdmission: stopAdmission, stopLanes: stopLanes, done: make(chan struct{})}
@@ -112,13 +141,15 @@ func AdoptConn(admitCtx context.Context, l *zmux.Listener, qc *quic.Conn) (*Conn
 		defer close(s.done)
 		defer stopConn()
 		defer s.Stop()
-		serveArrival(setup, lanes, stopAdmission, stopLanes, qc, a, l.Adapter())
+		serveArrival(setup, lanes, stopAdmission, stopLanes, pending, a, l.Adapter())
 	})
 	return s, nil
 }
 
-func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context.CancelFunc, qc *quic.Conn, a *zmux.Arrival, budget *zmux.ListenerAdapter) {
+func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context.CancelFunc, pending *pendingConn, a *zmux.Arrival, budget *zmux.ListenerAdapter) {
 	defer a.Release()
+	defer pending.close()
+	qc := pending.qc
 	needsAdmission := !a.Admitted()
 	if needsAdmission {
 		err := a.PrepareCarrier(setup, func(ctx context.Context) error {
@@ -131,9 +162,9 @@ func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context
 			return nil
 		})
 		if err != nil {
-			if setup.Err() == nil {
+			if !a.SetupStopped(setup) {
 				a.HandshakeFailed()
-				_ = qc.CloseWithError(0, "")
+				pending.owned = true
 			}
 			return
 		}
@@ -146,17 +177,19 @@ func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context
 		return streamPipe(qc, stream, budget), nil
 	})
 	if !ok {
-		if needsAdmission && setup.Err() == nil && !a.Detached() {
-			_ = qc.CloseWithError(0, "")
+		if a.Detached() {
+			pending.owned = false
+		} else if needsAdmission && !a.SetupStopped(setup) {
+			pending.owned = true
 		}
 		return
 	}
 	var pipes sync.WaitGroup
 	lifetime := laneLifetime{ctx: lanes, ready: make(chan struct{})}
-	dispatch := func(p zmux.PipeIO) {
+	dispatch := func(p zmux.PipeIO) bool {
 		run, err := a.Take(setup, p, zmux.PipeHint{})
 		if err != nil {
-			return
+			return false
 		}
 		pipes.Add(1)
 		lifetime.retain()
@@ -165,8 +198,12 @@ func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context
 			defer lifetime.release()
 			_ = run(setup)
 		})
+		return true
 	}
-	dispatch(p)
+	if !dispatch(p) {
+		return
+	}
+	pending.owned = false
 	laneDone := make(chan struct{})
 	labels.Go(lanes, "quic-accept-lanes", func() {
 		defer close(laneDone)
@@ -178,7 +215,7 @@ func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context
 			break
 		}
 		p := streamPipe(qc, stream, budget)
-		if setup.Err() != nil {
+		if a.SetupStopped(setup) {
 			zmux.ClosePipeIO(p)
 			break
 		}

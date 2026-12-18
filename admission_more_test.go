@@ -357,8 +357,7 @@ func TestAdmissionVariantsRemainDistinct(t *testing.T) {
 		st.Takeover != sum.Takeover || st.Stalled+st.StallOverflow != sum.Stalled {
 		t.Fatalf("totals %+v, labeled outcomes %+v", st, sum)
 	}
-	var none *Listener
-	if none.VariantStats() != nil {
+	if (*Listener)(nil).VariantStats() != nil {
 		t.Fatal("a nil listener has variants")
 	}
 }

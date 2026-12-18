@@ -23,7 +23,6 @@ type closePresentCarrier struct {
 	readStarted  chan struct{}
 	readReady    chan struct{}
 	classified   chan struct{}
-	peerCalls    int
 	firstWrite   sync.Once
 	firstRead    sync.Once
 	readEnd      sync.Once
@@ -33,8 +32,7 @@ type closePresentCarrier struct {
 func (*closePresentCarrier) PreferFlatWrite() {}
 
 func (p *closePresentCarrier) CarrierPeer() any {
-	p.peerCalls++
-	if p.peerCalls == 2 {
+	if p.classify {
 		close(p.classified)
 		<-p.writeReady
 	}

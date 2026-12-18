@@ -309,7 +309,7 @@ func (s *Session) wantLane(p *Pipe) {
 	if lo == nil || lo.refused || lo.requested || lo.pending != nil {
 		return
 	}
-	if d.lanes[0].acked == 0 || uint64(len(d.lanes)) >= s.laneLimit() || s.state >= StateClosing {
+	if !s.Established() || d.lanes[0].acked == 0 || uint64(len(d.lanes)) >= s.laneLimit() || s.state >= StateClosing {
 		return
 	}
 	lo.requested = true
@@ -321,7 +321,7 @@ func (s *Session) wantLane(p *Pipe) {
 // sig wakes the lane's writer.
 func (s *Session) LaneOpened(pipe uint64, info CarrierInfo, sig *WriteSignal) (uint64, bool) {
 	p := s.pipe(pipe)
-	if p == nil || p.out == nil || s.state >= StateClosing {
+	if !s.Established() || p == nil || p.out == nil || s.state >= StateClosing {
 		return 0, false
 	}
 	// An opener may have become available since the carrier was sampled.
@@ -524,7 +524,7 @@ func (s *Session) SetCarrierConn(pipe uint64, conn any) {
 // false when the stream must be aborted without any effect (a lane that names no
 // usable pipe of this session); protocol violations close the session.
 func (s *Session) AcceptLane(conn any, pipe, lane uint64, info CarrierInfo) bool {
-	if s.state >= StateClosing || !s.peerSeen {
+	if s.state >= StateClosing || !s.Established() {
 		return false
 	}
 	p := s.pipe(pipe)

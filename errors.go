@@ -119,9 +119,8 @@ func (e *IdleTimeoutError) Is(t error) bool {
 	return t == ErrIdleTimeout || t == net.ErrClosed
 }
 
-// HandshakeTimeoutError reports that the peer's transport parameters did not
-// arrive within Config.HandshakeTimeout: the session was never
-// established. It matches ErrHandshakeTimeout and net.ErrClosed.
+// HandshakeTimeoutError reports an incomplete parameter exchange at
+// Config.HandshakeTimeout, or ListenerConfig.HandshakeTimeout inbound. It matches ErrHandshakeTimeout and net.ErrClosed.
 type HandshakeTimeoutError struct{}
 
 // Error describes the timeout.
@@ -281,8 +280,8 @@ func (e *StreamLimitReachedError) Temporary() bool { return true }
 // sentinel with errors.Is, so errors.Is(err, ErrIdleTimeout) works on any
 // error of the session or of a call that failed because the session ended.
 var (
-	// ErrHandshakeTimeout reports that the peer's transport parameters did not
-	// arrive in time (*HandshakeTimeoutError).
+	// ErrHandshakeTimeout reports that the parameter exchange did not
+	// complete in time (*HandshakeTimeoutError).
 	ErrHandshakeTimeout = errors.New("zmux: handshake timeout")
 	// ErrHandshakeFailed reports that the bootstrap carrier's handshake
 	// failed before completion (*HandshakeFailedError).
@@ -348,6 +347,9 @@ var (
 	ErrTooLate = errors.New("zmux: too late: the stream's first frame was sent")
 	// ErrInvalidConfig wraps configuration errors.
 	ErrInvalidConfig = errors.New("zmux: invalid configuration")
+	// ErrSetupDone is returned by a SetupControl, or a ParameterOffer of
+	// it, used after its WrapPipe call returned.
+	ErrSetupDone = errors.New("zmux: carrier setup already returned")
 
 	// ErrHandlerRegistered means a callback owns this accept direction or event queue.
 	ErrHandlerRegistered = errors.New("zmux: handler already registered")

@@ -76,8 +76,7 @@ func (a *attach) awaitingFailback() bool {
 
 func (a *attach) inProbation() bool { return a.prob.on }
 
-// sendClass is the class of an outbound frame for the hold gate
-// (MULTIPATH.md Section 11 S1a).
+// sendClass is the class of an outbound frame for the hold gate.
 type sendClass uint8
 
 const (
@@ -588,8 +587,7 @@ type PipeSettings struct {
 	Weight       *uint64
 	Probation    *Duration // <0: the session default; 0 disables
 	Liveness     *PipeLiveness
-	// Hold sets or clears the local hold of the attachment (MULTIPATH.md
-	// Section 9.1).
+	// Hold sets or clears the local hold of the attachment.
 	Hold              *bool
 	ClearSendPriority bool
 	ClearSendStandby  bool
@@ -597,7 +595,7 @@ type PipeSettings struct {
 
 // SetPipe applies tier settings to an attachment.
 func (s *Session) SetPipe(id uint64, o PipeSettings) error {
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return ErrNotNegotiated
 	}
 	p := s.pipe(id)
@@ -752,6 +750,11 @@ func (s *Session) onPipeStatus(f *wire.Frame) *wire.Error {
 	a.keepalivePeer = f.Status == wire.PipeStatusHeld
 	if !a.keepalivePeer {
 		a.peerPrio, a.peerStandby = f.Priority, f.Status == wire.PipeStatusStandby
+	}
+	if !s.Established() {
+		// Retain the latest request in wire order. Path events, the
+		// hold and its effect on coverage start with the bootstrap pair.
+		return nil
 	}
 	if bpe != a.keepalivePeer {
 		defer s.holdChanged(q, bh, bl, bpe)

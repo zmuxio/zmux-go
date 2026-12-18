@@ -78,7 +78,7 @@ func (l *Listener) SubscribePressure(fn func(PressureEvent)) (func(), error) {
 	if fn == nil {
 		return nil, ErrInvalidConfig
 	}
-	if l == nil {
+	if !l.ok() {
 		return nil, net.ErrClosed
 	}
 	l.mu.Lock()

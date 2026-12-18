@@ -6,10 +6,10 @@ import (
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
-// Held attachments (MULTIPATH.md Section 9.1): an attachment held by
+// Held attachments: an attachment held by
 // either end stays joined and probed but carries only the frames of
 // sendHeldAllowed (holdAdmits, the one gate). A held pipe is live but not
-// serving (Section 8.5): it counts for no coverage, tier, suspension exit
+// serving: it counts for no coverage, tier, suspension exit
 // or session liveness.
 
 // HoldSource is the set of ends holding an attachment.
@@ -243,8 +243,7 @@ func (s *Session) HeldAttachments() int {
 	return n
 }
 
-// heldCarries reports a frame a held direction of attachment id carries
-// (MULTIPATH.md Section 9.1).
+// heldCarries reports a frame a held direction of attachment id carries.
 func heldCarries(f *wire.Frame, id uint64) bool {
 	switch f.Kind {
 	case wire.KindPadding, wire.KindPipePing, wire.KindPipeAck, wire.KindClose:

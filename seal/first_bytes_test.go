@@ -4,178 +4,79 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zmuxio/zmux-go"
-	"github.com/zmuxio/zmux-go/internal/join"
+	"github.com/zmuxio/zmux-go/internal/paramstest"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/seal"
 	"github.com/zmuxio/zmux-go/seal/proto"
-	"github.com/zmuxio/zmux-go/varint"
 )
 
-// firstBytesRun is one Establish against a listener whose seal layer is
-// offered the session's parameters (zmux.PipeHint.FirstBytes).
-type firstBytesRun struct {
-	offered chan []byte // the bytes offered, once the layer asked for them
-	carried chan int    // FirstBytes.Sent once the layer returned
-	l       *zmux.Listener
-	addr    string
-}
-
-func newFirstBytesRun(t *testing.T, ctx context.Context, f *fixture) *firstBytesRun {
+// establishParams checks the actual first record and how it reached
+// the client. Replay it to Start so the complete session is exercised.
+func establishParams(t *testing.T, ctx context.Context, addr string, cc *seal.ClientConfig, carried bool) (zmux.PipeIO, wire.Params) {
 	t.Helper()
-	return newFirstBytesRunWith(t, ctx, f, nil)
-}
-
-func newFirstBytesRunWith(t *testing.T, ctx context.Context, f *fixture, hook func(context.Context, *zmux.CarrierInfo, any) (*zmux.Config, error)) *firstBytesRun {
-	t.Helper()
-	return newFirstBytesRunOn(t, ctx, f, hook, &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}})
-}
-
-func newFirstBytesRunOn(t *testing.T, ctx context.Context, f *fixture, hook func(context.Context, *zmux.CarrierInfo, any) (*zmux.Config, error), cfg *zmux.Config) *firstBytesRun {
-	t.Helper()
-	r := &firstBytesRun{offered: make(chan []byte, 1), carried: make(chan int, 1)}
-	wrap := func(ctx context.Context, p zmux.PipeIO, h zmux.PipeHint) (zmux.PipeIO, error) {
-		if fb := h.FirstBytes; fb != nil {
-			bytesOf := fb.Bytes
-			fb.Bytes = func(mode zmux.RecordMode, peer any) []byte {
-				b := bytesOf(mode, peer)
-				r.offered <- bytes.Clone(b)
-				return b
-			}
-		}
-		q, err := f.server.WrapPipe(ctx, p, h)
-		sent := 0
-		if h.FirstBytes != nil {
-			sent = h.FirstBytes.Sent
-		}
-		r.carried <- sent
-		return q, err
-	}
-	r.l, r.addr = listen(t, ctx, &zmux.ListenerConfig{
-		Config:        cfg,
-		WrapPipe:      zmux.WrapPipeFunc(wrap),
-		SessionConfig: hook,
-	})
-	return r
-}
-
-// paramsLocator is the Session Locator in a parameters record.
-func paramsLocator(t *testing.T, rec []byte) []byte {
-	t.Helper()
-	p := paramsOf(t, rec)
-	if len(p.Locator) == 0 {
-		t.Fatal("no Locator in the parameters")
-	}
-	return p.Locator
-}
-
-// paramsOf decodes a parameters record.
-func paramsOf(t *testing.T, rec []byte) wire.Params {
-	t.Helper()
-	body := rec // a sealed carrier's record
-	typ, n := varint.ConsumeVarint(body)
-	if typ != wire.TypeTransportParams { // a byte stream's: length first
-		_, m := varint.ConsumeVarint(rec)
-		body = rec[m:]
-		typ, n = varint.ConsumeVarint(body)
-	}
-	if typ != wire.TypeTransportParams {
-		t.Fatalf("first bytes are no parameters record: type %#x", typ)
-	}
-	size, m := varint.ConsumeVarint(body[n:])
-	var p wire.Params
-	if err := wire.DecodeParams(body[n+m:n+m+int(size)], &p); err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
-// knownLocator reports whether a Join Hello for loc names a session of l.
-func knownLocator(t *testing.T, l *zmux.Listener, loc []byte) bool {
-	t.Helper()
-	g, _ := join.LookupGroup(join.GroupX25519MLKEM768)
-	j, err := join.NewJoiner(join.JoinerConfig{Suite: join.Preferred([]uint64{join.SuiteAES}), Group: g, Mode: join.Sealed,
-		Framing: join.Stream, Locator: loc, PSK: bytes.Repeat([]byte{1}, 32)})
+	nc := &readCount{Conn: dial(t, addr)}
+	p, err := seal.Establish(ctx, zmux.NetPipe(nc), cc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := j.WriteHello(nil, join.HelloPayload{Pipe: join.Pipe{ID: 2, Direction: 2}})
+	before := nc.reads()
+	m, err := p.R.(zmux.MessageReader).ReadMessage(zmux.MaxRecordSize)
 	if err != nil {
+		zmux.ClosePipeIO(p)
 		t.Fatal(err)
 	}
-	known, _ := l.Adapter().KnownJoin(h)
-	return known
+	if (nc.reads() == before) != carried {
+		t.Errorf("expected parameters in Reply %v, additional reads %d", carried, nc.reads()-before)
+	}
+	params := paramstest.Of(t, m.Bytes())
+	return zmux.PrefixedMessagePipe(p, m, nil), params
 }
 
-// In XXhfs+psk0 the server's parameters go in message 2 (item 3,
-// secure-carrier/SPEC.md Section 6.3); their Locator names no session
-// before message 3 verifies (Section 5 rule 4), and the client reads them
-// without another read of the carrier.
+// In XXhfs+psk0 the server's parameters go in message 2 (item 3), and
+// the client reads them without another read of the carrier.
 func TestFirstBytesInMessage2(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	f := newFixture(t)
-	r := newFirstBytesRun(t, ctx, f)
-	hold, held := make(chan struct{}), make(chan struct{})
-	cc := f.client
-	cc.AppData = func(_ context.Context, req seal.AppDataRequest) ([]byte, error) {
-		if req.Message == 3 {
-			close(held)
-			<-hold
-		}
-		return nil, nil
-	}
-	nc := &readCount{Conn: dial(t, r.addr)}
-	type result struct {
-		err error
-		p   zmux.PipeIO
-	}
-	done := make(chan result, 1)
-	go func() { p, err := seal.Establish(ctx, zmux.NetPipe(nc), &cc); done <- result{err, p} }()
-	rec := <-r.offered
-	<-held // message 2 is in, message 3 is not out
-	loc := paramsLocator(t, rec)
-	if knownLocator(t, r.l, loc) {
-		t.Fatal("the Locator names a session before message 3 verified")
-	}
-	close(hold)
-	res := <-done
-	if res.err != nil {
-		t.Fatal(res.err)
-	}
-	if sent := <-r.carried; sent != len(rec) {
-		t.Fatalf("message 2 carried %d of %d bytes", sent, len(rec))
-	}
-	before := nc.reads()
-	// A sealed carrier gives its records as messages.
-	m, err := res.p.R.(zmux.MessageReader).ReadMessage(zmux.MaxRecordSize)
+	mp := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}}
+	l, addr := listen(t, ctx, &zmux.ListenerConfig{Config: mp, WrapPipe: &f.server})
+	nc := &readCount{Conn: dial(t, addr)}
+	p, err := seal.Establish(ctx, zmux.NetPipe(nc), &f.client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(m.Bytes(), rec) {
-		t.Fatalf("first record %d bytes", m.Len())
+	before := nc.reads()
+	// A sealed carrier gives its records as messages.
+	m, err := p.R.(zmux.MessageReader).ReadMessage(zmux.MaxRecordSize)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if nc.reads() != before {
 		t.Fatal("the parameters came after the handshake, not in message 2")
 	}
+	loc := paramstest.Locator(t, m.Bytes())
 	// Put the record back and run the session: its Locator is known now.
-	c, err := zmux.Start(ctx, zmux.PrefixedMessagePipe(res.p, m, nil), zmux.RoleClient, &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}})
+	c, err := zmux.Start(ctx, zmux.PrefixedMessagePipe(p, m, nil), zmux.RoleClient, mp)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	s, err := r.l.Accept(ctx)
+	s, err := l.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
 	echo(t, ctx, c, s)
-	if !knownLocator(t, r.l, loc) {
+	if !paramstest.Known(t, l, loc) {
 		t.Fatal("the session's Locator is unknown once it started")
 	}
 }
@@ -186,23 +87,16 @@ func TestFirstBytesAtCompletionWithoutPSK(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	f := newFixture(t)
-	f.server.AcceptedProfiles = []proto.Profile{proto.ProfileEstablish}
-	f.client.AllowedProfiles = []proto.Profile{proto.ProfileEstablish}
-	f.client.Handle, f.client.PSK = nil, nil
-	r := newFirstBytesRun(t, ctx, f)
-	p, err := seal.Establish(ctx, zmux.NetPipe(dial(t, r.addr)), &f.client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sent := <-r.carried; sent != 0 {
-		t.Fatalf("message 2 of XXhfs carried %d bytes", sent)
-	}
-	c, err := zmux.Start(ctx, p, zmux.RoleClient, &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}})
+	anonymous(f)
+	mp := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}}
+	l, addr := listen(t, ctx, &zmux.ListenerConfig{Config: mp, WrapPipe: &f.server})
+	p, _ := establishParams(t, ctx, addr, &f.client, false)
+	c, err := zmux.Start(ctx, p, zmux.RoleClient, mp)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	s, err := r.l.Accept(ctx)
+	s, err := l.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,46 +124,55 @@ func (c *readCount) reads() int {
 	return c.n
 }
 
-// A per-peer SessionConfig picks the configuration by the PSK identity,
-// known after message 1: the parameters in message 2 are the chosen
-// configuration's, still carried at the earliest point, whatever the
-// client's message 1 data is (SPEC.md Section 6.1 rule 4).
+// The listener's OfferConfig picks the offer configuration by the PSK
+// identity and the Profile, known after message 1: the parameters in
+// message 2 are the chosen configuration's, still carried at the earliest
+// point, whatever the client's message 1 data is (SPEC.md Section 6.1
+// rule 4).
 func TestFirstBytesFollowPerPeerConfig(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	f := newFixture(t)
+	f.server.AcceptedProfiles = []proto.Profile{proto.ProfileEstablishPSK, proto.ProfileEstablishPSKAES}
 	base := zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}
-	chosen := &zmux.Config{SessionPolicy: base, MaxIncomingStreams: 7,
-		PipeAuth: zmux.PipeAuth{PSK: []byte{1}, Exporter: true}}
-	other := &zmux.Config{SessionPolicy: base, MaxIncomingStreams: 9}
-	hook := func(_ context.Context, info *zmux.CarrierInfo, _ any) (*zmux.Config, error) {
-		if bytes.Equal(info.SealPSKIdentity, f.handle) {
-			return chosen, nil
-		}
-		return other, nil
-	}
-	r := newFirstBytesRunWith(t, ctx, f, hook)
-	for _, early := range []string{"", "early data that must not matter"} {
-		cc := f.client
-		cc.AppData = func(_ context.Context, req seal.AppDataRequest) ([]byte, error) {
-			if req.Message == 1 {
-				return []byte(early), nil
+	streams := map[proto.Profile]int64{proto.ProfileEstablishPSK: 7, proto.ProfileEstablishPSKAES: 8}
+	l, addr := listen(t, ctx, &zmux.ListenerConfig{Config: &zmux.Config{SessionPolicy: base}, WrapPipe: &f.server,
+		OfferConfig: func(_ context.Context, r *zmux.OfferRequest) *zmux.Config {
+			h, ok := r.Layer.(*seal.HelloInfo)
+			if !ok || !bytes.Equal(h.Handle, f.handle) {
+				return &zmux.Config{SessionPolicy: base, MaxIncomingStreams: 9}
 			}
-			return nil, nil
+			return &zmux.Config{SessionPolicy: base, MaxIncomingStreams: streams[h.Profile],
+				PipeAuth: zmux.PipeAuth{PSK: []byte{1}, Exporter: true}}
+		}})
+	for _, profile := range []proto.Profile{proto.ProfileEstablishPSK, proto.ProfileEstablishPSKAES} {
+		for _, early := range []string{"", "early data that must not matter"} {
+			t.Run(fmt.Sprint(profile, early), func(t *testing.T) {
+				cc := f.client
+				cc.AllowedProfiles = []proto.Profile{profile}
+				cc.AppData = func(_ context.Context, req seal.AppDataRequest) ([]byte, error) {
+					if req.Message == 1 {
+						return []byte(early), nil
+					}
+					return nil, nil
+				}
+				p, params := establishParams(t, ctx, addr, &cc, true)
+				if want := uint64(streams[profile]); params.MaxStreamsBidi != want || params.SecretFlags != wire.SecretExporter {
+					t.Fatalf("early %q: initial_max_streams_bidi=%d (want %d), secret flags=%d", early, params.MaxStreamsBidi, want, params.SecretFlags)
+				}
+				c, err := zmux.Start(ctx, p, zmux.RoleClient, &zmux.Config{SessionPolicy: base})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Abort(0, "")
+				s, err := l.Accept(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Abort(0, "")
+				echo(t, ctx, c, s)
+			})
 		}
-		p, err := seal.Establish(ctx, zmux.NetPipe(dial(t, r.addr)), &cc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rec := <-r.offered
-		if sent := <-r.carried; sent != len(rec) {
-			t.Fatalf("message 2 carried %d of %d bytes", sent, len(rec))
-		}
-		params := paramsOf(t, rec)
-		if params.MaxStreamsBidi != 7 || params.SecretFlags != wire.SecretExporter {
-			t.Fatalf("early %q: initial_max_streams_bidi=%d, secret flags=%d", early, params.MaxStreamsBidi, params.SecretFlags)
-		}
-		zmux.ClosePipeIO(p)
 	}
 }
 
@@ -287,21 +190,14 @@ func TestFirstBytesMatchWrittenParameters(t *testing.T) {
 	mp := func() *zmux.Config {
 		return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, EnableDatagrams: true}
 	}
-	r := newFirstBytesRunOn(t, ctx, f, nil, mp())
-	cc := f.client
-	p, err := seal.Establish(ctx, zmux.NetPipe(dial(t, r.addr)), &cc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sent := <-r.carried; sent == 0 {
-		t.Fatal("the parameters did not go in message 2")
-	}
+	l, addr := listen(t, ctx, &zmux.ListenerConfig{Config: mp(), WrapPipe: &f.server})
+	p, _ := establishParams(t, ctx, addr, &f.client, true)
 	c, err := zmux.Start(ctx, p, zmux.RoleClient, mp())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	s, err := r.l.Accept(ctx)
+	s, err := l.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +249,7 @@ func TestCommitRefusalAfterFirstBytesClosesSession(t *testing.T) {
 		err  error
 		want func(error) bool
 	}{
-		{"application", &seal.RefusalError{Code: 0x4e500003, Reason: "disabled"}, func(err error) bool {
+		{"application", &zmux.RefusalError{Code: 0x4e500003, Reason: "disabled"}, func(err error) bool {
 			var ae *zmux.ApplicationError
 			return errors.As(err, &ae) && ae.ErrorCode == 0x4e500003
 		}},
@@ -364,16 +260,11 @@ func TestCommitRefusalAfterFirstBytesClosesSession(t *testing.T) {
 			defer cancel()
 			f := newFixture(t)
 			f.server.Gate = refusingGate{gate: f.server.Gate.(*gate), err: tc.err}
+			f.server.Shaper = byName(map[string]int{"establish/reply": 1800})
+			f.server.ShapingBudget = establishBudget()
 			mp := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, ResumeTimeout: time.Minute}
-			r := newFirstBytesRunOn(t, ctx, f, nil, mp)
-			cc := f.client
-			p, err := seal.Establish(ctx, zmux.NetPipe(dial(t, r.addr)), &cc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if sent := <-r.carried; sent == 0 {
-				t.Fatal("the parameters did not go in message 2")
-			}
+			_, addr := listen(t, ctx, &zmux.ListenerConfig{Config: mp, WrapPipe: &f.server})
+			p, _ := establishParams(t, ctx, addr, &f.client, true)
 			c, err := zmux.Start(ctx, p, zmux.RoleClient, mp)
 			if err != nil {
 				if !tc.want(err) {
@@ -391,4 +282,246 @@ func TestCommitRefusalAfterFirstBytesClosesSession(t *testing.T) {
 			}
 		})
 	}
+}
+
+func checkRemoteClose(t *testing.T, ctx context.Context, c *zmux.Conn, err error, code zmux.TransportErrorCode) {
+	t.Helper()
+	if c != nil {
+		select {
+		case <-c.Done():
+			err = c.Wait()
+		case <-ctx.Done():
+			t.Fatal("no terminal close after Reply")
+		}
+	}
+	var te *zmux.TransportError
+	if !errors.As(err, &te) || !te.Remote || te.ErrorCode != code {
+		t.Fatalf("client ended with %v, want remote %v", err, code)
+	}
+}
+
+type commitHook struct {
+	seal.Gate
+	run func()
+}
+
+func (g commitHook) Commit(ctx context.Context, req seal.CommitRequest) (any, error) {
+	g.run()
+	return g.Gate.Commit(ctx, req)
+}
+
+type closeCounter struct {
+	net.Conn
+	closes atomic.Int32
+}
+
+func (c *closeCounter) Close() error {
+	c.closes.Add(1)
+	return c.Conn.Close()
+}
+
+func TestCarriedCloseOwnership(t *testing.T) {
+	for _, which := range []string{"commit deadline", "diagnostic cancel", "config cancelled dependency", "commit refusal", "commit panic", "mode refusal", "response head failure", "invalid wrapper", "changed framing", "finish cancel", "verify cancel", "commit cancel", "config cancel", "listener close"} {
+		t.Run(which, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { testCarriedClose(t, which) })
+		})
+	}
+}
+
+func testCarriedClose(t *testing.T, which string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	setup, stop := context.WithCancel(ctx)
+	defer stop()
+	f := newFixture(t)
+	mp := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, ResumeTimeout: time.Minute}
+	budget := new(zmux.MemoryBudget)
+	lc := &zmux.ListenerConfig{Config: mp, MemoryBudget: budget, WrapPipe: &f.server}
+	code := zmux.TransportNoError
+	entered := make(chan struct{})
+	hold := func() {
+		close(entered)
+		<-setup.Done()
+	}
+	switch which {
+	case "commit deadline":
+		f.server.Gate = refusingGate{gate: f.server.Gate.(*gate), err: context.DeadlineExceeded}
+		code = zmux.TransportConnectionRefused
+	case "diagnostic cancel":
+		f.server.Gate = refusingGate{gate: f.server.Gate.(*gate), err: net.ErrClosed}
+		lc.OnReject = func(zmux.RejectInfo) zmux.RejectAction { stop(); return zmux.RejectStall }
+		code = zmux.TransportConnectionRefused
+	case "config cancelled dependency":
+		lc.SessionConfig = func(context.Context, *zmux.SessionRequest) (*zmux.Config, error) { return nil, context.Canceled }
+		code = zmux.TransportConnectionRefused
+	case "commit refusal":
+		f.server.Gate = refusingGate{gate: f.server.Gate.(*gate), err: errors.New("no")}
+		code = zmux.TransportConnectionRefused
+	case "commit panic":
+		f.server.Gate = commitHook{f.server.Gate, func() { panic("commit") }}
+		code = zmux.TransportInternalError
+	case "mode refusal":
+		f.server.AllowRecordMode = func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return false }
+		code = zmux.TransportConnectionRefused
+	case "invalid wrapper", "changed framing":
+		lc.WrapPipe = zmux.WrapPipeFunc(func(ctx context.Context, p zmux.PipeIO, h zmux.PipeHint) (zmux.PipeIO, error) {
+			q, err := f.server.WrapPipe(ctx, p, h)
+			if which == "changed framing" {
+				q.Framing = zmux.FramingByteStream
+			} else {
+				q.MaxRecord = 1
+			}
+			return q, err
+		})
+		code = zmux.TransportConnectionRefused
+	case "finish cancel":
+		f.client.AppData = func(_ context.Context, req seal.AppDataRequest) ([]byte, error) {
+			if req.Message == 3 {
+				stop()
+				synctest.Wait()
+			}
+			return nil, nil
+		}
+	case "verify cancel":
+		f.server.ClientAnchor = cancelAnchor{stop}
+	case "commit cancel":
+		f.server.Gate = commitHook{f.server.Gate, hold}
+	case "config cancel", "listener close":
+		lc.SessionConfig = func(ctx context.Context, _ *zmux.SessionRequest) (*zmux.Config, error) {
+			close(entered)
+			<-ctx.Done()
+			return mp, nil
+		}
+	}
+	l, err := zmux.NewListener(lc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	a, b := net.Pipe()
+	right := &closeCounter{Conn: b}
+	var server net.Conn = right
+	if which == "response head failure" {
+		response := &lazyResponse{Conn: right}
+		response.tail.Accept = func(context.Context) error { return errors.New("response head") }
+		defer response.tail.Finish()
+		server = response
+		code = zmux.TransportConnectionRefused
+	}
+	done := make(chan error, 1)
+	go func() { done <- l.HandlePipe(setup, zmux.NetPipe(server), zmux.PipeHint{}) }()
+	p, err := seal.Establish(ctx, zmux.NetPipe(a), &f.client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if which == "commit cancel" || which == "config cancel" || which == "listener close" {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			zmux.ClosePipeIO(p)
+			t.Fatal("callback did not run")
+		}
+		if which == "listener close" {
+			_ = l.Close()
+		} else {
+			stop()
+		}
+	}
+	c, err := zmux.Start(ctx, p, zmux.RoleClient, mp)
+	if c != nil {
+		defer c.Abort(0, "")
+	}
+	if serverErr := <-done; serverErr == nil || right.closes.Load() != 1 || budget.Used() != 0 {
+		t.Errorf("HandlePipe %v, closes %d, retained %d", serverErr, right.closes.Load(), budget.Used())
+	}
+	checkRemoteClose(t, ctx, c, err, code)
+}
+
+func TestCancelledReplyBoundsMissingFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		setup, stop := context.WithCancel(t.Context())
+		defer stop()
+		budget := new(zmux.MemoryBudget)
+		l, err := zmux.NewListener(&zmux.ListenerConfig{MemoryBudget: budget, WrapPipe: &f.server})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Close() }()
+		a, b := net.Pipe()
+		right := &closeCounter{Conn: b}
+		done := make(chan error, 1)
+		go func() { done <- l.HandlePipe(setup, zmux.NetPipe(right), zmux.PipeHint{}) }()
+		f.client.AppData = func(_ context.Context, req seal.AppDataRequest) ([]byte, error) {
+			if req.Message == 3 {
+				start := time.Now()
+				stop()
+				if err := <-done; err == nil || time.Since(start) != time.Second || right.closes.Load() != 1 || budget.Used() != 0 {
+					t.Fatalf("HandlePipe %v after %v, closes %d, retained %d", err, time.Since(start), right.closes.Load(), budget.Used())
+				}
+			}
+			return nil, nil
+		}
+		if p, err := seal.Establish(t.Context(), zmux.NetPipe(a), &f.client); err == nil {
+			zmux.ClosePipeIO(p)
+			t.Fatal("Finish succeeded after cancellation bound")
+		}
+	})
+}
+
+func TestLateCommitRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.server.Gate = commitHook{refusingGate{gate: f.server.Gate.(*gate), err: &zmux.RefusalError{Code: 7, Reason: "policy"}}, func() {
+			time.Sleep(2 * time.Second)
+		}}
+		l, err := zmux.NewListener(&zmux.ListenerConfig{HandshakeTimeout: time.Second, Config: &zmux.Config{}, WrapPipe: &f.server})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Close() }()
+		a, b := net.Pipe()
+		done := make(chan error, 1)
+		go func() { done <- l.HandlePipe(t.Context(), zmux.NetPipe(b), zmux.PipeHint{}) }()
+		p, err := seal.Establish(t.Context(), zmux.NetPipe(a), &f.client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := zmux.Start(t.Context(), p, zmux.RoleClient, nil)
+		if c != nil {
+			err = c.Wait()
+		}
+		ae, ok := errors.AsType[*zmux.ApplicationError](err)
+		if serverErr := <-done; serverErr == nil || !ok || !ae.Remote || ae.ErrorCode != 7 || ae.ErrorMessage != "policy" {
+			t.Fatalf("server %v, client %v", serverErr, err)
+		}
+	})
+}
+
+func TestAuthenticatedRefusalWithoutParameters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.server.Gate = refusingGate{gate: f.server.Gate.(*gate), err: errors.New("no")}
+		l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: &f.server})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Close() }()
+		l.Drain("no offer")
+		a, b := net.Pipe()
+		right := &closeCounter{Conn: b}
+		done := make(chan error, 1)
+		go func() { done <- l.HandlePipe(t.Context(), zmux.NetPipe(right), zmux.PipeHint{}) }()
+		p, err := seal.Establish(t.Context(), zmux.NetPipe(a), &f.client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer zmux.ClosePipeIO(p)
+		err = <-done
+		synctest.Wait()
+		if err == nil || right.closes.Load() != 1 {
+			t.Fatalf("authenticated refusal %v, immediate closes %d", err, right.closes.Load())
+		}
+	})
 }

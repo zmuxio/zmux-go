@@ -4,10 +4,12 @@ import (
 	"crypto/rand"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // JoinOptions are the options of a local join.
@@ -47,7 +49,7 @@ const (
 
 // NextPipeID returns the ID the next local join will take.
 func (s *Session) NextPipeID() uint64 {
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return 0
 	}
 	return s.mp.nextID
@@ -108,9 +110,9 @@ func (s *Session) ownAttachments() int {
 }
 
 // AddPipe takes a pipe ID and enters JOINING: nothing reaches
-// the carrier but the handshake, which JoinPrepare, JoinHello, VerifyReply and JoinFinish run.
+// the carrier but the handshake, which JoinPrepare, JoinHello, VerifyReply and JoinConfirm run.
 func (s *Session) AddPipe(o JoinOptions) (uint64, AddPipeResult, error) {
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return 0, 0, ErrNotNegotiated
 	}
 	if s.isClosing() {
@@ -385,7 +387,7 @@ func (s *Session) firstBatch(limit int) ([]byte, uint64) {
 		}
 	}
 	for _, st := range s.streams {
-		if !st.hasS || st.snd.reset {
+		if !st.hasS || st.snd.reset || !s.openingTurn(st) {
 			continue
 		}
 		sp := &st.snd
@@ -429,6 +431,7 @@ func (s *Session) firstBatch(limit int) ([]byte, uint64) {
 		if newEnd := off + have; newEnd > sp.sent {
 			own += newEnd - min(newEnd, max(sp.sent, sp.preLen))
 			s.advanceFlight(st, newEnd)
+			s.announce(st, nil)
 			st.opened = true
 			s.openedCtl(st)
 			if sp.state == sendReady {
@@ -502,7 +505,7 @@ const joinReadBound = 2*wire.MaxRecordSize + 64
 
 // VerifyReply feeds the bytes read from a JOINING carrier; nothing of them reaches
 // the session before they verify, and the attachment stays joining until
-// JoinFinish. It consumes at most one leading transport parameters record.
+// ActivateJoin. It consumes at most one leading transport parameters record.
 // Anything else fails only the attachment.
 func (s *Session) VerifyReply(id uint64, b []byte, now Time) JoinStep {
 	s.SetNow(now)
@@ -534,7 +537,7 @@ func (s *Session) VerifyReply(id uint64, b []byte, now Time) JoinStep {
 // JoinReplyReader holds the framing, transcript and any verified return frames.
 // An in-flight read can authenticate a Reply after its pipe is retired.
 type JoinReplyReader struct {
-	provenFrames []byte // owned by the session until JoinFinish
+	provenFrames []byte // owned by the session until ActivateJoin
 	joiner       *join.Joiner
 	framing      join.Framing
 	tpSkipped    bool
@@ -596,9 +599,9 @@ func (a *JoinReplyReader) read(b []byte) (JoinStep, []byte, error) {
 	return JoinStep{Status: JoinProven, N: skip + n}, pl.Frames, nil
 }
 
-// JoinFinish makes the Confirm of a verified Reply under plan, on a carrier
-// that adds over bytes to a write, and activates the pipe. The plan may be nil.
-func (s *Session) JoinFinish(id uint64, over int, plan *JoinWrite) (confirm []byte, res *join.Result, err error) {
+// JoinConfirm prepares the Confirm without publishing the attachment.
+// The caller writes it before ActivateJoin admits the carrier's receipts.
+func (s *Session) JoinConfirm(id uint64, over int, plan *JoinWrite) (confirm []byte, res *join.Result, err error) {
 	plan.recheck()
 	p := s.pipe(id)
 	if p == nil || p.mp == nil || !p.mp.joining() || !p.mp.proven || s.isClosing() {
@@ -628,6 +631,20 @@ func (s *Session) JoinFinish(id uint64, over int, plan *JoinWrite) (confirm []by
 		plan.Complete(0, false)
 		return fail(err)
 	}
+	return confirm, res, nil
+}
+
+// ActivateJoin admits the carrier and publishes a local Join in one step
+// after the Confirm write. The pipe may have ended during that write.
+func (s *Session) ActivateJoin(id uint64, payment HandshakePayment) JoinResult {
+	p := s.pipe(id)
+	if p == nil || p.mp == nil || !p.mp.joining() || !p.mp.proven || s.isClosing() {
+		return JoinClose
+	}
+	if !s.AdmitHandshake(id, p.out != nil, payment.Writes, payment.WallNow) {
+		return JoinPaymentFailed
+	}
+	a := p.mp
 	frames := a.reply.provenFrames
 	a.proven, a.reply.provenFrames = false, nil
 	a.hs, a.reply, a.binding = false, nil, nil
@@ -647,10 +664,10 @@ func (s *Session) JoinFinish(id uint64, over int, plan *JoinWrite) (confirm []by
 	if p.out != nil {
 		s.wakePipe(p)
 	}
-	return confirm, res, nil
+	return JoinAccepted
 }
 
-// JoinResult is the outcome of a peer join at the acceptor.
+// JoinResult is the outcome of a Join operation.
 type JoinResult uint8
 
 const (
@@ -671,10 +688,22 @@ const (
 	JoinUnknownSuite
 	// JoinAuthorizationChanged rejects a Hello authorized by an older policy.
 	JoinAuthorizationChanged
+	// JoinPaymentFailed rejects a carrier whose Establish cannot be funded.
+	JoinPaymentFailed
 )
+
+// HandshakePayment transfers a carrier's Establish writes together at
+// attachment. WallNow is sampled with time.Now, like the dispatch stamps.
+// Only elapsed time crosses into the session clock domain.
+type HandshakePayment struct {
+	Offer   *OfferedRecord
+	Writes  shaping.HandshakeWrites
+	WallNow time.Time
+}
 
 // Carrier describes the carrier of a peer join to the acceptor.
 type Carrier struct {
+	Payment       HandshakePayment
 	Handoff       any          // opaque cleanup token returned if the Join is evicted
 	OutSig        *WriteSignal // wakes the outbound writer
 	In, Out       CarrierInfo
@@ -697,6 +726,7 @@ type PeerJoin struct {
 	epoch          uint64
 	authGeneration uint64
 	acct           *shapeacct.Scope // the accounts of the attachment its Reply starts
+	replyOut       uint64           // proved before the outbound pipe exists
 	Mode           join.Mode
 	authorizing    bool
 	accepted       bool
@@ -754,7 +784,7 @@ func (s *Session) OpenHello(h join.Hello, f Framing, binding []byte) (*PeerJoin,
 	if s.isClosing() {
 		return nil, JoinClose
 	}
-	if !s.peerSeen {
+	if !s.Established() {
 		return nil, JoinHold
 	}
 	m := s.mp
@@ -853,7 +883,7 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 		return nil, JoinAuthorizationChanged, nil
 	}
 	m := s.mp
-	if s.isClosing() || m == nil || m.ep.joinEpoch(pj.epoch, s.now) == nil {
+	if !s.Established() || s.isClosing() || m == nil || m.ep.joinEpoch(pj.epoch, s.now) == nil {
 		return nil, JoinClose, nil
 	}
 	if s.pipe(pj.Pipe.ID) != nil || m.idRetired(pj.Pipe.ID) {
@@ -901,6 +931,9 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 		}
 	}
 	plan.prepare(s, pj.Pipe.ID, pj.acct, padding, pj.acc.ReplyPayloadOffset())
+	if plan != nil {
+		plan.reply = pj
+	}
 	reply, err = pj.acc.WriteReply(nil, rp)
 	if err != nil {
 		plan.Complete(0, false)
@@ -967,18 +1000,45 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 	if pj.authGeneration != s.authGeneration {
 		return JoinAuthorizationChanged
 	}
-	if s.isClosing() || s.mp == nil || s.mp.ep.joinEpoch(pj.epoch, s.now) == nil {
+	if !s.Established() || s.isClosing() || s.mp == nil || s.mp.ep.joinEpoch(pj.epoch, s.now) == nil {
 		return JoinClose
 	}
 	id, j := pj.Pipe.ID, pj.Pipe
 	needIn, needOut := j.Direction != 1, j.Direction != 0
-	if c.Refuse || needIn && !c.HasIn || needOut && !c.HasOut ||
-		s.peerAttachments() >= s.joinCap(false) && (s.state != StateSuspended || !s.makeRoom(false, needIn, needOut)) {
+	refuse := func(reason JoinResult) JoinResult {
 		s.prepareAdditional().pendAbandon[id] = pendingAbandon{code: wire.PipeResourceLimit}
 		s.wakeAllWriters()
-		return JoinRefused
+		return reason
+	}
+	var displace *Pipe
+	if s.peerAttachments() >= s.joinCap(false) {
+		if s.state == StateSuspended {
+			displace = s.roomCandidate(false, needIn, needOut)
+		}
+		if displace == nil {
+			return refuse(JoinRefused)
+		}
+	}
+	if c.Refuse || needIn && !c.HasIn || needOut && !c.HasOut {
+		return refuse(JoinRefused)
 	}
 	p := &Pipe{id: id, carrier: c.Kind}
+	var out *Pipe
+	if needOut {
+		out = p
+		p.handshakeOut = pj.replyOut
+	}
+	// Even an inbound-only attachment has the temporary scope opened
+	// for its Reply. A failed transfer must discard that scope too.
+	if !s.admitHandshake(out, sc, c.Payment) {
+		return refuse(JoinPaymentFailed)
+	}
+	if c.Payment.Offer != nil {
+		s.settleOffer(out, c.Payment.Offer)
+	}
+	if displace != nil {
+		s.displace(displace)
+	}
 	s.stats.PipesAdded++
 	s.epochJoined()
 	a := &attach{out: OutNone, in: InNone, dir: j.Direction, fate: j.FateGroup, attachedAt: s.now, liveAt: s.now, lastAdvance: s.now,
@@ -1145,13 +1205,17 @@ func (s *Session) makeRoom(local, provideIn, provideOut bool) bool {
 	if oldest == nil {
 		return false
 	}
+	s.displace(oldest)
+	return true
+}
+
+func (s *Session) displace(oldest *Pipe) {
 	a := oldest.mp
 	if a.alive() {
 		a.abandonSent = true // displaced without PIPE_ABANDON
 		s.failPipe(oldest, wire.PipeFailed, ErrPipeAborted)
 	}
 	s.retire(oldest, false)
-	return true
 }
 
 // progress is the attachment's last progress: acknowledgement or record.

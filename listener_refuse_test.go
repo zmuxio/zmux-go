@@ -141,7 +141,7 @@ func TestDrainRefusalDuringMultipathBootstrap(t *testing.T) {
 func TestDrainPolicyAtClassification(t *testing.T) {
 	cfg := mpConfig()
 	entered, release := make(chan struct{}, 1), make(chan struct{}, 1)
-	l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *CarrierInfo, any) (*Config, error) {
+	l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 		entered <- struct{}{}
 		<-release
 		return cfg, nil

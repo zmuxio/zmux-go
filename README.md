@@ -60,9 +60,16 @@ reply, err := io.ReadAll(st)
 `PipeIO` handed to `Client`, `Server`, `Start`, `AddPipe` or `HandlePipe`
 belongs to zmux from then on, whether the call succeeds or fails: zmux
 closes it, the caller never does. The `ctx` of `Dial`, `Client` and `Start`
-bounds establishment only; `conn.Context()` is the session's own. `Conn` and
-`Stream` follow the quic-go method set; `zmux.StreamConn` turns a stream
-into a `net.Conn`.
+bounds establishment only. `conn.Context()` is the session's own.
+`zmux.StreamConn` turns a stream into a `net.Conn`.
+
+With `Config.ReturnBeforeEstablished`, opening a stream is provisional.
+On all three stream types, `id, err := st.StreamID()` returns
+`zmux.ErrNotEstablished` until the parameter exchange commits. ID zero is
+valid. A provisional stream still waiting for peer credit returns
+`*zmux.StreamLimitReachedError` after establishment. Pinning an ID or
+sending the first frame counts the stream once in `StreamsOpenedLocal`.
+Cancelling before either event costs no ID.
 
 ## Server
 
@@ -168,11 +175,15 @@ makes a limit unlimited, where the field has such a setting; other negative
 values are invalid. A feature that is on by default has a `Switch` field
 (`SwitchOff` turns it off). A value out of range is `ErrInvalidConfig`,
 never corrected. `JoinTimeout` (10 s) bounds every join and cannot be
-switched off; `HandshakeTimeout` bounds establishment only.
+switched off; `HandshakeTimeout` bounds the establishment of an outgoing
+session only. Inbound setup is timed by the listener alone:
 `ListenerConfig.MaxPending` (1024 by default) bounds the carriers a
 listener holds during setup and refusal cleanup. The listener's bounds
-(`ListenerLimits`: the pending, join and suspension counts, the
-first-record timeout, the memory budget and the source prefixes) change
+(`ListenerLimits`: the pending, join and suspension counts, the inbound
+`HandshakeTimeout`, the
+`FirstRecordTimeout`, the `PendingJoinTimeout` of a join to a session
+not yet published, which that join keeps even when the session is
+published while it waits, the memory budget and the source prefixes) change
 while it runs:
 
 ```go
@@ -183,11 +194,58 @@ if err := l.SetLimits(lim); err != nil { // invalid: nothing changes
 }
 ```
 
-New carriers and the next decisions use them at once. A carrier already
-held keeps the source it was counted under until it leaves, whatever the
-source prefixes become. A new session's
-own bounds come from `ListenerConfig.SessionConfig`, called for each new
-session. `Config.Logger` (a `*slog.Logger`) receives the
+New carriers and the next decisions use them at once. A carrier keeps the
+timeouts it arrived under, and the source it was counted under until it
+leaves, whatever the source prefixes become.
+
+Two callbacks choose a session's configuration per carrier. The protocol
+has the listener send its transport parameters as early as it can: on a
+shared bidirectional carrier before the first record says what the
+carrier is, and in seal's message 2. `ListenerConfig.OfferConfig` picks
+the `Config` of those parameters at that point, from what is known then
+(`OfferRequest`: the source, the outer TLS's SNI, ALPN and certificate,
+the admission's value, and for seal the Hello's Handle and Profile); it
+never delays or skips the send. `ListenerConfig.SessionConfig` runs once
+Establish or the first record identifies a new session, with the same
+`CarrierIdentity` plus who authenticated (`Admitted`, such as a
+`*seal.Peer`) and a copy of what was offered (`Offered`). Parameters
+sent bind the session: offer conservatively, then raise stream limits
+and receive grants for the authenticated peer; the other advertised
+settings stay as offered.
+
+```go
+lc := &zmux.ListenerConfig{
+	Config: base,
+	OfferConfig: func(_ context.Context, r *zmux.OfferRequest) *zmux.Config {
+		if r.Info.TLS != nil && r.Info.TLS.ServerName == "bulk.example" {
+			return bulk // before the client is authenticated
+		}
+		return nil // base
+	},
+	SessionConfig: func(_ context.Context, r *zmux.SessionRequest) (*zmux.Config, error) {
+		cfg := r.Offered // a copy; nil when nothing was offered
+		if cfg == nil {
+			cfg = base.Clone()
+		}
+		if trusted(r.Admitted) {
+			cfg.MaxIncomingStreams *= 4 // grants may only grow
+		}
+		return cfg, nil
+	},
+}
+```
+
+The listener's `Config` and the selected ones leave `HandshakeTimeout`
+zero (`ErrInvalidConfig` otherwise); the selected `JoinTimeout`,
+shaping, PSK and windows are the session's. An `OfferConfig` result the
+listener cannot use refuses the carrier before it writes anything.
+Before sending standalone parameters the listener checks the carrier and
+reserves the advertised receive grants. Its shaping factory can add
+padding and delay under the local limits and the implicit Lightweight
+budget. The selected session or joining attachment accounts for the
+actual write. Joins and lanes call `OfferConfig` like any shared carrier
+but skip session selection.
+`Config.Logger` (a `*slog.Logger`) receives the
 warnings an application would otherwise not see.
 
 ## Closing
@@ -279,8 +337,13 @@ Until then `AddPipe` fails with `ErrJoinPending`, whose message says what
 is missing, the peer's joins wait at most `JoinTimeout`
 (`ConnectionStats.JoinPending`) and the session cannot resume. The peer may hold the same bytes as a static
 `PSK`. `ListenerConfig.SessionConfig` picks each new session's `Config`,
-for example `Exporter` where `zmux.TerminatedTLS` reports TLS ended here
-and `DeferredPSK` otherwise.
+including the join secret. Any selection must match the parameters
+already offered on the carrier, planned or sent, including the secret flags
+(choose those in `OfferConfig`);
+a conflicting selection refuses the session. For example, configure `DeferredPSK` on the listener
+and select a peer-specific PSK in `SessionConfig`. If the static settings
+require an exporter that this carrier lacks, the listener skips the early
+write. Classification can still identify a Join or select a valid session.
 
 `Conn.Capacity` returns the committed coverage and limits, with a channel
 that closes on the next capacity change. Install a newer local policy with
@@ -550,7 +613,7 @@ if err != nil {
 }
 defer func() { _ = l.Close() }()
 
-ctx, cancel := context.WithTimeout(ctx, 10*time.Second) // a refused handshake gets no reply
+ctx, cancel := context.WithTimeout(ctx, 10*time.Second) // a refused Hello gets no reply
 defer cancel()
 p, err := seal.Establish(ctx, carrier, &seal.ClientConfig{
 	Anchor: seal.PinAnchor(seal.StaticKeyID(nodePub)),
@@ -566,14 +629,109 @@ conn, err := zmux.Start(ctx, p, zmux.RoleClient, cfg)
 `Gate` decides who may establish on the server and `Anchor` whom the client trusts.
 `Gate.Resolve` returns `seal.ErrUnknownHandle` (or an error wrapping it) for a Handle it
 does not know, the reject reason `unknown_handle`; any other error is a host failure,
-`gate_error`. `Gate.Commit` is the handshake's last step that can fail: once it returns a
-value the carrier is accepted, even if the handshake deadline expired while it ran. An
+`gate_error`. A successful `Gate.Commit` accepts the authenticated carrier and
+completes Establish, even if the handshake deadline expired while it ran.
+Session admission follows and can still fail. Use `BeforeActive` for work
+that requires an admitted session. An
 `Anchor` judges the peer's static key, its one opaque credential and the PSK identity, and
 its `VerifyVerdict` can require a transcript signature, which makes the peer post-quantum
 authenticated (`RequirePQAuth` insists on it). Both ends can exchange opaque application
-data in the handshake through `AppData` callbacks. A server refuses silently, so a refused
-client fails with `seal.ErrNoReply`; a rejected peer fails with an error matching `seal.ErrVerifyRejected`,
-and a verifier that could not judge with one matching `seal.ErrVerifyUnavailable`.
+data in the handshake through `AppData` callbacks. The server silently refuses a Hello,
+so the client gets an error matching `seal.ErrNoReply`. A rejected peer fails with an
+error matching `seal.ErrVerifyRejected`, and a verifier that could not judge with one
+matching `seal.ErrVerifyUnavailable`.
+
+On PSK Profiles 1 and 3 the Reply includes the complete transport
+parameters record when it fits, before optional padding. A message carrier
+or Sealed mode carries Frames alone. Other byte streams include Size.
+When the Reply has no room, or the profile has no PSK, the session writes
+the record after Establish. In either profile family the server also
+accepts a complete first record in Finish. It delivers that plaintext
+before any subsequent carrier data after all client checks pass.
+
+`ListenerConfig.OfferConfig` chooses the configuration of the Reply's
+parameters once message 1 proves possession of the PSK: its
+`OfferRequest.Layer` is a `*seal.HelloInfo` (Handle, Profile, mode and
+static key). It receives no early data, and nothing else of the client is
+verified yet. An unusable selection refuses the handshake silently, as
+`gate_error`.
+
+Any `PipeWrapper` transforms the inbound carrier. It preserves the
+carrier's directions; it may change the framing (a byte stream into
+records, say) unless it carried the session parameters itself. A half it
+returns that still needs its handshake (such as an unstarted `*tls.Conn`)
+is handshaken by the listener under `HandshakeTimeout` from arrival, and
+the first-record interval starts when it completes. A transform that runs
+its own handshake, as `seal` does, reports it through `hint.Setup`, a
+`*zmux.SetupControl` that the listener owns: `BeginHandshake` moves the
+carrier from the first-record deadline to the handshake deadline,
+`Offer` returns the parameters record to embed (empty when there is
+none; `Prepare` before writing the message that holds it, `Commit`
+after), `Handoff` stops the listener's interrupt of the raw carrier, `Existing` passes a Join or lane
+through, and `Authenticate` declares the authenticated peer: a successful
+return then commits the new session, and an error after a carried record
+is reported to the peer (`zmux.RefusalError` as its application close).
+A successful return is refused when a carried record missed a step
+(`Prepare` without `Commit`, `Commit` without `Prepare`, `Commit` without
+`Authenticate`) or the carrier was declared both `Existing` and
+authenticated. The control serves only the `WrapPipe` call that received
+it: afterwards its calls change nothing (`zmux.ErrSetupDone`). Nested
+transforms share it, and only one of them may run a handshake through it.
+Only an authenticated result may introduce a `CarrierRecordMode`.
+A transform that wraps the sending half should give its half `NetConn()
+net.Conn` (`zmux.NetConner`) or `CarrierConn() any` (`zmux.CarrierConner`)
+that leads to the underlying connection, so that the session keeps the
+carrier's RTT and capacity samples.
+For Bound and Trusted modes the listener registers any enabled native
+datagram receiver before sending those parameters.
+
+The first-record deadline covers secure carrier classification after
+admission. A Join or lane keeps it. Once Establish is identified, the
+listener's handshake deadline
+runs from carrier arrival. Successful `Gate.Commit` starts both the session
+handshake and a fresh first-record interval. A default X25519 static key
+(`ServerConfig.StaticKey`) is required only when the server accepts a
+Profile without a pre-shared key; a server whose `Resolve` gives every
+Handle its own key may leave it nil. A Handle that gets no key from
+`Resolve` and finds no default is refused as `gate_error` before message 2,
+never answered with another key.
+
+After `Gate.Commit` succeeds, `ListenerConfig.SessionConfig` receives the
+completed `*seal.Peer`, including its `Handle` and `Value`, as
+`SessionRequest.Admitted`, alongside the outer carrier (`Info`: peer
+address and locally terminated TLS state). Returning nil keeps the base,
+the `OfferConfig` selection. A replacement must honor any record already
+offered, planned or sent (`Offered`), whose grants it may only raise.
+Without a carried record (Profiles 4 and 5, or no room) `Offered` is nil
+and the callback can replace the entire base.
+
+A client must pass Finish and every required credential and proof check
+before the listener may send a session close. Until then a refusal is
+silent, even if the Reply carried parameters. After authentication and
+such a Reply, the listener makes a bounded attempt to send
+`CONNECTION_CLOSE` for a refusal or setup cancellation on a writable
+carrier. The writer keeps the selected shaping plan, using the offer's
+plan if session selection failed. Invalid first records and conflicts
+with Establish request `PROTOCOL_VIOLATION`. Cancellation requests
+`NO_ERROR`. `OnReject` still receives refusal diagnostics. Its action then
+has no effect. The deadline bounds I/O. Host callbacks must return
+promptly and respect their contexts. The client observes a delivered
+close through `Start` or `Conn.Wait`.
+
+The full Reply counts once toward wire bytes. Its padding is charged
+before the first record shaper event. Set `ShapingBudget` on each seal
+endpoint from the corresponding session direction when planning
+handshake padding. An unset budget uses `shaping.Lightweight()`, including
+its handshake charge. The `seal` encoder supplies the original payment
+receipts in `PipeIO.HandshakeWrites`; another secure layer pays its own
+padding the same way with a `zmux.HandshakePayer`: its `Allowance` takes
+the session's budget of that direction (the same charge names and
+accounts), and its `Receipt` reports false, paying nothing, for a message
+without an `Allowance` or beyond it. Preserve that field when passing
+an established carrier to zmux. At attachment the session must fund
+each policy account's original share under its own local limits.
+Changing the session default cannot redirect a payment. A failed
+transfer rejects that carrier and leaves existing pipes running.
 
 To accept anonymous Establish, list Profiles 4 or 5 in
 `ServerConfig.AcceptedProfiles`. Set `ServerConfig.HandshakeLimits` with
@@ -818,7 +976,7 @@ request carrier writes and flushes its accepted response head before invoking
 the host. Failure or cancellation during the flush ends setup. The host reads
 the replayed input prefix and remaining request body, and writes the response
 body. A WebTransport upgrade, its CONNECT response and its first stream
-share one effective `HandshakeTimeout`, capped by any earlier Defer deadline.
+share the listener's `HandshakeTimeout`, capped by any earlier Defer deadline.
 Both `AdmissionStats.Takeover` and the matching `VariantStat.Takeover`
 increment once as the carrier enters the host callback, even if it panics.
 A Takeover decision without a byte-stream target follows the stall counters.
@@ -1016,6 +1174,15 @@ classified as `VerdictFallback`. The callback receives the replayed stream
 and can access its QUIC connection with `zmuxquic.TakeoverConn`. `zmuxh3.Dial` and `zmuxh3.Serve` do the same for WebTransport
 sessions.
 
+After a raw QUIC handshake completes, waiting for the first bidirectional
+stream uses the remaining `FirstRecordTimeout` or, with admission, the
+remaining `PeekTimeout`. Until the listener takes that stream, `Serve`
+closes its accepted connection on failure, cancellation or listener stop.
+Stopping admission leaves handed-off connections, caller-supplied
+connections and detached fallbacks open. For WebTransport the successful
+upgrade starts the first-stream wait. A deferred admission keeps the
+original peek deadline across the upgrade and stream wait.
+
 The default dialer of `zmuxquic.Dial` and `NewConnPool` binds `udp4` or `udp6`
 by the destination's address family. Native QUIC 0-RTT streams are
 currently created only after the handshake completes; zmux's own
@@ -1037,6 +1204,10 @@ session). A caller that owns the connection or session closes it after
 gives it for a WebTransport session.
 
 ## Datagram queues
+
+Before establishment, outgoing datagrams use the same bounded send queues.
+At establishment, incompatible entries are dropped and counted in
+`DatagramsDroppedSend`. The others keep their original deadlines.
 
 Received datagrams wait in bounded queues, the oldest dropped and counted
 when one is full: the session queue (`DatagramReceiveQueue`, 128) and the

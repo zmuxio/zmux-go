@@ -3,6 +3,7 @@ package core
 import (
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
@@ -241,6 +242,7 @@ type JoinWrite struct {
 	shaping.UnitPlan
 	Changed  <-chan struct{}
 	s        *Session
+	reply    *PeerJoin
 	sc       *shapeacct.Scope // the accounts of the attachment it is written for
 	pay      shapeacct.Payment
 	pipe     uint64
@@ -278,7 +280,7 @@ func (w *JoinWrite) prepare(s *Session, pipe uint64, sc *shapeacct.Scope, extra,
 	}
 	b := s.book()
 	w.s, w.pipe, w.sc, w.offset, w.second = s, pipe, sc, offset, s.shapeSecond()
-	w.reserved = 0
+	w.reserved, w.reply = 0, nil
 	if extra > 0 {
 		w.reserved = b.Pay(&w.pay, sc, s.payCharge(shaping.ClassHandshake, w.Charge), uint64(extra))
 	}
@@ -299,11 +301,69 @@ func (w *JoinWrite) Complete(prefix int, unknown bool) {
 	// Only the unpadded prefix is baseline; the padding still counts as
 	// wire bytes.
 	b.Ordinary(w.sc, w.second, proved-extra, false)
-	s.observeHandshake(w.pipe, proved)
+	if w.reply != nil {
+		w.reply.replyOut = proved
+	} else {
+		s.observeHandshake(w.pipe, proved)
+	}
 	if unknown {
 		b.Unknown(&w.pay, w.pay.Left())
 	}
 	b.Settle(&w.pay)
+}
+
+func validCost(extra uint64, delay time.Duration, b *shaping.Budget, l shaping.Limits) bool {
+	if b == nil {
+		return extra == 0 && delay == 0
+	}
+	return (extra == 0 || !l.NoPadding) && (delay == 0 || !l.NoPause && delay > 0 && delay <= l.DelayLimit(*b))
+}
+
+// The encoder knows the original message and its framing. Here we can
+// check receipt consistency and policy, including the declared allowance.
+func validHandshake(h shaping.HandshakeWrites, b *shaping.Budget, l shaping.Limits) bool {
+	for i, u := range h {
+		if u == (shaping.HandshakeWrite{}) {
+			continue
+		}
+		if u.At.IsZero() || i > 0 && (h[0].At.IsZero() || u.At.Before(h[0].At)) || u.Allowance > join.HandshakeFloor ||
+			u.Extra > u.Allowance || u.Extra != 0 && u.Charge == (shaping.HandshakeCharge{}) || !validCost(u.Extra, u.Delay, b, l) {
+			return false
+		}
+	}
+	return true
+}
+
+// ParameterResult reports complete record bytes or a proved partial
+// prefix. A carrier can report a full record alongside a terminal error.
+type ParameterResult struct {
+	Bytes, PartialBytes uint64
+	Err                 error
+}
+
+// CompleteParameters consumes the sole result for a reserved position.
+func (s *Session) CompleteParameters(result ParameterResult) {
+	res := s.pendingParams
+	if res == nil {
+		return
+	}
+	s.pendingParams = nil
+	if r := res.offer; r != nil && r.scope != nil {
+		s.settleOffer(s.pipe(0), r)
+	}
+	complete := result.Bytes == res.size && result.PartialBytes == 0
+	s.accountParameters(result.Bytes+result.PartialBytes, complete)
+	if result.Err == nil && complete {
+		s.parametersWritten()
+	}
+}
+
+func dispatchSecond(offset time.Duration) int64 {
+	second := int64(offset / time.Second)
+	if offset%time.Second < 0 {
+		second--
+	}
+	return second
 }
 
 // AdmitHandshake transfers a proved Establish once, when its carrier
@@ -314,37 +374,59 @@ func (w *JoinWrite) Complete(prefix int, unknown bool) {
 // attachment's pipe accounts. An unsuccessful transfer leaves no readings
 // of the new outbound attachment.
 func (s *Session) AdmitHandshake(pipe uint64, outbound bool, writes shaping.HandshakeWrites, wallNow time.Time) bool {
-	if writes == (shaping.HandshakeWrites{}) {
+	var p *Pipe
+	if outbound {
+		p = s.pipe(pipe)
+	}
+	return s.admitHandshake(p, scopeOf(p), HandshakePayment{Writes: writes, WallNow: wallNow})
+}
+
+// AdmitBootstrap reserves the offer together with any Establish receipts.
+// Its terminal write observation is joined by CompleteParameters.
+func (s *Session) AdmitBootstrap(writes shaping.HandshakeWrites, wallNow time.Time) bool {
+	payment := HandshakePayment{Writes: writes, WallNow: wallNow}
+	if res := s.pendingParams; res != nil {
+		payment.Offer = res.offer
+	}
+	p := s.pipe(0)
+	return s.admitHandshake(p, scopeOf(p), payment)
+}
+
+// An inbound Join pays against the scope opened by its Reply, before p
+// is published or the session displaces any other attachment.
+func (s *Session) admitHandshake(p *Pipe, sc *shapeacct.Scope, payment HandshakePayment) bool {
+	writes, wallNow, offer := payment.Writes, payment.WallNow, payment.Offer
+	if writes == (shaping.HandshakeWrites{}) && offer == nil {
 		return true
 	}
 	book := s.book()
-	var sc *shapeacct.Scope
-	if outbound {
-		sc = scopeOf(s.pipe(pipe))
-	}
-	if !writes.Fits(s.cfg.ShapeBudget, s.cfg.ShapeLimits) {
+	if !validHandshake(writes, s.cfg.ShapeBudget, s.cfg.ShapeLimits) {
 		book.Discard(sc)
 		return false
 	}
-	since := time.Duration(s.now.Sub(s.start))
 	second := func(u *shaping.HandshakeWrite) int64 {
-		offset := since - max(wallNow.Sub(u.At), 0)
-		second := int64(offset / time.Second)
-		if offset%time.Second < 0 {
-			second--
-		}
-		return second
+		// External Establish receipts use host time.
+		return dispatchSecond(time.Duration(s.now.Sub(s.start)) - max(wallNow.Sub(u.At), 0))
 	}
-	if !book.TransferHandshake(sc, writes[:], second) {
+	var record *shapeacct.RecordPayment
+	if offer != nil {
+		if !validCost(offer.cost.Extra, offer.Delay, s.cfg.ShapeBudget, s.cfg.ShapeLimits) {
+			book.Discard(sc)
+			return false
+		}
+		record = &offer.cost
+	}
+	if !book.TransferHandshake(sc, writes[:], second, record) {
 		return false
+	}
+	if offer != nil {
+		offer.scope = sc
 	}
 	for _, u := range writes {
 		if u.At.IsZero() {
 			continue
 		}
-		if outbound {
-			s.observeHandshake(pipe, satAdd(u.Baseline, u.Extra))
-		}
+		s.observeHandshakeOn(p, satAdd(u.Baseline, u.Extra))
 		if book.Enabled() && u.Delay > 0 {
 			sh := s.shapeSess()
 			sh.noteDelay(u.Delay)

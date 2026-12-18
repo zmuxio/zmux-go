@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -232,7 +233,7 @@ func TestSplitSessionConfigCancellation(t *testing.T) {
 				cfg := mpConfig()
 				cfg.ClockDomain = NewClockDomain(timeshim.Real)
 				entered := make(chan struct{})
-				l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(ctx context.Context, _ *CarrierInfo, _ any) (*Config, error) {
+				l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(ctx context.Context, _ *SessionRequest) (*Config, error) {
 					close(entered)
 					<-ctx.Done()
 					return nil, ctx.Err()
@@ -253,7 +254,13 @@ func TestSplitSessionConfigCancellation(t *testing.T) {
 				go func() { result <- res{l.HandlePipe(first, PipeIO{R: b}, PipeHint{Pair: token, Uplink: true}), true} }()
 				go func() { result <- res{l.HandlePipe(second, PipeIO{W: c}, PipeHint{Pair: token}), false} }()
 				client := make(chan error, 1)
-				go func() { _, err := Start(t.Context(), PipeIO{R: d, W: a}, RoleClient, cfg); client <- err }()
+				go func() {
+					c, err := Start(t.Context(), PipeIO{R: d, W: a}, RoleClient, cfg)
+					if err == nil {
+						err = c.Wait()
+					}
+					client <- err
+				}()
 				<-entered
 				stopFirst()
 				synctest.Wait()
@@ -282,9 +289,7 @@ func TestSplitSessionConfigCancellation(t *testing.T) {
 						t.Fatalf("setup (first half %v): %v, want %v", r.first, r.err, want)
 					}
 				}
-				if err := <-client; err == nil {
-					t.Fatal("unexpected successful bootstrap")
-				}
+				checkCancelledBootstrap(t, <-client)
 				checkPendingEmpty(t, l)
 			})
 		})
@@ -421,7 +426,7 @@ func TestAttachmentCapabilityRollback(t *testing.T) {
 }
 
 func TestAttachmentReadOnlyBootstrap(t *testing.T) {
-	l := mustNewListener(&ListenerConfig{SessionConfig: func(context.Context, *CarrierInfo, any) (*Config, error) {
+	l := mustNewListener(&ListenerConfig{SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 		t.Error("read-only bootstrap reached session setup")
 		return nil, errRejected
 	}})
@@ -510,6 +515,7 @@ func TestSplitAttachmentPanicReleasesPair(t *testing.T) {
 			if r.closes != 1 {
 				t.Fatalf("read closes %d", r.closes)
 			}
+			synctest.Wait() // the independent parameters write also releases its slot
 			checkPendingEmpty(t, l)
 		}
 	})
@@ -519,14 +525,9 @@ type gatedIdentity struct {
 	net.Conn
 	entered, gate chan struct{}
 	key           any
-	pass          int // calls answered before the gated one
 }
 
 func (r *gatedIdentity) CarrierConn() any {
-	if r.pass > 0 {
-		r.pass--
-		return r.key
-	}
 	close(r.entered)
 	<-r.gate
 	return r.key
@@ -542,7 +543,7 @@ func TestListenerLaneCancellationBeforeCommit(t *testing.T) {
 		e.server.locked(func() { e.server.s.SetCarrierConn(0, key); laneKey, _ = e.server.s.LaneKey() })
 		a, b := net.Pipe()
 		defer func() { _ = a.Close() }()
-		r := &gatedIdentity{b, make(chan struct{}), make(chan struct{}), key, 0}
+		r := &gatedIdentity{b, make(chan struct{}), make(chan struct{}), key}
 		result := make(chan error, 1)
 		go func() { result <- e.lst.HandlePipe(t.Context(), PipeIO{R: r}, PipeHint{}) }()
 		body := wire.AppendPipeLane(nil, laneKey[:], 0, 1)
@@ -1137,6 +1138,7 @@ func TestBootstrapPublicationOrdersJoinAndLane(t *testing.T) {
 					go func() { c, _ := Start(t.Context(), clientPipe, RoleClient, cc); started <- c }()
 					owner := newAttachment(l, false)
 					defer owner.release()
+					l.newBootstrap(owner)
 					server, err := startCore(t.Context(), serverPipe, sc, cfg, l, nil, nil, owner)
 					if err != nil {
 						t.Fatal(err)
@@ -1193,17 +1195,25 @@ func TestBootstrapPublicationOrdersJoinAndLane(t *testing.T) {
 					if err != nil || refused != (policy != "publish") {
 						t.Fatalf("publish %t: %v", refused, err)
 					}
-					for _, ch := range []chan error{joined, outcomes, laneDone} {
+					// Refusal precludes authorization. An inbound report
+					// exists only for a Join that passed authorization.
+					for _, ch := range []chan error{joined, laneDone} {
 						if err := <-ch; (err != nil) != refused {
 							t.Fatalf("handoff after publication: %v", err)
 						}
 					}
 					if refused {
+						synctest.Wait()
+						if len(outcomes) != 0 {
+							t.Fatal("inbound report before authorization")
+						}
 						err := client.Wait()
 						var se *TransportError
 						if !errors.Is(err, ErrConnectionRefused) || !errors.As(err, &se) || se.ErrorMessage != reason {
 							t.Fatalf("refusal: %v", err)
 						}
+					} else if err := <-outcomes; err != nil {
+						t.Fatalf("published Join report: %v", err)
 					} else if c, err := l.Accept(t.Context()); c != server || err != nil {
 						t.Fatal(err)
 					}
@@ -1329,6 +1339,16 @@ func TestBootstrapCancellationAfterPublication(t *testing.T) {
 	})
 }
 
+// A shared carrier can deliver the listener's parameters before the
+// listener selects the session. Cancellation then sends a transport close.
+func checkCancelledBootstrap(t *testing.T, err error) {
+	t.Helper()
+	var te *TransportError
+	if !errors.As(err, &te) || !te.Remote || te.ErrorCode != 0 {
+		t.Fatalf("cancelled bootstrap ended with %v", err)
+	}
+}
+
 // HS-02a. Compare the same bootstrap when cancellation wins before the
 // provisional driver can take ownership. Policy still returns a valid config.
 func TestBootstrapCancellationBeforeCommit(t *testing.T) {
@@ -1336,7 +1356,7 @@ func TestBootstrapCancellationBeforeCommit(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
-		l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *CarrierInfo, any) (*Config, error) {
+		l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 			cancel()
 			return cfg, nil
 		}})
@@ -1344,10 +1364,11 @@ func TestBootstrapCancellationBeforeCommit(t *testing.T) {
 		x, y := net.Pipe()
 		done := make(chan error, 1)
 		go func() { done <- l.HandlePipe(ctx, NetPipe(y), PipeHint{}) }()
-		if c, err := Client(t.Context(), x, cfg); err == nil {
-			c.Abort(0, "")
-			t.Fatal("cancelled bootstrap established")
+		c, err := Client(t.Context(), x, cfg)
+		if err == nil {
+			err = c.Wait()
 		}
+		checkCancelledBootstrap(t, err)
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("setup returned %v, want context.Canceled", err)
 		}
@@ -1486,7 +1507,8 @@ func TestListenerDefaultAcceptBacklog(t *testing.T) {
 func TestBootstrapPublicationCloseReturnsReservation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
-		l := mustNewListener(&ListenerConfig{Config: cfg, Backlog: 2})
+		var abandoned atomic.Int32
+		l := mustNewListener(&ListenerConfig{Config: cfg, Backlog: 2, OnAbandon: func(CarrierIdentity, error) { abandoned.Add(1) }})
 		defer func() { _ = l.Close() }()
 		var done [2]chan error
 		var arrivals [2]*Arrival
@@ -1533,8 +1555,8 @@ func TestBootstrapPublicationCloseReturnsReservation(t *testing.T) {
 		l.mu.Lock()
 		held, queued := l.queueHeld, len(l.accept)
 		l.mu.Unlock()
-		if held != 0 || queued != 0 {
-			t.Fatalf("reserved %d places and queued %d sessions after Close", held, queued)
+		if held != 0 || queued != 0 || abandoned.Load() != 2 {
+			t.Fatalf("reserved %d places and queued %d sessions after Close, abandoned %d", held, queued, abandoned.Load())
 		}
 		synctest.Wait()
 		checkPendingEmpty(t, l)

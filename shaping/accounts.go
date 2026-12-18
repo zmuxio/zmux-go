@@ -175,11 +175,12 @@ func (i *Installed) Charges() []string { return slices.Clone(i.charges) }
 func (i *Installed) Accounts() []string { return slices.Clone(i.accounts) }
 
 // Binder is implemented by a Shaper whose plans or effects name charges or
-// accounts. Bind is called with the installed budget's names before the
-// instance's first call, and again whenever the budget is replaced. It
-// reports whether every name the Shaper uses resolves there to an account
-// of the kind its use needs (Release: a gated balance; Credit: a balance);
-// false refuses the installation, which then changes nothing.
+// accounts. Each instance binds once, before its first event, to the
+// names of the proposed budget. A replacement policy creates new instances.
+// Bind reports whether all names resolve to the required kinds of accounts.
+// Returning false during SetShaper leaves the current installation in place.
+// A panic stops shaping on that pipe. Like the factory, Bind runs under the
+// session lock and must never block or call the session.
 type Binder interface {
 	Bind(*Installed) bool
 }

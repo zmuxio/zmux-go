@@ -39,7 +39,7 @@ func (s *Session) Shutdown(code uint64, reason []byte) {
 	g.closeWhenDone = true
 	s.releaseOpeners()
 	g.code, g.reason = code, reason
-	if !s.feat.GoAway || !s.peerSeen {
+	if !s.feat.GoAway || !s.hasPeer() {
 		s.checkShutdownDone()
 		return
 	}

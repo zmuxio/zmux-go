@@ -136,7 +136,7 @@ func (s *Session) AdvanceEpoch() error {
 	if s.isClosing() {
 		return s.err
 	}
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return ErrNotNegotiated
 	}
 	if s.mp.keysPending {

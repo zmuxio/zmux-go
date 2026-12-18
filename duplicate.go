@@ -105,12 +105,12 @@ type duplicateInput struct {
 
 func duplicateSnapshot(c *Conn) duplicateInput {
 	return lockedValue(c, func() duplicateInput {
-		local := c.s.LocalParams()
-		peer, ok := c.s.PeerParams()
-		result := duplicateInput{dialer: c.dialed, established: ok && !c.closing && c.s.State() < core.StateClosing}
+		result := duplicateInput{dialer: c.dialed, established: c.s.Established() && !c.closing && c.s.State() < core.StateClosing}
 		if !result.established {
 			return result
 		}
+		local := c.s.LocalParams()
+		peer, _ := c.s.PeerParams()
 		result.multipath = c.s.Features().Multipath
 		result.autoRole = local.Has&wire.HasRole != 0 && peer.Has&wire.HasRole != 0 && local.Role == wire.RoleAuto && peer.Role == wire.RoleAuto
 		params := local
@@ -145,6 +145,9 @@ func (e Endpoint) String() string {
 // carrier is symmetric (role auto), for ResolveDuplicate. A value other
 // than EndpointLocal or EndpointPeer forgets the designation.
 func (c *Conn) DesignateDialer(e Endpoint) {
+	if !c.ok() {
+		return
+	}
 	c.locked(func() {
 		switch e {
 		case EndpointLocal, EndpointPeer:

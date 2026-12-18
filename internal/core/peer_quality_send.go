@@ -88,8 +88,8 @@ func (q *qualityInterval) entry(id uint64, now Time) wire.QualityEntry {
 
 // qualityAdmits reports whether the open record, one the session writes
 // anyway on p, may carry a PIPE_QUALITY: not a setup record, the first
-// record of a pipe, a held direction, or a pipe the Section 11 state rules keep
-// for control only (MULTIPATH.md Section 6.7).
+// record of a pipe, a held direction, or a pipe the pipe state rules keep
+// for control only.
 func (a *ackState) qualityAdmits(w *recWriter, p *Pipe) bool {
 	s := a.s
 	return s.feat.PeerQuality && !w.setup && w.recBytes+w.pendLen(false) > 0 &&
@@ -97,7 +97,7 @@ func (a *ackState) qualityAdmits(w *recWriter, p *Pipe) bool {
 		p.out.records+uint64(w.recs) > 0 && (p.mp == nil || s.qualityPipeAdmits(p))
 }
 
-// qualityPipeAdmits applies MULTIPATH.md Section 11 S1 to a report: a DRAINING
+// qualityPipeAdmits applies the pipe state rules to a report: a DRAINING
 // direction whose PIPE_ABANDON exchange is complete carries only PIPE_ACK and
 // CONNECTION_CLOSE; a SUSPECT or earlier DRAINING one only as a last resort,
 // when it is the first of the control order (the same rule as control frames).

@@ -11,10 +11,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/join"
-	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/seal/proto"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -50,10 +51,6 @@ type Peer struct {
 	PQConfidential  bool
 	PQAuthenticated bool
 }
-
-// PSKIdentity is the handshake's PSK identity, nil without a PSK
-// (zmux.CarrierInfo.SealPSKIdentity).
-func (p *Peer) PSKIdentity() []byte { return p.Handle }
 
 // PeerOf returns the Peer of a carrier Establish returned.
 func PeerOf(p zmux.PipeIO) (*Peer, bool) {
@@ -96,11 +93,10 @@ type ClientConfig struct {
 	AllowedProfiles []proto.Profile
 	// ShapingLimits limit those plans.
 	ShapingLimits shaping.Limits
-	// ShapingBudget is the direction budget the session the carrier joins
-	// sends under; its handshake charges pay the optional bytes of the
-	// messages. The zero Budget is Lightweight. When attaching, a padded
-	// message requires the same charge name and account chains, even for
-	// a default charge. The session applies its own credit and limits.
+	// ShapingBudget bounds padding before the session exists. An unset
+	// budget uses Lightweight. Every padded message records its original
+	// charge, including the default. At attachment each policy account must
+	// fund its share, subject also to the session's local limits.
 	ShapingBudget shaping.Budget
 	// MaxAppData bounds the application data of a received message; zero is
 	// proto.DefaultMaxAppData, negative no bound beyond the message.
@@ -207,7 +203,7 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 	}
 	f := framingOf(p)
 	var writes shaping.HandshakeWrites
-	var acct shapeacct.Handshake
+	var acct zmux.HandshakePayer
 	first := proto.Payload{}
 	if profile.HasPSK() {
 		if first.AppData, err = askAppData(ctx, cfg.AppData, AppDataRequest{Message: 1}); err != nil {
@@ -215,7 +211,7 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 		}
 	}
 	hs.SetHead(proto.HelloHeaderLen(f, profile))
-	if err := shape(ctx, cfg.Shaper, cfg.ShapingLimits, cfg.ShapingBudget, p, msgHello, hs, proto.HelloHeaderLen(f, profile), &first, &writes, &acct, 0); err != nil {
+	if err := shape(ctx, timeshim.Real, cfg.Shaper, cfg.ShapingLimits, cfg.ShapingBudget, p, msgHello, hs, proto.HelloHeaderLen(f, profile), &first, &writes, &acct, 0); err != nil {
 		return q, err
 	}
 	msg, err := hs.WriteMessage(nil, first)
@@ -267,7 +263,7 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 		return q, err
 	}
 	hs.SetHead(proto.FrameHeaderLen(f))
-	if err := shape(ctx, cfg.Shaper, cfg.ShapingLimits, cfg.ShapingBudget, p, msgFinish, hs, proto.FrameHeaderLen(f), &last, &writes, &acct, 1); err != nil {
+	if err := shape(ctx, timeshim.Real, cfg.Shaper, cfg.ShapingLimits, cfg.ShapingBudget, p, msgFinish, hs, proto.FrameHeaderLen(f), &last, &writes, &acct, 1); err != nil {
 		return q, err
 	}
 	finish, err := writeProof(ctx, hs, last, cfg.Signer)
@@ -286,18 +282,7 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 	if err != nil {
 		return q, err
 	}
-	q = wrapResult(p, u, res, peer)
-	if len(pl.FirstBytes) > 0 {
-		// The server's first bytes (message 2 item 3) reach zmux before any
-		// later byte, and only now that the server is trusted and message 3
-		// is out (secure-carrier/SPEC.md Section 6.2): a record of a sealed
-		// carrier, the start of the byte stream otherwise.
-		if q.Framing == zmux.FramingRecords {
-			q = zmux.PrefixedMessagePipe(q, zmux.CopyMessage(pl.FirstBytes), nil)
-		} else {
-			q = zmux.PrefixedPipe(q, bytes.Clone(pl.FirstBytes))
-		}
-	}
+	q = wrapResult(p, u, res, peer, pl.FirstBytes)
 	q.HandshakeWrites = writes
 	return q, nil
 }
@@ -307,7 +292,7 @@ func Establish(ctx context.Context, p zmux.PipeIO, cfg *ClientConfig) (q zmux.Pi
 var ErrNoReply = errors.New("seal: no reply")
 
 // NoReplyError is a client's handshake that got no message 2. A server says
-// nothing about a refused handshake, and one that stalls it leaves the client
+// nothing about a refused Hello, and one that stalls it leaves the client
 // waiting until its own deadline, so give Establish a context with a time limit.
 // It wraps the end of the carrier or ctx's error.
 type NoReplyError struct{ Err error }
@@ -385,7 +370,7 @@ const (
 // delay and sets the padding of pl, whose message has head bytes before its
 // Noise message: what the plan asks for within the protocol's room and what
 // its charge admits after the messages before it.
-func shape(ctx context.Context, s shaping.HandshakeShaper, l shaping.Limits, budget shaping.Budget, p zmux.PipeIO, msg string, hs *proto.Handshake, head int, pl *proto.Payload, writes *shaping.HandshakeWrites, acct *shapeacct.Handshake, index int) error {
+func shape(ctx context.Context, clk timeshim.Clock, s shaping.HandshakeShaper, l shaping.Limits, budget shaping.Budget, p zmux.PipeIO, msg string, hs *proto.Handshake, head int, pl *proto.Payload, writes *shaping.HandshakeWrites, acct *zmux.HandshakePayer, index int) error {
 	if s == nil {
 		return nil
 	}
@@ -405,7 +390,7 @@ func shape(ctx context.Context, s shaping.HandshakeShaper, l shaping.Limits, bud
 	inForce := l.InForce(budget)
 	shaping.ApplyLimits(&plan, &inForce)
 	if plan.Delay > 0 {
-		t := time.NewTimer(plan.Delay)
+		t := timeshim.NewTimer(clk, plan.Delay)
 		defer t.Stop()
 		select {
 		case <-t.C:
@@ -416,15 +401,24 @@ func shape(ctx context.Context, s shaping.HandshakeShaper, l shaping.Limits, bud
 	}
 	noise := hs.EmptyMessageLen() + proto.PayloadLen(*pl)
 	w := head + noise + max(p.WriteOverhead, 0)
-	admitted := acct.Allowance(budget, l, writes[:index+1], plan.Charge)
+	admitted := acct.Allowance(budget, l, writes[:index], plan.Charge)
 	room := shaping.HandshakeRoom(w, int(min(uint64(max(join.HandshakeFloor-head-noise, 0)), admitted)), &plan)
-	writes[index].Allowance, writes[index].Charge = uint64(room), plan.Charge
+	writes[index].Allowance = uint64(room)
 	if v, ok := join.FitValue(room); ok {
+		extra := uint64(join.ItemSize(v))
+		receipt, ok := acct.Receipt(plan.Charge, extra)
+		if !ok {
+			return errPaddingUnpaid
+		}
 		pl.Padding, pl.PadEmpty = v, v == 0
-		writes[index].Extra = uint64(join.ItemSize(v))
+		writes[index].Extra, writes[index].Charge = extra, receipt
 	}
 	return nil
 }
+
+// errPaddingUnpaid fails a handshake whose payer refused padding it
+// admitted.
+var errPaddingUnpaid = errors.New("seal: handshake padding unpaid")
 
 // readBinding drives the carrier's handshake and reads its Binding (the Binding of the Bound mode). up says
 // whether the writing half is the uplink, as it is at the client. Only a split carrier
@@ -455,13 +449,24 @@ func readBinding(ctx context.Context, p zmux.PipeIO, up bool) ([]byte, error) {
 }
 
 // wrapResult makes the carrier of a finished handshake and replays any unread input.
-func wrapResult(p zmux.PipeIO, u *unitReader, res *proto.Result, peer *Peer) zmux.PipeIO {
+func wrapResult(p zmux.PipeIO, u *unitReader, res *proto.Result, peer *Peer, first []byte) zmux.PipeIO {
 	lower := u.replay()
 	exp := &resultExporter{res: res, peer: peer}
+	var q zmux.PipeIO
 	if peer.RecordMode == zmux.RecordSealed {
-		return zmux.SealRecords(lower, res.Sealer, res.Opener, zmux.RecordSealed, exp)
+		q = zmux.SealRecords(lower, res.Sealer, res.Opener, zmux.RecordSealed, exp)
+	} else {
+		q = rawCarrier(p, lower, peer.RecordMode, exp)
 	}
-	return rawCarrier(p, lower, peer.RecordMode, exp)
+	// Item 3 in Reply or Finish is already plaintext. Deliver it above
+	// record protection, ahead of any read-ahead on the lower carrier.
+	if len(first) == 0 {
+		return q
+	}
+	if q.Framing == zmux.FramingRecords {
+		return zmux.PrefixedMessagePipe(q, zmux.CopyMessage(first), nil)
+	}
+	return zmux.PrefixedPipe(q, bytes.Clone(first))
 }
 
 // resultExporter is the handshake's exporter: no exporter of the carrier passes through.

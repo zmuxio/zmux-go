@@ -48,7 +48,7 @@ func (s *Session) replicaSecond() Time { return Time(s.now.Sub(s.start) / Second
 func (s *Session) replicaBalance() (original, extra, room uint64) {
 	sec := s.replicaSecond()
 	r := s.mp.replicaWindow()
-	if !r.ready && s.peerSeen {
+	if !r.ready && s.hasPeer() {
 		r.ready = true
 		frameCap := s.cfg.DatagramFrameCap
 		if s.peerMaxDgram > 0 {

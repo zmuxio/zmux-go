@@ -302,7 +302,7 @@ func (s *Session) PollChannel(pipe uint64, use ChannelUse, dst []ChannelOut, now
 		s.noteDatagramPath()
 		s.wakeDatagramCopy(p)
 	}
-	if !s.peerSeen || !maySend(p, false) {
+	if !s.Established() || !maySend(p, false) {
 		return dst, true
 	}
 	ch := s.channelOf(p)
@@ -507,7 +507,7 @@ func (s *Session) ReceiveChannelDatagram(pipe uint64, frame []byte, now Time) {
 		return
 	}
 	p := s.pipe(pipe)
-	if !mayReceive(p) || !s.peerSeen || !s.feat.CarrierDatagrams {
+	if !mayReceive(p) || !s.hasPeer() || !s.feat.CarrierDatagrams {
 		s.dropRecv(1)
 		return
 	}
@@ -608,7 +608,7 @@ func (s *Session) dgState() *dgramState {
 
 // MaxDatagramPayload reports the largest payload the session can admit.
 func (s *Session) MaxDatagramPayload(flowLen int) int {
-	if !s.peerSeen || s.peerMaxDgram == 0 || s.datagramExhausted() {
+	if !s.Established() || s.peerMaxDgram == 0 || s.datagramExhausted() {
 		return 0
 	}
 	record, limit, _ := s.datagramCapacity(nil)
@@ -619,7 +619,7 @@ func (s *Session) MaxDatagramPayload(flowLen int) int {
 }
 
 func (s *Session) datagramPayload(flowLen, record, channel int) int {
-	if !s.peerSeen || s.peerMaxDgram == 0 || s.datagramExhausted() {
+	if !s.Established() || s.peerMaxDgram == 0 || s.datagramExhausted() {
 		return 0
 	}
 	m := 0
@@ -655,7 +655,7 @@ func (s *Session) StreamPathDatagramPayload(st *Stream, context uint64) int {
 // noteDatagramPath reports a change of a session datagram's
 // PathDatagramPayload (EvDatagramPath).
 func (s *Session) noteDatagramPath() {
-	if !s.peerSeen {
+	if !s.Established() {
 		return
 	}
 	s.routeDatagrams()
@@ -671,14 +671,14 @@ func (s *Session) noteDatagramPath() {
 // there. Before st has its identifier the largest identifier encoding is
 // assumed, so the value only grows once it is assigned.
 func (s *Session) StreamMaxDatagramPayload(st *Stream, context uint64) int {
-	if !s.peerSeen || !s.feat.Family || !st.bidi || context > varint.MaxVarint {
+	if !s.Established() || !s.feat.Family || !st.bidi || context > varint.MaxVarint {
 		return 0
 	}
 	return s.MaxDatagramPayload(streamDgramPrefixLen(st, context))
 }
 
 func streamDgramPrefixLen(st *Stream, context uint64) int {
-	idLen := 8
+	idLen := datagramVarintRoom
 	if st.idSet {
 		idLen = varint.SizeVarint(st.id + 1)
 	}
@@ -850,7 +850,7 @@ type datagramPlan struct {
 	egress    PacketEgressSelection
 	options   DatagramOptions
 	deadline  Time
-	prefix    [24]byte
+	prefix    [3 * datagramVarintRoom]byte // Sequence, Flow, Context
 	prefixLen int
 }
 
@@ -885,6 +885,26 @@ func (s *Session) planDatagram(r DatagramRequest, largest int) (datagramPlan, Da
 		return plan, DatagramCapsule, nil
 	}
 	guarded := r.PacketMax > 0 && st != nil && st.optional().packetEgress != nil
+	if !s.Established() {
+		if guarded {
+			// A packet egress selection must name an actual path.
+			return plan, DatagramRefused, ErrNotEstablished
+		}
+		if r.Limited {
+			return plan, DatagramRefused, s.rejectDatagram(DatagramDropLimiter)
+		}
+		if largest > wire.MaxRecordSize-1 {
+			return plan, DatagramRefused, &DatagramTooLargeError{Max: wire.MaxRecordSize - 1}
+		}
+		// Reserve prefix space in the original backing. The final family,
+		// role, stream ID and available paths are unknown until commit.
+		plan.options, plan.deadline = o, deadline
+		plan.prefixLen = datagramVarintRoom + 1 // sequence and Flow 0
+		if st != nil {
+			plan.prefixLen = len(varint.AppendVarint(plan.prefix[:2*datagramVarintRoom], context))
+		}
+		return plan, DatagramQueued, nil
+	}
 	if !guarded {
 		if result, err := s.planOrdinaryDatagram(r, largest, o, deadline); result != DatagramQueued {
 			return plan, result, err
@@ -892,7 +912,7 @@ func (s *Session) planDatagram(r DatagramRequest, largest int) (datagramPlan, Da
 	}
 	prefix := plan.prefix[:0]
 	if s.feat.Family {
-		prefix = plan.prefix[:8] // leading room for the sequence assigned at dispatch
+		prefix = plan.prefix[:datagramVarintRoom] // leading room for the sequence assigned at dispatch
 	}
 	if st != nil {
 		id := st.id
@@ -911,7 +931,7 @@ func (s *Session) planDatagram(r DatagramRequest, largest int) (datagramPlan, Da
 	if guarded {
 		return s.planPacketEgress(r, plan, largest)
 	}
-	flowLen := max(0, len(prefix)-8)
+	flowLen := max(0, len(prefix)-datagramVarintRoom)
 	if m := s.MaxDatagramPayload(flowLen); largest > m {
 		return plan, DatagramRefused, &DatagramTooLargeError{Max: m}
 	}
@@ -927,7 +947,7 @@ func (s *Session) planOrdinaryDatagram(r DatagramRequest, largest int, o Datagra
 	if r.Representation == DatagramOrCapsule && s.canUseCapsule(st, r.Context, largest, strict, deadline, s.now) {
 		return DatagramCapsule, nil
 	}
-	if !s.peerSeen || s.peerMaxDgram == 0 || st != nil && (!s.feat.Family || !st.bidi) {
+	if s.peerMaxDgram == 0 || st != nil && (!s.feat.Family || !st.bidi) {
 		return DatagramRefused, ErrNotNegotiated
 	}
 	if strict && !s.feat.CarrierDatagrams {
@@ -940,7 +960,7 @@ func (s *Session) planOrdinaryDatagram(r DatagramRequest, largest int, o Datagra
 }
 
 func (s *Session) pinDatagramStream(st *Stream) error {
-	if st != nil && !st.idSet {
+	if s.Established() && st != nil && !st.idSet {
 		_, err := s.PinID(st)
 		return err
 	}
@@ -968,7 +988,7 @@ func (s *Session) allocateDatagram(r DatagramRequest, prefix []byte) (dgramView,
 		owned = false
 	}
 	lead := 0
-	if !owned && s.feat.CarrierDatagrams {
+	if !owned && (s.feat.CarrierDatagrams || !s.Established()) {
 		lead = wire.ChannelDatagramLen(true, varint.MaxVarint, 0)
 	}
 	storage := s.packetBacking(r, s.datagramMemory, n+lead, false)
@@ -1352,7 +1372,7 @@ func (s *Session) queueDatagram(st *Stream, e receivedDgram) bool {
 	d.recv, d.recvAt = insertReceived(d.recv, d.recvAt, e)
 	d.resize(&d.session, d.session.size+uint64(len(e.data)), headOrder(d.recv))
 	s.trimDestination(&d.session)
-	if len(d.recvW) > 0 {
+	if s.Established() && len(d.recvW) > 0 {
 		s.wake(d.recvW[0])
 	}
 	return len(d.recv) > 0 // trimmed from the front: e is last to go
@@ -1378,7 +1398,7 @@ func (s *Session) dropRecv(n uint64) {
 // (CoDel), counted.
 func (s *Session) RecvDatagram() ([]byte, bool) {
 	d := s.dg
-	if d == nil {
+	if !s.Established() || d == nil {
 		return nil, false
 	}
 	for len(d.recv) > 0 && d.recvCd.drop(d.recvAt[0], s.now, s.cfg.DgramTarget, len(d.recv) == 1) {

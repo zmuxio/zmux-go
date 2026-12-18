@@ -67,7 +67,7 @@ func TestActivatingRefusedWithPendingClose(t *testing.T) {
 	m := newCWSim(t, cwConfigs(), CarrierInfo{Framing: FramingRecords}, 5*Millisecond)
 	s := m.end[1]
 	s.HoldBootstrap()
-	if !m.run(Second, func() bool { return s.bootSetup && s.peerSeen }) {
+	if !m.run(Second, s.Established) {
 		t.Fatal("activation point not reached")
 	}
 	s.closeFr.pending = true // a close became pending in the window
@@ -112,8 +112,8 @@ func TestPresentingUnwrittenParamsHandshakeTimeout(t *testing.T) {
 	m.now = m.now.Add(m.delay)
 	s.SetNow(m.now)
 	m.deliver(1)
-	if !s.peerSeen || s.bootSetup {
-		t.Fatalf("peerSeen %v bootSetup %v, want the peer's parameters only", s.peerSeen, s.bootSetup)
+	if !s.hasPeer() || s.BootParamsWritten() || s.Established() {
+		t.Fatalf("exchange %v, want only the peer parameters", s.exchange)
 	}
 	deadline := m.now.Add(s.cfg.HandshakeTimeout)
 	next := s.NextTimeout()

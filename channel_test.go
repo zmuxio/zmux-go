@@ -15,6 +15,7 @@ import (
 
 	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
+	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -576,4 +577,21 @@ func TestNextBatchE2NativePathDatagramPayload(t *testing.T) {
 	if got := c.ConnectionState().NativeDatagramPayload; got != path-400 {
 		t.Fatalf("path %d after the change, want %d", got, path-400)
 	}
+}
+
+// BenchmarkPendingChannelReceive measures the delivery of a native
+// datagram through the receiver registered before the offer, once the
+// session has activated it: the dispatch alone, into a full queue.
+func BenchmarkPendingChannelReceive(b *testing.B) {
+	c := &Conn{chIn: new(chIn)}
+	pd := &pipeDrv{c: c, channel: &pipeChannel{}}
+	r := &pendingChannel{budget: core.NewBudget(1 << 20)}
+	r.activate(pd)
+	frame := make([]byte, 64)
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			r.receive(frame)
+		}
+	})
 }

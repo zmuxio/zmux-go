@@ -5,9 +5,9 @@ import (
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
-// The path layer of a multipath session, with resume. It exists only once multipath is in use (s.mp != nil); every
-// pipe of such a session carries an attach record (p.mp). Single-pipe
-// sessions never allocate any of it.
+// The path layer of a multipath session, with resume. Negotiation reserves
+// the protocol state for frames in the first flight. The bootstrap directions
+// remain NONE until establishment. Single-pipe sessions never allocate it.
 
 // OutState is the state of an outbound pipe direction.
 type OutState uint8
@@ -258,7 +258,7 @@ type attach struct {
 	hs                      bool      // the Join handshake is running: nothing but it on the carrier
 	hold                    holdState // the activation hold: Activating and Failed allow no I/O on the carrier
 	mode                    join.Mode
-	proven                  bool // the Reply verified; JoinFinish is to come
+	proven                  bool // the Reply verified and activation is pending
 	early                   bool // JoinPrepare found no usable pipe
 	held                    bool // a local join waits for room or the backoff
 	resLimited              bool // abandoned by the peer with ZMUX_PIPE_RESOURCE_LIMIT
@@ -288,7 +288,7 @@ type attach struct {
 	needPing                bool // a PIPE_PING is owed on this pipe
 	penalized               bool // opportunistic penalization: no new data until penaltyEnd is acknowledged
 	held1                   bool
-	// The hold of the attachment (MULTIPATH.md Section 9.1): set by the
+	// The hold of the attachment: set by the
 	// local host, and by the peer's latest PIPE_STATUS or Hello Status.
 	keepaliveLocal       bool
 	keepalivePeer        bool
@@ -308,30 +308,19 @@ func (a *attach) peerAttached(id uint64) bool {
 	return a.peer == peerObserved || !a.joinerLocal || id == 0
 }
 
-// startMultipath allocates the path layer at establishment.
-// A failed read of the exporter is the session's INTERNAL_ERROR.
-func (s *Session) startMultipath() *wire.Error {
+// prepareMultipath supplies the replay window, positions and retention
+// needed even for control and STREAM frames alongside the parameters.
+// There is no live route, join secret or failure detector yet.
+func (s *Session) prepareMultipath() {
 	l, p := &s.cfg.Local, &s.peer
-	m := &multiPath{usePSK: l.SecretFlags&wire.SecretPSK != 0}
+	m := &multiPath{usePSK: l.SecretFlags&wire.SecretPSK != 0, keysPending: true}
 	m.usableGroups = wire.Intersect(l.SessionCrypto.Groups, p.SessionCrypto.Groups)
-	if l.SecretFlags&wire.SecretExporter != 0 && s.cfg.Exporter != nil {
-		b, err := s.cfg.Exporter()
-		if err != nil {
-			return &wire.Error{Code: wire.InternalError, Reason: "exporter: " + err.Error()}
-		}
-		m.exporter = b
-	}
 	if s.role == RoleInitiator {
 		m.nextID = 2
 	} else {
 		m.nextID = 1
 	}
 	s.mp = m
-	if s.keyInputsMissing() {
-		m.keysPending = true
-	} else if err := s.deriveKeys(); err != nil {
-		return err
-	}
 	envelope := s.envelope
 	m.cap = envelope
 	m.ownCap = m.cap
@@ -343,14 +332,37 @@ func (s *Session) startMultipath() *wire.Error {
 		// The peer is the initiator: its bootstrap pair, pipe 0, is h.
 		m.h, m.hSet = 0, true
 	}
+	for _, pp := range s.pipes {
+		pp.mp = &attach{live: pp.out.lane(0).info.Liveness, joinEpochKnown: true, mode: s.firstPipeMode(),
+			joinerLocal: s.role == RoleInitiator, dir: 2, weight: 1, probOpt: -1,
+			rtt: s.initialRTT(pp.id), ownFail: pp.ownFailure()}
+	}
+}
+
+// multipathActive excludes the provisional history kept for the first flight.
+func (s *Session) multipathActive() bool { return s.Established() && s.mp != nil }
+
+// startMultipath activates the bootstrap pair at the exchange commit.
+func (s *Session) startMultipath() *wire.Error {
+	m := s.mp
+	if s.cfg.Local.SecretFlags&wire.SecretExporter != 0 && s.cfg.Exporter != nil {
+		b, err := s.cfg.Exporter()
+		if err != nil {
+			return &wire.Error{Code: wire.InternalError, Reason: "exporter: " + err.Error()}
+		}
+		m.exporter = b
+	}
+	if !s.keyInputsMissing() {
+		if err := s.deriveKeys(); err != nil {
+			return err
+		}
+	}
 	m.busyUntil = s.now.Add(15 * Second)
 	for _, pp := range s.pipes {
-		a := &attach{live: pp.out.lane(0).info.Liveness, joinEpochKnown: true, mode: s.firstPipeMode(), joinerLocal: s.role == RoleInitiator, dir: 2, out: OutActive, in: InOpen,
-			attachedAt: s.now, liveAt: s.now, lastAdvance: s.now, lastRecord: s.now, weight: 1, probOpt: -1}
-		a.rtt = s.initialRTT(pp.id)
-		a.ownFail = pp.ownFailure()
+		a := pp.mp
+		a.out, a.in = OutActive, InOpen
+		a.attachedAt, a.liveAt, a.lastAdvance, a.lastRecord = s.now, s.now, s.now, s.now
 		s.drawProbe(a, pp, true)
-		pp.mp = a
 		s.syncPipeHealth(pp)
 		if s.cfg.PathAdvice {
 			s.enablePathQuality(pp)
@@ -465,7 +477,7 @@ func (s *Session) deriveEpochKeys(e *epoch) *wire.Error {
 // keysArrived derives the keys when the last missing input came.
 func (s *Session) keysArrived() {
 	m := s.mp
-	if m == nil || !m.keysPending || s.keyInputsMissing() {
+	if !s.Established() || m == nil || !m.keysPending || s.keyInputsMissing() {
 		return
 	}
 	if err := s.deriveKeys(); err != nil {
@@ -491,7 +503,7 @@ func (s *Session) SetJoinSecret(psk []byte) error {
 	if s.isClosing() {
 		return s.err
 	}
-	if s.peerSeen && (s.mp == nil || !s.mp.usePSK) {
+	if s.hasPeer() && (!s.feat.Multipath || s.cfg.Local.SecretFlags&wire.SecretPSK == 0) {
 		return ErrNotNegotiated
 	}
 	if s.secretSet {
@@ -506,7 +518,7 @@ func (s *Session) SetJoinSecret(psk []byte) error {
 // nil before establishment or without multipath, whose parameter carries
 // the Session Nonces.
 func (s *Session) SessionBinding() []byte {
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return nil
 	}
 	initN, respN := s.cfg.Local.SessionNonce[:], s.peer.SessionNonce[:]
@@ -517,7 +529,7 @@ func (s *Session) SessionBinding() []byte {
 }
 
 // JoinPendingNow reports whether the session is join pending.
-func (s *Session) JoinPendingNow() bool { return s.mp != nil && s.mp.keysPending }
+func (s *Session) JoinPendingNow() bool { return s.multipathActive() && s.mp.keysPending }
 
 // WaitJoinKeys registers sig until the join keys exist or the session
 // closes; it reports true when that is already so.
@@ -607,6 +619,9 @@ func (s *Session) PipeState(id uint64) (out OutState, in InState, ok bool) {
 	p := s.pipe(id)
 	if p == nil {
 		return OutNone, InNone, false
+	}
+	if !s.Established() {
+		return OutNone, InNone, true
 	}
 	if s.mp == nil || p.mp == nil {
 		return OutActive, InOpen, true

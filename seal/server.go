@@ -10,11 +10,11 @@ import (
 	"slices"
 	"time"
 
+	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/admit"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/join"
-	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/seal/proto"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -31,11 +31,15 @@ type Gate interface {
 	Resolve(ctx context.Context, handle []byte, src netip.AddrPort) (Resolution, error)
 	// Credential returns the node's credential for message 2, nil: none.
 	Credential(ctx context.Context, r CredentialRequest) (*Credential, error)
-	// Commit accepts a client after message 3 passed. It is where any state that
-	// takes effect only with a successful handshake is stored. Its value is
-	// Peer.Value; an error closes the carrier. It is the handshake's last
-	// step that can fail: once it returns a value the carrier is accepted, a
-	// deadline that expires while it runs is seen only through ctx.
+	// Commit accepts the authenticated carrier after Finish and all required
+	// checks. An error refuses the carrier: after parameters carried in
+	// message 2 the client is told, with the application close of a
+	// *zmux.RefusalError or else CONNECTION_REFUSED. Success completes Establish and
+	// supplies Peer.Value to the listener. Session admission follows and
+	// may still fail: state registered here for the session is released in
+	// zmux.ListenerConfig.OnAbandon, called once if Accept never returns
+	// the session.
+	// A deadline that expires during Commit is seen only through ctx.
 	Commit(ctx context.Context, r CommitRequest) (any, error)
 }
 
@@ -46,7 +50,9 @@ type Resolution struct {
 	// and never reads the slice again.
 	PSK []byte
 	// StaticKey is the X25519 server key this Handle's clients pin; nil
-	// uses ServerConfig.StaticKey.
+	// uses ServerConfig.StaticKey. With neither, the handshake fails as
+	// gate_error before message 2: a Handle never falls back to a key it
+	// was not given.
 	//
 	// It is chosen before message 1 is authenticated, yet first used in
 	// message 2, which follows only a message 1 that proves the pre-shared
@@ -81,15 +87,15 @@ type CommitRequest struct {
 	Peer   *Peer
 	Source netip.AddrPort // may be the zero value
 	Handle []byte         // nil on a profile without a pre-shared key
-	// StaticKeyID is the KeyId of the server's static public key of the
-	// handshake (Peer.StaticKeyID).
-	StaticKeyID proto.KeyID
 }
 
 // ServerConfig is the server's side of Establish. A *ServerConfig is a
 // zmux.PipeWrapper for ListenerConfig.WrapPipe, and zmux.NewListener calls its
-// Validate. Refusals go to ListenerConfig.OnReject, whose default stalls them;
-// nothing is ever sent to report one. Do not copy a ServerConfig after use.
+// Validate. Unauthenticated refusals go to ListenerConfig.OnReject and
+// are silent. After Finish and any required client credential and proof
+// have verified, a refusal following a Reply with session parameters
+// triggers a bounded attempt to send CONNECTION_CLOSE.
+// Do not copy a ServerConfig after use.
 type ServerConfig struct {
 	// Gate is the host's decision on clients; required.
 	Gate Gate
@@ -101,9 +107,11 @@ type ServerConfig struct {
 	Signer Signer
 	// LocalContext is passed to Gate.Credential, AppData and the ClientAnchor.
 	LocalContext any
-	// StaticKey is the node's default static key: that of a Handle whose
-	// Resolution names none, and of the Profiles without a pre-shared key
-	// (4, 5), which require it. nil: every Handle's Resolution names its key.
+	// StaticKey is the default X25519 static key. It is required when
+	// AcceptedProfiles holds a Profile without a pre-shared key, which
+	// has no Handle to choose a key by. A Handle's Resolution can override
+	// it for that handshake; a server that gives every Handle its own key
+	// can leave it nil.
 	// crypto/ecdh keeps the private key unexported, so it cannot be
 	// zeroed when no longer used; it lives as long as the key value.
 	StaticKey *ecdh.PrivateKey
@@ -122,7 +130,8 @@ type ServerConfig struct {
 	// peer. nil: only Sealed. Joins have their own check, Config.AllowRecordMode.
 	AllowRecordMode zmux.AllowRecordMode
 	// Shaper is asked for the plan of each handshake message; nil: none. It is
-	// called from concurrent handshakes.
+	// called from concurrent handshakes. The Reply plan covers the whole
+	// message, including the parameters record when the layer carries it.
 	Shaper shaping.HandshakeShaper
 	// AcceptedProfiles are the Profiles accepted. nil or empty: the default
 	// set, the Profiles with a pre-shared key (1 and 3). Listing a Profile
@@ -131,11 +140,10 @@ type ServerConfig struct {
 	AcceptedProfiles []proto.Profile
 	// ShapingLimits limit those plans.
 	ShapingLimits shaping.Limits
-	// ShapingBudget is the direction budget the session the carrier joins
-	// sends under; its handshake charges pay the optional bytes of the
-	// messages. The zero Budget is Lightweight. When attaching, a padded
-	// message requires the same charge name and account chains, even for
-	// a default charge. The session applies its own credit and limits.
+	// ShapingBudget bounds padding before the session exists. An unset
+	// budget uses Lightweight. Every padded message records its original
+	// charge, including the default. At attachment each policy account must
+	// fund its share, subject also to the session's local limits.
 	ShapingBudget shaping.Budget
 	// HandshakeLimits limits concurrent reply construction. Nil uses a limit
 	// for this configuration of max(GOMAXPROCS, 2). Half the total, rounded
@@ -151,18 +159,38 @@ type ServerConfig struct {
 	defaultHandshakeLimits *HandshakeLimits
 }
 
+// HelloInfo is what message 1 proved when the server offers the session's
+// transport parameters in message 2: the client holds the Handle's
+// pre-shared key, and nothing else is verified. The listener gives it to
+// zmux.ListenerConfig.OfferConfig as OfferRequest.Layer, for a Profile
+// with a pre-shared key; the parameters it selects there bind the session.
+type HelloInfo struct {
+	Handle     []byte // the PSK identity
+	Profile    proto.Profile
+	RecordMode zmux.RecordMode
+	// StaticKeyID is the KeyId of the static key this server uses in the
+	// handshake (Peer.StaticKeyID).
+	StaticKeyID proto.KeyID
+}
+
 // WrapPipe runs the server's side of Establish on a new carrier. A carrier whose first
-// byte is 02 is a Join and passes on untouched; any other first byte is refused.
+// bytes identify a Join or a lane passes through for attachment to its session.
 func (c *ServerConfig) WrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.PipeHint) (q zmux.PipeIO, err error) {
-	// The Gate, AppData, Signer and AllowRecordMode are host code that an
-	// unauthenticated peer reaches: a panic in any of them rejects the
-	// carrier (gate_error), as an Anchor's does, and ends nothing else.
+	// A panic in a host callback rejects only this carrier, without its
+	// value, which may hold secrets: an unauthenticated client sees what
+	// any gate_error rejection gives it. Once the client is authenticated
+	// under a listener it stays a panic, which the listener reports to
+	// the client as INTERNAL_ERROR.
+	var authenticated bool
 	defer func() {
 		if r := recover(); r != nil {
+			if authenticated {
+				panic(hostPanic(r))
+			}
 			q, err = zmux.PipeIO{}, &zmux.RejectError{Reason: "gate_error", Err: hostPanic(r)}
 		}
 	}()
-	return c.wrapPipe(ctx, p, hint)
+	return c.wrapPipe(ctx, p, hint, &authenticated)
 }
 
 // hostPanic is the error of a host callback that panicked; not the value,
@@ -171,7 +199,7 @@ func hostPanic(r any) error {
 	return fmt.Errorf("%w: a host callback panicked (%T)", errGate, r)
 }
 
-func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.PipeHint) (zmux.PipeIO, error) {
+func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.PipeHint, authed *bool) (zmux.PipeIO, error) {
 	accepted, err := c.accepted()
 	if err != nil {
 		return zmux.PipeIO{}, err
@@ -179,6 +207,32 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	f := framingOf(p)
 	u := &unitReader{p: p, f: f}
 	defer u.message.Release()
+	setup := hint.Setup
+	var clk timeshim.Clock = timeshim.Real
+	if setup != nil {
+		clk = setup.Clock()
+	}
+
+	// Restore the lower carrier's optional capabilities only when no
+	// interrupt can close it under the returned halves.
+	handoff := func() bool {
+		if setup == nil {
+			return true
+		}
+		var ok bool
+		p, ok = setup.Handoff(p)
+		u.p = p
+		return ok
+	}
+	existing := func() (zmux.PipeIO, error) {
+		if !handoff() {
+			return zmux.PipeIO{}, context.Cause(ctx)
+		}
+		if setup != nil {
+			setup.Existing()
+		}
+		return u.replay(), nil
+	}
 	for {
 		if f == proto.Message || len(u.buf) == 0 {
 			if err := u.fill(); err != nil {
@@ -189,7 +243,7 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 		case join.ClassIncomplete:
 			continue
 		case join.ClassJoin:
-			return u.replay(), nil
+			return existing()
 		case join.ClassEstablish:
 		default:
 			fr := zmux.FramingByteStream
@@ -204,11 +258,18 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 				continue
 			}
 			if lane {
-				return u.replay(), nil
+				return existing()
 			}
 			return zmux.PipeIO{}, &zmux.RejectError{Reason: "unknown_profile"}
 		}
 		break
+	}
+	if setup != nil {
+		setup.BeginHandshake()
+	}
+	check := func() error { return carrierio.CheckDeadline(ctx, clk) }
+	if err := check(); err != nil {
+		return zmux.PipeIO{}, err
 	}
 	var h proto.Hello
 	for {
@@ -254,9 +315,9 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 		r, err := c.Gate.Resolve(ctx, h.Handle, src)
 		switch {
 		case errors.Is(err, ErrUnknownHandle):
-			return reject(err)
+			return reject(gateError{"unknown_handle", err})
 		case err != nil:
-			return reject(fmt.Errorf("%w: %w", errGate, err))
+			return reject(gateError{"gate_error", err})
 		}
 		// The Resolution is checked here, in one place. The server keeps
 		// its own copy of the key and zeroes it when the handshake ends,
@@ -272,11 +333,9 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 			}
 			key = r.StaticKey
 		}
-	}
-	if key == nil {
-		// Only a Handle can lack a key: accepted() requires the default
-		// for the Profiles without one.
-		return reject(errNoStaticKey)
+		if key == nil {
+			return reject(fmt.Errorf("%w: Resolve gave no static key and ServerConfig has none", errGate))
+		}
 	}
 	keyID := StaticKeyID(key.PublicKey().Bytes())
 	var binding []byte
@@ -302,23 +361,28 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 		return reject(err)
 	}
 	early := appData(1, first.AppData)
-	msg, writes, carried, err := c.buildReply(ctx, hs, p, h, src, keyID, early, hint.FirstBytes)
+	msg, writes, offer, err := c.buildReply(ctx, setup, clk, hs, p, h, src, keyID, early)
 	if err != nil {
 		return reject(err)
 	}
-	if err := ctx.Err(); err != nil {
+	if err := check(); err != nil {
 		return zmux.PipeIO{}, err
+	}
+	if offer != nil {
+		if err := offer.Prepare(); err != nil {
+			return zmux.PipeIO{}, err
+		}
+		if err := check(); err != nil {
+			return zmux.PipeIO{}, err
+		}
 	}
 	writes[0].At = time.Now()
 	if err := writeUnit(p, msg); err != nil {
 		return zmux.PipeIO{}, err
 	}
 	writes[0].Baseline = uint64(len(msg)) - writes[0].Extra
-	if carried > 0 {
-		// The session's first bytes went in message 2 (item 3); its
-		// Locator is registered only once message 3 verified, when the
-		// session starts on the result.
-		hint.FirstBytes.Sent = carried
+	if offer != nil {
+		offer.Commit()
 	}
 	u.buf = nil
 	finish, _, err := u.frame()
@@ -328,6 +392,11 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 		}
 		return zmux.PipeIO{}, err // the carrier failed or ended
 	}
+	// No further raw I/O is needed. Keep cancellation from closing a
+	// carrier we may need to write on, even while the Anchor is running.
+	if !handoff() {
+		return zmux.PipeIO{}, context.Cause(ctx)
+	}
 	third, err := hs.ReadMessage(finish)
 	if err != nil {
 		return reject(err)
@@ -335,73 +404,44 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 	peer := &Peer{Static: append([]byte(nil), hs.PeerStatic()...), Handle: bytes.Clone(h.Handle), Credential: third.Credential,
 		AppData: append(early, appData(3, third.AppData)...), Profile: h.Profile, RecordMode: mode,
 		PQConfidential: h.Profile.PQConfidential(), StaticKeyID: keyID}
+	res, err := hs.Finish()
+	if err != nil {
+		return reject(err)
+	}
 	if c.ClientAnchor != nil {
 		in := VerifyInput{Role: zmux.RoleClient, Profile: h.Profile, PeerStatic: peer.Static, PSKIdentity: h.Handle,
 			Credential: third.Credential, PeerAppData: slices.Clone(peer.AppData), LocalContext: c.LocalContext}
 		v, pq, err := judge(ctx, c.ClientAnchor, in, third.Proof, c.RequirePQAuth)
-		if e := ctx.Err(); e != nil {
-			// Cancelled during or right after Verify: not a refusal (the
-			// caller closes the carrier, as on every other failure).
-			return zmux.PipeIO{}, e
-		}
 		if err != nil {
 			return reject(err)
 		}
 		peer.Verdict, peer.PQAuthenticated = v, pq
 		authenticated(peer.AppData)
 	}
+	// Only this point authorizes session output. A decrypted Finish alone
+	// does not authenticate the client to the host.
+	q := wrapResult(p, u, res, peer, third.FirstBytes)
+	q.HandshakeWrites = writes
+	if setup != nil {
+		setup.Authenticate(q)
+		*authed = true
+	}
+	if err := check(); err != nil {
+		return zmux.PipeIO{}, err
+	}
 	if c.AllowRecordMode != nil && !c.AllowRecordMode(carrierInfo(p), mode, peer) {
 		return reject(errMode)
 	}
-	// Commit is the last step that can fail: the handshake completes and
-	// the deadline is checked before it, and nothing refuses the carrier
-	// after it returned a value.
-	res, err := hs.Finish()
-	if err != nil {
-		return reject(err)
+	// Commit is the final decision of Establish. The listener still
+	// selects and admits the session after a successful Commit.
+	if err := check(); err != nil {
+		return zmux.PipeIO{}, err
 	}
-	if err := ctx.Err(); err != nil || !carrierio.CommitPoint(ctx) {
-		return zmux.PipeIO{}, context.Cause(ctx)
-	}
-	q := wrapResult(p, u, res, peer)
-	q.HandshakeWrites = writes
-	if peer.Value, err = c.Gate.Commit(ctx, CommitRequest{Handle: h.Handle, Source: src, Peer: peer, StaticKeyID: keyID}); err != nil {
-		err = fmt.Errorf("%w: %w", errCommit, err)
-		if carried > 0 {
-			// The client holds the session's parameters from message 2
-			// and may already run it: the session core writes its
-			// CONNECTION_CLOSE on the completed carrier, so that it ends
-			// at once instead of taking the carrier's end for a lost pipe.
-			err = refusal(q, err)
-		}
+	if peer.Value, err = c.Gate.Commit(ctx, CommitRequest{Handle: h.Handle, Source: src, Peer: peer}); err != nil {
+		err = gateError{"commit", err}
 		return zmux.PipeIO{}, &zmux.RejectError{Profile: uint64(h.Profile), RecordMode: mode, Reason: reasonOf(err), Err: err}
 	}
 	return q, nil
-}
-
-// RefusalError is the error a Gate.Commit returns to refuse a client with an
-// application error code: a client that already holds the session's
-// parameters (message 2 carried them) ends with the ApplicationError of
-// Code and Reason. Any other Commit error ends it with CONNECTION_REFUSED.
-type RefusalError struct {
-	Reason string
-	Code   zmux.ApplicationErrorCode
-}
-
-func (r *RefusalError) Error() string {
-	return fmt.Sprintf("seal: refused (code %#x): %s", uint64(r.Code), r.Reason)
-}
-
-// refusal is the refusal at Commit of a client whose message 2 carried the
-// session's first bytes: the session core writes the unstarted session's
-// close on q, the application close of a RefusalError, else
-// CONNECTION_REFUSED.
-func refusal(q zmux.PipeIO, cause error) error {
-	u := &carrierio.UnstartedCloseError{Carrier: q, Err: cause}
-	if r, ok := errors.AsType[*RefusalError](cause); ok {
-		u.App, u.Code, u.Reason = true, uint64(r.Code), r.Reason
-	}
-	return u
 }
 
 // checkStaticKey reports a static key that is not X25519 or whose scalar
@@ -423,84 +463,101 @@ func checkStaticKey(k *ecdh.PrivateKey) error {
 // buildReply holds one execution permit through the last host callback and
 // the completion of message 2. Sending it and waiting for message 3 hold none.
 //
-// With fb, a Profile whose message 2 knows the carrier's first bytes
-// (XXhfs+psk0, secure-carrier/SPEC.md Section 6.3) carries the session's
-// first bytes in it when they all fit; carried is their length, 0 when they
-// follow at completion.
-func (c *ServerConfig) buildReply(ctx context.Context, hs *proto.Handshake, p zmux.PipeIO, h proto.Hello,
-	src netip.AddrPort, keyID proto.KeyID, early []AppData, fb *zmux.FirstBytes) (msg []byte, writes shaping.HandshakeWrites, carried int, err error) {
+// Return the offer only when its whole record fits. It is committed
+// by the caller after the successful write of message 2.
+func (c *ServerConfig) buildReply(ctx context.Context, setup *zmux.SetupControl, clk timeshim.Clock, hs *proto.Handshake, p zmux.PipeIO, h proto.Hello,
+	src netip.AddrPort, keyID proto.KeyID, early []AppData) (msg []byte, writes shaping.HandshakeWrites, offer *zmux.ParameterOffer, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, writes, 0, err
+		return nil, writes, nil, err
 	}
 	limits := c.handshakeLimits()
 	anon := !h.Profile.HasPSK()
 	if !limits.acquire(anon) {
-		return nil, writes, 0, errHandshakeCapacity
+		return nil, writes, nil, errHandshakeCapacity
 	}
 	defer limits.release(anon)
 	cred, err := c.Gate.Credential(ctx, CredentialRequest{Handle: h.Handle, Profile: h.Profile, Source: src,
 		LocalContext: c.LocalContext, StaticKeyID: keyID})
 	if err != nil {
-		return nil, writes, 0, fmt.Errorf("%w: %w", errGate, err)
+		return nil, writes, nil, gateError{"gate_error", err}
 	}
 	second := proto.Payload{Credential: cred, Proof: proofPlaceholder(c.Signer)}
 	known := &VerifyInput{Role: zmux.RoleClient, Profile: h.Profile, PSKIdentity: h.Handle, PeerAppData: early, LocalContext: c.LocalContext}
 	if second.AppData, err = askAppData(ctx, c.AppData, AppDataRequest{Message: 2, Peer: known}); err != nil {
-		return nil, writes, 0, fmt.Errorf("%w: %w", errGate, err)
+		return nil, writes, nil, gateError{"gate_error", err}
 	}
 	f := framingOf(p)
 	hs.SetHead(proto.FrameHeaderLen(f))
-	if fb != nil && fb.Bytes != nil && h.Profile.HasPSK() && f == proto.Stream {
-		// What the configuration may depend on is known after message 1:
-		// the PSK identity, the Profile and the record mode.
-		second.FirstBytes = fb.Bytes(zmux.RecordMode(h.Mode), &Peer{Handle: bytes.Clone(h.Handle), Profile: h.Profile,
-			RecordMode: zmux.RecordMode(h.Mode), PQConfidential: h.Profile.PQConfidential(), StaticKeyID: keyID})
-	}
-	if err := shape(ctx, c.Shaper, c.ShapingLimits, c.ShapingBudget, p, msgReply, hs, proto.FrameHeaderLen(f), &second, &writes, new(shapeacct.Handshake), 0); err != nil {
-		return nil, writes, 0, err
-	}
-	if n := len(second.FirstBytes); n > 0 {
-		// All of them or none: the rest of a record could not follow it
-		// through every record mode.
-		if room, err := hs.FirstBytesRoom(second); err != nil || room < n {
-			second.FirstBytes = nil
+	// Give the complete parameters record priority over optional padding.
+	// Its TLV is part of the ordinary length the Reply shaper sees.
+	if setup != nil && h.Profile.HasPSK() {
+		mode, framing := zmux.RecordMode(h.Mode), p.Framing
+		if mode == zmux.RecordSealed {
+			framing = zmux.FramingRecords
+		}
+		hello := &HelloInfo{Handle: bytes.Clone(h.Handle), Profile: h.Profile, RecordMode: mode, StaticKeyID: keyID}
+		if offer, err = setup.Offer(mode, framing, hello); err != nil {
+			return nil, writes, nil, gateError{"gate_error", err}
+		}
+		if rec := offer.Record(); len(rec) != 0 {
+			room, err := hs.FirstBytesRoom(second)
+			if err != nil {
+				return nil, writes, nil, err
+			}
+			if len(rec) <= room {
+				second.FirstBytes = rec
+			} else {
+				offer = nil
+			}
+		} else {
+			offer = nil
 		}
 	}
-	carried = len(second.FirstBytes)
+	if err := shape(ctx, clk, c.Shaper, c.ShapingLimits, c.ShapingBudget, p, msgReply, hs, proto.FrameHeaderLen(f), &second, &writes, new(zmux.HandshakePayer), 0); err != nil {
+		return nil, writes, nil, err
+	}
 	msg, err = writeProof(ctx, hs, second, c.Signer)
 	if err != nil {
-		return nil, writes, 0, err
+		return nil, writes, nil, err
 	}
 	msg, err = proto.AppendFrame(nil, f, msg)
-	return msg, writes, carried, err
+	return msg, writes, offer, err
 }
 
 // Reasons of a refusal that has no error class in the protocol.
 var (
-	errProfile           = errors.New("profile_disabled")
-	errMode              = errors.New("record_mode")
-	errBinding           = errors.New("binding_unavailable")
-	errGate              = errors.New("gate_error")
-	errCommit            = errors.New("commit")
+	errProfile = errors.New("profile_disabled")
+	errMode    = errors.New("record_mode")
+	errBinding = errors.New("binding_unavailable")
+	errGate    = errors.New("gate_error")
+
 	errHandshakeCapacity = errors.New("handshake_capacity")
-	errNoStaticKey       = errors.New("no_static_key")
 )
 
 func supported(p proto.Profile) bool { return p.Supported() }
 
-// Validate reports a configuration that cannot serve (proto.ErrInvalidConfig): a
-// missing Gate, a missing StaticKey with a Profile without a pre-shared key
-// accepted, or an unknown or reserved Profile among AcceptedProfiles. zmux.NewListener calls it for a ServerConfig in
-// ListenerConfig.WrapPipe.
+// Validate checks the static server settings, including the shaping budget
+// and local limits. NewListener calls it before accepting any carriers.
 func (c *ServerConfig) Validate() error {
-	_, err := c.accepted()
-	return err
+	if _, err := c.accepted(); err != nil {
+		return err
+	}
+	if err := c.ShapingBudget.Validate(); err != nil {
+		return fmt.Errorf("%w: ServerConfig.ShapingBudget: %w", proto.ErrInvalidConfig, err)
+	}
+	if err := c.ShapingLimits.Validate(); err != nil {
+		return fmt.Errorf("%w: ServerConfig.ShapingLimits: %w", proto.ErrInvalidConfig, err)
+	}
+	if !c.ShapingBudget.Fits(c.ShapingLimits) {
+		return fmt.Errorf("%w: ServerConfig shaping budget conflicts with limits", proto.ErrInvalidConfig)
+	}
+	return nil
 }
 
 // accepted is the accepted set, or the configuration error.
 func (c *ServerConfig) accepted() ([]proto.Profile, error) {
 	switch {
-	case c.Gate == nil:
+	case c == nil || c.Gate == nil:
 		return nil, fmt.Errorf("%w: ServerConfig without a Gate", proto.ErrInvalidConfig)
 	case c.HandshakeLimits != nil && c.HandshakeLimits.totalLimit == 0:
 		return nil, fmt.Errorf("%w: uninitialized Establish handshake limits", proto.ErrInvalidConfig)
@@ -524,7 +581,7 @@ func (c *ServerConfig) accepted() ([]proto.Profile, error) {
 			return nil, fmt.Errorf("%w: ServerConfig.AcceptedProfiles holds %d, not a supported Establish Profile", proto.ErrInvalidConfig, p)
 		}
 		if c.StaticKey == nil && !p.HasPSK() {
-			return nil, fmt.Errorf("%w: ServerConfig without a StaticKey accepts Profile %d, which has no Handle to resolve a key by", proto.ErrInvalidConfig, p)
+			return nil, fmt.Errorf("%w: ServerConfig without a StaticKey accepts Profile %d, which has no pre-shared key", proto.ErrInvalidConfig, p)
 		}
 	}
 	return accepted, nil
@@ -535,9 +592,22 @@ func carrierInfo(p zmux.PipeIO) zmux.RecordPolicyInput {
 	return zmux.RecordPolicyInput{HasExporter: exp, Secure: zmux.IsCarrierSecure(p), Label: p.Label, IsFirstPipe: true}
 }
 
+// Gate callbacks may wrap errors used by any other stage. Only the
+// outer decision determines the reason. Keep the cause for diagnostics.
+type gateError struct {
+	reason string
+	cause  error
+}
+
+func (e gateError) Error() string { return e.reason + ": " + e.cause.Error() }
+func (e gateError) Unwrap() error { return e.cause }
+
 // reasonOf is the local reject reason of a failure: the error class of
 // the protocol, or a finer local reason.
 func reasonOf(err error) string {
+	if e, ok := errors.AsType[gateError](err); ok {
+		return e.reason
+	}
 	if errors.Is(err, ErrVerifyUnavailable) {
 		return "verify_unavailable"
 	}
@@ -549,9 +619,8 @@ func reasonOf(err error) string {
 		name string
 	}{
 		{errProfile, "profile_disabled"}, {errMode, "record_mode"},
-		{errBinding, "binding_unavailable"}, {ErrUnknownHandle, "unknown_handle"},
-		{errGate, "gate_error"}, {errCommit, "commit"}, {errHandshakeCapacity, "handshake_capacity"},
-		{errNoStaticKey, "no_static_key"},
+		{errBinding, "binding_unavailable"},
+		{errGate, "gate_error"}, {errHandshakeCapacity, "handshake_capacity"},
 	} {
 		if errors.Is(err, c.err) {
 			return c.name

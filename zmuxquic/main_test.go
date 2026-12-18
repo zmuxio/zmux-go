@@ -1,8 +1,11 @@
 package zmuxquic
 
 import (
+	"context"
+	"crypto/tls"
 	"testing"
 
+	"github.com/quic-go/quic-go"
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
@@ -18,4 +21,12 @@ func mustNewListener(cfg *zmux.ListenerConfig) *zmux.Listener {
 		panic(err)
 	}
 	return l
+}
+
+// dialLoopback is quic.DialAddr (quic.DialAddrEarly when early) through
+// the package's own dial, whose socket is bound to the loopback address
+// for a loopback server (see carrierio.DialPacket).
+func dialLoopback(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, early bool) (*quic.Conn, error) {
+	qc, _, err := dialNative(ctx, addr, tlsConf, conf, early)
+	return qc, err
 }

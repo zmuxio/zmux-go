@@ -64,7 +64,7 @@ func (s *Session) canUseCapsule(st *Stream, cx uint64, size int, strict bool, de
 // capped by the record and carrier channel limits. The bool distinguishes an
 // established bound from a hop still negotiating.
 func (s *Session) streamDatagramStructuralLimit(st *Stream, cx uint64) (int, bool) {
-	if !s.peerSeen {
+	if !s.Established() {
 		return 0, false
 	}
 	if !s.feat.Family || s.peerMaxDgram == 0 || !st.bidi {
@@ -166,7 +166,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 		member := members[i]
 		//goland:noinspection GoDfaErrorMayBeNotNil // DatagramQueued carries a nil error
 		candidate := outDgram{egress: plan.egress, data: view, st: r.Stream, n: len(member.Payload), opts: plan.options, deadline: plan.deadline, at: s.now}
-		if ready, _ := candidate.ready(); ready && s.datagramPathFor(&candidate, true).late {
+		if ready, _ := candidate.ready(); ready && s.Established() && s.datagramPathFor(&candidate, true).late {
 			return DatagramRefused, s.rejectDatagram(DatagramDropDeadline)
 		}
 	}

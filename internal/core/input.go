@@ -40,6 +40,7 @@ func (v *RecordValidations) add(result RecordValidation) {
 // ReceiveTracked also observes its complete records when validation is enabled.
 func (s *Session) ReceiveTracked(pipe, lane uint64, input Input, now Time, validation *RecordValidations) int {
 	s.SetNow(now)
+	s.expireHandshake()
 	s.pickInput()
 	p, il := s.receiveLane(pipe, lane)
 	total := input.Len()
@@ -140,6 +141,7 @@ const (
 // the message is one record's Frames field.
 func (s *Session) ReceiveMessage(pipe, lane uint64, input Span, now Time) RecordValidation {
 	s.SetNow(now)
+	s.expireHandshake()
 	s.pickInput()
 	p, il := s.receiveLane(pipe, lane)
 	mode := s.inputMode()
@@ -259,7 +261,7 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 			idx++
 			continue
 		}
-		if !s.peerSeen {
+		if !s.hasPeer() {
 			s.failLocal(wire.ErrProto("frame before transport parameters"))
 			return RecordProtocolInvalid
 		}
@@ -554,8 +556,7 @@ func (s *Session) onClose(f *wire.Frame) {
 
 // lingerScan discards the bytes read from an inbound lane while the session
 // is closing, and returns how many it consumed: whole records of lane 0
-// are looked through for the peer's CONNECTION_CLOSE (SPEC.md Section 6.5
-// step 3), the rest of a partial record is kept for the next call.
+// are looked through for the peer's CONNECTION_CLOSE, the rest of a partial record is kept for the next call.
 // recordHasClose reports whether a complete record decodes to a close.
 func recordHasClose(rec wire.Parts, syn wire.Syntax) bool {
 	var f wire.Frame
@@ -587,6 +588,9 @@ func splitDetails(r string) (string, string) {
 // every complete record it read.
 func (s *Session) PipeEnded(pipe, lane uint64, graceful, partial bool, cause error, fault *PhysicalFault, now Time) {
 	s.SetNow(now)
+	if s.expireHandshake() {
+		return
+	}
 	p := s.pipe(pipe)
 	if p == nil || p.in == nil {
 		return
@@ -612,7 +616,7 @@ func (s *Session) PipeEnded(pipe, lane uint64, graceful, partial bool, cause err
 		s.cancelDatagramReports(p)
 	}
 	failed := (!graceful || partial) && !early
-	if s.feat.Multipath && s.transportLive() {
+	if s.multipathActive() && s.transportLive() {
 		// The bounded wait after the only carrier's write failure ends
 		// only with the pipe's inbound side: a lane ending while others
 		// still read keeps it armed.
@@ -647,7 +651,7 @@ func (s *Session) PipeEnded(pipe, lane uint64, graceful, partial bool, cause err
 	if !allEnded {
 		return
 	}
-	if s.peerSeen && !s.feat.Acked() {
+	if s.Established() && !s.feat.Acked() {
 		// The peer's idle close in a session without acknowledgement.
 		s.closeSilently(&SessionError{Kind: CloseIdle, Remote: true}, true)
 		return
@@ -659,11 +663,18 @@ func (s *Session) PipeEnded(pipe, lane uint64, graceful, partial bool, cause err
 // it has no outstanding batch.
 func (s *Session) PipeWriteFailed(pipe, lane uint64, err error, fault *PhysicalFault, now Time) {
 	s.SetNow(now)
+	if s.expireHandshake() {
+		return
+	}
 	p := s.pipe(pipe)
 	if s.shp != nil && lane == 0 && p != nil {
 		s.shapePipeDown(p)
 	}
-	if s.state >= StateClosing && (!s.feat.Multipath || !s.transportLive()) {
+	if s.state == StateEstablishing {
+		s.closeWith(&SessionError{Kind: ClosePipesLost, Cause: err}, nil)
+		return
+	}
+	if s.state >= StateClosing && (s.mp == nil || !s.transportLive()) {
 		if s.state == StateClosing {
 			if p != nil && p.out != nil {
 				p.out.failed = true

@@ -147,7 +147,7 @@ func (s *Session) checkShape(l shaping.Limits, b *shaping.Budget) bool {
 	checked := *b
 	if s.feat.Preamble {
 		checked = b.WithPreamble(s.preambleMax())
-	} else if !s.peerSeen && s.cfg.Local.Has&wire.HasPreamble != 0 {
+	} else if !s.hasPeer() && s.cfg.Local.Has&wire.HasPreamble != 0 {
 		checked = b.WithPreamble(wire.MaxPreambleSize)
 	}
 	return checked.Fits(l)
@@ -339,8 +339,8 @@ func (s *Session) ConfigureShaper(f Factory, b *shaping.Budget) bool {
 			if p.out == nil {
 				continue
 			}
-			x := s.makeShaper(f, p)
-			if bd, ok := x.(shaping.Binder); ok && !bd.Bind(names) {
+			x, accepted := s.makeShaper(f, p, names)
+			if !accepted {
 				return false
 			}
 			made[p] = x
@@ -351,15 +351,20 @@ func (s *Session) ConfigureShaper(f Factory, b *shaping.Budget) bool {
 	return true
 }
 
-// makeShaper is the instance f makes for p; nil when f panics.
-func (s *Session) makeShaper(f Factory, p *Pipe) (x shaping.Shaper) {
+// makeShaper binds each instance exactly once before publication.
+// An explicit refusal vetoes installation. A panic disables only this pipe.
+func (s *Session) makeShaper(f Factory, p *Pipe, names *shaping.Installed) (x shaping.Shaper, accepted bool) {
 	defer func() {
 		if recover() != nil {
-			x = nil
+			x, accepted = nil, true
 			s.shapeSess().stats.Faults++
 		}
 	}()
-	return f(p.id, p.carrier, writeOverhead(p))
+	x = f(p.id, p.carrier, writeOverhead(p))
+	if bd, ok := x.(shaping.Binder); ok && !bd.Bind(names) {
+		return nil, false
+	}
+	return x, true
 }
 
 // installFactory publishes the resolved factory to every outbound pipe,
@@ -431,7 +436,11 @@ func (s *Session) shapeOf(p *Pipe) *pipeShape {
 	if ps == nil || ps.gen != s.shp.gen {
 		var x shaping.Shaper
 		if f := s.shp.fac; f != nil {
-			x = s.makeShaper(f, p)
+			var accepted bool
+			x, accepted = s.makeShaper(f, p, s.acct.Names())
+			if !accepted {
+				s.shp.stats.Faults++
+			}
 		}
 		ps = s.shapeInstall(p, x)
 	}
@@ -460,12 +469,6 @@ func (s *Session) shapeInstall(p *Pipe, x shaping.Shaper) *pipeShape {
 		old.event(shaping.EventReplaced)
 		old.clearInjection()
 		old.cancelDeadlines()
-	}
-	// An instance names the charges and accounts of the installed budget;
-	// one that names what it does not have is not installed.
-	if bd, ok := x.(shaping.Binder); ok && !bd.Bind(s.acct.Names()) {
-		x = nil
-		s.shp.stats.Faults++
 	}
 	ps := &pipeShape{s: s, p: p, sh: x, gen: s.shp.gen, heldSince: Never, waitHistory: history}
 	p.sh = ps
@@ -866,8 +869,7 @@ func (ps *pipeShape) delayed(now Time) bool {
 // ackRelease is when a shaping delay of p's next record ends because the
 // record carries a pending PIPE_ACK: the acknowledgement's deadline. A
 // shaper never holds an acknowledgement beyond zmux_max_ack_delay, which
-// the peer's PTO and so its T_suspect count on (MULTIPATH.md Section
-// 7.1); held longer, the peer's working pipe turns suspect at every
+// the peer's PTO and so its T_suspect count on; held longer, the peer's working pipe turns suspect at every
 // exchange. Never when p carries none.
 func (s *Session) ackRelease(p *Pipe) Time {
 	if s.ack == nil || !s.carriesAck(p) {

@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierio"
@@ -39,9 +40,9 @@ type DatagramChannel interface {
 	// for the pipe, Pipe Stream ID removed, to deliver, one call at a time,
 	// until stop is called. deliver takes the argument over: the channel
 	// does not reuse its bytes. It does not wait for the session's lock.
-	// It is called outside the session's lock, by the pipe's channel
-	// goroutine when the pipe attaches; the pipe's first record waits for
-	// it, so it must return promptly. A panic in it fails the pipe.
+	// Registration runs outside the session lock, before the first record
+	// can advertise this channel. A shared carrier can register during
+	// classification. It must return promptly. A panic fails the pipe.
 	ReceiveChannelDatagrams(deliver func(frame []byte)) (stop func())
 }
 
@@ -70,9 +71,100 @@ func channelOf(p PipeIO) DatagramChannel {
 	return nil
 }
 
+// pendingChannel owns one registration from before the shared offer.
+// Until the receiving session is known and has negotiated its parameters,
+// keep at most the candidate's receive queue, charged to the listener.
+// Once active, a datagram goes to the session without the lock: active
+// is published under mu only after the queue was delivered, so that
+// queued datagrams precede later ones.
+type pendingChannel struct {
+	active  atomic.Pointer[pipeDrv]
+	mu      sync.Mutex
+	budget  *core.Budget
+	stop    func()
+	queue   [][]byte
+	limit   int
+	room    uint64
+	held    int64
+	dropped RecordTotals
+}
+
+func (r *pendingChannel) register(ch DatagramChannel, cc *core.Config) error {
+	r.budget, r.limit, r.room = cc.Budget, cc.DgramRecvQ, cc.DgramRecvSize
+	return hostCall(nil, "DatagramChannel.ReceiveChannelDatagrams", func() error {
+		r.stop = ch.ReceiveChannelDatagrams(r.receive)
+		return nil
+	})
+}
+
+func (r *pendingChannel) receive(b []byte) {
+	if pd := r.active.Load(); pd != nil {
+		pd.c.receiveChannel(pd, b)
+		return
+	}
+	r.mu.Lock()
+	if pd := r.active.Load(); pd != nil {
+		r.mu.Unlock()
+		pd.c.receiveChannel(pd, b)
+		return
+	}
+	defer r.mu.Unlock()
+	n := int64(cap(b))
+	if len(r.queue) >= r.limit || uint64(n) > r.room || !r.budget.AdjustCarrier(n) {
+		r.dropped.merge(RecordTotals{ChannelBytes: uint64(len(b)), ChannelDatagrams: 1})
+		return
+	}
+	r.room -= uint64(n)
+	r.held += n
+	r.queue = append(r.queue, b)
+}
+
+func (r *pendingChannel) clearLocked() {
+	r.budget.AdjustCarrier(-r.held)
+	r.held, r.queue = 0, nil
+}
+
+func (r *pendingChannel) stopReceiving() {
+	if r == nil {
+		return
+	}
+	if r.stop != nil {
+		safeLog(nil, "DatagramChannel stop", r.stop)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.limit = 0
+	r.active.Store(nil)
+	r.clearLocked()
+}
+
+// activate runs under the session lock. No carrier callback takes that lock.
+func (r *pendingChannel) activate(pd *pipeDrv) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dropped.ChannelDatagrams != 0 {
+		if pd.accountRead != nil {
+			pd.accountRead.add(r.dropped, false)
+		}
+		pd.c.s.DropReceivedDatagrams(r.dropped.ChannelDatagrams)
+	}
+	for _, frame := range r.queue {
+		pd.c.receiveChannel(pd, frame)
+	}
+	r.clearLocked()
+	r.active.Store(pd)
+}
+
+func (bp *bootstrap) transferChannel(pd *pipeDrv) {
+	if bp != nil && pd.channel != nil {
+		pd.channel.pending, bp.receiver = bp.receiver, nil
+	}
+}
+
 // Only a carrier with an enabled datagram channel needs this state.
 type pipeChannel struct {
 	ch               DatagramChannel
+	pending          *pendingChannel
 	sig              *core.Signal
 	end              chan struct{}
 	ready            chan struct{} // the first record waits for receiver registration
@@ -98,9 +190,13 @@ func (c *Conn) startChannel(pd *pipeDrv) {
 	pd.channel.end = make(chan struct{})
 	pd.channel.ready = make(chan struct{})
 	c.s.SetChannelSignal(pd.id, pd.channel.sig)
+	if r := pd.channel.pending; r != nil && pd.id != 0 {
+		r.activate(pd)
+	}
 	c.side.add()
 	pd.gs.add()
 	labels.GoLabeled(pd.c.pipeTaskLabels(pd.id, "channel"), func() {
+		defer c.side.done()
 		defer pd.gs.done()
 		if pd.accountRead != nil {
 			defer func() {
@@ -109,17 +205,30 @@ func (c *Conn) startChannel(pd *pipeDrv) {
 				c.chIn.mu.Unlock()
 			}()
 		}
+		if r := pd.channel.pending; r != nil {
+			defer r.stopReceiving()
+			close(pd.channel.ready)
+			c.channelLoop(pd)
+			return
+		}
 		var stop func()
 		err := hostCall(c.cfg.Logger, "DatagramChannel.ReceiveChannelDatagrams", func() error {
 			stop = pd.channel.ch.ReceiveChannelDatagrams(func(frame []byte) { c.receiveChannel(pd, frame) })
 			return nil
 		})
-		close(pd.channel.ready)
 		if err != nil {
-			c.side.done()
-			pd.closeAll() // a carrier whose channel panicked fails
+			// Fail the pipe before a waiting writer can advertise the
+			// channel or setup can adopt a retiring driver.
+			c.locked(func() {
+				if !pd.retiring && c.pipes.get(pd.id) == pd {
+					c.s.PipeWriteFailed(pd.id, 0, err, nil, c.clk.now())
+				}
+			})
+			close(pd.channel.ready)
+			pd.closeAll()
 			return
 		}
+		close(pd.channel.ready)
 		if stop != nil {
 			defer safeLog(c.cfg.Logger, "DatagramChannel stop", stop)
 		}
@@ -150,7 +259,6 @@ func (pd *pipeDrv) endChannel() {
 // startChannel is stopped when it returns. It owns the channel's sending
 // side.
 func (c *Conn) channelLoop(pd *pipeDrv) {
-	defer c.side.done()
 	defer func() {
 		if p := recover(); p != nil {
 			c.fail(p)

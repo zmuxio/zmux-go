@@ -109,23 +109,32 @@ func (s *Session) PipeHealth(id uint64) (PipeHealth, bool) {
 }
 
 func (s *Session) pipeHealth(p *Pipe) PipeHealth {
-	if p.mp == nil {
-		h := PipeHealth{PeerAttached: s.peerSeen}
-		if p.out != nil {
-			h.Send = DirectionHealth{State: HealthUsable, CanCarry: !p.out.failed && !s.isClosing(), Settled: s.peerSeen}
-			if p.out.failed || s.isClosing() {
-				h.Send.State = HealthEnded
-			}
-		}
-		if p.in != nil {
-			h.Receive = DirectionHealth{State: HealthUsable, CanCarry: !p.in.ended && !s.isClosing(), Settled: s.peerSeen}
-			if p.in.ended || s.isClosing() {
-				h.Receive.State = HealthEnded
-			}
-		}
-		return h
+	attached := s.Established()
+	if attached && p.mp != nil {
+		return p.mp.health.snapshot
 	}
-	return p.mp.health.snapshot
+	// A parsed parameter block can create provisional multipath state.
+	// Both modes expose the same joining state until the exchange commits.
+	direction := func(ended bool) DirectionHealth {
+		switch {
+		case s.isClosing():
+			return DirectionHealth{State: HealthEnded, Reason: HealthSessionClosing}
+		case ended:
+			return DirectionHealth{State: HealthEnded, Reason: HealthCarrierError}
+		case !attached:
+			return DirectionHealth{State: HealthJoining, Reason: HealthAwaitAttachment, Since: s.start}
+		default:
+			return DirectionHealth{State: HealthUsable, Since: s.establishedAt, CanCarry: true, Settled: true}
+		}
+	}
+	h := PipeHealth{PeerAttached: attached, JoinedAt: s.start, AttachedAt: s.establishedAt}
+	if p.out != nil {
+		h.Send = direction(p.out.failed)
+	}
+	if p.in != nil {
+		h.Receive = direction(p.in.ended)
+	}
+	return h
 }
 
 func (s *Session) healthHold() Duration {

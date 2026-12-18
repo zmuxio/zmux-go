@@ -293,9 +293,12 @@ func (m *cwSim) join() uint64 {
 	if st := a.VerifyReply(id, reply, m.now); st.Status != JoinProven {
 		m.t.Fatalf("VerifyReply: %+v", st)
 	}
-	confirm, _, err := a.JoinFinish(id, 0, plan)
+	confirm, _, err := a.JoinConfirm(id, 0, plan)
 	if err != nil {
 		m.t.Fatal(err)
+	}
+	if a.ActivateJoin(id, HandshakePayment{}) != JoinAccepted {
+		m.t.Fatal("ActivateJoin")
 	}
 	if _, _, done, err := pj.ReadConfirm(confirm); err != nil || !done {
 		m.t.Fatalf("ReadConfirm: %v %v", done, err)

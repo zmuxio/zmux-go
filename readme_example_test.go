@@ -82,6 +82,33 @@ func Example_readmeServer() {
 	}
 }
 
+// Example_readmeOfferConfig is README.md "Server" (OfferConfig and
+// SessionConfig).
+func Example_readmeOfferConfig() {
+	_ = func(base, bulk *zmux.Config, trusted func(any) bool) *zmux.ListenerConfig {
+		lc := &zmux.ListenerConfig{
+			Config: base,
+			OfferConfig: func(_ context.Context, r *zmux.OfferRequest) *zmux.Config {
+				if r.Info.TLS != nil && r.Info.TLS.ServerName == "bulk.example" {
+					return bulk // before the client is authenticated
+				}
+				return nil // base
+			},
+			SessionConfig: func(_ context.Context, r *zmux.SessionRequest) (*zmux.Config, error) {
+				cfg := r.Offered // a copy; nil when nothing was offered
+				if cfg == nil {
+					cfg = base.Clone()
+				}
+				if trusted(r.Admitted) {
+					cfg.MaxIncomingStreams *= 4 // grants may only grow
+				}
+				return cfg, nil
+			},
+		}
+		return lc
+	}
+}
+
 // Example_readmeClosing is README.md "Closing".
 func Example_readmeClosing() {
 	_ = func(conn *zmux.Conn) error {

@@ -433,7 +433,10 @@ func (s *Session) firstFrameOut(id uint64, on *Pipe) {
 // through its current instance, or held for the first one. The
 // structural account, not the cover overhead, takes their padding.
 func (s *Session) observeHandshake(id, n uint64) {
-	p := s.pipe(id)
+	s.observeHandshakeOn(s.pipe(id), n)
+}
+
+func (s *Session) observeHandshakeOn(p *Pipe, n uint64) {
 	if p == nil || n == 0 {
 		return
 	}
@@ -460,7 +463,7 @@ func (s *Session) coverEligible(p *Pipe) bool {
 }
 
 func (s *Session) coverLane(p *Pipe) *outLane {
-	if !s.peerSeen || s.holdSends() || s.state >= StateClosing || !maySend(p, false) {
+	if !s.hasPeer() || s.holdSends() || s.state >= StateClosing || !maySend(p, false) {
 		return nil
 	}
 	lane := p.out.lane(0)

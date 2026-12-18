@@ -394,7 +394,7 @@ func (s *Session) lost(d *frameDesc) {
 			s.mp.abandonQ.add(p)
 		}
 	case dAbandonID:
-		// The same frame until acknowledged (MULTIPATH.md Section 7.4),
+		// The same frame until acknowledged,
 		// while the ID is still in the replay window.
 		if m := s.mp; s.pipe(d.id) == nil && !m.stale(d.id) {
 			s.prepareAdditional().pendAbandon[d.id] = pendingAbandon{code: d.val, repeated: true}

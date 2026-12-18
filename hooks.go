@@ -23,8 +23,8 @@ import (
 // AllowConnectionWindowIncrease), so a hook may call Wait or Done; Closed
 // may run after Wait returned.
 type Tracer struct {
-	// Established: the peer's transport parameters were processed. It is
-	// the first call.
+	// Established reports completion of the parameter exchange.
+	// It is the first call.
 	Established func(id SessionID)
 	// Event: each occurrence of a pipe or session event, before NextEvent's
 	// queue merges it: a JoinAuthFailed has Count 1, and every retired pipe

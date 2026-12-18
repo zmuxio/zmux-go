@@ -57,7 +57,7 @@ func TestDirectionalSchedulerUsesOnlyLocalSendPolicy(t *testing.T) {
 		synctest.Wait()
 		select {
 		case ev := <-placed:
-			if ev.PipeID != 0 || ev.StreamID != stream.StreamID() {
+			if ev.PipeID != 0 || ev.StreamID != testStreamID(t, stream) {
 				t.Fatalf("placement %+v with standby pipe %v", ev, standby.ID())
 			}
 		default:

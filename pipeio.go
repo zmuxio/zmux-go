@@ -47,7 +47,8 @@ type MessageReader interface {
 
 // MessageWriter is the sending half of a message-framed carrier.
 type MessageWriter interface {
-	// WriteMessage writes one whole message.
+	// WriteMessage writes one whole message. An error leaves progress
+	// unknown. Shaping keeps the unproved increment as an upper bound.
 	WriteMessage(p []byte) error
 }
 
@@ -143,7 +144,10 @@ type PipeIO struct {
 	// larger value is a cap that the peer's max_record_size and the
 	// implementation's own record limit (MaxRecordSize) reduce further.
 	MaxRecord int
-	// HandshakeWrites transfers proved outbound Establish costs to the session.
+	// HandshakeWrites carries the outbound handshake receipts of a secure
+	// layer (seal, or another paying with HandshakePayer). Preserve them
+	// when passing an established carrier to Start or AddPipe. Ordinary
+	// inbound wrappers leave this field unchanged.
 	HandshakeWrites shaping.HandshakeWrites
 	// LanesShareSource attests that lanes use the same physical half as lane zero.
 	LanesShareSource bool
@@ -175,10 +179,20 @@ const MaxWriteOverhead = 65535
 // frame that cannot be split across records fits one record of it.
 const MinMaxRecord = wire.RecordFloor
 
-// validate reports a WriteOverhead outside [0, MaxWriteOverhead], a
-// MaxRecord that is neither 0 nor at least MinMaxRecord, or a limit a
-// carrier half reports (CarrierRecordLimit) below MinMaxRecord.
+// validate checks the framing and limits of every supplied half before I/O.
 func (p PipeIO) validate() error {
+	switch p.Framing {
+	case FramingByteStream:
+	case FramingRecords:
+		if _, ok := p.R.(MessageReader); p.R != nil && !ok {
+			return fmt.Errorf("%w: Records framing needs a MessageReader", ErrInvalidConfig)
+		}
+		if _, ok := p.W.(MessageWriter); p.W != nil && !ok {
+			return fmt.Errorf("%w: Records framing needs a MessageWriter", ErrInvalidConfig)
+		}
+	default:
+		return fmt.Errorf("%w: unknown framing %d", ErrInvalidConfig, p.Framing)
+	}
 	if _, err := p.Liveness.core(); err != nil {
 		return err
 	}
@@ -227,7 +241,7 @@ type ConnectionStater interface {
 }
 
 // Handshaker is a half whose own handshake may not have run yet: the
-// listener calls HandshakeContext within Config.HandshakeTimeout before
+// listener calls HandshakeContext within its HandshakeTimeout before
 // admission. It returns nil at once when the handshake has completed. A
 // *tls.Conn is one (called only while its handshake is incomplete).
 type Handshaker interface {
@@ -341,7 +355,6 @@ type activeIO struct {
 	carrierHalves
 	Variant          string
 	sources          *halfSources
-	handshake        *shaping.HandshakeWrites
 	Liveness         PipeLiveness
 	Carrier          CarrierKind
 	LanesShareSource bool
@@ -358,14 +371,6 @@ func (h *activeIO) receiveSource() CarrierHalfSource {
 		return h.sources.receive
 	}
 	return CarrierHalfSource{}
-}
-func (h *activeIO) takeHandshake() shaping.HandshakeWrites {
-	if h.handshake == nil {
-		return shaping.HandshakeWrites{}
-	}
-	w := *h.handshake
-	h.handshake = nil
-	return w
 }
 
 // halfCloser closes the halves of a carrier exactly once each, also when R
@@ -386,10 +391,6 @@ func newHalfCloser(p PipeIO) *halfCloser {
 	same := p.R != nil && p.W != nil && carrierio.SameHalf(p.R, p.W)
 	h := &halfCloser{io: activeIO{carrierHalves: carrierHalves{p.R, p.W}, Carrier: p.Carrier, Variant: p.Variant, Liveness: p.Liveness, LanesShareSource: p.LanesShareSource}, same: same}
 	h.owner.Store(p.own)
-	if p.HandshakeWrites != (shaping.HandshakeWrites{}) {
-		writes := p.HandshakeWrites
-		h.io.handshake = &writes
-	}
 	if p.SendSource != (CarrierHalfSource{}) || p.ReceiveSource != (CarrierHalfSource{}) {
 		h.io.sources = &halfSources{p.SendSource, p.ReceiveSource}
 	}
@@ -439,7 +440,11 @@ func (h *halfCloser) closeRead() {
 	h.rOnce.Do(func() { carrierio.CloseHalf(h.io.R) })
 }
 
-// shutdownWrite ends the write side gracefully.
+// shutdownWrite ends the write side gracefully. A sending half without
+// CloseWriter is closed only when there is no receiving half: two values
+// may still share one connection (a wrapper of a net.Conn's writer), whose
+// close would discard unread input and reset away what was just written.
+// The whole close closes it then.
 func (h *halfCloser) shutdownWrite() {
 	if h.io.W == nil {
 		return
@@ -450,7 +455,7 @@ func (h *halfCloser) shutdownWrite() {
 			_ = cw.CloseWrite()
 			return
 		}
-		if !h.same {
+		if h.io.R == nil {
 			h.closeW()
 		}
 	})

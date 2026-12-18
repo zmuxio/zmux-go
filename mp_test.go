@@ -38,7 +38,9 @@ func mpConfig() *Config {
 
 func newMPEnv(t testing.TB, ccfg, scfg *Config) *mpEnv {
 	t.Helper()
-	return newMPEnvOn(t, ccfg, &ListenerConfig{Config: scfg, InstanceID: []byte("instance")})
+	lc := listenerFor(scfg)
+	lc.InstanceID = []byte("instance")
+	return newMPEnvOn(t, ccfg, lc)
 }
 
 func newMPEnvOn(t testing.TB, ccfg *Config, lcfg *ListenerConfig) *mpEnv {
@@ -57,7 +59,9 @@ func newMPEnvOn(t testing.TB, ccfg *Config, lcfg *ListenerConfig) *mpEnv {
 // use timeshim.Real so that synctest also drives the session on Windows.
 func newMemMPEnv(t *testing.T, ccfg, scfg *Config) *mpEnv {
 	t.Helper()
-	return newMemMPEnvOn(t, ccfg, &ListenerConfig{Config: scfg, InstanceID: []byte("instance")})
+	lc := listenerFor(scfg)
+	lc.InstanceID = []byte("instance")
+	return newMemMPEnvOn(t, ccfg, lc)
 }
 
 func newMemMPEnvOn(t *testing.T, ccfg *Config, lcfg *ListenerConfig) *mpEnv {

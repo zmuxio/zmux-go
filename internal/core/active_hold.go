@@ -80,7 +80,7 @@ func (s *Session) HoldBootstrap() {
 // follows the parameters as in Presenting. The hold is Activating from
 // then until ReleaseActive or FailActive.
 func (s *Session) BootstrapActiveDue() bool {
-	if s.bootPhase != holdPresenting || !s.bootSetup || !s.peerSeen || s.state >= StateClosing || s.closeFr.pending {
+	if s.bootPhase != holdPresenting || !s.Established() || s.state >= StateClosing || s.closeFr.pending {
 		return false
 	}
 	s.setBootPhase(holdActivating)
@@ -156,20 +156,29 @@ func (s *Session) FailActive(pipe uint64, reason string) {
 
 // BootParamsWritten reports that a held bootstrap pipe's record with the
 // local transport parameters was written to its carrier.
-func (s *Session) BootParamsWritten() bool { return s.bootSetup }
-
-// BootParamsPending reports whether the held bootstrap record can still
-// be written. A failed outbound half cannot finish the presentation.
-func (s *Session) BootParamsPending() bool {
-	p := s.pipe(0)
-	return !s.bootSetup && s.state < StateClosing && p != nil && p.out != nil && !p.out.failed
+func (s *Session) BootParamsWritten() bool {
+	return s.exchange == awaitingPeer || s.exchange == exchanged
 }
 
-// Discard ends a session that never started, at once and without a
-// CONNECTION_CLOSE: a listener's session whose carrier turned out to be
-// another session's (a Join or a lane), or whose CONNECTION_CLOSE was
-// handed to the carrier. Its reservations and its shaper
-// are released.
+// BootParamsPending reports a submitted record awaiting a receipt. The
+// caller has already withdrawn any standalone offer still in planning.
+func (s *Session) BootParamsPending() bool {
+	if s.BootParamsWritten() || s.state >= StateClosing {
+		return false
+	}
+	if s.pendingParams != nil {
+		return true
+	}
+	p := s.pipe(0)
+	if p == nil || p.out == nil || p.out.failed {
+		return false
+	}
+	lane := p.out.lane(0)
+	return lane != nil && lane.writing
+}
+
+// Discard releases an unstarted session and its shaping state immediately.
+// The listener has already attempted any required close.
 func (s *Session) Discard() {
 	if s.state < StateClosing {
 		s.closeSilently(&SessionError{Kind: CloseTransport, Code: wire.NoError}, false)

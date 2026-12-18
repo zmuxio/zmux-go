@@ -113,7 +113,15 @@ func BenchmarkShapingTimerPrecision(b *testing.B) {
 		if len(at) == samples {
 			close(ready)
 		}
-	}), func() shaping.Budget { return withCover(shaping.Lightweight(), cover) })
+	}), func() shaping.Budget {
+		// Cover also draws on the ongoing window. Size its floor for
+		// every sample: the timer is measured here, not the budget.
+		b := withCover(shaping.Lightweight(), cover)
+		ongoing := b.Accounts["ongoing"]
+		ongoing.FloorBytes = uint64(samples) * 256
+		b.Accounts["ongoing"] = ongoing
+		return b
+	})
 	timer := time.NewTimer(max(time.Minute, 4*time.Duration(samples)*every))
 	defer timer.Stop()
 	select {

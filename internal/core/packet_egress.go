@@ -106,7 +106,7 @@ func (g PacketEgressSelection) payloadMax(maxPath, packetMax int) int {
 func (s *Session) planPacketEgress(r DatagramRequest, plan datagramPlan, largest int) (datagramPlan, DatagramAdmission, error) {
 	st := r.Stream
 	allow := uint8(0)
-	if s.peerSeen && s.peerMaxDgram > 0 && s.feat.Family && st.bidi {
+	if s.hasPeer() && s.peerMaxDgram > 0 && s.feat.Family && st.bidi {
 		allow = PacketEgressNative | PacketEgressRecord
 	}
 	strict := plan.options.Carrier == DatagramRequireNative
@@ -120,7 +120,7 @@ func (s *Session) planPacketEgress(r DatagramRequest, plan datagramPlan, largest
 	if st.optional().pkt != nil {
 		packetMax = min(packetMax, st.optional().pkt.maxPacket)
 	}
-	head := plan.prefixLen - 8 + s.datagramSequenceWidth()
+	head := plan.prefixLen - datagramVarintRoom + s.datagramSequenceWidth()
 	policy := st.optional().packetEgress
 	for _, candidate := range policy.Candidates {
 		p := s.pipe(candidate.Pipe)

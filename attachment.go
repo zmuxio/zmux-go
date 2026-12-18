@@ -8,6 +8,7 @@ import (
 
 	"github.com/djylb/timeshim"
 
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/labels"
 )
@@ -27,20 +28,20 @@ const (
 // resource and release after their final access. A failed setup keeps the
 // pending slot until the last child (including refusal I/O) retires.
 type attachment struct {
-	classification *receiveFlight
+	classification *core.ReaderFlight
 	*attachmentLife
-	ctx             context.Context
-	parentsEnded    func() bool
-	stopHandshake   <-chan struct{} // Shutdown interrupts a bootstrap already negotiating at the drain cutoff
-	firstTimeout    time.Duration   // captured with the pending slot
-	outerReadyAt    time.Time       // after admission, outer handshake or pairing
-	prepareDeadline time.Time       // adapter setup across PrepareCarrier and AdmitFirst
-	peekDeadline    time.Time       // first stream and its admission
-	head            func(context.Context) error
-	pair            *attachment // aggregate physical lifetime after split pairing
-	boot            *bootParams // the session a bidirectional carrier would start, prepared before its class is known
-	pipe            PipeIO
-	state           atomic.Uint32
+	ctx           context.Context
+	parentsEnded  func() bool
+	stopHandshake <-chan struct{} // Shutdown interrupts a bootstrap already negotiating at the drain cutoff
+	lim           *ListenerLimits // fixed with the pending slot
+	clock         setupClock      // every setup deadline of this carrier
+	policy        drainPolicy     // fixed at classification or split pairing
+	head          func(context.Context) error
+	pair          *attachment // aggregate physical lifetime after split pairing
+	boot          *bootstrap  // offered parameters and, once selected, the new session
+	pipe          PipeIO
+	identity      identitySource // the setup hooks' view of the carrier
+	state         atomic.Uint32
 }
 
 // Only the shared release state follows the carrier into active I/O.
@@ -56,7 +57,8 @@ type attachmentLife struct {
 func newAttachment(l *Listener, observe bool) *attachment {
 	a := &attachment{attachmentLife: &attachmentLife{listener: l}}
 	if l != nil {
-		a.firstTimeout = l.lim.Load().firstRecord()
+		a.lim = l.lim.Load()
+		a.clock.start(l.clk.Now(), a.lim, l.cfg.Admission)
 	}
 	a.refs.Store(1)
 	if observe {
@@ -164,8 +166,10 @@ func (a *attachment) rollback() bool {
 // Joining an already running cancellation avoids publishing completion
 // during a host Close.
 func (a *attachment) watch(ctx context.Context, p PipeIO) func() {
+	w := a.boot.sharedWrite()
 	cancel := func() {
 		if a.state.CompareAndSwap(setupPending, setupClosing) {
+			w.withdraw()
 			closePipe(p)
 		}
 	}
@@ -232,18 +236,16 @@ func (a *attachmentLife) release() {
 func (a *attachment) attach(pd *pipeDrv) {
 	if a != nil {
 		a.reserve()
-		pd.hasOwner = true
-		pd.gs.add() // close owner; handed back once host teardown returns
 		pd.gs.afterIO = a.release
 	}
 }
 
 // stall transfers the reserved capacity to bounded work. Eviction only
 // cancels its context. All carrier access takes place outside quota locks.
-func (a *attachment) stall(ctx context.Context, d time.Duration, variant *string, async bool, work func(context.Context)) bool {
+func (a *attachment) stall(ctx context.Context, deadline time.Time, variant *string, async bool, work func(context.Context)) bool {
 	l := a.listener
 	lifetime, unlink := l.stopContext(ctx)
-	bounded, cancel := timeshim.WithTimeout(lifetime, l.clk, d)
+	bounded, cancel := timeshim.WithDeadline(lifetime, l.clk, deadline)
 	l.pmu.Lock()
 	held := l.pending.Stall(a.slot, cancel)
 	l.pmu.Unlock()
@@ -286,17 +288,22 @@ func (a *attachment) stall(ctx context.Context, d time.Duration, variant *string
 }
 
 // acceptHead commits a lazy HTTP response only once classification has
-// taken this carrier. The caller still owns the setup reference.
+// taken this carrier, within the deadline of the current setup phase. The
+// caller still owns the setup reference.
 func (a *attachment) acceptHead(ctx context.Context) error {
 	if a == nil || a.head == nil {
 		return nil
 	}
 	f := a.head
 	a.head = nil
-	bound, cancel := timeshim.WithTimeout(ctx, a.listener.clk, a.listener.cfg.Config.handshakeTimeout())
+	deadline, _ := a.clock.Deadline()
+	bound, cancel := timeshim.WithDeadline(ctx, a.listener.clk, deadline)
 	defer cancel()
+	if err := carrierio.CheckDeadline(bound, a.listener.clk); err != nil {
+		return err
+	}
 	if err := f(bound); err != nil {
 		return err
 	}
-	return bound.Err()
+	return carrierio.CheckDeadline(bound, a.listener.clk)
 }

@@ -95,7 +95,7 @@ type StabilityPolicy struct {
 
 // Health returns the current health of both directions on p.
 func (p *Pipe) Health() (PipeHealth, bool) {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return PipeHealth{}, false
 	}
 	c := p.c

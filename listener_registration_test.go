@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -25,7 +24,17 @@ func TestListenerRegistersBeforeBootstrapParameters(t *testing.T) {
 	ended := make(chan error, 1)
 	setup, stop := context.WithCancel(ctx)
 	defer stop()
-	go func() { ended <- listener.startSession(setup, NetPipe(server), nil, nil, netip.AddrPort{}, nil) }()
+	go func() {
+		owner := newAttachment(listener, false)
+		owner.clock.outerComplete(listener.clk.Now()) // the carrier handshake completed
+		defer owner.release()
+		owner.boot = listener.newBootstrap(owner)
+		if err := owner.boot.prepare(setup, CarrierIdentity{}); err != nil {
+			ended <- err
+			return
+		}
+		ended <- listener.startSession(setup, NetPipe(server), nil, nil, owner)
+	}()
 	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -99,12 +108,12 @@ func TestRegistryShutdownSnapshotDuringRebind(t *testing.T) {
 	defer func() { _ = l.Close() }()
 	old, next := &Conn{id: 1}, &Conn{id: 2}
 	const key = "epoch"
-	if !l.register(old, []byte(key)) {
+	if l.register(old, nil, []byte(key)) == nil {
 		t.Fatal("initial registration")
 	}
 	l.registry.publish(old)
 	locs := l.registry.detach(old)
-	if !l.register(next, []byte(key)) {
+	if l.register(next, nil, []byte(key)) == nil {
 		t.Fatal("new registration")
 	}
 	l.registry.publish(next)

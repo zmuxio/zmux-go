@@ -127,7 +127,7 @@ func TestNextBatchTransportHTTP3PostUsesRecords(t *testing.T) {
 	lst, address, cliTLS := startHTTP3PostFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
-	qc, err := quic.DialAddr(ctx, address, cliTLS, testQUIC())
+	qc, err := dialLoopback(ctx, address, cliTLS, testQUIC())
 	if err != nil {
 		t.Fatal(err)
 	}

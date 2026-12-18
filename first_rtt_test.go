@@ -52,7 +52,13 @@ func newFirstRTTHostWith(t *testing.T, cfg, server *Config, peerEdit func(*wire.
 		}
 		c.s.WriteDone(&b, b.Len(), nil, 0)
 	})
-	// Deliver the peer transport parameters independently of its ACKs.
+	// Commit the peer's local write as well. Deliver just its transport
+	// parameters so the fixture still controls every ACK independently.
+	var reply core.Batch
+	if !peer.PollTransmit(0, 0, &reply, core.DefaultBatch, 0) {
+		t.Fatal("peer bootstrap did not write transport parameters")
+	}
+	peer.WriteDone(&reply, reply.Len(), nil, 0)
 	local := peer.Config().Local
 	if peerEdit != nil {
 		peerEdit(&local)
@@ -183,9 +189,12 @@ func (h firstRTTHost) finishJoin(id uint64, info core.CarrierInfo) error {
 	if result != core.JoinAccepted || s.VerifyReply(id, reply, 0).Status != core.JoinProven {
 		return errors.New("ClaimHello or VerifyReply")
 	}
-	confirm, _, err := s.JoinFinish(id, 0, plan)
+	confirm, _, err := s.JoinConfirm(id, 0, plan)
 	if err != nil {
 		return err
+	}
+	if s.ActivateJoin(id, core.HandshakePayment{}) != core.JoinAccepted {
+		return errors.New("ActivateJoin")
 	}
 	if _, _, done, err := pj.ReadConfirm(confirm); err != nil || !done {
 		return errors.New("ReadConfirm")

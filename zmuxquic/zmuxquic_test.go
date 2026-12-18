@@ -207,7 +207,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 	defer cancel()
 	// A first session gets a session ticket and the parameters; it runs on
 	// a connection the test dials itself (Client).
-	qc, err := quic.DialAddr(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
+	qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 		t.Fatalf("early stream %q %v", b, err)
 	}
 	if exporter {
-		jc, err := quic.DialAddr(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
+		jc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -457,7 +457,7 @@ func TestQUICCopyLane(t *testing.T) {
 	e := newEnv(t, conf)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	qc, err := quic.DialAddr(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
+	qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}

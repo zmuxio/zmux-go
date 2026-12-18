@@ -295,8 +295,9 @@ func establishedBefore(setup context.Context, c *Conn) bool {
 	if !ok || !errors.Is(setup.Err(), context.DeadlineExceeded) {
 		return false
 	}
-	at := lockedValue(c, func() time.Time { return c.establishedAt })
-	return !at.IsZero() && at.Before(deadline)
+	return lockedValue(c, func() bool {
+		return c.s.Established() && c.clk.wall(c.s.EstablishedAt()).Before(deadline)
+	})
 }
 
 func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Config, candidate Candidate, work *controllerWork, starts *bootstrapStarts, results chan<- bootstrapResource) {

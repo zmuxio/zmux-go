@@ -129,7 +129,7 @@ func TestStreamingTakeoverWriteInterrupt(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 					defer cancel()
 					clk := timeshim.NewFake(time.Now())
-					l := mustNewListener(&zmux.ListenerConfig{Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk), HandshakeTimeout: time.Second}, MaxPending: 1,
+					l := mustNewListener(&zmux.ListenerConfig{HandshakeTimeout: time.Second, Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}, MaxPending: 1,
 						Admission: &zmux.Admission{Peek: 5, Decide: func(context.Context, zmux.CarrierInfo, []byte) zmux.Decision {
 							return zmux.Decision{Verdict: zmux.VerdictTakeover}
 						}},

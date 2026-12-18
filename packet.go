@@ -165,8 +165,8 @@ var (
 	errCapsuleTruncated = fmt.Errorf("%w: stream ended inside a capsule", ErrMalformedPacket)
 )
 
-// PacketStream carries packets on a bidirectional stream (EXTENSIONS.md
-// Section 12): each packet goes either as a datagram of the stream or as
+// PacketStream carries packets on a bidirectional stream:
+// each packet goes either as a datagram of the stream or as
 // an RFC 9297 DATAGRAM capsule in its bytes, with the same Context ID and
 // payload. Packets sent as datagrams may be lost or reordered relative to
 // the others; those sent as capsules arrive in order. Capsules of other
@@ -227,7 +227,7 @@ func NewPacketStream(st *Stream, opts *PacketOptions) (*PacketStream, error) {
 	if o.MaxPacket == 0 {
 		o.MaxPacket = DefaultMaxPacket
 	}
-	if st == nil || st.h == nil {
+	if !st.ok() {
 		return nil, net.ErrClosed
 	}
 	h := st.h

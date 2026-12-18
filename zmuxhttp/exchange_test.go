@@ -924,6 +924,29 @@ func (t lateTimer) Stop() bool {
 }
 func (lateTimer) Reset(_ time.Duration) bool { return false }
 
+// The clock can reach a cutoff before the scheduler starts its timer.
+type exchangeReadClock struct {
+	*timeshim.Fake
+	offset atomic.Int64
+}
+
+func (c *exchangeReadClock) Now() time.Time { return c.Fake.Now().Add(time.Duration(c.offset.Load())) }
+
+func TestHTTPExchangeReadDeadlineBeforeWake(t *testing.T) {
+	clk := &exchangeReadClock{Fake: timeshim.NewFake(time.Time{})}
+	cfg := mpConfig()
+	cfg.ClockDomain = zmux.NewClockDomain(clk)
+	lst := mustNewListener(&zmux.ListenerConfig{Config: cfg})
+	defer func() { _ = lst.Close() }()
+	h := newExHandler(t, lst, nil, &exCfg{PSK: make([]byte, 32)})
+	defer func() { _ = h.Close() }()
+	stop := h.readDeadline(httptest.NewRecorder(), clk.Now().Add(time.Second))
+	clk.offset.Store(int64(time.Second))
+	if stop() {
+		t.Error("read completed at the deadline")
+	}
+}
+
 // deadlineWriter records the read deadlines set on a response.
 type deadlineWriter struct {
 	last time.Time

@@ -251,8 +251,7 @@ func DecodeFrameParts(p Parts, f *Frame) (int, *Error) {
 
 // Syntax is the part of the frame syntax a session negotiates.
 type Syntax struct {
-	// AckTime: PIPE_ACK carries ACK Time (zmux_ack_time in use,
-	// MULTIPATH.md Section 6.2).
+	// AckTime: PIPE_ACK carries ACK Time (zmux_ack_time in use).
 	AckTime bool
 }
 
@@ -456,9 +455,9 @@ func DecodeFrameWith(p Parts, f *Frame, s Syntax) (int, *Error) {
 	return r.i, nil
 }
 
-// PIPE_STATUS Status values (MULTIPATH.md Section 9).
+// PIPE_STATUS Status values.
 const (
 	PipeStatusAvailable uint64 = 0
 	PipeStatusStandby   uint64 = 1
-	PipeStatusHeld      uint64 = 2 // MULTIPATH.md Section 9.1
+	PipeStatusHeld      uint64 = 2
 )

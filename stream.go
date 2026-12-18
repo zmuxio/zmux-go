@@ -368,6 +368,9 @@ func (h *handle) cancelWrite(code StreamErrorCode) {
 func (h *handle) streamID() (StreamID, error) {
 	c := h.c
 	return lockedResult(c, func() (StreamID, error) {
+		if !c.s.Established() {
+			return 0, ErrNotEstablished
+		}
 		id, err := c.s.PinID(h.st)
 		return StreamID(id), apiErr(err)
 	})
@@ -404,6 +407,15 @@ type SendStream struct{ h *handle }
 // (the quic-go convention); use CancelRead to stop reading.
 type Stream struct{ h *handle }
 
+// ok reports a stream the package made: neither nil nor the zero value.
+func (s *Stream) ok() bool { return s != nil && s.h != nil }
+
+// ok reports a sending part the package made.
+func (s *SendStream) ok() bool { return s != nil && s.h != nil }
+
+// ok reports a receiving part the package made.
+func (s *ReceiveStream) ok() bool { return s != nil && s.h != nil }
+
 // Urgency is the scheduling urgency of a stream's sending part (as in RFC
 // 9218): lower is more urgent.
 type Urgency uint8
@@ -435,10 +447,17 @@ func newReceiveStream(h *handle) *ReceiveStream {
 	return s
 }
 
-// StreamID returns the identifier; before the first frame it pins it and
-// the opening frame is sent at once. Before establishment it
-// is 0. To open a stream on the wire, Flush is the explicit call.
-func (s *Stream) StreamID() StreamID { defer runtime.KeepAlive(s); id, _ := s.h.streamID(); return id }
+// StreamID returns the identifier, pinning it and scheduling the opening
+// frame on first use. It returns ErrNotEstablished before the parameter
+// exchange commits and *StreamLimitReachedError if a provisional stream
+// still lacks peer credit. Zero is a valid identifier. Flush waits for the frame.
+func (s *Stream) StreamID() (StreamID, error) {
+	if !s.ok() {
+		return 0, net.ErrClosed
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.streamID()
+}
 
 // Flush sends what was written now: the opening frame at once when the
 // stream has none yet, with the preamble and the data written before it
@@ -459,10 +478,22 @@ func (s *Stream) StreamID() StreamID { defer runtime.KeepAlive(s); id, _ := s.h.
 // fail with ErrTooLate after it. It is the explicit way to open a stream
 // on the wire whose peer speaks first; StreamID pins the same way but
 // does not wait.
-func (s *Stream) Flush() error { defer runtime.KeepAlive(s); return s.h.flush() }
+func (s *Stream) Flush() error {
+	if !s.ok() {
+		return net.ErrClosed
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.flush()
+}
 
 // Read reads stream data; io.EOF only after a FIN that was not reset.
-func (s *Stream) Read(p []byte) (int, error) { defer runtime.KeepAlive(s); return s.h.read(p) }
+func (s *Stream) Read(p []byte) (int, error) {
+	if !s.ok() {
+		return 0, net.ErrClosed
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.read(p)
+}
 
 // TryRead reads what is readable now, up to len(p) bytes, and never waits.
 // It returns what a Read would return at once: n > 0 bytes, io.EOF once the
@@ -474,7 +505,13 @@ func (s *Stream) Read(p []byte) (int, error) { defer runtime.KeepAlive(s); retur
 // holds the read turn). An empty p returns (0, nil) unless the part ended.
 // It does not allocate. With WaitReadable or NotifyReadable it is a Read
 // that consumes nothing while it waits.
-func (s *Stream) TryRead(p []byte) (int, error) { defer runtime.KeepAlive(s); return s.h.tryRead(p) }
+func (s *Stream) TryRead(p []byte) (int, error) {
+	if !s.ok() {
+		return 0, net.ErrClosed
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.tryRead(p)
+}
 
 // NotifyReadable arranges for f to be called once a TryRead would return
 // anything but ErrWouldBlock: data arrives, the part ends (FIN, reset,
@@ -495,6 +532,9 @@ func (s *Stream) TryRead(p []byte) (int, error) { defer runtime.KeepAlive(s); re
 // readable. One call may be pending at a time: NotifyReadable panics while
 // another is. No goroutine waits for a pending call.
 func (s *Stream) NotifyReadable(f func()) (stop func() bool) {
+	if !s.ok() {
+		return func() bool { return false }
+	}
 	defer runtime.KeepAlive(s)
 	return s.h.notifyReadable(f)
 }
@@ -507,7 +547,7 @@ func (s *Stream) NotifyReadable(f func()) (stop func() bool) {
 // os.ErrDeadlineExceeded when the read deadline passes. Any number of
 // goroutines may wait at once. A nil s returns net.ErrClosed.
 func (s *Stream) WaitReadable(ctx context.Context) error {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
@@ -516,23 +556,44 @@ func (s *Stream) WaitReadable(ctx context.Context) error {
 
 // Write writes p, waiting for send-buffer space.
 func (s *Stream) Write(p []byte) (int, error) {
+	if !s.ok() {
+		return 0, net.ErrClosed
+	}
 	defer runtime.KeepAlive(s)
 	return s.h.write(context.Background(), p)
 }
 
 // Close finishes the sending part (FIN after the buffered data); it never
 // blocks and does not stop reading (CancelRead does).
-func (s *Stream) Close() error { defer runtime.KeepAlive(s); return s.h.close() }
+func (s *Stream) Close() error {
+	if !s.ok() {
+		return net.ErrClosed
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.close()
+}
 
 // CancelWrite resets the sending part with code.
-func (s *Stream) CancelWrite(code StreamErrorCode) { defer runtime.KeepAlive(s); s.h.cancelWrite(code) }
+func (s *Stream) CancelWrite(code StreamErrorCode) {
+	if !s.ok() {
+		return
+	}
+	defer runtime.KeepAlive(s)
+	s.h.cancelWrite(code)
+}
 
 // CancelRead stops reading with code (STOP_SENDING).
-func (s *Stream) CancelRead(code StreamErrorCode) { defer runtime.KeepAlive(s); s.h.cancelRead(code) }
+func (s *Stream) CancelRead(code StreamErrorCode) {
+	if !s.ok() {
+		return
+	}
+	defer runtime.KeepAlive(s)
+	s.h.cancelRead(code)
+}
 
 // SetReadDeadline sets the read deadline.
 func (s *Stream) SetReadDeadline(t time.Time) error {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
@@ -542,7 +603,7 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 
 // SetWriteDeadline sets the write deadline.
 func (s *Stream) SetWriteDeadline(t time.Time) error {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
@@ -552,7 +613,7 @@ func (s *Stream) SetWriteDeadline(t time.Time) error {
 
 // SetDeadline sets both deadlines.
 func (s *Stream) SetDeadline(t time.Time) error {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
@@ -562,37 +623,63 @@ func (s *Stream) SetDeadline(t time.Time) error {
 
 // Context is the session's context: canceled when the session ends, not
 // when the stream does (unlike a quic-go stream's).
-func (s *Stream) Context() context.Context { defer runtime.KeepAlive(s); return s.h.c.ctx }
-
-// StreamID of a sending part.
-func (s *SendStream) StreamID() StreamID {
+func (s *Stream) Context() context.Context {
+	if !s.ok() {
+		return closedContext
+	}
 	defer runtime.KeepAlive(s)
-	id, _ := s.h.streamID()
-	return id
+	return s.h.c.ctx
+}
+
+// StreamID returns the identifier as documented on Stream.StreamID.
+func (s *SendStream) StreamID() (StreamID, error) {
+	if !s.ok() {
+		return 0, net.ErrClosed
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.streamID()
 }
 
 // Flush sends what was written now (Stream.Flush).
-func (s *SendStream) Flush() error { defer runtime.KeepAlive(s); return s.h.flush() }
+func (s *SendStream) Flush() error {
+	if !s.ok() {
+		return net.ErrClosed
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.flush()
+}
 
 // Write writes p.
 func (s *SendStream) Write(p []byte) (int, error) {
+	if !s.ok() {
+		return 0, net.ErrClosed
+	}
 	defer runtime.KeepAlive(s)
 	return s.h.write(context.Background(), p)
 }
 
 // Close finishes the stream (FIN after the buffered data); it never
 // blocks.
-func (s *SendStream) Close() error { defer runtime.KeepAlive(s); return s.h.close() }
+func (s *SendStream) Close() error {
+	if !s.ok() {
+		return net.ErrClosed
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.close()
+}
 
 // CancelWrite resets the stream.
 func (s *SendStream) CancelWrite(code StreamErrorCode) {
+	if !s.ok() {
+		return
+	}
 	defer runtime.KeepAlive(s)
 	s.h.cancelWrite(code)
 }
 
 // SetWriteDeadline sets the write deadline.
 func (s *SendStream) SetWriteDeadline(t time.Time) error {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
@@ -600,18 +687,29 @@ func (s *SendStream) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// StreamID of a receiving part.
-func (s *ReceiveStream) StreamID() StreamID {
+// StreamID returns the identifier as documented on Stream.StreamID.
+func (s *ReceiveStream) StreamID() (StreamID, error) {
+	if !s.ok() {
+		return 0, net.ErrClosed
+	}
 	defer runtime.KeepAlive(s)
-	id, _ := s.h.streamID()
-	return id
+	return s.h.streamID()
 }
 
 // Read reads stream data.
-func (s *ReceiveStream) Read(p []byte) (int, error) { defer runtime.KeepAlive(s); return s.h.read(p) }
+func (s *ReceiveStream) Read(p []byte) (int, error) {
+	if !s.ok() {
+		return 0, net.ErrClosed
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.read(p)
+}
 
 // TryRead reads what is readable now without waiting, as Stream.TryRead.
 func (s *ReceiveStream) TryRead(p []byte) (int, error) {
+	if !s.ok() {
+		return 0, net.ErrClosed
+	}
 	defer runtime.KeepAlive(s)
 	return s.h.tryRead(p)
 }
@@ -619,19 +717,25 @@ func (s *ReceiveStream) TryRead(p []byte) (int, error) {
 // NotifyReadable calls f once the stream is readable, as
 // Stream.NotifyReadable.
 func (s *ReceiveStream) NotifyReadable(f func()) (stop func() bool) {
+	if !s.ok() {
+		return func() bool { return false }
+	}
 	defer runtime.KeepAlive(s)
 	return s.h.notifyReadable(f)
 }
 
 // CancelRead stops reading.
 func (s *ReceiveStream) CancelRead(code StreamErrorCode) {
+	if !s.ok() {
+		return
+	}
 	defer runtime.KeepAlive(s)
 	s.h.cancelRead(code)
 }
 
 // SetReadDeadline sets the read deadline.
 func (s *ReceiveStream) SetReadDeadline(t time.Time) error {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
@@ -717,7 +821,7 @@ func (h *handle) stats() StreamStats {
 // Stats returns a snapshot of the stream's statistics; a nil s returns
 // the zero snapshot.
 func (s *Stream) Stats() StreamStats {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return StreamStats{}
 	}
 	defer runtime.KeepAlive(s)
@@ -727,7 +831,7 @@ func (s *Stream) Stats() StreamStats {
 // Stats returns a snapshot of the stream's statistics; a nil s returns
 // the zero snapshot.
 func (s *SendStream) Stats() StreamStats {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return StreamStats{}
 	}
 	defer runtime.KeepAlive(s)
@@ -737,7 +841,7 @@ func (s *SendStream) Stats() StreamStats {
 // Stats returns a snapshot of the stream's statistics; a nil s returns
 // the zero snapshot.
 func (s *ReceiveStream) Stats() StreamStats {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return StreamStats{}
 	}
 	defer runtime.KeepAlive(s)

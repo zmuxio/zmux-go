@@ -28,9 +28,9 @@ func advancePresentationDrain(t *testing.T, clk *timeshim.Fake) {
 	clk.AdvanceTo(due)
 }
 
-func TestFirstRecordStartsAfterWrapPipe(t *testing.T) {
+func TestFirstRecordIncludesWrapPipe(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
-	cfg := &Config{ClockDomain: NewClockDomain(clk), HandshakeTimeout: 10 * time.Second}
+	cfg := &Config{ClockDomain: NewClockDomain(clk)}
 	var wrapped time.Time
 	l := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 2 * time.Second,
 		Admission: &Admission{PeekTimeout: 5 * time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision {
@@ -39,7 +39,7 @@ func TestFirstRecordStartsAfterWrapPipe(t *testing.T) {
 		}},
 		WrapPipe: WrapPipeFunc(func(ctx context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
 			wrapped, _ = ctx.Deadline()
-			clk.Advance(4 * time.Second)
+			clk.Advance(time.Second)
 			return p, nil
 		})})
 	defer func() { _ = l.Close() }()
@@ -57,12 +57,56 @@ func TestFirstRecordStartsAfterWrapPipe(t *testing.T) {
 	defer func() { _ = y.Close() }()
 	r := &firstReadConn{Conn: x, reading: make(chan struct{})}
 	done := make(chan error, 1)
-	wrapDue := clk.Now().Add(3*time.Second + cfg.HandshakeTimeout)
-	due := clk.Now().Add((3 + 4 + 2) * time.Second)
+	due := clk.Now().Add((3 + 2) * time.Second)
 	go func() { done <- a.HandlePipe(t.Context(), PipeIO{R: r}, PipeHint{}) }()
 	waitTestSignal(t, r.reading, "first read")
-	if !wrapped.Equal(wrapDue) || atDeadline(clk, due) != 1 {
-		t.Fatalf("wrap deadline %v, want %v, read timers %v, want %v", wrapped, wrapDue, clk.Deadlines(), due)
+	if !wrapped.Equal(due) || atDeadline(clk, due) != 1 {
+		t.Fatalf("wrap deadline %v, want %v, read timers %v, want %v", wrapped, due, clk.Deadlines(), due)
+	}
+	clk.AdvanceTo(due)
+	if err := <-done; !errors.Is(err, errTimedOut) {
+		t.Fatal(err)
+	}
+}
+
+// slowHandshakeHalf is a half whose handshake the listener runs; the
+// handshake takes took on the fake clock.
+type slowHandshakeHalf struct {
+	*firstReadConn
+	clk      *timeshim.Fake
+	took     time.Duration
+	deadline time.Time
+}
+
+func (h *slowHandshakeHalf) HandshakeContext(ctx context.Context) error {
+	h.deadline, _ = ctx.Deadline()
+	h.clk.Advance(h.took)
+	return nil
+}
+
+// A half that WrapPipe returns unhandshaken is a handshake phase: it runs
+// under HandshakeTimeout from arrival, and the first record then gets its
+// whole FirstRecordTimeout.
+func TestWrapPipeHandshakeRestartsFirstRecord(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(1, 0))
+	const handshake, first = 10 * time.Second, 2 * time.Second
+	x, y := net.Pipe()
+	defer func() { _ = y.Close() }()
+	half := &slowHandshakeHalf{firstReadConn: &firstReadConn{Conn: x, reading: make(chan struct{})}, clk: clk, took: handshake - time.Second/2}
+	l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(clk)}, HandshakeTimeout: handshake, FirstRecordTimeout: first,
+		WrapPipe: WrapPipeFunc(func(context.Context, PipeIO, PipeHint) (PipeIO, error) {
+			return PipeIO{R: half}, nil
+		})})
+	defer func() { _ = l.Close() }()
+	arrival := clk.Now()
+	due := arrival.Add(half.took + first)
+	done := make(chan error, 1)
+	go func() {
+		done <- l.HandlePipe(t.Context(), PipeIO{R: &firstReadConn{Conn: x, reading: make(chan struct{})}}, PipeHint{})
+	}()
+	waitTestSignal(t, half.reading, "first read")
+	if !half.deadline.Equal(arrival.Add(handshake)) || atDeadline(clk, due) != 1 {
+		t.Fatalf("handshake deadline %v, want %v, read timers %v, want %v", half.deadline, arrival.Add(handshake), clk.Deadlines(), due)
 	}
 	clk.AdvanceTo(due)
 	if err := <-done; !errors.Is(err, errTimedOut) {
@@ -86,8 +130,9 @@ func TestAdmissionWaitsForBothHandshakes(t *testing.T) {
 	for _, outcome := range []string{"complete", "failed", "timeout"} {
 		t.Run(outcome, func(t *testing.T) {
 			clk := timeshim.NewFake(time.Unix(1, 0))
-			cfg := &Config{ClockDomain: NewClockDomain(clk), HandshakeTimeout: 10 * time.Second}
-			l := mustNewListener(&ListenerConfig{Config: cfg, Admission: &Admission{Peek: 1, PeekTimeout: time.Second,
+			cfg := &Config{ClockDomain: NewClockDomain(clk)}
+			const handshake = 10 * time.Second
+			l := mustNewListener(&ListenerConfig{HandshakeTimeout: handshake, Config: cfg, Admission: &Admission{Peek: 1, PeekTimeout: time.Second,
 				Decide: func(context.Context, CarrierInfo, []byte) Decision { t.Error("unexpected decision"); return Decision{} }}})
 			defer func() { _ = l.Close() }()
 			x, y := net.Pipe()
@@ -95,7 +140,7 @@ func TestAdmissionWaitsForBothHandshakes(t *testing.T) {
 			r := &activeHalf{Conn: x}
 			w := newEarlyExporterConn(x)
 			done := make(chan error, 1)
-			due := clk.Now().Add(cfg.HandshakeTimeout)
+			due := clk.Now().Add(handshake)
 			go func() { done <- l.HandlePipe(t.Context(), PipeIO{R: r, W: w}, PipeHint{}) }()
 			waitClockDeadline(t, clk, due)
 			clk.Advance(3 * time.Second)
@@ -126,8 +171,9 @@ func TestAdmissionWaitsForBothHandshakes(t *testing.T) {
 
 func TestAdmissionEitherHalfCanFail(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
-	cfg := &Config{ClockDomain: NewClockDomain(clk), HandshakeTimeout: 10 * time.Second}
-	l := mustNewListener(&ListenerConfig{Config: cfg, Admission: &Admission{Peek: 1, PeekTimeout: time.Second,
+	cfg := &Config{ClockDomain: NewClockDomain(clk)}
+	const handshake = 10 * time.Second
+	l := mustNewListener(&ListenerConfig{HandshakeTimeout: handshake, Config: cfg, Admission: &Admission{Peek: 1, PeekTimeout: time.Second,
 		Decide: func(context.Context, CarrierInfo, []byte) Decision { t.Error("unexpected decision"); return Decision{} }}})
 	defer func() { _ = l.Close() }()
 	x, y := net.Pipe()
@@ -135,7 +181,7 @@ func TestAdmissionEitherHalfCanFail(t *testing.T) {
 	r, w := newEarlyExporterConn(x), newEarlyExporterConn(x)
 	done := make(chan error, 1)
 	go func() { done <- l.HandlePipe(t.Context(), PipeIO{R: r, W: w}, PipeHint{}) }()
-	waitClockDeadline(t, clk, clk.Now().Add(cfg.HandshakeTimeout))
+	waitClockDeadline(t, clk, clk.Now().Add(handshake))
 	clk.Advance(2 * time.Second)
 	close(r.failed) // the write half never completes
 	if err := <-done; err == nil || l.Stats().Admission != (AdmissionStats{HandshakeFailed: 1}) {
@@ -143,15 +189,16 @@ func TestAdmissionEitherHalfCanFail(t *testing.T) {
 	}
 }
 
-func TestPresentationClockStartsAfterHandshake(t *testing.T) {
-	// The driver arms the earlier of the session and writer idle deadlines.
-	// Keep them distinct, and let the writer park before checking the clock.
-	const sessionTimeout = writerIdle / 2
+func TestSharedCarrierHasNoSessionClockBeforeClassification(t *testing.T) {
+	// The first-record clock starts at outer readiness. There is no
+	// session clock until the peer's first record identifies a bootstrap.
+	const sessionTimeout = 10 * time.Second
 	clk := timeshim.NewFake(time.Unix(1, 0))
-	cfg := &Config{ClockDomain: NewClockDomain(clk), HandshakeTimeout: 10 * time.Second}
-	l := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 6 * time.Second,
-		SessionConfig: func(context.Context, *CarrierInfo, any) (*Config, error) {
-			return &Config{HandshakeTimeout: sessionTimeout}, nil
+	cfg := &Config{ClockDomain: NewClockDomain(clk)}
+	l := mustNewListener(&ListenerConfig{HandshakeTimeout: sessionTimeout, Config: cfg, FirstRecordTimeout: 6 * time.Second,
+		SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
+			t.Error("selected session before classification")
+			return &Config{}, nil
 		}})
 	defer func() { _ = l.Close() }()
 	x, y := net.Pipe()
@@ -162,14 +209,10 @@ func TestPresentationClockStartsAfterHandshake(t *testing.T) {
 	go func() { done <- l.HandlePipe(t.Context(), NetPipe(h), PipeHint{}) }()
 	// A full parameters write can complete before the input gate opens.
 	readParamsRecord(t, y)
-	waitClockDeadline(t, clk, clk.Now().Add(writerIdle))
-	if atDeadline(clk, clk.Now().Add(sessionTimeout)) != 0 {
-		t.Fatal("session clock already running")
-	}
 	clk.Advance(3 * time.Second)
 	h.completeHandshake()
 	waitTestSignal(t, r.reading, "post-handshake read")
-	if atDeadline(clk, clk.Now().Add(sessionTimeout)) != 1 || atDeadline(clk, clk.Now().Add(6*time.Second)) != 1 {
+	if atDeadline(clk, clk.Now().Add(sessionTimeout)) != 0 || atDeadline(clk, clk.Now().Add(6*time.Second)) != 1 {
 		t.Fatalf("session and first record timers %v", clk.Deadlines())
 	}
 	_ = y.Close()

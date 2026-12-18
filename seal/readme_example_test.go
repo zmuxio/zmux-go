@@ -22,7 +22,7 @@ func Example_readme() {
 		}
 		defer func() { _ = l.Close() }()
 
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second) // a refused handshake gets no reply
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second) // a refused Hello gets no reply
 		defer cancel()
 		p, err := seal.Establish(ctx, carrier, &seal.ClientConfig{
 			Anchor: seal.PinAnchor(seal.StaticKeyID(nodePub)),

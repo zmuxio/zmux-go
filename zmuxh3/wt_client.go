@@ -218,7 +218,7 @@ func DialSession(ctx context.Context, t *Transport, rawURL string, h http.Header
 	tlsConf.NextProtos = []string{http3.NextProtoH3}
 	dial := t.DialAddr
 	if dial == nil {
-		dial = quic.DialAddr
+		dial = dialQUIC
 	}
 	qc, err := dial(setup, authority, tlsConf, wtQUICConfig(t.QUICConfig))
 	if err != nil {

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/zmuxio/zmux-go/internal/wire"
@@ -49,18 +48,22 @@ func TestDatagramMaxPayloadIsSendable(t *testing.T) {
 			}
 			// Queued before the peer's limits were known, too large for
 			// any record: dropped, and the next one still goes.
-			s.peerSeen = false
-			if err := s.SendDatagram(nil, 0, make([]byte, 70000)); !errors.Is(err, ErrNotNegotiated) {
+			s.exchange = awaitingBoth
+			if err := s.SendDatagram(nil, 0, make([]byte, 70000)); err == nil {
+				t.Fatal("accepted a payload larger than every possible record")
+			}
+			if err := s.SendDatagram(nil, 0, make([]byte, wire.MaxRecordSize-1)); err != nil {
 				t.Fatal(err)
 			}
-			s.peerSeen, s.bootSetup = true, true
+			s.exchange = exchanged
+			s.resolveDatagrams()
 			if err := s.SendDatagram(nil, 0, []byte("y")); err != nil {
 				t.Fatal(err)
 			}
 			if n := datagramFrames(t, s, p); n != 1 {
 				t.Fatalf("%d DATAGRAM frames after a too-large one, want 1", n)
 			}
-			if st := s.SessionStats(); st.DatagramsDroppedSend != 0 {
+			if st := s.SessionStats(); st.DatagramsDroppedSend != 1 {
 				t.Fatalf("DatagramsDroppedSend %d", st.DatagramsDroppedSend)
 			}
 		})
@@ -99,18 +102,19 @@ func TestDatagramAtRecordFloor(t *testing.T) {
 	if n := datagramFrames(t, s, p); n != 1 {
 		t.Fatalf("%d DATAGRAM frames sent, want 1", n)
 	}
-	s.peerSeen = false
-	if err := s.SendDatagram(nil, 0, make([]byte, 9000)); !errors.Is(err, ErrNotNegotiated) {
+	s.exchange = awaitingBoth
+	if err := s.SendDatagram(nil, 0, make([]byte, 9000)); err != nil {
 		t.Fatal(err)
 	}
-	s.peerSeen, s.bootSetup = true, true
+	s.exchange = exchanged
+	s.resolveDatagrams()
 	if err := s.SendDatagram(nil, 0, []byte("y")); err != nil {
 		t.Fatal(err)
 	}
 	if n := datagramFrames(t, s, p); n != 1 {
 		t.Fatalf("%d DATAGRAM frames after a too-large one, want 1", n)
 	}
-	if st := s.SessionStats(); st.DatagramsDroppedSend != 0 {
+	if st := s.SessionStats(); st.DatagramsDroppedSend != 1 {
 		t.Fatalf("DatagramsDroppedSend %d", st.DatagramsDroppedSend)
 	}
 	// Datagrams use lane zero, so a narrower alternate lane does not lower the bound.

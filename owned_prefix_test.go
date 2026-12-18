@@ -23,7 +23,7 @@ func TestClassifiedPrefixTransfersBacking(t *testing.T) {
 	b.Free = a.Free
 	p := PipeIO{R: io.NopCloser(bytes.NewReader(nil))}
 	p = withOwnedPrefix(p, &bytePrefix{view: a.Span(0, len(a.B)), next: &bytePrefix{view: b.Span(0, len(b.B)), end: io.EOF}})
-	f, class, err := readFirstRecord(p)
+	f, class, err := readFirstRecord(p, dispatchShared)
 	if err != nil || class != core.ClassSession {
 		t.Fatalf("class = %v, err = %v", class, err)
 	}

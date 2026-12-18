@@ -25,6 +25,7 @@ import (
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/seal"
 	"github.com/zmuxio/zmux-go/seal/proto"
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 func newKey(t *testing.T) *ecdh.PrivateKey {
@@ -179,10 +180,25 @@ func TestModesAndJoin(t *testing.T) {
 				}
 				return f.server.WrapPipe(ctx, p, h)
 			}
+			var calls, draws atomic.Int32
+			cfg := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, AllowRecordMode: anyMode,
+				Shaping: &zmux.ShapingPolicy{DirectionBudget: func(zmux.Role) func() shaping.Budget {
+					draws.Add(1)
+					return testHandshakeBudget
+				}}}
 			l, addr := listen(t, ctx, &zmux.ListenerConfig{
-				Config:   &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, AllowRecordMode: anyMode},
-				WrapPipe: zmux.WrapPipeFunc(wrap),
+				Config: cfg, WrapPipe: zmux.WrapPipeFunc(wrap),
+				SessionConfig: func(_ context.Context, r *zmux.SessionRequest) (*zmux.Config, error) {
+					calls.Add(1)
+					if peer, ok := r.Admitted.(*seal.Peer); !ok || peer.Value != "client 1" || !r.Info.Peer.IsValid() {
+						t.Error("session selection without committed peer or carrier address")
+					}
+					return cfg, nil
+				},
 			})
+			if draws.Load() != 0 {
+				t.Error("listener construction drew a budget")
+			}
 			carrier := func() zmux.PipeIO {
 				nc := dial(t, addr)
 				if mode == zmux.RecordBound {
@@ -224,10 +240,16 @@ func TestModesAndJoin(t *testing.T) {
 				t.Fatalf("AdmittedAs: %+v", v)
 			}
 			echo(t, ctx, c, s)
+			if calls.Load() != 1 || draws.Load() != 1 {
+				t.Errorf("Establish: %d config calls and %d draws", calls.Load(), draws.Load())
+			}
 			if _, err := c.AddPipe(ctx, zmux.NetPipe(dial(t, addr)), zmux.PipeOptions{}); err != nil {
 				t.Fatalf("join: %v", err)
 			}
 			echo(t, ctx, c, s)
+			if calls.Load() != 1 || draws.Load() != 1 {
+				t.Errorf("after Join: %d config calls and %d draws", calls.Load(), draws.Load())
+			}
 			if n := len(c.PipeStats()); n != 2 {
 				t.Fatalf("%d pipes", n)
 			}
@@ -613,5 +635,69 @@ func TestSealedCarrierLimitRefusedBeforeHandshake(t *testing.T) {
 	cerr, serr := establishErrs(t, ctx, &f.client, &f.server, cl, sv)
 	if cerr == nil || !strings.Contains(cerr.Error(), "record limit 1000") || serr == nil {
 		t.Fatalf("not refused naming the limit: %v / %v", cerr, serr)
+	}
+}
+
+func TestSealedSessionUsesOuterTLS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	f := newFixture(t)
+	cert := testCert(t)
+	l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: &f.server,
+		SessionConfig: func(_ context.Context, r *zmux.SessionRequest) (*zmux.Config, error) {
+			if r.Info.TLS == nil || !r.Info.TLS.HandshakeComplete || r.Admitted.(*seal.Peer).Value != "client 1" {
+				t.Error("missing TLS or committed peer")
+			}
+			return &zmux.Config{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	a, b := net.Pipe()
+	client := tls.Client(a, &tls.Config{InsecureSkipVerify: true})
+	server := tls.Server(b, &tls.Config{Certificates: []tls.Certificate{cert}})
+	done := make(chan error, 1)
+	go func() { done <- l.HandlePipe(ctx, zmux.NetPipe(server), zmux.PipeHint{}) }()
+	p, err := seal.Establish(ctx, zmux.NetPipe(client), &f.client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := zmux.TerminatedTLS(p); ok {
+		t.Error("outer TLS forwarded through the sealed carrier")
+	}
+	c, err := zmux.Start(ctx, p, zmux.RoleClient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Abort(0, "")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLaneSkipsSessionConfig(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	f := newFixture(t)
+	l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: &f.server,
+		SessionConfig: func(context.Context, *zmux.SessionRequest) (*zmux.Config, error) {
+			t.Error("lane requested a new session")
+			return nil, errors.New("no session")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	a, b := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- l.HandlePipe(ctx, zmux.NetPipe(b), zmux.PipeHint{}) }()
+	// Enough to classify a lane, cut short before it could attach.
+	_, err = a.Write([]byte{0x16, 0xba})
+	_ = a.Close()
+	if err != nil || <-done == nil {
+		t.Fatal("unexpected lane result", err)
 	}
 }

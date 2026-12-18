@@ -38,9 +38,14 @@ type Config struct {
 	// EarlyRemembered are the peer parameters remembered from an earlier
 	// session: a client sends early streams in carrier early data under
 	// them; nil: none.
-	EarlyRemembered *wire.Params
-	ShapeFactory    Factory // initial factory, installed with ShapeBudget
-	SessionPolicy   SessionPolicy
+	EarlyRemembered   *wire.Params
+	HandshakeDeadline *time.Time // listener deadline including time spent selecting the session
+	ShapeFactory      Factory    // initial factory, installed with ShapeBudget
+	SessionPolicy     SessionPolicy
+	// HoldHandshake leaves the handshake deadline unarmed until
+	// ArmHandshake: a listener's provisional session, whose setup judges
+	// the deadline until the session adopts its carrier.
+	HoldHandshake bool
 	// Test hooks; never set from production configuration.
 	Test TestHooks
 	// UniTarget: see StagedUni.

@@ -39,6 +39,7 @@ func TestInboundJoinWithdrawalBeforeClaim(t *testing.T) {
 					wait.ctx = first
 				}
 				handled, added := make(chan error, 1), make(chan error, 1)
+				bp := e.lst.newBootstrap(wait)
 				go func() {
 					defer wait.release()
 					handled <- e.lst.classify(t.Context(), PipeHint{}, wait)
@@ -56,7 +57,7 @@ func TestInboundJoinWithdrawalBeforeClaim(t *testing.T) {
 				if err := <-handled; err == nil {
 					t.Error("withdrawn join succeeded")
 				}
-				if wait.boot != nil {
+				if bp.driver != nil {
 					t.Error("classified carrier retained its provisional bootstrap")
 				}
 				if err := <-added; err == nil {

@@ -153,7 +153,7 @@
 // Config.ClockDomain (nil is the process default) supplies session time,
 // including deadlines, RTT, rate estimates, controller waits and protocol
 // linger. The listener uses it for admission, carrier setup, split pairing,
-// the first record and Join. SessionConfig may inherit the listener's
+// the first record and Join. OfferConfig and SessionConfig may inherit the listener's
 // domain or return the same one. A timeshim.Fake can drive these timers.
 //
 // Host time bounds physical I/O, including net.Conn deadlines, dial,

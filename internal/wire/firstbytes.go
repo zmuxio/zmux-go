@@ -125,7 +125,7 @@ var (
 )
 
 // FirstRecordKind is the full test of the start of a first record on a
-// byte stream (SPEC.md Section 6.2): a Size in any of its encodings of at
+// byte stream: a Size in any of its encodings of at
 // least 9 and at most limit, then the whole frame type of
 // QX_TRANSPORT_PARAMETERS, or of PIPE_LANE when acceptLane is set. It
 // decides as soon as b allows.

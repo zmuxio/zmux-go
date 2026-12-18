@@ -536,7 +536,7 @@ func (s *Session) spreadETATarget(d *decision, st *Stream) *Pipe {
 }
 
 // reorderBudget takes the spread of T and the minimum of X over the
-// same usable pipes, including tiers that cannot yet send (Section 13.2).
+// same usable pipes, including tiers that cannot yet send.
 // Only the service sum includes all live outbound pipes.
 func (s *Session) reorderBudget(g *gate, room uint64) (budget, common float64) {
 	var sum, lo, hi float64

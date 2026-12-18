@@ -186,8 +186,7 @@ type Pipe struct {
 	FateGroup uint64
 	Priority  uint64
 	Direction uint8 // 0 up, 1 down, 2 bidi
-	// Status is 0 available, 1 standby or 2 held (MULTIPATH.md Section
-	// 9.1); Accept refuses 2 with a first batch.
+	// Status is 0 available, 1 standby or 2 held; Accept refuses 2 with a first batch.
 	Status uint8
 }
 

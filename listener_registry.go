@@ -1,6 +1,7 @@
 package zmux
 
 import (
+	"context"
 	"hash/maphash"
 	"slices"
 	"sync"
@@ -18,61 +19,141 @@ type sessionRegistry struct {
 }
 
 type liveShard struct {
-	sessions map[*Conn]bool // under mu
+	sessions map[*Conn]*sessionTicket // under mu
 	mu       sync.Mutex
 }
 
-type pendingLocator struct {
-	done        chan struct{}
-	joinTimeout time.Duration
-}
-
 type locatorShard struct {
-	sessions map[string]*Conn // under mu
-	// pending: the Locators of sessions whose parameters went out before
-	// they were registered (Listener.present); closed once registered or
-	// dropped (under mu).
-	pending map[string]pendingLocator
+	// Every locator names the ticket of its session. An offer enters its
+	// locator before a peer can see it; the session takes it over when it
+	// registers.
+	tickets map[string]*sessionTicket // under mu
 	mu      sync.RWMutex
 }
 
-// presented records k as the Locator of a session whose parameters go out
-// before it is registered: a peer that read them may join before the
-// session is registered, and its join waits (awaitPresented). The
-// returned end, called once the session is registered or dropped, ends
-// the wait; it is idempotent.
-func (r *sessionRegistry) presented(k string, timeout time.Duration) func() {
+// A sessionTicket is a new session's one place in the registry, from the
+// offer that presents its locator (or its registration, without one) to
+// publication or refusal. Join and lane waiters wait on it once and take
+// the session with the result.
+type sessionTicket struct {
+	sh   *locatorShard // the presented locator's shard; nil without one
+	key  string
+	done chan struct{} // closed once resolved
+	mu   sync.Mutex
+	c    *Conn // the session, once registered (mu)
+	err  error // a registered session's refusal (mu, final once done)
+	over bool  // resolved (mu)
+}
+
+// ticketState is what a waiter reads of a ticket.
+type ticketState uint8
+
+const (
+	ticketPending   ticketState = iota // presenting or registered, unpublished
+	ticketPublished                    // c is published
+	ticketRefused                      // c refused itself (err)
+	ticketDropped                      // the presentation ended without a session
+)
+
+// ticketView is one read of a ticket: conn is the session for
+// ticketPublished and ticketRefused, err the refusal for ticketRefused.
+type ticketView struct {
+	conn  *Conn
+	err   error
+	state ticketState
+}
+
+// presented enters the ticket of the locator k, which an offer is about
+// to present.
+func (r *sessionRegistry) presented(k string) *sessionTicket {
+	t := &sessionTicket{key: k, done: make(chan struct{})}
 	if k == "" {
-		return func() {}
+		return t
 	}
 	sh := r.index(k)
-	done := make(chan struct{})
+	t.sh = sh
 	sh.mu.Lock()
-	if sh.pending == nil {
-		sh.pending = make(map[string]pendingLocator)
+	if sh.tickets == nil {
+		sh.tickets = make(map[string]*sessionTicket)
 	}
-	sh.pending[k] = pendingLocator{done, timeout}
+	sh.tickets[k] = t
 	sh.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			sh.mu.Lock()
-			if sh.pending[k].done == done {
-				delete(sh.pending, k)
-			}
-			sh.mu.Unlock()
-			close(done)
-		})
+	return t
+}
+
+func (t *sessionTicket) conn() *Conn {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.c
+}
+
+// state reads the ticket with the session it names.
+func (t *sessionTicket) state() ticketView {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch {
+	case !t.over:
+		return ticketView{conn: t.c, state: ticketPending}
+	case t.c == nil:
+		return ticketView{state: ticketDropped}
+	case t.err != nil:
+		return ticketView{conn: t.c, err: t.err, state: ticketRefused}
+	}
+	return ticketView{conn: t.c, state: ticketPublished}
+}
+
+// drop ends a presentation that no session registered; a registered
+// session's ticket is resolved by its publication or refusal.
+func (t *sessionTicket) drop() {
+	if t.resolve(nil, false) && t.sh != nil {
+		t.sh.mu.Lock()
+		if t.sh.tickets[t.key] == t {
+			delete(t.sh.tickets, t.key)
+		}
+		t.sh.mu.Unlock()
 	}
 }
 
-// joinTarget snapshots the session and any pending registration together.
-// Even before publication the target's join timeout is already known.
-func (r *sessionRegistry) joinTarget(k string) (*Conn, pendingLocator) {
+// reject resolves a registered session's ticket as refused.
+func (t *sessionTicket) reject() {
+	if t != nil {
+		t.resolve(errRefused, true)
+	}
+}
+
+// resolve ends the ticket once: registered says whether it is the
+// session's (publication or refusal) or the presentation's to end.
+func (t *sessionTicket) resolve(err error, registered bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.over || (t.c != nil) != registered {
+		return false
+	}
+	t.over, t.err = true, err
+	close(t.done)
+	return true
+}
+
+// wait waits once for the ticket's resolution, up to timer, ctx, stop or
+// end (nil: none).
+func (t *sessionTicket) wait(ctx context.Context, timer <-chan time.Time, stop, end <-chan struct{}) ticketView {
+	select {
+	case <-t.done:
+		return t.state()
+	case <-timer:
+	case <-ctx.Done():
+	case <-stop:
+	case <-end:
+	}
+	return ticketView{state: ticketPending}
+}
+
+// joinTarget is the ticket a Join's locator names, nil if none.
+func (r *sessionRegistry) joinTarget(k string) *sessionTicket {
 	sh := r.index(k)
 	sh.mu.RLock()
 	defer sh.mu.RUnlock()
-	return sh.sessions[k], sh.pending[k]
+	return sh.tickets[k]
 }
 
 func (r *sessionRegistry) owner(c *Conn) *liveShard {
@@ -83,20 +164,22 @@ func (r *sessionRegistry) index(k string) *locatorShard {
 	return &r.loc[maphash.String(r.seed, k)%registryShards]
 }
 
+// lookup is the registered session k names, nil if none.
 func (r *sessionRegistry) lookup(k string) *Conn {
-	sh := r.index(k)
-	sh.mu.RLock()
-	defer sh.mu.RUnlock()
-	return sh.sessions[k]
+	if t := r.joinTarget(k); t != nil {
+		return t.conn()
+	}
+	return nil
 }
 
-func (r *sessionRegistry) bind(c *Conn, k string) {
+// bind points k at the ticket of its registered session c.
+func (r *sessionRegistry) bind(c *Conn, t *sessionTicket, k string) {
 	sh := r.index(k)
 	sh.mu.Lock()
-	if sh.sessions == nil {
-		sh.sessions = make(map[string]*Conn)
+	if sh.tickets == nil {
+		sh.tickets = make(map[string]*sessionTicket)
 	}
-	sh.sessions[k] = c
+	sh.tickets[k] = t
 	sh.mu.Unlock()
 	if !slices.Contains(c.lstLocs, k) {
 		c.lstLocs = append(c.lstLocs, k)
@@ -106,49 +189,58 @@ func (r *sessionRegistry) bind(c *Conn, k string) {
 func (r *sessionRegistry) unbind(c *Conn, k string) {
 	sh := r.index(k)
 	sh.mu.Lock()
-	if sh.sessions[k] == c {
-		delete(sh.sessions, k)
+	if t := sh.tickets[k]; t != nil && t.conn() == c {
+		delete(sh.tickets, k)
 	}
 	sh.mu.Unlock()
 }
 
-func (l *Listener) register(c *Conn, locator []byte) bool {
+// register makes c the session of t, the ticket its bootstrap presented
+// (nil: none), and returns the ticket. Publication or refusal resolves
+// it; Join and lane waiters take c with that result.
+func (l *Listener) register(c *Conn, t *sessionTicket, locator []byte) *sessionTicket {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	if l.stopCtx.Err() != nil {
-		return false
+		return nil
+	}
+	if t == nil {
+		t = &sessionTicket{done: make(chan struct{})}
 	}
 	r := &l.registry
 	sh := r.owner(c)
 	sh.mu.Lock()
 	if sh.sessions == nil {
-		sh.sessions = make(map[*Conn]bool)
+		sh.sessions = make(map[*Conn]*sessionTicket)
 	}
-	sh.sessions[c] = false // provisional until backlog publication
+	t.mu.Lock()
+	t.c = c
+	t.mu.Unlock()
+	sh.sessions[c] = t
 	if len(locator) > 0 {
-		r.bind(c, string(locator))
+		r.bind(c, t, string(locator))
 	}
 	sh.mu.Unlock()
-	return true
+	return t
 }
 
-// publish marks an established bootstrap eligible for the Shutdown snapshot.
+// publish resolves the ticket of c and makes the session eligible for
+// Shutdown in the same transition. Writers hold both the session lock
+// and the live shard.
 func (r *sessionRegistry) publish(c *Conn) bool {
 	sh := r.owner(c)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	if _, ok := sh.sessions[c]; !ok {
-		return false
-	}
-	sh.sessions[c] = true
-	return true
+	t, ok := sh.sessions[c]
+	return ok && t.resolve(nil, true)
 }
+
 func (r *sessionRegistry) snapshot(publishedOnly bool) (cs []*Conn) {
 	for i := range r.live {
 		sh := &r.live[i]
 		sh.mu.Lock()
-		for c, published := range sh.sessions {
-			if published || !publishedOnly {
+		for c, t := range sh.sessions {
+			if !publishedOnly || t.state().state == ticketPublished {
 				cs = append(cs, c)
 			}
 		}
@@ -179,8 +271,8 @@ func (l *Listener) addLocator(c *Conn, loc []byte) {
 	sh := r.owner(c)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	if _, ok := sh.sessions[c]; ok && l.stopCtx.Err() == nil {
-		r.bind(c, string(loc))
+	if t, ok := sh.sessions[c]; ok && l.stopCtx.Err() == nil {
+		r.bind(c, t, string(loc))
 	}
 }
 

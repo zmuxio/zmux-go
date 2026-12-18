@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/core"
@@ -108,6 +109,9 @@ func (l *Liveness) core() (core.Liveness, error) {
 // 0 and a DeadTimeout that is off included), and a derived DeadTimeout is zero, so that SetLiveness with
 // the result changes nothing.
 func (c *Conn) Liveness() Liveness {
+	if !c.ok() {
+		return Liveness{}
+	}
 	var cl core.Liveness
 	c.locked(func() { cl = c.s.Liveness() })
 	off := func(d core.Duration) time.Duration {
@@ -137,6 +141,9 @@ func (c *Conn) Liveness() Liveness {
 // (PipeOptions.Liveness, PipeUpdate.Liveness) keep winning; every other
 // pipe, and those joined later, follow the new values. Nothing is sent.
 func (c *Conn) SetLiveness(l Liveness) error {
+	if !c.ok() {
+		return net.ErrClosed
+	}
 	cl, err := l.core()
 	if err != nil {
 		return err
@@ -220,6 +227,9 @@ func (l PipeLiveness) core() (core.PipeLiveness, error) {
 // value, one above MaxStreamCredit or a raise that the listener's memory
 // budget cannot cover returns ErrInvalidConfig and changes neither limit.
 func (c *Conn) RaiseIncomingStreams(bidi, uni int64) error {
+	if !c.ok() {
+		return net.ErrClosed
+	}
 	if bidi < 0 || uni < 0 || bidi > MaxStreamCredit || uni > MaxStreamCredit {
 		return fmt.Errorf("%w: RaiseIncomingStreams %d, %d outside [0, MaxStreamCredit]", ErrInvalidConfig, bidi, uni)
 	}

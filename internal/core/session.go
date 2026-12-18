@@ -34,7 +34,7 @@ func (s State) String() string { return stateNames[s] }
 type Features struct {
 	Role, GoAway, Preamble, Priority, Family, Multipath, PipeAck, Resume bool
 	// AckTime: PIPE_ACK carries ACK Time (both sent zmux_ack_time and
-	// PIPE_ACK is in use, MULTIPATH.md Section 6.2).
+	// PIPE_ACK is in use).
 	AckTime     bool
 	PeerQuality bool
 	// LanesOut: lanes available toward the peer (we may open them).
@@ -100,13 +100,12 @@ type Session struct {
 	published      *logicalMemory
 	sendMemory     *budgetAllowance
 	*packetQueues
-	flightMemory    *budgetAllowance
-	externalReaders int64 // reader attribution, protected by flightMemory.mu
-	history         *historyFunding
-	datagramMemory  *budgetAllowance
-	shp             *shapeSess // nil until a Shaper is set
-	sched           scheduler
-	q               sessQuality
+	readers        readerAccount
+	history        *historyFunding
+	datagramMemory *budgetAllowance
+	shp            *shapeSess // nil until a Shaper is set
+	sched          scheduler
+	q              sessQuality
 	*streamQueues
 
 	pendingPeers []*PeerJoin
@@ -124,7 +123,8 @@ type Session struct {
 	pollRequests     []PollRequest
 	wakes            []*Signal
 	actions          []Action
-	estW             *[]*Signal
+	estW             chan struct{}
+	pendingParams    *parameterReservation // consumed by the sole terminal observation
 
 	closeFr          closeFrame
 	policy           SessionPolicy
@@ -150,6 +150,7 @@ type Session struct {
 	capacitySeq      uint64
 	now              Time
 	start            Time
+	establishedAt    Time
 	// Peer limits for sending.
 	peerMaxRecord    uint64
 	peerMaxDgram     uint64
@@ -173,18 +174,14 @@ type Session struct {
 	secretSet         bool // SetJoinSecret supplied the deferred PSK
 	declared          bool // pipe 0 is known end to end
 	greaseFirst       bool
-	paramsPresented   bool // PresentParams fixed the parameters
 	closedEmitted     bool
-	preSuspend        State     // the state before the suspension, restored at its end
-	firstHeld         bool      // pipe 0 writes nothing until ReleaseFirstFlight
-	hsHeld            bool      // the handshake timeout waits for StartHandshakeClock
-	bootSetup         bool      // the record with pipe 0's parameters was written
+	firstHeld         bool // pipe 0 writes nothing until ReleaseFirstFlight
+	exchange          parameterExchange
 	bootPhase         holdState // the bootstrap activation hold (active_hold.go)
 	earlyAccepted     bool
 	carrierEarlyIn    bool // the bootstrap carrier delivers early data not yet confirmed by its handshake
 	earlyPlainContext bool // the carrier bound that early data to a plain QMux resumption context
 	copyMaxData       bool
-	peerSeen          bool
 	peerZmux          bool
 }
 
@@ -284,6 +281,7 @@ type pathCounters struct {
 
 type localCount struct {
 	next            uint64 // next stream index to allocate
+	announced       uint64 // next index whose first frame may be emitted
 	reserved        uint64 // provisional streams: opened by the application, no identifier yet
 	limit           uint64 // peer's MAX_STREAMS
 	blocked         uint64 // limit at which STREAMS_BLOCKED was queued (+1)
@@ -390,11 +388,9 @@ func New(cfg Config, now Time) *Session {
 
 		s.conn.rx.account.memory.credit = int64(l.InitialMaxData * receiveCreditCost)
 		s.sendMemory = newBudgetAllowance(cfg.Budget, sendWorkingSpace)
-		s.flightMemory = newBudgetAllowance(cfg.Budget, int64(cfg.joinHold))
-
-		s.flightMemory.kind = carrierAllowance
-
 		cfg.Budget.mu.Lock()
+		s.readers.floor = int64(cfg.joinHold)
+		cfg.Budget.changeReaders(0, s.readers.floor, s.readers.floor)
 		cfg.Budget.outstanding += l.InitialMaxData
 		s.registerReceiver()
 		cfg.Budget.generation++
@@ -418,14 +414,18 @@ func New(cfg Config, now Time) *Session {
 	}
 	s.budget.tokens = budgetCap
 	s.budget.last = now
-	s.timers = timers{handshake: now.Add(cfg.HandshakeTimeout), linger: Never, grace: Never, writeLost: Never}
+	handshake := now.Add(cfg.HandshakeTimeout)
+	if cfg.HandshakeDeadline != nil {
+		handshake = Time(cfg.HandshakeDeadline.Sub(cfg.ClockOrigin))
+	}
+	s.timers = timers{handshake: handshake, linger: Never, grace: Never, writeLost: Never}
 	if cfg.EarlyCarrier && cfg.EarlyPlainQMux && cfg.EarlyRemembered != nil &&
 		!cfg.EarlyRemembered.HasZmuxEvidence() && s.earlyAllowed() {
 		s.startEarly(*cfg.EarlyRemembered)
 	}
 
-	if s.firstHeld = cfg.HoldFirstFlight; s.firstHeld {
-		s.timers.handshake = Never // it runs from the release
+	if s.firstHeld = cfg.HoldFirstFlight; s.firstHeld || cfg.HoldHandshake {
+		s.timers.handshake = Never // it runs from the release or ArmHandshake
 	}
 	return s
 }
@@ -474,13 +474,18 @@ func (s *Session) State() State { return s.state }
 func (s *Session) Err() *SessionError { return s.err }
 
 // Features returns the features in use (valid once established).
-func (s *Session) Features() Features { return s.feat }
+func (s *Session) Features() Features {
+	if !s.Established() {
+		return Features{}
+	}
+	return s.feat
+}
 
 // Role returns the resolved role and whether it is known.
 func (s *Session) Role() (Role, bool) { return s.role, s.roleKnown }
 
-// PeerParams returns the peer's parameters once established.
-func (s *Session) PeerParams() (*wire.Params, bool) { return &s.peer, s.peerSeen }
+// PeerParams returns the validated peer parameters, even if our write is pending.
+func (s *Session) PeerParams() (*wire.Params, bool) { return &s.peer, s.hasPeer() }
 
 // LocalParams returns what the endpoint sends.
 func (s *Session) LocalParams() *wire.Params { return &s.cfg.Local }
@@ -517,30 +522,95 @@ func (s *Session) endSuspension() {
 	}
 }
 
-// Established reports whether the peer's parameters were processed.
-func (s *Session) Established() bool { return s.peerSeen }
+// Both orders of the exchange converge here. Only processing valid peer
+// parameters and a successful local write advance it. A submitted batch,
+// an ACK or the disappearance of a pipe cannot complete the handshake.
+type parameterExchange uint8
 
-// paramsOut reports that pipe 0's record with the local parameters was
-// written, or that pipe 0 has no outbound half to write it on.
-func (s *Session) paramsOut() bool {
-	if s.bootSetup {
-		return true
+const (
+	awaitingBoth parameterExchange = iota
+	awaitingLocal
+	awaitingPeer
+	exchanged
+)
+
+func (s *Session) hasPeer() bool { return s.exchange == awaitingLocal || s.exchange == exchanged }
+
+// Established reports successful completion of both sides of the exchange.
+func (s *Session) Established() bool { return s.exchange == exchanged }
+
+// EstablishedAt is the commit time, valid when Established reports true.
+func (s *Session) EstablishedAt() Time { return s.establishedAt }
+
+func (s *Session) parametersWritten() {
+	if s.state != StateEstablishing || s.expireHandshake() {
+		return
 	}
-	p := s.pipe(0)
-	return p == nil || p.out == nil
+	switch s.exchange {
+	case awaitingBoth:
+		s.exchange = awaitingPeer
+	case awaitingLocal:
+		s.establish()
+	case awaitingPeer, exchanged:
+	}
 }
 
-// handshakeDone reports establishment in the sense of SPEC.md Section 6.1
-// step 3, which ends the handshake timeout: the local parameters were
-// written and the peer's processed.
-func (s *Session) handshakeDone() bool { return s.peerSeen && s.paramsOut() }
+// establish is the single commit of the exchange. Peer parameters already
+// determine how to decode input, including an ACK of a still pending write.
+// Only a successful commit starts the path layer and session clocks.
+func (s *Session) establish() {
+	if s.state != StateEstablishing || s.expireHandshake() {
+		return
+	}
+	if s.feat.Multipath {
+		if err := s.startMultipath(); err != nil {
+			s.failLocal(err)
+			return
+		}
+	}
+	s.exchange = exchanged
+	s.establishedAt = s.now
+	s.timers.handshake = Never
+	s.enterService()
+	s.timers.lastKeepRef = -1
+	s.noteActivity(s.now)
+	s.emit(Event{Kind: EvEstablished, Features: s.feat, Role: s.role})
+	if s.mp != nil {
+		if p := s.pipe(0); p != nil && p.mp.keepalivePeer {
+			s.holdChanged(p, false, false, false)
+		}
+	}
+	s.wakeEstablishment()
+	// Frames can arrive while the carrier still owes completion of our
+	// parameters. Only now can the application consume the queued input.
+	s.WakeAcceptWaiters(true)
+	s.WakeAcceptWaiters(false)
+	if d := s.dg; d != nil && len(d.recv) > 0 {
+		for _, w := range d.recvW {
+			s.wake(w)
+		}
+	}
+	s.wakeCapacityWaiters()
+	s.resolveDatagrams()
+	s.noteDatagramPath()
+	s.wakeAllWriters()
+	s.wakeOpeners()
+}
+
+// A GOAWAY fence survives both the parameter exchange and a suspension.
+func (s *Session) enterService() {
+	s.state = StateActive
+	if s.ga.sent || s.ga.received {
+		s.state = StateDraining
+	}
+}
 
 func (s *Session) isClosing() bool { return s.state >= StateClosing }
 
 // transportLive reports whether the session still does transport work:
 // before CLOSING, and while a graceful close's CONNECTION_CLOSE waits for
-// the PIPE_ACK coverage of what was handed to the carriers (SPEC.md
-// Section 6.5 step 1). Then records still go (acknowledgements, path
+// the PIPE_ACK coverage of what was handed to the carriers.
+// Then records still go (acknowledgements, path
 // frames, credit, reinjected and queued data), received ones are counted
 // and acknowledged, the path layer's timers run and a failed pipe's
 // records are reinjected; only the application's new writes and opens are
@@ -553,13 +623,11 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	s.peer = *p
 
 	if !p.IsZmux() {
-		// A plain QMux peer (SPEC.md Section 5.5): its other zmux
+		// A plain QMux peer: its other zmux
 		// parameters, validated as sent, take part in nothing.
 		s.peer.Has &^= wire.HasAnyZmux
 		p = &s.peer
 	}
-	s.peerSeen = true
-	s.wakeCapacityWaiters() // an unopened stream's credit is the peer's initial window
 	s.peerZmux = p.IsZmux()
 	if s.peerZmux {
 		// The initial probe may have charged the plain QMux sliding window.
@@ -651,60 +719,48 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 	if err := s.earlyOutcome(); err != nil {
 		return err
 	}
-	for _, st := range s.streams {
-		st.applyPeerParams()
-	}
 	if f.Acked() {
 		s.ack = newAckState(s)
 	}
 	if f.Multipath {
-		if err := s.startMultipath(); err != nil {
-			return err
-		}
+		s.prepareMultipath()
 	} else if s.cfg.PSK != nil {
-		// No secret will be derived: a deferred PSK this session holds is dropped.
+		// The peer ruled out this source. A deferred key is ours to erase.
 		if s.secretSet {
 			clear(s.cfg.PSK)
 		}
 		s.cfg.PSK, s.secretSet = nil, false
 	}
-	if s.state == StateEstablishing {
-		s.state = StateActive
+	if s.exchange == awaitingPeer {
+		s.establish()
+	} else {
+		s.exchange = awaitingLocal
+		s.wakeAllWriters()
 	}
-	if s.paramsOut() {
-		s.timers.handshake = Never
+	for _, st := range s.streams {
+		st.applyPeerParams()
 	}
-	s.noteActivity(s.now)
-	s.timers.lastKeepRef = -1
-	s.emit(Event{Kind: EvEstablished, Features: *f, Role: s.role})
-	s.noteDatagramPath()
-	s.wakeEstablishment()
-	s.wakeAllWriters()
-	s.wakeOpeners()
 	return nil
 }
 
-// The establishment list has no use after negotiation.
+// All callers wait for the same transition. Cancelled callers leave no
+// registration behind, even on a long-running bootstrap.
 func (s *Session) wakeEstablishment() {
-	if s.estW == nil {
-		return
+	if s.estW != nil {
+		close(s.estW)
+		s.estW = nil
 	}
-	for _, w := range *s.estW {
-		s.wake(w)
-	}
-	s.estW = nil
 }
 
-// WaitEstablished registers sig until establishment or close.
-func (s *Session) WaitEstablished(sig *Signal) bool {
-	if s.peerSeen || s.isClosing() {
-		return true
+// WaitEstablished returns nil when establishment or close is observable.
+func (s *Session) WaitEstablished() <-chan struct{} {
+	if s.Established() || s.isClosing() {
+		return nil
 	}
 	if s.estW == nil {
-		s.estW = new([]*Signal)
+		s.estW = make(chan struct{})
 	}
-	*s.estW = append(*s.estW, sig)
-	return false
+	return s.estW
 }
 
 // idleTimeout is the effective idle timeout.
@@ -833,38 +889,23 @@ func (s *Session) Close(code uint64, reason []byte) {
 		&closeFrame{app: true, code: code, reason: []byte(phrase)})
 }
 
-// CloseNoError closes the session with a transport CONNECTION_CLOSE of
-// NO_ERROR: an endpoint that ends a session the peer has its parameters
-// for, before it started.
-func (s *Session) CloseNoError() {
-	s.closeTransport(&SessionError{Kind: CloseTransport, Code: wire.NoError})
+// CloseTransport sends a transport close before the session starts.
+func (s *Session) CloseTransport(code uint64) {
+	s.closeTransport(&SessionError{Kind: CloseTransport, Code: code})
+}
+
+// CancelSetup requests a transport close unless the absolute handshake
+// deadline has already won, in which case the carrier ends silently.
+func (s *Session) CancelSetup() {
+	if !s.expireHandshake() {
+		s.CloseTransport(wire.NoError)
+	}
 }
 
 // FailInternal closes the session with a transport INTERNAL_ERROR carrying
 // reason: a local failure outside the protocol.
 func (s *Session) FailInternal(reason string) {
 	s.failLocal(&wire.Error{Code: wire.InternalError, Reason: reason})
-}
-
-// HoldHandshakeClock stops the handshake timeout of a session made while a
-// secure carrier's handshake runs; StartHandshakeClock starts it at that
-// carrier's commit point (Gate.Commit): time in the carrier's
-// handshake and its Commit is not charged to the session.
-func (s *Session) HoldHandshakeClock() {
-	if s.state == StateEstablishing && !s.firstHeld {
-		s.timers.handshake, s.hsHeld = Never, true
-	}
-}
-
-// StartHandshakeClock starts a held handshake timeout from now.
-func (s *Session) StartHandshakeClock(now Time) {
-	s.SetNow(now)
-	if s.hsHeld {
-		s.hsHeld = false
-		if s.state < StateClosing && !s.handshakeDone() {
-			s.timers.handshake = now.Add(s.cfg.HandshakeTimeout)
-		}
-	}
 }
 
 // EndInternal ends a failed drive immediately. Cleanup releases owned state
@@ -962,7 +1003,7 @@ func (s *Session) finishClose() {
 		case p.in != nil && p.in.ccRead && p.in.ended:
 			// The peer's CONNECTION_CLOSE and then its end were read before
 			// closePipeIfDone ran: the carrier closes gracefully as it
-			// would have (SPEC.md Section 6.5 step 4), not by an abort.
+			// would have, not by an abort.
 			p.in.closed = true
 			s.act(Action{Kind: ActClose, Pipe: p.id, Dir: DirBidi, After: s.lingerTimeout()})
 		default:
@@ -992,7 +1033,7 @@ func (s *Session) finishClose() {
 		s.history.base.close()
 		s.history.growth.close()
 	}
-	s.flightMemory.close()
+	s.closeReaders()
 	s.sendMemory.close()
 	s.PublishMemory()
 	s.wakeAll()
@@ -1080,21 +1121,24 @@ func (s *Session) wakeAllWriters() {
 	}
 }
 
-// wakePipe publishes output permissions for the pipe's eligible lanes.
-func (s *Session) wakePipe(p *Pipe) {
-	blocked := false
+// wakePipe publishes output permissions for the pipe's eligible lanes and
+// reports whether it woke a writer.
+func (s *Session) wakePipe(p *Pipe) bool {
+	blocked, woke := false, false
 	for _, l := range p.out.lanes {
 		if s.writeWorkOn(p, l) {
 			if l.notWritable {
 				blocked = true
 			} else {
 				s.wakeLaneWriter(p, l)
+				woke = true
 			}
 		}
 	}
 	if blocked && p.mp != nil {
 		s.armPathDeadline(p, pathStall)
 	}
+	return woke
 }
 
 // wakeLaneWriter wakes the writer of lane l of the outbound pipe p.

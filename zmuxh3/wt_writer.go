@@ -33,7 +33,7 @@ func (w *wtWriter[S]) WriteBuffers(bufs [][]byte) (int, error) {
 }
 
 func (w *wtWriter[S]) Close() error {
-	err := w.send.CloseInterrupting(w.s, w.interrupt)
+	err := w.send.Close(w.s, w.interrupt)
 	w.end.Do(w.lease.HalfEnded)
 	return err
 }

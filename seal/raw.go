@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/zmuxio/zmux-go"
@@ -149,6 +150,8 @@ func (r *channelReader) SendChannelDatagramUntil(b []byte, deadline time.Time) e
 type rawWriter struct {
 	io.WriteCloser
 	rawCommon
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func newRawWriter(w io.WriteCloser, c rawCommon) io.WriteCloser {
@@ -253,6 +256,12 @@ func (w *rawWriter) WriteBuffers(bufs [][]byte) (int, error) {
 		return int(n), err
 	}
 	return carrier.WriteFlat(w.WriteCloser, bufs)
+}
+
+// Close also owns the fallback for a separate half without CloseWriter.
+func (w *rawWriter) Close() error {
+	w.closeOnce.Do(func() { w.closeErr = w.WriteCloser.Close() })
+	return w.closeErr
 }
 
 // CloseWrite ends the sending direction where the carrier can.

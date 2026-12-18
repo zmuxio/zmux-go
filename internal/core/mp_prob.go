@@ -205,7 +205,7 @@ func (s *Session) probationFailed(p *Pipe) {
 // An explicitly selected receive-only pipe waits for its next valid record.
 func (s *Session) RevalidatePipes(id uint64, all bool, now Time) error {
 	s.SetNow(now)
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return ErrNotNegotiated
 	}
 	if !all && s.pipe(id) == nil {

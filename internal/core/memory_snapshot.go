@@ -10,7 +10,6 @@ type allowanceKind uint8
 
 const (
 	coreAllowance allowanceKind = iota
-	carrierAllowance
 	datagramAllowance
 )
 
@@ -58,8 +57,6 @@ func (a *budgetAllowance) replaceGrant(old, next, floor, credit, prepaid int64, 
 	switch a.kind {
 	case coreAllowance:
 		// Core backing is the remainder after the carrier share.
-	case carrierAllowance:
-		r.carrier += live
 	case datagramAllowance:
 		r.datagram += live
 	}
@@ -269,7 +266,7 @@ func (s *Session) Memory() SessionMemory {
 		base, growth = s.history.base, s.history.growth
 	}
 	// Keep the entire cut locked through the ledger read below.
-	allowances := [...]*budgetAllowance{rx, s.sendMemory, s.flightMemory, s.datagramMemory, base, growth}
+	allowances := [...]*budgetAllowance{rx, s.sendMemory, s.datagramMemory, base, growth}
 	locked := allowances[:0]
 	defer func() {
 		for _, w := range slices.Backward(locked) {
@@ -300,19 +297,25 @@ func (s *Session) Memory() SessionMemory {
 		switch w.kind {
 		case coreAllowance:
 			// Already included in the session total above.
-		case carrierAllowance:
-			r.carrier = uint64(w.floor - n + s.externalReaders)
-			lo, carry = bits.Add64(lo, uint64(s.externalReaders), 0)
-			hi += carry
 		case datagramAllowance:
 			r.datagram = uint64(w.floor - n - descriptor)
 		}
 	}
-	var generation uint64
+	var generation, classified uint64
 	if b := s.cfg.Budget; b != nil {
 		b.mu.Lock()
 		_, epoch := b.cacheCut()
 		generation = b.generation + epoch
+		free := s.readers.spare()
+		// Only the net decrease in idle workspace would be refunded.
+		// A classifier can outlive the session whose floor it borrowed.
+		classified = uint64(free - min(free, max(0, b.readerBalance)))
+		r.workspace += uint64(free)
+		r.workspaceUse += uint64(s.readers.floor - free)
+		r.carrier = uint64(s.readers.bootstrap + s.readers.additional)
+		var readerCarry uint64
+		lo, readerCarry = bits.Add64(lo, r.carrier+uint64(free), 0)
+		hi += readerCarry
 		for _, w := range [...]*budgetAllowance{s.sendMemory, s.datagramMemory} {
 			if w == nil || w.writerGrants == nil {
 				continue
@@ -327,7 +330,9 @@ func (s *Session) Memory() SessionMemory {
 		}
 		b.unlock()
 	}
-	return r.snapshot(generation, hi, lo, v)
+	m := r.snapshot(generation, hi, lo, v)
+	m.NetReleasable -= min(m.NetReleasable, classified)
+	return m
 }
 
 // gapCharges is maintained by ACK and release, never by the observer.

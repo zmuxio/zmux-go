@@ -66,7 +66,7 @@ func TestStatsSuspendedTime(t *testing.T) {
 func TestStatsJoinAuthAndReplays(t *testing.T) {
 	s, p := statsMP()
 	s.role, s.roleKnown = RoleInitiator, true
-	s.peerSeen, s.bootSetup = true, true
+	s.exchange = exchanged
 	su, _ := join.LookupSuite(join.SuiteAES)
 	key := make([]byte, 32)
 	setTestKeys(s, su.ID, key)
@@ -382,6 +382,7 @@ func TestBootstrapJoinStateAllocatedOnDemand(t *testing.T) {
 	s.cfg.Local.SessionCrypto, s.peer.SessionCrypto = crypto, crypto
 	s.declared = true
 	s.peer.Locator = []byte("peer")
+	s.prepareMultipath()
 	if err := s.startMultipath(); err != nil {
 		t.Fatal(err)
 	}

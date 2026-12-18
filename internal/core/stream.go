@@ -304,11 +304,9 @@ func (s *Session) OpenStream(bidi bool) (*Stream, error) {
 		return nil, err
 	}
 	t := typeIndex(bidi)
-	if s.peerSeen {
-		if !s.openRoom(t) {
-			s.markStreamsBlocked(t)
-			return nil, ErrStreamLimit
-		}
+	if s.Established() && !s.openRoom(t) {
+		s.markStreamsBlocked(t)
+		return nil, ErrStreamLimit
 	}
 	// Reserve the empty preamble now. A later payload must not consume
 	// the bytes that let the scheduler open the stream and drain it.
@@ -323,7 +321,6 @@ func (s *Session) OpenStream(bidi bool) (*Stream, error) {
 	st.urgency, st.incr = 3, true
 	s.ensureStreamQueues()
 	s.provisional = append(s.provisional, st)
-	s.stats.StreamsOpenedLocal++
 	return st, nil
 }
 
@@ -450,10 +447,65 @@ func (s *Session) newStream(bidi, local bool) *Stream {
 	return st
 }
 
+// openingTurn applies to both STREAM and control frames. Pinning may
+// run ahead of emission, independently for each stream type.
+func (s *Session) openingTurn(st *Stream) bool {
+	if !st.local || st.opened {
+		return true
+	}
+	lc := &s.loc[typeIndex(st.bidi)]
+	if st.idSet {
+		return st.id>>2 <= lc.announced
+	}
+	return lc.next == lc.announced
+}
+
+// announce releases the next pinned stream as soon as the first frame
+// carrying this identifier has been accepted into a batch on p (nil: a
+// batch of no particular pipe). Only that stream's opening turn changes.
+// Its control frames wake writers as they are queued; data it has to send
+// wakes p's writer when p is the session's only pipe. With several pipes
+// the next stream may fit only on another, whose writer p's turn need not
+// reach (its work can be control alone, or its stream turn held), so
+// every writer with work is woken. The check stays inlinable: every
+// STREAM and stream control frame passes here, nearly all on streams that
+// opened long ago.
+func (s *Session) announce(st *Stream, p *Pipe) {
+	if st.local && !st.opened {
+		s.announceOpening(st, p)
+	}
+}
+
+func (s *Session) announceOpening(st *Stream, p *Pipe) {
+	lc := &s.loc[typeIndex(st.bidi)]
+	if st.id>>2 != lc.announced {
+		return
+	}
+	lc.announced++
+	if lc.announced >= lc.next {
+		return
+	}
+	next := s.streams[st.id+4]
+	if next != nil {
+		s.openedCtl(next)
+		if !next.sendable() {
+			return
+		}
+	}
+	if p == nil || p.out == nil || s.mp != nil || !s.wakePipe(p) {
+		s.wakeAllWriters()
+	}
+}
+
 // allocID allocates the identifier and queues the preamble. A preamble
 // above the peer's limit (which may have shrunk since it was set) fails
 // the stream locally instead: nothing is sent, and it returns false.
 func (s *Session) allocID(st *Stream) bool {
+	t := typeIndex(st.bidi)
+	if s.loc[t].next >= s.loc[t].limit {
+		s.markStreamsBlocked(t)
+		return false
+	}
 	var preamble []byte
 	var owner *Buf
 	if s.feat.Preamble {
@@ -495,11 +547,17 @@ func (s *Session) allocID(st *Stream) bool {
 			x.openPrio, x.openUrgency, x.openIncr = true, pre.Urgency, pre.Incr
 		}
 	}
-	t := typeIndex(st.bidi)
 	idx := s.loc[t].next
 	s.loc[t].next++
 	st.id = streamID(idx, st.bidi, s.role == RoleResponder)
 	st.idSet = true
+	// Pinning and first emission share this irreversible allocation.
+	s.stats.StreamsOpenedLocal++
+	if s.Established() && s.dg != nil {
+		if f := s.dg.flows[st]; f != nil {
+			f.bindStreamID()
+		}
+	}
 	s.dropProvisional(st)
 	s.streams[st.id] = st
 	s.streamCapacity = max(s.streamCapacity, len(s.streams))
@@ -516,6 +574,11 @@ func (s *Session) allocID(st *Stream) bool {
 	if st.ext != nil {
 		st.ext.pre = nil
 	}
+	s.openedCtl(st)
+	if st.snd.cancelledLocally() {
+		// A reset with a reliable prefix waited for stream credit.
+		s.startReset(st, st.snd.errState.Code, false)
+	}
 	return true
 }
 
@@ -527,7 +590,7 @@ const floorPreamble = 1024
 // preambleMax is the largest preamble a stream can send: the peer's
 // parameter, known or remembered for plain QMux early data,
 // else the floor, and no more than the carrier record floor less the 32-byte
-// margin for the first STREAM frame's header (EXTENSIONS.md Section 4.1).
+// margin for the first STREAM frame's header.
 // Every pipe's records are at least the floor, so a preamble within this
 // bound fits any pipe, attached now or later, and never stalls.
 // openFunding is the memory a local open needs before its first frame: its
@@ -553,7 +616,7 @@ func (s *Session) WaitOpenMemory() *BudgetWait {
 
 func (s *Session) preambleMax() uint64 {
 	lim := uint64(floorPreamble)
-	if (s.peerSeen || s.earlyActive()) && s.peer.Has&wire.HasPreamble != 0 {
+	if (s.hasPeer() || s.earlyActive()) && s.peer.Has&wire.HasPreamble != 0 {
 		lim = s.peer.Preamble
 	}
 	return min(lim, preambleRecordMax)
@@ -603,7 +666,7 @@ func (s *Session) editPreamble(st *Stream, f func(ps *wire.PreambleSpec)) error 
 // applyPeerParams sets the initial send credit from the peer's parameters.
 func (st *Stream) applyPeerParams() {
 	s := st.sess
-	if !s.peerSeen && !s.earlyActive() || !st.idSet {
+	if !s.hasPeer() && !s.earlyActive() || !st.idSet {
 		return
 	}
 	if st.hasS && st.snd.maxData == 0 {
@@ -638,15 +701,13 @@ func (s *Session) PinID(st *Stream) (uint64, error) {
 	if st.cancelled {
 		return 0, st.snd.errState
 	}
-	if !s.peerSeen {
+	if !s.Established() {
 		return 0, ErrNotEstablished
 	}
-	if t := typeIndex(st.bidi); s.loc[t].next >= s.loc[t].limit {
-		// Opened before the peer's limit was known: it waits for credit.
-		s.markStreamsBlocked(t)
-		return 0, ErrStreamLimit
-	}
 	if !s.allocID(st) {
+		if !st.cancelled {
+			return 0, ErrStreamLimit
+		}
 		return 0, st.snd.errState
 	}
 	st.pinned = true
@@ -680,7 +741,7 @@ func (s *Session) Flush(st *Stream) (uint64, error) {
 		if st.cancelled {
 			return 0, sp.errState
 		}
-		if t := typeIndex(st.bidi); s.peerSeen && s.loc[t].next < s.loc[t].limit {
+		if t := typeIndex(st.bidi); s.Established() && s.loc[t].next < s.loc[t].limit {
 			if _, err := s.PinID(st); err != nil {
 				return 0, err
 			}
@@ -718,7 +779,7 @@ func (s *Session) beforeFirstFrame(st *Stream) error {
 	if !st.local || st.idSet || st.openWant {
 		return ErrTooLate
 	}
-	if s.peerSeen && !s.feat.Preamble {
+	if s.hasPeer() && !s.feat.Preamble {
 		return ErrNotNegotiated
 	}
 	return nil

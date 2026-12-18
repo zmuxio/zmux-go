@@ -61,8 +61,8 @@ func TestStreamCtlBeforeOpen(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if ps.StreamID() == 0 || ps.StreamID() != ns.StreamID() {
-					t.Fatalf("peer stream %d, opener's %d", ps.StreamID(), ns.StreamID())
+				if testStreamID(t, ps) == 0 || testStreamID(t, ps) != testStreamID(t, ns) {
+					t.Fatalf("peer stream %d, opener's %d", testStreamID(t, ps), testStreamID(t, ns))
 				}
 				if got, err := io.ReadAll(ps); err != nil || string(got) != "grant" {
 					t.Fatalf("read %q, %v", got, err)

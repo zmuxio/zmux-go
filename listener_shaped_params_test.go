@@ -2,11 +2,14 @@ package zmux
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -33,19 +36,23 @@ func shapedParams(t *testing.T, padTo int, floor uint64) (wireLen, padding int) 
 	defer func() { _ = l.Close() }()
 	a, b := tcpPair(t)
 	defer func() { _ = a.Close() }()
-	go func() { _ = l.HandlePipe(ctx, NetPipe(b), PipeHint{}) }()
+	go func() { _ = l.HandlePipe(ctx, NetPipe(secureTestConn{b}), PipeHint{}) }()
 	_ = a.SetReadDeadline(time.Now().Add(5 * time.Second))
 	rec := readParamsRecord(t, a)
+	return len(rec), paramsPadding(rec)
+}
+
+func paramsPadding(rec []byte) int {
 	// Size, then the QX_TRANSPORT_PARAMETERS frame (type, length, block);
 	// the rest of the record is padding.
 	_, n := varint.ConsumeVarint(rec)
 	_, m := varint.ConsumeVarint(rec[n:])
 	size, q := varint.ConsumeVarint(rec[n+m:])
-	return len(rec), len(rec) - (n + m + q + int(size))
+	return len(rec) - (n + m + q + int(size))
 }
 
-// A shaped listener's early parameters are its session's own first
-// record, shaped by its plan: with room in the padding budget, a pad_to
+// A known Establish uses the session's plan for its first standalone
+// record. With room in the padding budget, a pad_to
 // of 300 makes the whole record, Size field included, 300 bytes (raw TCP:
 // no carrier overhead or tag).
 func TestShapedListenerParamsPadTo(t *testing.T) {
@@ -88,35 +95,48 @@ func (r *readRecorder) read() []byte {
 	return slices.Clone(r.got)
 }
 
-// A Join on a shaped listener has the session the carrier would have
-// started send its shaped parameters record first, then the Reply; the
-// session dropped for the join leaves nothing of the listener's budget.
+// A shared carrier sends the candidate parameters before the Join Reply.
+// Only the bootstrap draws a direction budget or selects a session.
 func TestShapedListenerJoinGetsParamsThenReply(t *testing.T) {
 	leakcheck.Check(t)
 	cfg := mpConfig()
-	var shapers atomic.Int32
+	var draws, selections atomic.Int32
+	observed := make(chan uint64, 1)
 	cfg.Shaping = &ShapingPolicy{
 		Factory: func(ShapedPipe) shaping.Shaper {
-			shapers.Add(1)
-			return &fnShaper{caps: shaping.CapPlan, plan: func(v *shaping.RecordView, rp *shaping.RecordPlan) {
+			return &fnShaper{caps: shaping.CapPlan | shaping.CapBudget, event: func(e *shaping.Event, _ *shaping.Effects) {
+				if e.Kind == shaping.EventStart && e.Pipe != 0 {
+					select {
+					case observed <- e.Meters.WireOut:
+					default:
+					}
+				}
+			}, plan: func(v *shaping.RecordView, rp *shaping.RecordPlan) {
 				if v.Seq == 0 {
 					rp.PadTo = 300
 				}
 			}}
 		},
-		Budget: func() shaping.Budget { return windowBudget(50000, 1<<20, time.Second) },
+		Budget: func() shaping.Budget {
+			draws.Add(1)
+			return windowBudget(50000, 1<<20, time.Second)
+		},
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	l := mustNewListener(&ListenerConfig{Config: cfg})
+	l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
+		selections.Add(1)
+		return cfg, nil
+	}})
 	defer func() { _ = l.Close() }()
-	handle := func() (net.Conn, <-chan error) {
+	handle := func() (net.Conn, <-chan error, *offerCounter) {
 		a, b := net.Pipe()
 		done := make(chan error, 1)
-		go func() { done <- l.HandlePipe(ctx, NetPipe(b), PipeHint{}) }()
-		return a, done
+		count := &offerCounter{Conn: b}
+		go func() { done <- l.HandlePipe(ctx, NetPipe(count), PipeHint{}) }()
+		return a, done, count
 	}
-	a, bootstrapDone := handle()
+	a, bootstrapDone, _ := handle()
 	client, err := Client(ctx, a, mpConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -127,21 +147,29 @@ func TestShapedListenerJoinGetsParamsThenReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = server.Close(); waitDone(t, server) })
-	b, joinDone := handle()
+	b, joinDone, count := handle()
 	join := &readRecorder{Conn: b}
 	if _, err := client.AddPipe(ctx, NetPipe(join), PipeOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	got := join.read()
 	cl, n := core.Classify(got, MaxRecordSize)
-	if cl != core.ClassSession || n != 300 {
-		t.Fatalf("the join carrier starts with %v of %d bytes, want the 300-byte parameters record", cl, n)
+	if cl != core.ClassSession || n != 300 || paramsPadding(got[:n]) <= 0 {
+		t.Fatalf("the join carrier starts with %v of %d bytes, want shaped parameters", cl, n)
 	}
 	if len(got) == n {
 		t.Fatal("no Reply after the parameters")
 	}
-	if got := shapers.Load(); got < 2 {
-		t.Fatalf("%d shapers made, want the session's and the join carrier's", got)
+	select {
+	case wireOut := <-observed:
+		if wireOut != count.beforeRecords.Load() {
+			t.Fatalf("Join WireOut %d, want parameters and Reply %d", wireOut, count.beforeRecords.Load())
+		}
+	case <-ctx.Done():
+		t.Fatal("Join did not install its shaper")
+	}
+	if draws.Load() != 1 || selections.Load() != 1 {
+		t.Fatalf("got %d budget draws and %d selections for one session", draws.Load(), selections.Load())
 	}
 	// HandlePipe releases its classification reservation on return. The
 	// sessions or the peer can finish independently of these handlers.
@@ -161,5 +189,100 @@ func TestShapedListenerJoinGetsParamsThenReply(t *testing.T) {
 	waitDone(t, server)
 	if after := l.budget.Used(); after != 0 {
 		t.Fatalf("listener budget %d after setup and sessions ended, want 0", after)
+	}
+}
+
+// The two writes before the Join's first session record are the offer and Reply.
+type offerCounter struct {
+	net.Conn
+	beforeRecords atomic.Uint64
+	writes        int
+}
+
+func (c *offerCounter) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.writes++
+	if c.writes <= 2 {
+		c.beforeRecords.Add(uint64(n))
+	}
+	return n, err
+}
+
+func TestSharedOfferAndUnclassifiedCloseUseCandidate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &Config{Shaping: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+			return &fnShaper{caps: shaping.CapPlan, plan: func(v *shaping.RecordView, p *shaping.RecordPlan) {
+				p.PadTo = 300 - int(v.Seq)*100
+			}}
+		}}}
+		l := mustNewListener(&ListenerConfig{Config: cfg})
+		defer func() { _ = l.Close() }()
+		a, b := net.Pipe()
+		defer func() { _ = a.Close() }()
+		done := make(chan error, 1)
+		go func() { done <- l.HandlePipe(t.Context(), NetPipe(b), PipeHint{}) }()
+		first := readParamsRecord(t, a)
+		_ = l.Close()
+		last, err := io.ReadAll(a)
+		if serverErr := <-done; serverErr == nil || err != nil || len(first) != 300 || len(last) != 200 {
+			t.Fatalf("parameters %d, close %d, setup %v, read %v", len(first), len(last), serverErr, err)
+		}
+	})
+}
+
+// The recipient pays the candidate's ClassRecord receipt once, together
+// with prior Establish writes. Its own local requirements apply as well.
+func TestSharedOfferPayment(t *testing.T) {
+	for _, refuse := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+			cfg.Shaping = &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+				return &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, p *shaping.RecordPlan) {
+					p.PadTo, p.Delay = 512, time.Millisecond
+				}}
+			}}
+			cfg.ShapingLimits = shaping.Limits{Accounts: map[string]shaping.Account{
+				"cap": {Initial: 33, Ceiling: 33},
+			}, Require: []shaping.Requirement{{Account: "cap", Classes: []shaping.UnitClass{shaping.ClassRecord}}}}
+			l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
+				final := cfg.Clone()
+				if refuse {
+					final.ShapingLimits.Accounts["cap"] = shaping.Account{Initial: 32, Ceiling: 32}
+				}
+				return final, nil
+			}})
+			defer func() { _ = l.Close() }()
+			raw := newCountingCarrier()
+			wait := newAttachment(l, true)
+			wait.clock.outerComplete(l.clk.Now()) // the carrier handshake completed
+			defer wait.release()
+			wait.pipe = owned(raw.pipe())
+			wait.pipe.HandshakeWrites[0] = paidWrite(shaping.Lightweight(), 7)
+			bp := l.newBootstrap(wait)
+			defer bp.discardTest()
+			if err := bp.sendShared(t.Context(), wait); err != nil {
+				t.Fatal(err)
+			}
+			if n := paramsPadding(bp.offer.record); n != 33 {
+				t.Fatalf("candidate padding %d", n)
+			}
+			err := bp.establish(t.Context(), wait, CarrierIdentity{})
+			if refuse {
+				if !errors.Is(err, errHandshakePayment) {
+					t.Fatalf("underfunded offer: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-bp.offer.write.done
+			synctest.Wait()
+			r := bp.driver.c.ShapingReadings()
+			if r.ClippedBytes != uint64(512-len(bp.offer.record)) || r.Accounts["handshake"].ConsumedBytes != 7 || r.Accounts["ongoing"].ConsumedBytes != 33 ||
+				r.Accounts["ongoing"].BaselineBytes != uint64(len(bp.offer.record)-33) || r.Local["cap"].ConsumedBytes != 33 || bp.driver.c.ShapingStats().StallSpent != time.Millisecond {
+				t.Fatalf("record %d, readings %+v, stats %+v", len(bp.offer.record), r, bp.driver.c.ShapingStats())
+			}
+		})
 	}
 }

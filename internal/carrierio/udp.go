@@ -10,10 +10,11 @@ import (
 // DialPacket resolves addr (host:port; the host may not be empty, as a
 // dial needs a destination) within ctx, opens an unconnected UDP socket
 // bound to the wildcard of the destination's family and calls dial with
-// it and the destination. A QUIC dial over such a socket never binds a
-// dual-stack wildcard, which Darwin may give the port of a local IPv4
-// listener, so that handshake replies to a local server return to that
-// listener itself. DialPacket owns the socket: it closes it when dial
+// it and the destination; a loopback destination gets a socket bound to
+// the loopback address of its family instead. Darwin may give a wildcard
+// socket the port of another socket bound to a loopback address, and then
+// delivers a local server's replies to that socket; a socket bound to the
+// loopback address cannot get such a port. DialPacket owns the socket: it closes it when dial
 // fails, else once the returned connection's Context ends (after the
 // connection's last write). The returned channel closes after the socket
 // closes.
@@ -75,6 +76,12 @@ func udpSocket(ctx context.Context, addr string) (*net.UDPConn, *net.UDPAddr, er
 	network, local := "udp4", &net.UDPAddr{IP: net.IPv4zero}
 	if ip.Is6() {
 		network, local = "udp6", &net.UDPAddr{IP: net.IPv6unspecified}
+	}
+	switch {
+	case ip.IsLoopback() && ip.Is4():
+		local.IP = net.IPv4(127, 0, 0, 1)
+	case ip.IsLoopback():
+		local.IP = net.IPv6loopback
 	}
 	socket, err := net.ListenUDP(network, local)
 	if err != nil {

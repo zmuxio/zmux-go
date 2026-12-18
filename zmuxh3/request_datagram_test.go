@@ -60,7 +60,7 @@ func testHTTP3DatagramAbort(t *testing.T, method string, serverReceives bool) {
 		<-serving
 	}()
 	url := "https://" + packet.LocalAddr().String() + "/"
-	qc, err := quic.DialAddr(ctx, packet.LocalAddr().String(), clientTLS, &quic.Config{EnableDatagrams: true})
+	qc, err := dialLoopback(ctx, packet.LocalAddr().String(), clientTLS, &quic.Config{EnableDatagrams: true})
 	if err != nil {
 		t.Fatal(err)
 	}

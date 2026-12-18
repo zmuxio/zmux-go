@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
@@ -171,7 +170,7 @@ func TestQUICDefaultBudgetAdmits64FullWindows(t *testing.T) {
 		t.Fatalf("listener charged %d bytes", used)
 	}
 	t.Logf("%d sessions each retained %d bytes, listener charged %d bytes", sessions, window, used)
-	path, err := quic.DialAddr(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
+	path, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -103,10 +103,13 @@ func (s *Session) DatagramOptions(st *Stream, o DatagramOptions) DatagramOptions
 }
 
 func (s *Session) DatagramPath(st *Stream, context uint64) (admission, path, native int, nativeAvailable bool) {
+	if !s.Established() {
+		return 0, 0, 0, false
+	}
 	h := 1
 	if st != nil {
 		admission = s.StreamMaxDatagramPayload(st, context)
-		if !s.peerSeen || !s.feat.Family || !st.bidi || context > varint.MaxVarint {
+		if !s.feat.Family || !st.bidi || context > varint.MaxVarint {
 			return 0, 0, 0, false
 		}
 		h = streamDgramPrefixLen(st, context)
@@ -114,7 +117,7 @@ func (s *Session) DatagramPath(st *Stream, context uint64) (admission, path, nat
 		admission = s.MaxDatagramPayload(h)
 	}
 	record, _, channel := s.datagramCapacity(st)
-	nativeAvailable = s.peerSeen && s.peerMaxDgram > 0 && !s.datagramExhausted() && channel >= 0
+	nativeAvailable = s.peerMaxDgram > 0 && !s.datagramExhausted() && channel >= 0
 	if nativeAvailable && s.feat.Family {
 		nativeAvailable = min(channel, int(s.peerMaxDgram-1)) >= h+s.datagramSequenceWidth()
 	}

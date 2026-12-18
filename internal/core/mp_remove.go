@@ -132,7 +132,7 @@ func (s *Session) RemovePipe(id uint64, graceful bool) error {
 }
 
 func (s *Session) removePipe(id uint64, graceful bool) error {
-	if s.mp == nil {
+	if !s.multipathActive() {
 		return ErrNotNegotiated
 	}
 	p := s.pipe(id)
@@ -157,7 +157,7 @@ func (s *Session) removePipe(id uint64, graceful bool) error {
 }
 
 // AbortUnconfirmed terminates the joining side's attempt, including the
-// interval after JoinFinish has opened its directions. Later ACKs may
+// interval after ActivateJoin has opened its directions. Later ACKs may
 // retire retained bytes but cannot establish peer attachment.
 func (s *Session) AbortUnconfirmed(id uint64) {
 	if p := s.pipe(id); p != nil {
@@ -402,7 +402,7 @@ func (s *Session) liveCounts() (out, in int) {
 }
 
 // servingCounts returns the number of serving outbound and inbound
-// pipes: live and not held (MULTIPATH.md Section 8.5).
+// pipes: live and not held.
 func (s *Session) servingCounts() (out, in int) {
 	for _, p := range s.pipes {
 		a := p.mp
@@ -423,7 +423,7 @@ func (s *Session) servingCounts() (out, in int) {
 // by removal or by a hold: suspend with resume, else close, with
 // CONNECTION_CLOSE on the live outbound pipes, held ones included.
 func (s *Session) checkLastPipe(cause error) {
-	if s.state >= StateClosing || s.state == StateSuspended {
+	if s.state != StateActive && s.state != StateDraining {
 		return
 	}
 	if out, in := s.servingCounts(); out > 0 && in > 0 {

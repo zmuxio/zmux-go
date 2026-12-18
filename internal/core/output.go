@@ -15,7 +15,7 @@ const DefaultBatch = 256 << 10
 // recMax returns the largest Size for records on an outbound lane.
 func (s *Session) recMax(ol *outLane) int {
 	m := int(min64(s.peerMaxRecord, wire.MaxRecordSize))
-	if !s.peerSeen {
+	if !s.hasPeer() {
 		m = wire.DefaultMaxRecordSize
 	}
 	if ol.info.TLS && m > wire.DefaultMaxRecordSize {
@@ -62,7 +62,7 @@ func (s *Session) WantsWrite(pipe, lane uint64) bool {
 	if !s.transportLive() {
 		return false
 	}
-	if !s.peerSeen {
+	if !s.Established() {
 		return s.ping.wants() || s.earlyActive() && s.earlyWants()
 	}
 	if s.shp != nil && s.shapeWants(p, lane) {
@@ -136,9 +136,12 @@ func (s *Session) controlPending() bool {
 // canSendNow reports whether the stream could put a frame out now; it uses
 // the same plan as sendChunk so that write interest never spins (W8).
 func (s *Session) canSendNow(st *Stream) bool {
+	if !s.openingTurn(st) {
+		return false
+	}
 	if !st.idSet {
 		t := typeIndex(st.bidi)
-		if !s.peerSeen && !s.earlyActive() || s.loc[t].next >= s.loc[t].limit {
+		if !s.hasPeer() && !s.earlyActive() || s.loc[t].next >= s.loc[t].limit {
 			return false
 		}
 		// The opening frame needs the whole preamble within credit.
@@ -146,7 +149,10 @@ func (s *Session) canSendNow(st *Stream) bool {
 		if s.feat.Preamble {
 			pre = uint64(st.preSize())
 		}
-		return pre == 0 || s.conn.sendMax-min64(s.conn.sendMax, s.conn.sent) >= pre
+		if pre == 0 && !st.openWant && st.unsent() > 0 {
+			pre = 1
+		}
+		return s.conn.sendMax-min64(s.conn.sendMax, s.conn.sent) >= pre
 	}
 	pl := s.planChunk(st)
 	return pl.n > 0 || pl.fin || pl.open
@@ -308,7 +314,7 @@ func (s *Session) writeWorkOn(p *Pipe, ol *outLane) bool {
 	if ol.lane > 0 && !ol.confirmed || !s.transportLive() {
 		return false
 	}
-	if !s.peerSeen {
+	if !s.Established() {
 		return s.ping.wants() || s.earlyActive() && s.earlyWants()
 	}
 	// Stream data and copies give the writer no turn while the limiter
@@ -392,6 +398,7 @@ func (s *Session) pathControlOn(p *Pipe) bool {
 // bytes. It returns false when nothing is due.
 func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time) bool {
 	s.SetNow(now)
+	s.expireHandshake()
 	if s.mp != nil && s.mp.prefixScheduler != nil &&
 		(s.mp.prefixPending != 0 || s.mp.prefixAt != 0 && s.mp.prefixAt <= s.now) {
 		// A writer can get the owner before its timer callback. Use the
@@ -427,7 +434,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	w.quality, w.qualityOn = s.ack, p
 	b.owner, b.provisional = ol, s.holdSends() && !s.earlyAccepted
 	b.trackProgress = p.member != nil && p.member.rotation != nil
-	if s.ack != nil && s.peerSeen && (p.out.snd.lim != nil || backlogBound(p) ||
+	if s.ack != nil && s.hasPeer() && (p.out.snd.lim != nil || backlogBound(p) ||
 		s.streamWorkOn(p, ol) || s.dg != nil && (s.dg.sendCount != 0 || s.dg.copyCount != 0) ||
 		s.mp != nil && s.mp.prefixScheduler != nil && s.mp.prefixPending != 0) {
 		w.dataRoom = s.paceRoom(p)
@@ -476,7 +483,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	case s.closeFr.pending && !s.closeFr.waitLanes && !ol.closeSent && lane == 0:
 		s.writeClose(&w, ol)
 	case !s.transportLive() || ol.closeSent:
-	case !s.peerSeen:
+	case !s.hasPeer():
 		s.writePing(&w)
 		if s.earlyActive() {
 			s.writeEarly(&w)
@@ -730,11 +737,8 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 		}
 		ol.handed -= min64(ol.handed, b.pos)
 		ol.closeDone = ol.closeSent && err == nil
-		if err == nil && b.Pipe == 0 && b.Lane == 0 && ol.tpSent && !s.bootSetup {
-			s.bootSetup = true
-			if s.peerSeen {
-				s.timers.handshake = Never // established (SPEC.md Section 6.1 step 3)
-			}
+		if err == nil && b.Pipe == 0 && b.Lane == 0 && ol.tpSent && !s.BootParamsWritten() {
+			s.parametersWritten()
 		}
 		if ol.notWritable {
 			// An explicit refusal can arrive during a write. Acceptance
@@ -792,7 +796,7 @@ func (s *Session) closeDonePipes() {
 }
 
 // closePipeIfDone closes the carrier independently of the application read
-// drain (SPEC.md Section 6.5 steps 3 and 4). Once the peer's CONNECTION_CLOSE
+// drain. Once the peer's CONNECTION_CLOSE
 // was read and our output is done, wait for the peer's end of input only
 // if the carrier supports half-close.
 func (s *Session) closePipeIfDone(p *Pipe) {
@@ -878,7 +882,7 @@ func (s *Session) ReleaseFirstFlight(now Time) bool {
 		return false
 	}
 	s.firstHeld = false
-	if s.state < StateClosing && !s.handshakeDone() {
+	if s.state < StateClosing && !s.Established() {
 		s.timers.handshake = now.Add(s.cfg.HandshakeTimeout)
 	}
 	if p := s.pipe(0); p != nil {
@@ -905,12 +909,16 @@ func (s *Session) writeParams(w *recWriter, ol *outLane) {
 	if !written {
 		return
 	}
+	s.paramsSent(ol)
+	if w.laneOnly {
+		s.wakePipe(w.sh.p)
+	}
+}
+
+func (s *Session) paramsSent(ol *outLane) {
 	ol.tpSent = true
 	if !ol.info.MinRTT && !s.cfg.Test.Enabled && s.ping.outstanding == 0 {
 		s.ping.requestFirst = true
-	}
-	if w.laneOnly {
-		s.wakePipe(w.sh.p)
 	}
 }
 
@@ -996,7 +1004,7 @@ func (s *Session) checkLingerDone() {
 
 // startReadDrain marks the streams the application opened or accepted
 // that hold received data or an end (FIN or reset) it has not read, the
-// read drain running up to the end of the stream (SPEC.md Section 6.5);
+// read drain running up to the end of the stream;
 // nothing arrives after the peer's close, so the count only falls
 // (drainRead, stopRecv).
 func (s *Session) startReadDrain() {
@@ -1023,7 +1031,7 @@ func (s *Session) drainRead(st *Stream) {
 }
 
 // discardAcceptQueues drops the peer streams not yet accepted when the
-// session closes (SPEC.md Section 6.5): their data is released and accept
+// session closes: their data is released and accept
 // fails.
 func (s *Session) discardAcceptQueues() {
 	if s.streamQueues == nil {
@@ -1162,6 +1170,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 				func(b []byte) []byte { return wire.AppendMaxStreamData(b, id, v) }) {
 				return false
 			}
+			s.announce(st, w.pipe)
 			w.logFrame(frameDesc{kind: dMaxStreamData, id: id})
 			if s.mp != nil && (r.highest >= r.adv || r.blockedAtLimit()) {
 				s.markCopyMSD(st)
@@ -1182,6 +1191,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 			func(b []byte) []byte { return wire.AppendStopSending(b, id, c) }) {
 			return false
 		}
+		s.announce(st, w.pipe)
 		w.logFrame(frameDesc{kind: dStop, id: id})
 		w.activity, w.traffic = true, true
 		w.onlyPing = false
@@ -1207,6 +1217,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 			}) {
 				return false
 			}
+			s.announce(st, w.pipe)
 			sp.resetSent = true
 			st.ctl &^= ctlReset
 			w.logFrame(frameDesc{kind: dReset, id: id})
@@ -1230,6 +1241,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(n, true, x.reqSent == seq, func(b []byte) []byte { return wire.AppendPriorityUpdate(b, id, seq, u, inc) }) {
 			return false
 		}
+		s.announce(st, w.pipe)
 		w.logFrame(frameDesc{kind: dPrio, id: id, val: seq})
 		x.reqSent = seq
 		st.ctl &^= ctlPrio
@@ -1240,6 +1252,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 			func(b []byte) []byte { return wire.AppendStreamDataBlocked(b, id, v) }) {
 			return false
 		}
+		s.announce(st, w.pipe)
 		st.snd.blockedReported = v + 1
 		w.logFrame(frameDesc{kind: dStreamDataBlocked, id: id})
 	}
@@ -1372,18 +1385,18 @@ const (
 //goland:noinspection GoDfaConstantCondition // d is nil for a single-pipe writer (writeData)
 func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	sp := &st.snd
+	if !s.openingTurn(st) {
+		return chunkSkip
+	}
 	if !st.idSet {
 		if !s.canSendNow(st) {
 			t := typeIndex(st.bidi)
-			if s.peerSeen && s.loc[t].next >= s.loc[t].limit {
+			if s.hasPeer() && s.loc[t].next >= s.loc[t].limit {
 				s.markStreamsBlocked(t)
 			}
-			if (s.peerSeen || s.earlyActive()) && s.feat.Preamble && s.loc[t].next < s.loc[t].limit {
-				// The preamble does not fit the session credit: allocate
-				// and report the block.
-				if s.allocID(st) {
-					s.blockedOn(st, false, true)
-				}
+			if (s.hasPeer() || s.earlyActive()) && s.loc[t].next < s.loc[t].limit {
+				// DATA_BLOCKED names the connection alone.
+				s.blockedOn(st, false, true)
 			}
 			return chunkSkip
 		}
@@ -1448,7 +1461,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	// Datagrams queued for a stream not opened yet go right behind its
 	// opening frame, ahead of its data and FIN: the opening chunk is the
 	// opening frame alone.
-	dgWait := off == 0 && !p.resend && !st.opened && s.peerSeen && s.dg != nil && s.dg.waitsFor(st)
+	dgWait := off == 0 && !p.resend && !st.opened && s.hasPeer() && s.dg != nil && s.dg.waitsFor(st)
 	if dgWait {
 		n, fin = min64(n, sp.preLen), false
 	}
@@ -1559,10 +1572,11 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 		m := sp.mpState()
 		m.openPipe, m.openSet = d.p.id, true
 	}
+	s.announce(st, w.pipe)
 	st.opened = true
 	s.openedCtl(st)
 	s.routeDatagramStream(st)
-	if s.early != nil && !s.peerSeen {
+	if s.early != nil && !s.hasPeer() {
 		s.early.sentAny = true
 	}
 	if sp.state == sendReady {
@@ -1623,7 +1637,7 @@ func (s *Session) blockedOn(st *Stream, stream, conn bool) {
 
 // markStreamsBlocked queues STREAMS_BLOCKED once per limit.
 func (s *Session) markStreamsBlocked(t int) {
-	if !s.peerSeen {
+	if !s.hasPeer() {
 		return
 	}
 	lc := &s.loc[t]
@@ -1643,5 +1657,7 @@ func (s *Session) canCarryClose(p *Pipe) bool {
 	if l := p.out.lane(0); l == nil || l.shut {
 		return false
 	}
-	return p.liveOut() && !p.retired() && (p.mp == nil || !p.mp.gated())
+	// During setup the bootstrap carrier can carry a refusal even
+	// though its multipath directions are not active yet.
+	return !s.Established() || p.liveOut() && !p.retired() && (p.mp == nil || !p.mp.gated())
 }

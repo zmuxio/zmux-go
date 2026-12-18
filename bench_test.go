@@ -323,3 +323,67 @@ func BenchmarkRRRawTCP(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkPinnedOpenBurst opens a burst of streams, pins their
+// identifiers, and writes their first bytes in reverse order, so that
+// each stream's opening waits for the one before it, over one and four
+// TCP pipes.
+func BenchmarkPinnedOpenBurst(b *testing.B) {
+	for _, pipes := range []int{1, 4} {
+		b.Run(fmt.Sprintf("pipes=%d", pipes), func(b *testing.B) {
+			const burst = 64
+			cfg := mpConfig()
+			cfg.MaxIncomingStreams = 1 << 14
+			env := newMPEnv(b, mpConfig(), cfg)
+			for range pipes - 1 {
+				env.addPipe(b, PipeOptions{})
+			}
+			c, srv := env.client, env.server
+			ctx := b.Context()
+			read := make(chan struct{}, burst)
+			go func() {
+				for {
+					st, err := srv.AcceptStream(ctx)
+					if err != nil {
+						return
+					}
+					go func() {
+						_, _ = io.Copy(io.Discard, st)
+						_ = st.Close()
+						read <- struct{}{}
+					}()
+				}
+			}()
+			sts := make([]*Stream, burst)
+			one := []byte{1}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				for i := range sts {
+					st, err := c.OpenStreamSync(ctx)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if _, err := st.StreamID(); err != nil {
+						b.Fatal(err)
+					}
+					sts[i] = st
+				}
+				for _, st := range slices.Backward(sts) {
+					if _, err := st.Write(one); err != nil {
+						b.Fatal(err)
+					}
+					if err := st.Close(); err != nil {
+						b.Fatal(err)
+					}
+				}
+				for range burst {
+					<-read
+				}
+				for _, st := range sts {
+					_, _ = io.Copy(io.Discard, st)
+				}
+			}
+		})
+	}
+}

@@ -170,7 +170,7 @@ type ConnListener interface {
 // zmux.Listener.Serve does for a net.Listener: each bidirectional stream
 // is a carrier (a bootstrap or a join), each unidirectional stream a lane;
 // Accept on l returns the sessions. A connection takes a slot of its
-// source as it is accepted (zmux.Listener.Arrive). With an Admission on
+// source as it is accepted (zmux.ListenerAdapter.Arrive). With an Admission on
 // l, the connection is admitted by its first bidirectional stream, once
 // its handshake completed (one that used 0-RTT is closed without
 // admission): only once that stream is accepted are the connection's
@@ -178,18 +178,31 @@ type ConnListener interface {
 // is not accepted is closed once the decision has been acted on (on
 // VerdictFallback, once zmux.ListenerConfig.Fallback returned; it receives
 // that stream with its bytes replayed, and TakeoverConn gives its
-// connection, which stays open when the host detached the stream). Run it once per listener; it returns when ln is closed or
-// ctx ends, and the connections and sessions it accepted continue (close
-// them to end them; closing ln leaves established connections alone).
+// connection, which stays open when the host detached the stream).
+// Run Serve once per listener. It returns when ln or l closes or ctx ends.
+// Leaving Serve closes accepted connections still waiting
+// for first-stream handoff. Handed-off connections and sessions continue.
 func Serve(ctx context.Context, l *zmux.Listener, ln ConnListener) error {
+	if l == nil || ln == nil {
+		return zmux.ErrInvalidConfig
+	}
+	accept, stop := l.Adapter().AcceptContext(ctx)
+	defer stop()
 	for {
-		qc, err := ln.Accept(ctx)
-		if err != nil {
-			return err
+		qc, err := ln.Accept(accept)
+		if err == nil {
+			_, err = adoptConn(accept, l, qc, true)
+			if err == nil || errors.Is(err, errConnectionEnded) {
+				continue
+			}
 		}
-		if err := ServeConn(ctx, l, qc); err != nil && !errors.Is(err, errConnectionEnded) {
-			return err
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		if accept.Err() != nil {
+			return net.ErrClosed
+		}
+		return err
 	}
 }
 
@@ -300,10 +313,11 @@ func (q *qStream) PreferFlatWrite() {}
 // WriteBuffers writes a batch with one stream write (one locked copy).
 func (q *qStream) WriteBuffers(bufs [][]byte) (int, error) { return carrier.WriteFlat(q, bufs) }
 
-// Close ends the sending half gracefully (FIN).
+// Close ends the sending half gracefully (FIN), interrupting a write still
+// waiting for send credit.
 func (q *qStream) Close() error {
 	_, s := q.cur()
-	err := q.send.Close(s)
+	err := q.send.Close(s, func() { interruptWrite(s) })
 	q.wEnd.Do(q.halfEnded)
 	return err
 }
@@ -492,9 +506,11 @@ func (l *laneWriter) PreferFlatWrite() {}
 
 // WriteBuffers writes a batch with one ordered stream write.
 func (l *laneWriter) WriteBuffers(bufs [][]byte) (int, error) { return carrier.WriteFlat(l, bufs) }
-func (l *laneWriter) Close() error                            { return l.send.Close(l.s) }
-func (l *laneWriter) Abort(_ error)                           { l.send.Abort(func() { l.s.CancelWrite(carrierFailed) }) }
-func (l *laneWriter) CarrierSampler() *carrierstats.Sampler   { return ConnectionSampler(l.qc) }
+func (l *laneWriter) Close() error {
+	return l.send.Close(l.s, func() { interruptWrite(l.s) })
+}
+func (l *laneWriter) Abort(_ error)                         { l.send.Abort(func() { l.s.CancelWrite(carrierFailed) }) }
+func (l *laneWriter) CarrierSampler() *carrierstats.Sampler { return ConnectionSampler(l.qc) }
 
 // laneReader is an inbound lane (or a stream to be classified).
 type laneReader struct {
@@ -677,4 +693,10 @@ func TakeoverConn(t *zmux.Takeover) (*quic.Conn, bool) {
 	}
 	qc, ok := cc.CarrierConn().(*quic.Conn)
 	return qc, ok && qc != nil
+}
+
+// interruptWrite fails a write blocked on send credit so a graceful close
+// does not wait for the peer.
+func interruptWrite(s interface{ SetWriteDeadline(time.Time) error }) {
+	_ = s.SetWriteDeadline(time.Unix(1, 0))
 }

@@ -96,8 +96,7 @@ func TestWaitReadable(t *testing.T) {
 	if _, err := ss.Read(b); !errors.Is(err, io.EOF) {
 		t.Fatalf("after FIN: %v", err)
 	}
-	var nilStream *Stream
-	if err := nilStream.WaitReadable(ctx); !errors.Is(err, net.ErrClosed) {
+	if err := (*Stream)(nil).WaitReadable(ctx); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("nil stream: %v", err)
 	}
 }
@@ -178,8 +177,7 @@ func TestWaitReadableEnds(t *testing.T) {
 	if err := rs.WaitReadable(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var nilRS *ReceiveStream
-	if err := nilRS.WaitReadable(ctx); !errors.Is(err, net.ErrClosed) {
+	if err := (*ReceiveStream)(nil).WaitReadable(ctx); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("nil: %v", err)
 	}
 }

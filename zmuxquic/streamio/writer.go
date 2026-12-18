@@ -32,18 +32,13 @@ func (w *Writer) Write(stream io.Writer, p []byte) (int, error) {
 	return n, err
 }
 
-// Close waits for the current write and sends the stream FIN once.
-func (w *Writer) Close(stream io.Closer) error {
-	return w.CloseInterrupting(stream, nil)
-}
-
-// CloseInterrupting interrupts a pending write before closing the stream.
-// interrupt must be safe to call concurrently with a write or abort.
-func (w *Writer) CloseInterrupting(stream io.Closer, interrupt func()) error {
+// Close sends the stream FIN once, after the current write. A write still
+// blocked, typically on flow control, is first stopped with interrupt, so
+// Close never waits on a write that may not end. interrupt must be non-nil
+// and safe to call concurrently with a write or an abort.
+func (w *Writer) Close(stream io.Closer, interrupt func()) error {
 	w.stopped.Store(true)
-	if interrupt == nil {
-		w.writing.Lock()
-	} else if !w.writing.TryLock() {
+	if !w.writing.TryLock() {
 		interrupt()
 		w.writing.Lock()
 	}

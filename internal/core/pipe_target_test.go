@@ -10,7 +10,7 @@ func targetSession() *Session {
 	cfg := DefaultConfig()
 	cfg.SessionPolicy.Limits.SteadyAttachments, cfg.SessionPolicy.Limits.JoinHeadroom = 2, 8
 	s := New(cfg, 0)
-	s.state = StateActive
+	s.exchange, s.state = exchanged, StateActive
 	s.mp = &multiPath{ownCap: 10}
 	s.pipes = append(s.pipes, &Pipe{mp: &attach{joinerLocal: true, out: OutActive, in: InOpen}})
 	return s

@@ -160,6 +160,11 @@ func (s *Session) onPipeFrame(p *Pipe, f *wire.Frame) *wire.Error {
 			}
 			return nil
 		}
+		if !s.Established() {
+			// Losing the bootstrap pair cannot create a resumable session.
+			s.closeWith(&SessionError{Kind: ClosePipesLost}, nil)
+			return nil
+		}
 		s.peerAbandon(q, f.Code)
 	case wire.KindPipeStatus:
 		return s.onPipeStatus(f)

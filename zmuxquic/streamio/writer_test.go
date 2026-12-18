@@ -35,7 +35,7 @@ func TestNextBatchTransportWriteOwnership(t *testing.T) {
 	go func() { _, err := w.Write(str, []byte{1, 2}); writeDone <- err }()
 	<-started
 	closeDone := make(chan error, 1)
-	go func() { closeDone <- w.Close(str) }()
+	go func() { closeDone <- w.Close(str, func() {}) }() // the abort below stops the write
 	stop := func() {
 		ord <- "reset"
 		close(canceled)

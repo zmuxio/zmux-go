@@ -38,11 +38,11 @@ const (
 )
 
 // RecordFloor is the carrier record floor: every carrier takes records of
-// this many bytes (SPEC.md Section 3.2).
+// this many bytes.
 const RecordFloor = 8192
 
-// MaxPreambleSize is the largest zmux_preamble value (EXTENSIONS.md Section
-// 4.1): the record floor less 32, so that the offset-0 STREAM frame carrying a
+// MaxPreambleSize is the largest zmux_preamble value: the
+// record floor less 32, so that the offset-0 STREAM frame carrying a
 // full preamble fits any carrier.
 const MaxPreambleSize = RecordFloor - 32
 
@@ -97,7 +97,7 @@ const (
 )
 
 // HasAnyZmux are the zmux parameters. Only zmux_family identifies a peer
-// of the family (SPEC.md Section 5.5); the others are used only with it.
+// of the family; the others are used only with it.
 const HasAnyZmux = HasRole | HasGoAway | HasPreamble | HasPriority | HasFamily | HasMultipath |
 	HasAckThreshold | HasPipeAck | HasAckDelay | HasLanes | HasResume | HasCarrierDatagrams | HasSessionCrypto | HasCarrierDatagramPadding |
 	HasAckTime | HasPeerQuality
@@ -134,13 +134,12 @@ type Params struct {
 }
 
 // IsZmux reports whether the parameters identify an endpoint of the family:
-// they contain zmux_family (SPEC.md Section 5.5). Any other block is a plain
+// they contain zmux_family. Any other block is a plain
 // QMux peer's, whatever other zmux parameters it carries.
 func (p *Params) IsZmux() bool { return p.Has&HasFamily != 0 }
 
 // HasZmuxEvidence reports whether the block contains any zmux parameter. A
-// remembered block with one cannot authorize early data (SPEC.md Section
-// 6.1.2).
+// remembered block with one cannot authorize early data.
 func (p *Params) HasZmuxEvidence() bool { return p.Has&HasAnyZmux != 0 }
 
 func isProhibited(id uint64) bool {

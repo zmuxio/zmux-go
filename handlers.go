@@ -38,7 +38,7 @@ func (c *Conn) handlersLocked() *connHandlers {
 // AcceptStream. Repeated registration and blocked or later AcceptStream calls
 // return ErrHandlerRegistered. Wait does not wait for callbacks.
 func (c *Conn) HandleStreams(f func(*Stream), maxConcurrent int) error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
 	}
 	if f == nil || maxConcurrent < 1 {
@@ -57,7 +57,7 @@ func (c *Conn) HandleStreams(f func(*Stream), maxConcurrent int) error {
 // activates staged uni credit as AcceptUniStream does and excludes that method.
 // A panic cancels the read direction with StreamCancelled.
 func (c *Conn) HandleUniStreams(f func(*ReceiveStream), maxConcurrent int) error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
 	}
 	if f == nil || maxConcurrent < 1 {
@@ -112,7 +112,7 @@ func (c *Conn) collectStreamsLocked() (work []func()) {
 // returns the terminal error. Repeated registration and blocked or later NextEvent
 // calls return ErrHandlerRegistered. Wait does not wait for f.
 func (c *Conn) HandleEvents(f func(Event)) error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
 	}
 	if f == nil {
@@ -137,7 +137,7 @@ func (c *Conn) HandleEvents(f func(Event)) error {
 // queue remains available. A new NextEvent or HandleEvents call subscribes again.
 // An independently configured tracer keeps receiving advice.
 func (c *Conn) StopEvents() error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
 	}
 	return lockedError(c, func() error {

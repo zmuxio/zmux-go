@@ -73,7 +73,7 @@ type PipeOptions struct {
 	// Direction from the local endpoint: DirectionBidirectional (the zero
 	// value), DirectionSendOnly (an uplink) or DirectionReceiveOnly (a downlink).
 	Direction Direction
-	// Hold joins the attachment held (MULTIPATH.md Section 9.1): it stays
+	// Hold joins the attachment held: it stays
 	// joined and probed but carries no traffic in either direction until
 	// PipeUpdate.Hold releases it.
 	Hold bool
@@ -143,10 +143,13 @@ type Pipe struct {
 	id  uint64
 }
 
+// ok reports a pipe the package made: neither nil nor the zero value.
+func (p *Pipe) ok() bool { return p != nil && p.c != nil }
+
 // JoinRef returns the reference of the Join that attached the pipe, the
 // key of its JoinReport; zero for the bootstrap pipe.
 func (p *Pipe) JoinRef() JoinRef {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return 0
 	}
 	var ref JoinRef
@@ -159,7 +162,12 @@ func (p *Pipe) JoinRef() JoinRef {
 }
 
 // ID returns the pipe ID.
-func (p *Pipe) ID() PipeID { return PipeID(p.id) }
+func (p *Pipe) ID() PipeID {
+	if !p.ok() {
+		return 0
+	}
+	return PipeID(p.id)
+}
 
 // admittedValue is the Decision.Value of the admission that accepted the
 // pipe's carrier (AdmittedAs).
@@ -190,7 +198,7 @@ func (p *Pipe) admittedValue() any {
 // On a session that returned before establishment (EarlyData), AddPipe first waits for it.
 func (c *Conn) AddPipe(ctx context.Context, p PipeIO, o PipeOptions) (*Pipe, error) {
 	p = owned(p)
-	if c == nil {
+	if !c.ok() {
 		closePipe(p)
 		return nil, net.ErrClosed
 	}
@@ -290,8 +298,8 @@ func (c *Conn) addPipeCall(ctx context.Context, p PipeIO, o PipeOptions, out *jo
 	return pp, err
 }
 
-// WaitAttached waits until the peer has attached the pipe, returning nil at once for a pipe it
-// already has: the bootstrap pipe, a pipe the peer joined, or one this
+// WaitAttached waits for establishment on the bootstrap pipe. It returns
+// at once for a pipe the peer joined, or one this
 // endpoint joined that has received a PIPE_ACK acknowledging a byte (one
 // with only an inbound direction: a record). AddPipe waits for it unless
 // PipeOptions.ReturnOnReply is set; until then the peer may have no state
@@ -299,9 +307,12 @@ func (c *Conn) addPipeCall(ctx context.Context, p PipeIO, o PipeOptions, out *jo
 // ctx's error, ErrPipeGone once the pipe failed, closed or is gone before
 // it is attached, or the session's error once the session ends.
 func (p *Pipe) WaitAttached(ctx context.Context) error {
+	if !p.ok() {
+		return net.ErrClosed
+	}
 	out := p.end.join
 	if out == nil { // bootstrap
-		return nil
+		return p.c.waitEstablished(ctx, nil)
 	}
 	select {
 	case <-out.done:
@@ -329,6 +340,9 @@ func (p *Pipe) WaitAttached(ctx context.Context) error {
 // pipe fails or retires; ctx.Err() on cancellation, leaving the hold as
 // it is.
 func (p *Pipe) WaitHeld(ctx context.Context) error {
+	if !p.ok() {
+		return net.ErrClosed
+	}
 	c := p.c
 	sig := core.NewSignal()
 	defer c.locked(func() { c.s.CancelHoldWait(p.id, sig) })
@@ -520,6 +534,9 @@ type PipeUpdate struct {
 // changes nothing; a pipe that is gone fails with ErrPipeGone. The settings
 // in force are in the pipe statistics.
 func (p *Pipe) Update(u PipeUpdate) error {
+	if !p.ok() {
+		return net.ErrClosed
+	}
 	var o core.PipeSettings
 	switch u.SendPriority.state {
 	case 1:
@@ -678,7 +695,7 @@ func (o *PipeOptions) apply(u PipeUpdate) {
 // RecordMode and KeyGroup, which are those of its Join, until an Update sets
 // a field.
 func (p *Pipe) Options() PipeOptions {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return PipeOptions{}
 	}
 	c := p.c
@@ -708,6 +725,9 @@ func (p *Pipe) Options() PipeOptions {
 // (Wait then returns the session's error). It is closed at once for a pipe
 // that is gone. A select on it bounds the wait with a timer or a context.
 func (p *Pipe) Done() <-chan struct{} {
+	if !p.ok() {
+		return closedDone
+	}
 	return p.end.done()
 }
 
@@ -718,7 +738,7 @@ func (p *Pipe) Done() <-chan struct{} {
 // and the session's error when the session ended first. Wait does not
 // remove the pipe: it waits for Close, Abort or the pipe's own end.
 func (p *Pipe) Wait() error {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return net.ErrClosed
 	}
 	e, c := p.end, p.c
@@ -741,7 +761,7 @@ func (p *Pipe) Wait() error {
 // data while another outbound pipe is usable. An independent receive pipe
 // revalidates on the next verified record.
 func (p *Pipe) Revalidate() error {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return net.ErrClosed
 	}
 	c := p.c
@@ -753,7 +773,7 @@ func (p *Pipe) Revalidate() error {
 // RevalidatePipes revalidates every live outbound pipe (after a network
 // change).
 func (c *Conn) RevalidatePipes() error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
 	}
 	return lockedError(c, func() error {
@@ -766,7 +786,7 @@ func (c *Conn) RevalidatePipes() error {
 // without sending PIPE_ABANDON. The remaining attachments must cover both
 // directions. NextEvent reports the pipe's end.
 func (p *Pipe) Close() error {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return net.ErrClosed
 	}
 	c := p.c
@@ -801,7 +821,7 @@ func (c *Conn) unattendedLocked() bool {
 // code is fixed and the caller knows why it aborted; Wait reports
 // ErrPipeAborted.
 func (p *Pipe) Abort() error {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return net.ErrClosed
 	}
 	c := p.c
@@ -823,6 +843,9 @@ func pipeErr(err error) error {
 // SchedulerAffinity. Streams that follow the session (Stream.SetScheduler
 // with nil) take the new policy too.
 func (c *Conn) SetScheduler(s Scheduler) {
+	if !c.ok() {
+		return
+	}
 	_ = c.SetDirectionalScheduler(DirectionSendOnly, s)
 }
 
@@ -830,8 +853,11 @@ func (c *Conn) SetScheduler(s Scheduler) {
 // preference. The receive preference is neither sent to the peer nor used
 // for local sends. A nil policy selects SchedulerAffinity for the direction.
 func (c *Conn) SetDirectionalScheduler(dir Direction, s Scheduler) error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
+	}
+	if !validScheduler(s) {
+		return ErrInvalidConfig
 	}
 	switch dir {
 	case DirectionReceiveOnly:
@@ -863,13 +889,16 @@ func (c *Conn) setSendSchedulerLocked(s Scheduler) {
 // configured one until SetScheduler changes it. It does not fail or wait,
 // and answers on a closed session with the value it held last.
 func (c *Conn) Scheduler() Scheduler {
+	if !c.ok() {
+		return nil
+	}
 	s, _ := c.DirectionalScheduler(DirectionSendOnly)
 	return s
 }
 
 // DirectionalScheduler returns the configured policy for a single direction.
 func (c *Conn) DirectionalScheduler(dir Direction) (s Scheduler, err error) {
-	if c == nil {
+	if !c.ok() {
 		return nil, net.ErrClosed
 	}
 	switch dir {
@@ -904,7 +933,7 @@ func (c *Conn) schedulerLocked(p core.Policy) Scheduler {
 // ---- statistics ----
 
 // OutboundState is the state of a pipe's outbound direction in its life
-// cycle; OutboundNone when the pipe has none.
+// cycle. OutboundNone means absent or still awaiting establishment.
 type OutboundState uint8
 
 // Outbound states, mirroring the core.
@@ -940,7 +969,7 @@ func (s OutboundState) String() string {
 }
 
 // InboundState is the state of a pipe's inbound direction in its life
-// cycle; InboundNone when the pipe has none.
+// cycle. InboundNone means absent or still awaiting establishment.
 type InboundState uint8
 
 // Inbound states, mirroring the core.
@@ -1129,11 +1158,14 @@ type PeerRequest struct {
 // (or the session that ended released it): a read reports the absence
 // rather than an error.
 func (p *Pipe) Stats() (PipeStats, bool) {
+	if !p.ok() {
+		return PipeStats{}, false
+	}
 	return p.stats(true)
 }
 
 func (p *Pipe) stats(sample bool) (PipeStats, bool) {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return PipeStats{}, false
 	}
 	c := p.c
@@ -1202,6 +1234,9 @@ func (c *Conn) endLocked(id uint64) *pipeEnd {
 // Pipes returns the handles of the session's current attachments. A
 // session without multipath has pipe 0.
 func (c *Conn) Pipes() []*Pipe {
+	if !c.ok() {
+		return nil
+	}
 	return lockedValue(c, func() []*Pipe {
 		c.s.SetNow(c.clk.now()) // the durations since an event are current
 		ids := c.s.PipeIDs(nil)
@@ -1216,6 +1251,9 @@ func (c *Conn) Pipes() []*Pipe {
 // PipeStats returns a snapshot of every attachment. A session without
 // multipath reports pipe 0.
 func (c *Conn) PipeStats() []PipeStats {
+	if !c.ok() {
+		return nil
+	}
 	return c.pipeStatsAll(true)
 }
 
@@ -1245,7 +1283,7 @@ func (c *Conn) pipeStatsAll(sample bool) []PipeStats {
 
 // Pipe returns the handle of attachment id while the session knows it.
 func (c *Conn) Pipe(id PipeID) (*Pipe, bool) {
-	if c == nil {
+	if !c.ok() {
 		return nil, false
 	}
 	return lockedPair(c, func() (*Pipe, bool) {
@@ -1317,10 +1355,12 @@ func (c *Conn) pipeStats(pi core.PipeInfo) PipeStats {
 	if pi.DeliveryRate > 0 {
 		st.QueueDelay = time.Duration(float64(pi.QueuedBytes) / pi.DeliveryRate * 1e9)
 	}
-	if st.Outbound == OutboundNone || !pi.HasOut {
+	// A provisional bootstrap has physical directions and may already
+	// have transferred bytes. Only absent halves have no counters.
+	if !pi.HasOut {
 		st.clearOutbound()
 	}
-	if st.Inbound == InboundNone || !pi.HasIn {
+	if !pi.HasIn {
 		st.clearInbound()
 	}
 	return st
@@ -1365,6 +1405,9 @@ func (c *Conn) pipeModeLocked(id uint64) RecordMode {
 // WeakestRecordMode is the session's protection: that of its weakest pipe, Unmanaged
 // included. A host can authorize by it.
 func (c *Conn) WeakestRecordMode() RecordMode {
+	if !c.ok() {
+		return 0
+	}
 	return lockedValue(c, func() RecordMode {
 		m, unmanaged := c.s.WeakestMode()
 		if unmanaged {
@@ -1381,7 +1424,7 @@ func (c *Conn) WeakestRecordMode() RecordMode {
 // library stops a host from forgetting or joining too early, not from declaring falsely.
 // A session on a secure first pipe needs no call, and one is a no-op.
 func (c *Conn) DeclareEndToEnd() {
-	if c == nil {
+	if !c.ok() {
 		return
 	}
 	c.locked(func() {

@@ -463,12 +463,12 @@ func TestQUICSamplerUsesUnderlyingConnection(t *testing.T) {
 	serverTLS.NextProtos = clientTLS.NextProtos
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	l, err := quic.ListenAddr("localhost:0", serverTLS, nil)
+	l, err := quic.ListenAddr("127.0.0.1:0", serverTLS, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = l.Close() }()
-	qc, err := quic.DialAddr(ctx, l.Addr().String(), clientTLS, nil)
+	qc, err := dialLoopback(ctx, l.Addr().String(), clientTLS, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

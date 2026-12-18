@@ -6,9 +6,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"log/slog"
-	"net/netip"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +24,7 @@ func TestSessionConfigSharesListenerCopy(t *testing.T) {
 	defer func() { _ = lst.Close() }()
 	base.MaxIncomingStreams = 16
 	for range 2 {
-		cfg, err := lst.sessionConfig(t.Context(), PipeIO{}, nil, netip.AddrPort{})
+		cfg, err := lst.sessionConfig(t.Context(), CarrierIdentity{}, lst.newBootstrap(newAttachment(lst, false)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -34,23 +34,30 @@ func TestSessionConfigSharesListenerCopy(t *testing.T) {
 	}
 }
 
-// One listener, two kinds of session chosen per carrier: PipeAuth.Exporter
-// where TLS ends here, PipeAuth.DeferredPSK otherwise, each with its own
-// ShapingLimits; each joins with its own secret.
+// One listener, two kinds of session chosen per carrier before its
+// parameters are sent: PipeAuth.Exporter where TLS ends here,
+// PipeAuth.DeferredPSK otherwise. SessionConfig keeps the offered
+// parameters and adds its own ShapingLimits; each joins with its own secret.
 func TestSessionConfigMixed(t *testing.T) {
 	leakcheck.Check(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	scfg, ccfg := selfSignedTLS(t)
 	tlsLim, plainLim := coverLimits(shaping.Account{Ceiling: 1, Initial: 1}), coverLimits(shaping.Account{Ceiling: 2, Initial: 2})
-	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), SessionConfig: func(_ context.Context, info *CarrierInfo, _ any) (*Config, error) {
-		if info.TLS != nil {
-			c := exporterConfig()
-			c.ShapingLimits = tlsLim
-			return c, nil
+	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), OfferConfig: func(_ context.Context, r *OfferRequest) *Config {
+		if r.Info.TLS != nil {
+			return exporterConfig()
 		}
-		c := deferredConfig()
+		return deferredConfig()
+	}, SessionConfig: func(_ context.Context, r *SessionRequest) (*Config, error) {
+		c := r.Offered
+		if c == nil {
+			return nil, errors.New("no offered parameters")
+		}
 		c.ShapingLimits = plainLim
+		if r.Info.TLS != nil {
+			c.ShapingLimits = tlsLim
+		}
 		return c, nil
 	}})
 	defer func() { _ = lst.Close() }()
@@ -130,9 +137,10 @@ func TestSessionConfigOutcomes(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			var log bytes.Buffer
-			lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Logger: slog.New(slog.NewTextHandler(&log, nil)), SessionConfig: func(context.Context, *CarrierInfo, any) (*Config, error) {
+			var abandoned atomic.Int32
+			lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Logger: slog.New(slog.NewTextHandler(&log, nil)), SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 				return x.f()
-			}})
+			}, OnAbandon: func(CarrierIdentity, error) { abandoned.Add(1) }})
 			defer func() { _ = lst.Close() }()
 			a, b := tcpPair(t)
 			done := make(chan error, 1)
@@ -150,13 +158,17 @@ func TestSessionConfigOutcomes(t *testing.T) {
 				}
 				defer func() { _ = s.Close(); waitDone(t, s) }()
 				echoOnce(t, ctx, c, s)
+				_ = lst.Close()
+				if n := abandoned.Load(); n != 0 {
+					t.Fatalf("accepted session abandoned %d times", n)
+				}
 				return
 			}
 			if err := <-done; err == nil {
 				t.Fatal("carrier accepted")
 			}
-			if st := lst.Stats(); st.Rejected != 1 || st.Sessions != 0 {
-				t.Fatalf("stats %+v", st)
+			if st := lst.Stats(); st.Rejected != 1 || st.Sessions != 0 || abandoned.Load() != 1 {
+				t.Fatalf("stats %+v, abandoned %d", st, abandoned.Load())
 			}
 			logged := strings.Contains(log.String(), "ListenerConfig.SessionConfig")
 			if want := x.name == "error" || x.name == "panic"; logged != want {

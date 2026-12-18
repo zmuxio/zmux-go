@@ -143,7 +143,7 @@ func decideWith(v zmux.AdmissionVerdict, n *atomic.Int32) *zmux.Admission {
 
 func atkConfig() *zmux.Config {
 	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{PSK: atkPSK, EndToEnd: true}, ResumeTimeout: 60 * time.Second,
-		HandshakeTimeout: 30 * time.Second, SchedulerParams: zmux.SchedulerParams{Probation: -1},
+		SchedulerParams: zmux.SchedulerParams{Probation: -1},
 		AllowRecordMode: func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return true }}
 }
 
@@ -152,6 +152,9 @@ func atkConfig() *zmux.Config {
 const headerLen = 24
 
 var atkPSK = bytes.Repeat([]byte{0x5a}, 32)
+
+// atkHandshake is the handshake timeout of both ends over real sockets.
+const atkHandshake = 30 * time.Second
 
 // exCfg holds the settings of both ends of an exchange carrier in one
 // value, as the tests of one carrier use them.

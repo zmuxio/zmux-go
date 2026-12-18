@@ -86,7 +86,7 @@ func testWebTransportStreamCredit(t *testing.T, borrowed bool) {
 	url := "https://" + packet.LocalAddr().String() + "/"
 	var client *Session
 	if borrowed {
-		qc, err := quic.DialAddr(ctx, packet.LocalAddr().String(), clientTLS, clientConfig)
+		qc, err := dialLoopback(ctx, packet.LocalAddr().String(), clientTLS, clientConfig)
 		if err != nil {
 			t.Fatal(err)
 		}

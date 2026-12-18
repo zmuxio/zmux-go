@@ -134,7 +134,7 @@ func copyMeasurement[T any](p *T) *T {
 // A different capacity returns ErrInvalidConfig. The caller chooses the
 // retention bound, which is fixed for the connection's lifetime.
 func (c *Conn) EnableDirectionObservations(capacity int) (out DirectionObservationRead, err error) {
-	if c == nil {
+	if !c.ok() {
 		return out, net.ErrClosed
 	}
 	if capacity <= 0 {
@@ -171,7 +171,7 @@ func (c *Conn) EnableDirectionObservations(capacity int) (out DirectionObservati
 // can be read repeatedly and by independent readers. Retained observations
 // can be read after connection closure, including expired evidence.
 func (c *Conn) ReadDirectionObservations(cursor DirectionCursor, dst []DirectionObservation) (out DirectionObservationRead, err error) {
-	if c == nil {
+	if !c.ok() {
 		return out, net.ErrClosed
 	}
 	c.peek(func() {

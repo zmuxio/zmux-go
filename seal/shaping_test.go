@@ -3,6 +3,7 @@ package seal_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"slices"
 	"strings"
@@ -299,10 +300,21 @@ func establishBudget() shaping.Budget {
 	}
 }
 
-type firstRecordPadding struct{}
+type firstRecordPadding struct {
+	start chan<- shaping.Meters
+}
 
-func (firstRecordPadding) Capabilities() shaping.Caps               { return shaping.CapPlan }
-func (firstRecordPadding) OnEvent(*shaping.Event, *shaping.Effects) {}
+func (firstRecordPadding) Capabilities() shaping.Caps { return shaping.CapPlan | shaping.CapBudget }
+func (f firstRecordPadding) OnEvent(e *shaping.Event, _ *shaping.Effects) {
+	if e.Kind == shaping.EventStart && f.start != nil {
+		m := e.Meters
+		m.Accounts = slices.Clone(m.Accounts)
+		select {
+		case f.start <- m:
+		default:
+		}
+	}
+}
 func (firstRecordPadding) BeginRecords() shaping.RecordCursor {
 	return shaping.RecordFunc(func(v shaping.RecordView) (p shaping.RecordPlan) {
 		if v.Seq == 0 {
@@ -339,11 +351,11 @@ func checkEstablishBudget(t *testing.T, reordered bool) {
 		DirectionBudget: func(zmux.Role) func() shaping.Budget { return establishBudget },
 	}}
 	reply := make(chan shaping.HandshakeWrites, 1)
-	// Exercise both a stable selection and a one-shot selection. A
-	// second lookup would lose the latter after the FirstBytes offer.
+	// Exercise both a stable selection and a one-shot selection. The
+	// listener must retain the first configuration it draws.
 	selected := cfg
 	l, addr := listen(t, ctx, &zmux.ListenerConfig{
-		SessionConfig: func(context.Context, *zmux.CarrierInfo, any) (*zmux.Config, error) {
+		SessionConfig: func(context.Context, *zmux.SessionRequest) (*zmux.Config, error) {
 			c := selected
 			if !reordered {
 				selected = nil
@@ -370,11 +382,7 @@ func checkEstablishBudget(t *testing.T, reordered bool) {
 		t.Fatal(err)
 	}
 	defer server.Abort(0, "")
-	// A round trip after the first records ensures both writers have
-	// settled their own record padding.
-	if _, err := client.Ping(ctx); err != nil {
-		t.Fatal(err)
-	}
+	settleFirstRecords(t, ctx, client, server)
 	check := func(side string, c *zmux.Conn, writes shaping.HandshakeWrites) {
 		t.Helper()
 		want := writes[0].Extra + writes[1].Extra
@@ -387,4 +395,173 @@ func checkEstablishBudget(t *testing.T, reordered bool) {
 	}
 	check("server", server, <-reply)
 	check("client", client, p.HandshakeWrites)
+}
+
+// The first answer can reach the client before the server has settled its
+// write. A subsequent request from the same writer must follow settlement.
+func settleFirstRecords(t *testing.T, ctx context.Context, client, server *zmux.Conn) {
+	t.Helper()
+	for _, c := range []*zmux.Conn{client, server} {
+		if _, err := c.Ping(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The reply carries the transport parameters before the Gate has the
+// client's message 3. Only the committed peer can select the session.
+func TestReplyBudgetAfterCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pad     int
+		delay   time.Duration
+		wantErr string
+	}{
+		{"padding", 1800, 0, ""},
+		{"delay", 0, time.Millisecond, ""},
+		{"both", 1800, time.Millisecond, ""},
+		{"plain", 0, 0, ""},
+		{"unset", 1800, 0, "shaping"},
+		{"shortfall", 1800, 0, "shaping"},
+		{"redirect", 1800, 0, "shaping"},
+		{"transport", 1800, 0, "transport parameters"},
+		{"budget error", 1800, 0, "budget callback"},
+		{"config error", 1800, 0, "denied"},
+		{"config panic", 1800, 0, "panicked"},
+		{"padding disabled", 1800, 0, "shaping"},
+		{"pause disabled", 0, time.Millisecond, "shaping"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			f := newFixture(t)
+			f.server.Shaper = func(_ *shaping.HandshakeView, p *shaping.UnitPlan) bool {
+				p.PadTo, p.Delay = tc.pad, tc.delay
+				return true
+			}
+			if tc.name != "unset" {
+				f.server.ShapingBudget = establishBudget()
+				f.server.ShapingBudget.MaxAddedDelay = time.Millisecond
+			}
+			start := make(chan shaping.Meters, 1)
+			mp := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, ResumeTimeout: time.Minute}
+			var calls, draws int
+			var reply shaping.HandshakeWrite
+			l, err := zmux.NewListener(&zmux.ListenerConfig{
+				Config: mp,
+				SessionConfig: func(_ context.Context, r *zmux.SessionRequest) (*zmux.Config, error) {
+					calls++
+					var cfg *zmux.Config
+					if peer := r.Admitted.(*seal.Peer); peer.Value == "client 1" && bytes.Equal(peer.Handle, f.handle) {
+						cfg = mp.Clone()
+						cfg.Shaping = &zmux.ShapingPolicy{
+							Factory: func(zmux.ShapedPipe) shaping.Shaper { return firstRecordPadding{start} },
+							Budget: func() shaping.Budget {
+								draws++
+								b := establishBudget()
+								b.MaxAddedDelay = time.Millisecond
+								switch tc.name {
+								case "budget error":
+									panic("budget")
+								case "shortfall":
+									b.Accounts["handshake"] = shaping.Account{Kind: shaping.KindBalance, Ceiling: 1, Initial: 1}
+								case "redirect":
+									b.Charges["handshake"] = [][]string{{"wire"}}
+								}
+								return b
+							},
+						}
+						switch tc.name {
+						case "config panic":
+							panic("config")
+						case "config error":
+							return nil, errors.New("denied")
+						case "padding disabled":
+							cfg.ShapingLimits.NoPadding = true
+						case "pause disabled":
+							cfg.ShapingLimits.NoPause = true
+						case "transport":
+							cfg.MaxIncomingStreams = 7
+						}
+					}
+					return cfg, nil
+				},
+				WrapPipe: zmux.WrapPipeFunc(func(ctx context.Context, p zmux.PipeIO, h zmux.PipeHint) (zmux.PipeIO, error) {
+					q, err := f.server.WrapPipe(ctx, p, h)
+					reply = q.HandshakeWrites[0]
+					return q, err
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = l.Close() }()
+			left, right := net.Pipe()
+			done := make(chan error, 1)
+			go func() { done <- l.HandlePipe(ctx, zmux.NetPipe(right), zmux.PipeHint{}) }()
+			reader := &readCount{Conn: left}
+			p, err := seal.Establish(ctx, zmux.NetPipe(reader), &f.client)
+			if err != nil {
+				t.Fatal(err, <-done)
+			}
+			before := reader.reads()
+			m, err := p.R.(zmux.MessageReader).ReadMessage(zmux.MaxRecordSize)
+			if err != nil {
+				zmux.ClosePipeIO(p)
+				t.Fatal(err, <-done)
+			}
+			inReply := reader.reads() == before
+			size := m.Len()
+			client, err := zmux.Start(ctx, zmux.PrefixedMessagePipe(p, m, nil), zmux.RoleClient, mp)
+			if client != nil {
+				defer client.Abort(0, "")
+			}
+			serverErr := <-done
+			wantDraws := 1
+			if tc.name == "transport" || strings.HasPrefix(tc.name, "config ") {
+				wantDraws = 0
+			}
+			if !inReply || size == 0 || calls != 1 || draws != wantDraws {
+				t.Fatalf("in Reply %v, parameters size %d, SessionConfig calls %d, draws %d, HandlePipe %v", inReply, size, calls, draws, serverErr)
+			}
+			if reply.Delay != tc.delay || (reply.Extra != 0) != (tc.pad != 0) || tc.pad != 0 && reply.Baseline+reply.Extra != uint64(tc.pad) {
+				t.Fatalf("Reply %+v", reply)
+			}
+			if tc.wantErr != "" {
+				if serverErr == nil || !strings.Contains(serverErr.Error(), tc.wantErr) || l.Stats().Rejected != 1 {
+					t.Fatalf("HandlePipe = %v, want %q rejection, stats %+v", serverErr, tc.wantErr, l.Stats())
+				}
+				code := zmux.TransportConnectionRefused
+				if tc.name == "config panic" || tc.name == "budget error" {
+					code = zmux.TransportInternalError
+				}
+				checkRemoteClose(t, ctx, client, err, code)
+				return
+			}
+			if serverErr != nil || err != nil {
+				t.Fatalf("HandlePipe = %v, Start = %v", serverErr, err)
+			}
+			server, err := l.Accept(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Abort(0, "")
+			settleFirstRecords(t, ctx, client, server)
+			select {
+			case m := <-start:
+				if m.WireOut != reply.Baseline+reply.Extra || len(m.Accounts) != 2 ||
+					m.Accounts[0].Consumed != reply.Extra || m.Accounts[1].Left != 100000 {
+					t.Fatalf("first shaper event %+v, reply %+v", m, reply)
+				}
+			default:
+				t.Fatal("missing first shaper event")
+			}
+			a := server.ShapingReadings().Accounts
+			if len(a) != 2 || a["handshake"].ConsumedBytes != reply.Extra ||
+				a["handshake"].Left != 100000-reply.Extra || a["wire"].ConsumedBytes != 113 ||
+				server.ShapingStats().StallSpent != tc.delay {
+				t.Fatalf("want handshake %d, delay %v and wire 113, got %+v, %+v", reply.Extra, tc.delay, a, server.ShapingStats())
+			}
+		})
+	}
 }

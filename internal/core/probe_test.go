@@ -12,7 +12,7 @@ import (
 func probeSession(cfg Config) (*Session, *Pipe) {
 	s := New(cfg, 0)
 	s.AttachBootstrap(CarrierInfo{}, CarrierInfo{}, nil)
-	s.peerSeen, s.bootSetup, s.state = true, true, StateActive
+	s.exchange, s.state = exchanged, StateActive
 	s.mp = &multiPath{}
 	p := s.pipes[0]
 	p.mp = &attach{out: OutActive, in: InOpen, probOpt: -1, weight: 1}
@@ -183,7 +183,7 @@ func TestKeepAliveWait(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Test.Seed = 3
 	s := New(cfg, 0)
-	s.peerSeen, s.bootSetup = true, true
+	s.exchange = exchanged
 	if k := s.cfg.KeepAlive; k != 15*Second {
 		t.Fatalf("default keep-alive %v", k)
 	}
@@ -336,7 +336,7 @@ func TestProbeAcceptedJoinFirstWait(t *testing.T) {
 		s.rng = nil
 		s.editTestHooks().Seed = uint64(i + 1)
 		s.role, s.roleKnown = RoleInitiator, true
-		s.peerSeen, s.bootSetup, s.mp.cap = true, true, 16
+		s.exchange, s.mp.cap = exchanged, 16
 		s.prepareAdditional()
 		if !acceptJoinForTest(t, s, 7) {
 			t.Fatal("join")
@@ -386,6 +386,12 @@ func TestInboundSilenceLastPipe(t *testing.T) {
 // acceptJoinForTest runs the acceptor's handshake of a bidi join of pipe id.
 func acceptJoinForTest(t *testing.T, s *Session, id uint64) bool {
 	t.Helper()
+	result, _ := confirmPeerForTest(t, s, id, 2, HandshakePayment{})
+	return result == JoinAccepted
+}
+
+func confirmPeerForTest(t *testing.T, s *Session, id uint64, direction uint8, payment HandshakePayment) (JoinResult, uint64) {
+	t.Helper()
 	su, _ := join.LookupSuite(join.SuiteAES)
 	psk := make([]byte, 32)
 	setTestKeys(s, su.ID, psk)
@@ -393,7 +399,7 @@ func acceptJoinForTest(t *testing.T, s *Session, id uint64) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hello, err := j.WriteHello(nil, join.HelloPayload{Pipe: join.Pipe{ID: id, Direction: 2}})
+	hello, err := j.WriteHello(nil, join.HelloPayload{Pipe: join.Pipe{ID: id, Direction: direction}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,13 +409,15 @@ func acceptJoinForTest(t *testing.T, s *Session, id uint64) bool {
 	}
 	pj, res := s.OpenHello(h, FramingBytes, nil)
 	if res != JoinAccepted {
-		return false
+		return res, 0
 	}
-	c := Carrier{HasIn: true, HasOut: true}
-	reply, res, _ := s.ClaimHello(pj, c, 0, 1<<20, &JoinWrite{})
+	c := Carrier{HasIn: true, HasOut: true, Payment: payment}
+	var plan JoinWrite
+	reply, res, _ := s.ClaimHello(pj, c, 0, 1<<20, &plan)
 	if res != JoinAccepted {
-		return false
+		return res, 0
 	}
+	plan.Complete(len(reply), false)
 	if _, _, err := j.ReadReply(reply); err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +428,7 @@ func acceptJoinForTest(t *testing.T, s *Session, id uint64) bool {
 	if _, _, done, err := pj.ReadConfirm(confirm); err != nil || !done {
 		t.Fatalf("confirm: %v %v", done, err)
 	}
-	return s.ConfirmJoin(pj, c) == JoinAccepted
+	return s.ConfirmJoin(pj, c), uint64(len(reply))
 }
 
 // The answer to a PIPE_PING carries a PIPE_PING of its own only when the

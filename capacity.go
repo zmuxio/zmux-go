@@ -49,7 +49,7 @@ type CapacitySnapshot struct {
 // callers can use to refresh that snapshot.
 func (c *Conn) Capacity() (CapacitySnapshot, error) {
 	var v CapacitySnapshot
-	if c == nil {
+	if !c.ok() {
 		return v, net.ErrClosed
 	}
 	var err error
@@ -83,7 +83,7 @@ type MemberSnapshot struct {
 
 // MemberOf resolves a currently indexed PipeID to its whole member.
 func (c *Conn) MemberOf(pipe PipeID) (MemberID, error) {
-	if c == nil {
+	if !c.ok() {
 		return 0, net.ErrClosed
 	}
 	var id MemberID

@@ -151,6 +151,13 @@ func (a *pipeAccounting) checkSources(receive, send CarrierHalfSource, read, wri
 	return checkAccountingSources(a.sources, a.limit, a.strict, receive, send, read, write)
 }
 
+func (policy AccountingPolicy) checkPipe(p PipeIO) error {
+	if !policy.Enabled {
+		return nil
+	}
+	return checkAccountingSources(nil, policy.SourceLimit, policy.Strict, p.ReceiveSource, p.SendSource, p.R != nil, p.W != nil)
+}
+
 func checkAccountingSources(sources map[CarrierHalfSource]struct{}, limit int, strict bool, receive, send CarrierHalfSource, read, write bool) error {
 	if strict && (read && receive == (CarrierHalfSource{}) || write && send == (CarrierHalfSource{})) {
 		return ErrAccountingSourceMissing
@@ -346,7 +353,7 @@ func (a *pipeAccounting) Wait(ctx context.Context) (PipeAccounting, error) {
 // Accounting returns the final accounting ticket of an observed attachment,
 // including bootstrap. A ticket remains valid after the attachment retires.
 func (p *Pipe) Accounting() (AccountingTicket, error) {
-	if p == nil || p.c == nil || p.end == nil {
+	if !p.ok() {
 		return nil, net.ErrClosed
 	}
 	var a *pipeAccounting

@@ -130,48 +130,72 @@ func TestResolveChoosesStaticKey(t *testing.T) {
 			if len(g.asked) != 1 || g.asked[0].StaticKeyID != want {
 				t.Fatalf("Credential asked %+v", g.asked)
 			}
-			if len(g.commits) != 1 || g.commits[0].StaticKeyID != want || g.commits[0].Peer.StaticKeyID != want {
+			if len(g.commits) != 1 || g.commits[0].Peer.StaticKeyID != want {
 				t.Fatalf("Commit %+v", g.commits)
 			}
 		})
 	}
 }
 
-// A Handle without a key of its own, on a server without a default, and a
-// key that is not X25519, are refused before message 2.
+// An invalid per-Handle override fails before message 2 even when the
+// server has a valid default.
 func TestResolveStaticKeyRefusals(t *testing.T) {
 	p256, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		key    *ecdh.PrivateKey
-		name   string
-		reason string
-	}{
-		{name: "no key", reason: "no_static_key"},
-		{name: "not X25519", key: p256, reason: "gate_error"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			l := newLink(t)
-			g := &keyGate{links: map[string]seal.Resolution{string(l.handle): {PSK: l.psk, StaticKey: tc.key}}}
-			sc := &seal.ServerConfig{Gate: g}
-			if err := sc.Validate(); err != nil {
-				t.Fatal(err)
-			}
-			x, y := net.Pipe()
-			cerr, serr := establishErrs(t, ctx, l.client(newKey(t)), sc, zmux.NetPipe(x), zmux.NetPipe(y))
-			if !errors.Is(cerr, seal.ErrNoReply) {
-				t.Fatalf("client %v", cerr)
-			}
-			if rej, ok := errors.AsType[*zmux.RejectError](serr); !ok || rej.Reason != tc.reason {
-				t.Fatalf("server %v", serr)
-			}
-			if len(g.asked) != 0 {
-				t.Fatal("Credential asked")
-			}
-		})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	l := newLink(t)
+	g := &keyGate{links: map[string]seal.Resolution{string(l.handle): {PSK: l.psk, StaticKey: p256}}}
+	sc := &seal.ServerConfig{Gate: g, StaticKey: newKey(t)}
+	if err := sc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	x, y := net.Pipe()
+	cerr, serr := establishErrs(t, ctx, l.client(sc.StaticKey), sc, zmux.NetPipe(x), zmux.NetPipe(y))
+	if !errors.Is(cerr, seal.ErrNoReply) {
+		t.Fatalf("client %v", cerr)
+	}
+	if rej, ok := errors.AsType[*zmux.RejectError](serr); !ok || rej.Reason != "gate_error" {
+		t.Fatalf("server %v", serr)
+	}
+	if len(g.asked) != 0 {
+		t.Fatal("Credential asked")
+	}
+}
+
+// A server that gives every Handle its own key needs no default. A Handle
+// whose Resolution has no key is refused as gate_error before message 2,
+// never answered with another key.
+func TestStaticKeyPerHandleOnly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	a, b := newLink(t), newLink(t)
+	keyA := newKey(t)
+	g := &keyGate{links: map[string]seal.Resolution{
+		string(a.handle): {PSK: a.psk, StaticKey: keyA},
+		string(b.handle): {PSK: b.psk},
+	}}
+	sc := &seal.ServerConfig{Gate: g}
+	x, y := net.Pipe()
+	cp, sp, cerr, serr := establishPair(t, ctx, a.client(keyA), sc, zmux.NetPipe(x), zmux.NetPipe(y))
+	if cerr != nil || serr != nil {
+		t.Fatal(cerr, serr)
+	}
+	_ = cp.W.Close()
+	_ = sp.W.Close()
+	x, y = net.Pipe()
+	cerr, serr = establishErrs(t, ctx, b.client(keyA), sc, zmux.NetPipe(x), zmux.NetPipe(y))
+	if !errors.Is(cerr, seal.ErrNoReply) {
+		t.Fatalf("client %v", cerr)
+	}
+	if rej, ok := errors.AsType[*zmux.RejectError](serr); !ok || rej.Reason != "gate_error" {
+		t.Fatalf("server %v", serr)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.asked) != 1 || len(g.commits) != 1 {
+		t.Fatalf("the keyless Handle reached Credential %d or Commit %d", len(g.asked)-1, len(g.commits)-1)
 	}
 }

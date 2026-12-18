@@ -46,6 +46,21 @@ func TestEndedAttachmentLeavesTheBook(t *testing.T) {
 	}
 }
 
+func receipt(b shaping.Budget, extra uint64) shaping.HandshakeCharge {
+	var h Handshake
+	h.Allowance(b, shaping.Limits{}, nil, 0)
+	return paid(&h, 0, extra)
+}
+
+// paid is a receipt the payer must be able to give.
+func paid(h *Handshake, c shaping.Charge, extra uint64) shaping.HandshakeCharge {
+	r, ok := h.Receipt(c, extra)
+	if !ok {
+		panic("unpaid test handshake")
+	}
+	return r
+}
+
 // What an Establish message may add is what its charge admits after the
 // messages before it, on the instances of a new attachment.
 func TestHandshakeAllowance(t *testing.T) {
@@ -54,7 +69,7 @@ func TestHandshakeAllowance(t *testing.T) {
 	if n := h.Allowance(budget, shaping.Limits{}, nil, 0); n != 100 {
 		t.Fatalf("first message: %d", n)
 	}
-	prior := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Baseline: 500, Extra: 60}}
+	prior := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Baseline: 500, Extra: 60, Charge: receipt(budget, 60)}}
 	if n := h.Allowance(budget, shaping.Limits{}, prior, 0); n != 40 {
 		t.Fatalf("after 60: %d", n)
 	}
@@ -62,12 +77,16 @@ func TestHandshakeAllowance(t *testing.T) {
 	if n := h.Allowance(budget, shaping.Limits{}, prior, 0); n != 40 {
 		t.Fatalf("asked again: %d", n)
 	}
+	prior[0].Charge = receipt(shaping.Lightweight(), 60)
 	var light Handshake
 	if n := light.Allowance(shaping.Budget{}, shaping.Limits{}, prior, 0); n == 0 {
 		t.Fatal("Lightweight pays handshakes from an open account")
 	}
 	var over Handshake
-	if n := over.Allowance(budget, shaping.Limits{}, []shaping.HandshakeWrite{{At: time.Unix(1, 0), Extra: 101}}, 0); n != 0 {
+	larger := headBudget()
+	larger.Accounts["head"] = shaping.Account{Scope: shaping.ScopePipe, Initial: 101, Ceiling: 101}
+	prior[0].Extra, prior[0].Charge = 101, receipt(larger, 101)
+	if n := over.Allowance(budget, shaping.Limits{}, prior, 0); n != 0 {
 		t.Fatalf("after a message its charge refuses: %d", n)
 	}
 	window := shaping.Lightweight()
@@ -75,7 +94,7 @@ func TestHandshakeAllowance(t *testing.T) {
 	var pending Handshake
 	// The first message's baseline cannot enlarge the allowance before
 	// the attachment transfers both messages.
-	funded := []shaping.HandshakeWrite{{At: prior[0].At, Baseline: 20_000, Extra: 60}}
+	funded := []shaping.HandshakeWrite{{At: prior[0].At, Baseline: 20_000, Extra: 60, Charge: receipt(window, 60)}}
 	if n := pending.Allowance(window, shaping.Limits{}, funded, 0); n != window.Accounts["ongoing"].FloorBytes-60 {
 		t.Fatalf("before the attachment: %d", n)
 	}
@@ -332,9 +351,20 @@ func TestTransferHandshakeIsAtomic(t *testing.T) {
 	b.Attach(failed)
 	b.Install(&budget, &l)
 	at := func(*shaping.HandshakeWrite) int64 { return 0 }
-	refused := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Baseline: 200, Extra: 300}, {At: time.Unix(1, 0), Baseline: 200, Extra: 300}}
-	if b.TransferHandshake(failed, refused, at) {
+	refused := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Baseline: 200, Extra: 300, Charge: receipt(budget, 300)}, {At: time.Unix(1, 0), Baseline: 200, Extra: 300, Charge: receipt(budget, 300)}}
+	if b.TransferHandshake(failed, refused, at, nil) {
 		t.Fatal("600 optional bytes transferred from 500")
+	}
+	// A shared record admitted after the Establish competes for the same
+	// account. Its failure must also withdraw the first reservation.
+	offer := NewScope()
+	b.Attach(offer)
+	record := RecordPayment{Extra: 300, Charge: receipt(budget, 300)}
+	if b.TransferHandshake(offer, refused[:1], at, &record) {
+		t.Fatal("the offer overran the remaining balance")
+	}
+	if got := b.Readings(offer); got.Accounts != nil || got.Local != nil {
+		t.Fatalf("the failed offer left readings %+v", got)
 	}
 	r := b.Readings(nil)
 	if got := r.Accounts["entry"]; got.Balance != 500 || got.ReservedBytes != 0 || got.ConsumedBytes != 0 || got.VoidBytes != 0 {
@@ -355,8 +385,8 @@ func TestTransferHandshakeIsAtomic(t *testing.T) {
 	}
 	sc := NewScope()
 	b.Attach(sc)
-	accepted := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Baseline: 200, Extra: 300}, {At: time.Unix(1, 0), Baseline: 200, Extra: 200}}
-	if !b.TransferHandshake(sc, accepted, at) {
+	accepted := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Baseline: 200, Extra: 300, Charge: receipt(budget, 300)}, {At: time.Unix(1, 0), Baseline: 200, Extra: 200, Charge: receipt(budget, 200)}}
+	if !b.TransferHandshake(sc, accepted, at, nil) {
 		t.Fatal("500 optional bytes refused")
 	}
 	r = b.Readings(nil)
@@ -399,8 +429,8 @@ func TestEstablishChargeAcrossBudgets(t *testing.T) {
 	var h Handshake
 	writes := shaping.HandshakeWrites{}
 	c, _ := shaping.NewInstalled(from).Charge("head")
-	h.Allowance(from, shaping.Limits{}, writes[:1], c)
-	writes[0].At, writes[0].Charge, writes[0].Extra = time.Unix(1, 0), c, 40
+	h.Allowance(from, shaping.Limits{}, nil, c)
+	writes[0].At, writes[0].Charge, writes[0].Extra = time.Unix(1, 0), paid(&h, c, 40), 40
 	to := from.Clone()
 	to.Accounts["aaa"] = shaping.Account{Kind: shaping.KindOpen}
 	to.Charges["aaa"] = [][]string{{"aaa"}}
@@ -408,7 +438,7 @@ func TestEstablishChargeAcrossBudgets(t *testing.T) {
 	b.Install(&to, &shaping.Limits{})
 	sc := NewScope()
 	b.Attach(sc)
-	if !b.TransferHandshake(sc, writes[:], func(*shaping.HandshakeWrite) int64 { return 0 }) {
+	if !b.TransferHandshake(sc, writes[:], func(*shaping.HandshakeWrite) int64 { return 0 }, nil) {
 		t.Fatal("charge with a different handle should transfer")
 	}
 	if a := b.Readings(nil).Accounts; a["head"].ConsumedBytes != 40 || a["handshake"].ConsumedBytes != 0 {
@@ -423,8 +453,8 @@ func TestFrozenReadingsAcrossReplacements(t *testing.T) {
 	b.Attach(sc)
 	b.StartLightweight()
 	at := func(*shaping.HandshakeWrite) int64 { return 0 }
-	writes := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Extra: 248}}
-	if !b.TransferHandshake(sc, writes, at) {
+	writes := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Extra: 248, Charge: receipt(shaping.Lightweight(), 248)}}
+	if !b.TransferHandshake(sc, writes, at, nil) {
 		t.Fatal("handshake refused")
 	}
 	balance := balanceBudget("handshake", shaping.Account{Initial: 100000, Ceiling: 100000})
@@ -437,8 +467,8 @@ func TestFrozenReadingsAcrossReplacements(t *testing.T) {
 	}
 	pipe := balanceBudget("handshake", shaping.Account{Scope: shaping.ScopePipe, Initial: 100, Ceiling: 100})
 	b.Install(&pipe, &l)
-	writes[0].Extra = 40
-	if !b.TransferHandshake(sc, writes, at) {
+	writes[0].Extra, writes[0].Charge = 40, receipt(pipe, 40)
+	if !b.TransferHandshake(sc, writes, at, nil) {
 		t.Fatal("pipe handshake refused")
 	}
 	b.Install(nil, &l)
@@ -467,8 +497,8 @@ func TestEstablishDefaultAndRedirect(t *testing.T) {
 	explicit, _ := shaping.NewInstalled(from).Charge("handshake")
 	for i, c := range []shaping.Charge{0, explicit} {
 		w := &writes[i]
-		w.Allowance = h.Allowance(from, shaping.Limits{}, writes[:i+1], c)
-		w.At, w.Charge, w.Extra = time.Unix(1, 0), c, 20
+		w.Allowance = h.Allowance(from, shaping.Limits{}, writes[:i], c)
+		w.At, w.Charge, w.Extra = time.Unix(1, 0), paid(&h, c, 20), 20
 	}
 	to := from.Clone()
 	to.Defaults[shaping.ClassHandshake] = "ongoing"
@@ -479,7 +509,7 @@ func TestEstablishDefaultAndRedirect(t *testing.T) {
 	sc := NewScope()
 	b.Attach(sc)
 	at := func(*shaping.HandshakeWrite) int64 { return 0 }
-	if !b.TransferHandshake(sc, writes[:], at) {
+	if !b.TransferHandshake(sc, writes[:], at, nil) {
 		t.Fatal("compatible charges refused")
 	}
 	r := b.Readings(nil)
@@ -497,13 +527,104 @@ func TestEstablishDefaultAndRedirect(t *testing.T) {
 		receiver.Install(&to, &l)
 		sc := NewScope()
 		receiver.Attach(sc)
-		if receiver.TransferHandshake(sc, writes[:], at) {
+		if receiver.TransferHandshake(sc, writes[:], at, nil) {
 			t.Fatalf("accepted changed charge %v", chains)
 		}
 		r := receiver.Readings(nil)
 		if r.Accounts["head"].CreditedBytes != 0 || r.Accounts["ongoing"].ConsumedBytes != 0 ||
 			r.Local["cap"].Left != 50 || receiver.Readings(sc).Accounts != nil {
 			t.Fatalf("partial transfer: %+v", r)
+		}
+	}
+}
+
+func TestHandshakeNeedsCharge(t *testing.T) {
+	for _, from := range []shaping.Budget{{}, shaping.Lightweight()} {
+		paid := receipt(from, 40)
+		if paid == (shaping.HandshakeCharge{}) {
+			t.Fatal("missing Lightweight receipt")
+		}
+		for _, tc := range []struct {
+			charge         shaping.HandshakeCharge
+			redirect, want bool
+		}{
+			{paid, false, true}, {paid, true, false}, {shaping.HandshakeCharge{}, false, false},
+		} {
+			to := headBudget()
+			if tc.redirect {
+				delete(to.Charges, "handshake")
+			}
+			var b Book
+			b.Install(&to, &shaping.Limits{})
+			sc := NewScope()
+			b.Attach(sc)
+			writes := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Extra: 40, Charge: tc.charge}}
+			ok := b.TransferHandshake(sc, writes, func(*shaping.HandshakeWrite) int64 { return 0 }, nil)
+			a := b.Readings(nil).Accounts
+			if ok != tc.want || a["head"].ConsumedBytes != 0 || ok && a["handshake"].ConsumedBytes != 40 {
+				t.Fatalf("unset %v, transfer %v, want %v, accounts %+v", from.Unset(), ok, tc.want, a)
+			}
+		}
+	}
+}
+
+func TestHandshakeKeepsPaymentSplit(t *testing.T) {
+	from := balanceBudget("a", shaping.Account{Initial: 20, Ceiling: 100})
+	from.Accounts["b"] = shaping.Account{Scope: shaping.ScopePipe, Initial: 100, Ceiling: 100}
+	from.Charges["a"] = [][]string{{"a", "b"}}
+	var h Handshake
+	h.Allowance(from, shaping.Limits{}, nil, 0)
+	writes := []shaping.HandshakeWrite{{At: time.Unix(1, 0), Extra: 100, Charge: paid(&h, 0, 100)}}
+	for _, enough := range []bool{true, false} {
+		to := from.Clone()
+		to.Accounts["a"] = shaping.Account{Initial: 100, Ceiling: 100}
+		if !enough {
+			to.Accounts["b"] = shaping.Account{Scope: shaping.ScopePipe, Initial: 79, Ceiling: 100}
+		}
+		var b Book
+		b.Install(&to, &shaping.Limits{})
+		sc := NewScope()
+		b.Attach(sc)
+		ok := b.TransferHandshake(sc, writes, func(*shaping.HandshakeWrite) int64 { return 0 }, nil)
+		r := b.Readings(nil).Accounts
+		if ok != enough || ok && (r["a"].ConsumedBytes != 20 || r["a"].ShortBytes != 80 || r["b"].ConsumedBytes != 80) ||
+			!ok && (r["a"].Left != 100 || r["a"].ShortBytes != 0 || b.Readings(sc).Accounts != nil) {
+			t.Errorf("funded %v, transfer %v: %+v", enough, ok, r)
+		}
+	}
+}
+
+func TestFrozenNameAfterCrossScopeEviction(t *testing.T) {
+	for _, scope := range []shaping.AccountScope{shaping.ScopeDirection, shaping.ScopePipe} {
+		var b Book
+		sc := NewScope()
+		b.Attach(sc)
+		install := func(name string, s shaping.AccountScope) {
+			def := balanceBudget(name, shaping.Account{Scope: s, Initial: 100, Ceiling: 100})
+			b.Install(&def, &shaping.Limits{})
+		}
+		install("head", scope)
+		var pm Payment
+		b.Pay(&pm, sc, b.Charge(shaping.ClassHandshake, 0), 40)
+		b.Commit(&pm)
+		b.Prove(&pm, 40)
+		b.Settle(&pm)
+		other := shaping.ScopePipe
+		if scope == other {
+			other = shaping.ScopeDirection
+		}
+		install("head", other)
+		for i := range shaping.MaxFrozenAccounts + 1 {
+			install(fmt.Sprintf("other%d", i), other)
+		}
+		for range 2 {
+			for _, target := range []*Scope{nil, sc} {
+				r := b.Readings(target).Accounts
+				if got := r["head"]; got.Scope != scope || got.ConsumedBytes != 40 {
+					t.Errorf("retained %v read as %+v", scope, got)
+				}
+			}
+			install("head", scope)
 		}
 	}
 }

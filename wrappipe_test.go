@@ -3,6 +3,7 @@ package zmux
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -10,14 +11,14 @@ import (
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
-// A WrapPipe error, or one that outlasts the handshake timeout, closes the
-// carrier and counts a setup failure.
+// A WrapPipe error closes the carrier and counts a setup failure. An
+// ordinary WrapPipe shares the first record's interval: one that outlasts
+// FirstRecordTimeout closes the carrier, counted as timed out.
 func TestWrapPipeFailure(t *testing.T) {
 	leakcheck.Check(t)
 	for _, mode := range []string{"error", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := mpConfig()
-			cfg.HandshakeTimeout = 200 * time.Millisecond
 			wrap := func(_ context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
 				if mode == "error" {
 					return PipeIO{}, errors.New("refused")
@@ -26,7 +27,7 @@ func TestWrapPipeFailure(t *testing.T) {
 				_, err := p.R.Read(b[:]) // ignores ctx: ends when p is closed
 				return PipeIO{}, err
 			}
-			lst := mustNewListener(&ListenerConfig{Config: cfg, WrapPipe: WrapPipeFunc(wrap)})
+			lst := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 200 * time.Millisecond, WrapPipe: WrapPipeFunc(wrap)})
 			defer func() { _ = lst.Close() }()
 			a, b := net.Pipe()
 			done := make(chan error, 1)
@@ -44,9 +45,60 @@ func TestWrapPipeFailure(t *testing.T) {
 				t.Fatal("carrier not closed")
 			}
 			_ = b.Close()
-			if st := lst.Stats(); st.SetupFailures != 1 {
+			want := ListenerStats{SetupFailures: 1}
+			if mode == "timeout" {
+				want = ListenerStats{TimedOut: 1}
+			}
+			if st := lst.Stats(); st.SetupFailures != want.SetupFailures || st.TimedOut != want.TimedOut {
 				t.Fatalf("stats %+v", st)
 			}
 		})
+	}
+}
+
+// peerReader is a read half on which an ordinary transform reports the
+// peer it authenticated.
+type peerReader struct {
+	io.ReadCloser
+	peer any
+}
+
+func (r *peerReader) CarrierPeer() any { return r.peer }
+
+// The CarrierPeer of an ordinary WrapPipe is the session's admitted
+// value: SessionConfig, AdmittedAs and the Principal of a Join see it.
+func TestWrapPipeCarrierPeer(t *testing.T) {
+	const peer = "carrier-peer"
+	selected := make(chan any, 1)
+	principals := make(chan any, 1)
+	scfg := mpConfig()
+	scfg.SessionPolicy.AuthorizeJoin = func(_ context.Context, a JoinAuthorization) (JoinVerdict, error) {
+		principals <- a.Principal
+		return JoinPermit, nil
+	}
+	e := newMemMPEnvOn(t, mpConfig(), &ListenerConfig{Config: scfg,
+		WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
+			p.R = &peerReader{ReadCloser: p.R, peer: peer}
+			return p, nil
+		}),
+		SessionConfig: func(_ context.Context, r *SessionRequest) (*Config, error) {
+			selected <- r.Admitted
+			return scfg.Clone(), nil
+		}})
+	if got := <-selected; got != peer {
+		t.Fatalf("SessionConfig admitted %v, want %v", got, peer)
+	}
+	if got, _ := AdmittedAs[string](e.server); got != peer {
+		t.Fatalf("AdmittedAs %q, want %q", got, peer)
+	}
+	p, err := e.pipeDialer()(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.client.AddPipe(t.Context(), p, PipeOptions{ReturnOnReply: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-principals; got != peer {
+		t.Fatalf("Join principal %v, want %v", got, peer)
 	}
 }

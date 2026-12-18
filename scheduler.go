@@ -9,6 +9,16 @@ type Scheduler interface {
 	policy() core.Policy
 }
 
+// Validate the concrete policy before invoking any method. Embedding a
+// nil Scheduler in an unrelated type also satisfies the interface.
+func validScheduler(s Scheduler) bool {
+	switch s.(type) {
+	case nil, builtin, customPolicy:
+		return true
+	}
+	return false
+}
+
 type builtin core.Policy
 
 func (b builtin) policy() core.Policy { return core.Policy(b) }

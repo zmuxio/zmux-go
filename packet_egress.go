@@ -51,7 +51,7 @@ type PacketEgressPolicy struct {
 // still pass every datagram gate: the OPEN fence, the copy budget, their
 // deadline and DatagramSendBytes.
 func (s *Stream) SetPacketEgressPolicy(policy *PacketEgressPolicy) error {
-	if s == nil || s.h == nil {
+	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)

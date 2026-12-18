@@ -55,7 +55,7 @@ func laneSession(t *testing.T, n uint64) (*Session, *Pipe) {
 	s := New(DefaultConfig(), 0)
 	info := CarrierInfo{Lanes: true}
 	p := s.AttachBootstrap(info, info, nil)
-	s.peerSeen, s.bootSetup = true, true
+	s.exchange = exchanged
 	s.state = StateActive
 	s.peer.MaxLanes = 3
 	s.peer.MaxStreamDataBidiRem = 1 << 20
@@ -333,7 +333,7 @@ func TestLaneFirstRecordShaped(t *testing.T) {
 	info := CarrierInfo{Lanes: true}
 	p := s.AttachBootstrap(info, info, nil)
 	p.out.lanes[0].tpSent = true
-	s.peerSeen, s.bootSetup = true, true
+	s.exchange = exchanged
 	s.state = StateActive
 	s.peer.MaxLanes = 3
 	s.peerMaxRecord = 65535
@@ -394,7 +394,7 @@ func TestCloseLaneWaitKeepsHandOff(t *testing.T) {
 	s := New(cfg, 0)
 	info := CarrierInfo{Lanes: true}
 	p := s.AttachBootstrap(info, info, nil)
-	s.peerSeen, s.bootSetup = true, true
+	s.exchange = exchanged
 	s.state = StateActive
 	s.feat = Features{PipeAck: true, LanesOut: true, LanesIn: true}
 	p.out.lanes = append(p.out.lanes, &outLane{lane: 1, info: info, confirmed: true, pos: 10, elicitPos: 10})

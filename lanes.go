@@ -59,15 +59,17 @@ func HandleLane(ctx context.Context, p PipeIO) error {
 // handleLaneOn is HandleLane on clk.
 func handleLaneOn(ctx context.Context, clk timeshim.Clock, p PipeIO) error {
 	p = owned(p)
-	first, cls, err := readFirstWithin(ctx, context.Background(), clk, clk.Now().Add(DefaultFirstRecordTimeout), p, nil)
-	if err != nil || cls != core.ClassLane {
-		closePipe(p)
-		if err == nil {
-			err = errRejected
-		}
+	// No listener: a setup that can only close the carrier.
+	bp := &bootstrap{owner: newAttachment(nil, false)}
+	first, cls, err := readFirstWithin(ctx, context.Background(), clk, clk.Now().Add(DefaultFirstRecordTimeout), errTimedOut, p, dispatchShared, bp)
+	if err != nil {
 		return err
 	}
 	defer first.release()
+	if cls != core.ClassLane {
+		closePipe(p)
+		return errRejected
+	}
 	return handleLane(ctx, nil, first.replay(p), first.laneBody, nil)
 }
 
@@ -191,12 +193,12 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 		closePipe(p)
 		return nil, err
 	}
-	flight, err := c.reserveReceiveFlight(p.R)
+	flight, err := c.takeReceiveFlight(wait, p.R)
 	if err != nil {
 		closePipe(p)
 		return nil, err
 	}
-	defer func() { flight.release() }()
+	defer flight.Release()
 	var endLane func()
 	var startRead func()
 	err = lockedError(c, func() error {
@@ -261,14 +263,13 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 		c.side.add()
 		pd.gs.add()
 		wait.reserve()
-		held := flight
-		flight = receiveFlight{}
+		held := flight.Take()
 		startRead = func() {
 			labels.GoLabeled(pd.c.pipeTaskLabels(pd.id, "lane-read"), func() {
 				defer c.side.done()
 				defer pd.gs.done()
 				defer finished()
-				defer held.release()
+				defer held.Release()
 				c.readLoop(pd, lane, r, closeLane, account)
 			})
 		}

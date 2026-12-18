@@ -100,14 +100,10 @@ func (o *joinOutcome) deadlineAt() time.Time {
 // late checker must not turn it into a timeout. A failure is still
 // attributed to the deadline when it ends past it.
 func (o *joinOutcome) reasonLocked(err error) error {
-	var now time.Time
-	if err != nil {
-		now = o.c.clk.source().Now()
-	}
-	return o.reasonAtLocked(err, now)
+	return o.reasonDueLocked(err, err != nil && !o.c.clk.source().Now().Before(o.deadlineAt()))
 }
 
-func (o *joinOutcome) reasonAtLocked(err error, now time.Time) error {
+func (o *joinOutcome) reasonDueLocked(err error, due bool) error {
 	c := o.c
 	switch {
 	case o.inbound && c.lst != nil && c.lst.stopCtx.Err() != nil:
@@ -123,7 +119,7 @@ func (o *joinOutcome) reasonAtLocked(err error, now time.Time) error {
 	switch {
 	case o.parent != nil && o.parent.Err() != nil:
 		err = o.parent.Err()
-	case errors.Is(err, ErrJoinTimeout) || !now.IsZero() && !now.Before(o.deadlineAt()):
+	case errors.Is(err, ErrJoinTimeout) || due:
 		err = fmt.Errorf("%w: %w", ErrJoinTimeout, context.DeadlineExceeded)
 	}
 

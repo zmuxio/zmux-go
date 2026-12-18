@@ -35,10 +35,11 @@ func TestBackingBudgetKeepsJoinAndWriteSpace(t *testing.T) {
 	if s.conn.win != window || budget.SetLimit(limit-1) {
 		t.Fatal("receive growth consumed a competing reservation")
 	}
-	if !s.ReserveFlight(joinFlightSpace) || s.ReserveFlight(1) {
+	var flight, extra ReaderFlight
+	if !flight.Attach(s, joinFlightSpace) || extra.Attach(s, 1) {
 		t.Fatal("Join reservation unavailable or overcommitted")
 	}
-	s.ReleaseFlight(joinFlightSpace)
+	flight.Release()
 	if n, err := s.Write(st, make([]byte, smallHeld+1), false); n != smallHeld || err != nil {
 		t.Fatalf("write took %d bytes, error %v", n, err)
 	}
@@ -211,7 +212,7 @@ func TestFundedCreditTinyFrames(t *testing.T) {
 	cfg.Local.InitialMaxData = MinConnWindow
 	cfg.Budget = NewBudget(8 << 20)
 	s := admitBudgetSession(t, cfg)
-	s.peerSeen = true
+	s.exchange = awaitingLocal
 	used := cfg.Budget.Used()
 	if !cfg.Budget.SetLimit(used) {
 		t.Fatal("failed to exhaust the budget")

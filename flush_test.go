@@ -39,8 +39,8 @@ func TestFlushServerFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(ss.Preamble()) != "svc" || ss.StreamID() != st.StreamID() {
-		t.Fatalf("preamble %q, id %d/%d", ss.Preamble(), ss.StreamID(), st.StreamID())
+	if string(ss.Preamble()) != "svc" || testStreamID(t, ss) != testStreamID(t, st) {
+		t.Fatalf("preamble %q, id %d/%d", ss.Preamble(), testStreamID(t, ss), testStreamID(t, st))
 	}
 	if _, err := ss.Write([]byte("banner")); err != nil {
 		t.Fatal(err)

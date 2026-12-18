@@ -1,6 +1,10 @@
 package core
 
-import "github.com/zmuxio/zmux-go/internal/wire"
+import (
+	"time"
+
+	"github.com/zmuxio/zmux-go/internal/wire"
+)
 
 // timers are the session's deadlines; every one is computed by nextTimeout.
 type timers struct {
@@ -62,7 +66,7 @@ func (s *Session) deadlines(withKeys bool) deadlineSlots {
 		d.pace, d.quality = s.paceDeadline(), s.qualityTimers.Next()
 	}
 	d.quality = min(d.quality, s.timingTimers.Next())
-	if s.mp != nil {
+	if s.multipathActive() {
 		s.setMultipathDeadlines(&d, withKeys)
 	}
 	if sh := s.shp; sh != nil {
@@ -99,16 +103,41 @@ func (s *Session) HandleTimeout(now Time) {
 	}
 }
 
-func (s *Session) handleDue(now Time) {
-	if s.state == StateClosed {
-		return
+// ArmHandshake starts the held handshake deadline (Config.HoldHandshake)
+// at deadline, on the session's clock origin, as of now.
+func (s *Session) ArmHandshake(now Time, deadline time.Time) {
+	s.SetNow(now)
+	if s.state < StateClosing && !s.Established() && s.timers.handshake == Never {
+		s.timers.handshake = Time(deadline.Sub(s.cfg.ClockOrigin))
+		s.expireHandshake()
 	}
-	if now >= s.timers.handshake {
-		s.timers.handshake = Never
-		if !s.handshakeDone() {
-			s.closeWith(&SessionError{Kind: CloseHandshakeTimeout}, nil)
-			return
-		}
+}
+
+// expireHandshake arbitrates the absolute deadline even when completion
+// gets the lock ahead of the timer callback. The check stays inlinable:
+// every poll and read passes here.
+func (s *Session) expireHandshake() bool {
+	if s.now < s.timers.handshake {
+		return false
+	}
+	return s.handshakeExpired()
+}
+
+func (s *Session) handshakeExpired() bool {
+	if s.timers.handshake == Never {
+		return false
+	}
+	s.timers.handshake = Never
+	if s.state != StateEstablishing {
+		return false
+	}
+	s.closeWith(&SessionError{Kind: CloseHandshakeTimeout}, nil)
+	return true
+}
+
+func (s *Session) handleDue(now Time) {
+	if s.state == StateClosed || s.expireHandshake() {
+		return
 	}
 	if now >= s.timers.linger {
 		if s.state != StateClosing || !s.closeFr.sentAll || s.closeFr.lingering {
@@ -149,7 +178,7 @@ func (s *Session) handleDue(now Time) {
 	if s.ack != nil {
 		s.ack.handleTimeout(now)
 	}
-	if s.mp != nil {
+	if s.multipathActive() {
 		s.mpHandleTimeout(now)
 	}
 	s.expireDatagramSends(now)
@@ -171,7 +200,7 @@ func (s *Session) sessionTimeout() Time {
 	if s.state == StateSuspended {
 		t = minT(t, s.timers.grace)
 	}
-	if s.peerSeen && s.state != StateSuspended {
+	if s.Established() && s.state != StateSuspended {
 		if d := s.idleTimeout(); d > 0 {
 			t = minT(t, s.timers.lastActivity.Add(d))
 		}
@@ -206,7 +235,7 @@ func (s *Session) sessionTimers(now Time) bool {
 	if s.ping.outstanding != 0 && now >= s.ping.expires {
 		s.pingExpired()
 	}
-	if s.peerSeen && s.state != StateSuspended {
+	if s.Established() && s.state != StateSuspended {
 		if d := s.idleTimeout(); d > 0 {
 			if at := s.timers.lastActivity.Add(d); at != Never && now >= at {
 				s.idleExpired()
@@ -226,12 +255,15 @@ func (s *Session) sessionTimers(now Time) bool {
 // noteActivity owns the keep-alive jitter draw. Reading a deadline never
 // mutates the clock or consumes the session's random sequence.
 func (s *Session) noteActivity(at Time) {
+	if !s.Established() {
+		return
+	}
 	tm := &s.timers
 	if tm.lastActivity == at && tm.keepHas {
 		return
 	}
 	tm.lastActivity, tm.keepCut = at, 0
-	tm.keepHas = s.peerSeen && s.cfg.KeepAlive > 0
+	tm.keepHas = s.cfg.KeepAlive > 0
 	if tm.keepHas && s.cfg.ProbeJitter > 0 {
 		tm.keepCut = s.cfg.ProbeJitter * s.rand().Float64()
 	}

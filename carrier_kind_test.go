@@ -44,7 +44,8 @@ func TestShaperFromFirstRecord(t *testing.T) {
 	defer func() { _ = lst.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	go func() { _ = lst.HandlePipe(ctx, PipeIO{R: rs, W: rs, Carrier: CarrierRaw}, PipeHint{}) }()
+	// A carrier that already completed Establish can shape its first record.
+	go func() { _ = lst.HandlePipe(ctx, NetPipe(secureTestConn{rs}), PipeHint{}) }()
 	c, err := Start(ctx, PipeIO{R: a, W: a, Carrier: CarrierRaw}, RoleClient, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -76,7 +76,7 @@ func (s *Session) offer(st *Stream) {
 	}
 	s.ensureStreamQueues()
 	s.acceptQ[t].push(st)
-	if len(s.acceptW[t]) > 0 {
+	if s.Established() && len(s.acceptW[t]) > 0 {
 		s.wake(s.acceptW[t][0])
 	}
 }
@@ -103,7 +103,7 @@ func (s *Session) AcceptStream(bidi bool) (*Stream, bool) {
 	if !bidi {
 		s.unstageUni()
 	}
-	if s.streamQueues == nil {
+	if !s.Established() || s.streamQueues == nil {
 		return nil, false
 	}
 	st := s.acceptQ[t].pop()
@@ -144,7 +144,7 @@ func (s *Session) CancelAcceptWait(bidi bool, sig *Signal) {
 	}
 	t := typeIndex(bidi)
 	s.acceptW[t] = removeSig(s.acceptW[t], sig)
-	if len(s.acceptW[t]) > 0 && s.acceptQ[t].n > 0 {
+	if s.Established() && len(s.acceptW[t]) > 0 && s.acceptQ[t].n > 0 {
 		s.wake(s.acceptW[t][0])
 	}
 }

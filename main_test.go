@@ -54,6 +54,15 @@ func mustNewListener(cfg *ListenerConfig) *Listener {
 	return l
 }
 
+// listenerFor is a listener for a session configuration shared with the
+// client side: its handshake timeout bounds the listener's inbound setup.
+func listenerFor(cfg *Config) *ListenerConfig {
+	cfg = cfg.Clone()
+	lc := &ListenerConfig{Config: cfg, HandshakeTimeout: cfg.HandshakeTimeout}
+	cfg.HandshakeTimeout = 0
+	return lc
+}
+
 // startServerNoListener starts a server session as Start(RoleServer)
 // does, without its check that a server without a Listener takes no
 // joins: for tests of a multipath or resume bootstrap pipe alone (no join

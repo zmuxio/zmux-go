@@ -3,6 +3,7 @@ package zmux
 import (
 	"fmt"
 	"math"
+	"net"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/core"
@@ -62,6 +63,9 @@ func (b QualityBand) core() (core.QualityBand, error) {
 // SetQualityBand sets the default band of the session's pipes; the zero
 // QualityBand clears it.
 func (c *Conn) SetQualityBand(b QualityBand) error {
+	if !c.ok() {
+		return net.ErrClosed
+	}
 	cb, err := b.core()
 	if err != nil {
 		return err
@@ -79,6 +83,9 @@ func (c *Conn) SetQualityBand(b QualityBand) error {
 // QualityBand returns the default band of the session's pipes, the zero
 // QualityBand when none is set. It does not fail or wait.
 func (c *Conn) QualityBand() QualityBand {
+	if !c.ok() {
+		return QualityBand{}
+	}
 	return lockedValue(c, func() QualityBand {
 		b := c.s.DefaultQualityBand()
 		if b == nil {
@@ -91,6 +98,9 @@ func (c *Conn) QualityBand() QualityBand {
 // CapacityFloor returns the capacity floor of the outbound direction, the
 // zero CapacityFloor when none is set. It does not fail or wait.
 func (c *Conn) CapacityFloor() CapacityFloor {
+	if !c.ok() {
+		return CapacityFloor{}
+	}
 	return lockedValue(c, func() CapacityFloor {
 		f := c.s.CapacityFloor()
 		if f == nil {
@@ -111,6 +121,9 @@ func validRatio(r float64) bool {
 // RecoveryRatio that is not valid (see CapacityFloor) is ErrInvalidConfig, as
 // in a QualityBand.
 func (c *Conn) SetCapacityFloor(f CapacityFloor) error {
+	if !c.ok() {
+		return net.ErrClosed
+	}
 	if !validRatio(f.RecoveryRatio) {
 		return fmt.Errorf("%w: CapacityFloor.RecoveryRatio %v", ErrInvalidConfig, f.RecoveryRatio)
 	}

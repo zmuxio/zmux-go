@@ -186,13 +186,7 @@ func (t *ClientTransport) acquire(ctx context.Context, target string) (*clientDi
 
 func (t *ClientTransport) dial(ctx context.Context, target string, d *clientDial) {
 	defer d.cancel()
-	tlsCfg := t.tls.Clone()
-	if tlsCfg.ServerName == "" {
-		tlsCfg.ServerName, _, _ = net.SplitHostPort(target)
-	}
-	qc, _, err := carrierio.DialPacket(ctx, target, func(pc net.PacketConn, addr net.Addr) (*quic.Conn, error) {
-		return quic.Dial(ctx, pc, addr, tlsCfg, t.quic)
-	})
+	qc, err := dialQUIC(ctx, target, t.tls.Clone(), t.quic)
 	var c *clientConnTransport
 	if err == nil {
 		c, err = bindClient(t.h3, qc, target, qc.ConnectionState())
@@ -255,4 +249,17 @@ func (t *ClientTransport) closeConnections(all bool) {
 	for _, c := range conns {
 		_ = c.state.qc.CloseWithError(0, "")
 	}
+}
+
+// dialQUIC dials target over a socket that carrierio.DialPacket owns, with
+// the target's host as the TLS server name when tlsCfg names none. tlsCfg
+// must be the caller's own copy.
+func dialQUIC(ctx context.Context, target string, tlsCfg *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+	if tlsCfg.ServerName == "" {
+		tlsCfg.ServerName, _, _ = net.SplitHostPort(target)
+	}
+	qc, _, err := carrierio.DialPacket(ctx, target, func(pc net.PacketConn, addr net.Addr) (*quic.Conn, error) {
+		return quic.Dial(ctx, pc, addr, tlsCfg, conf)
+	})
+	return qc, err
 }

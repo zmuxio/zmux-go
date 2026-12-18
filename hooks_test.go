@@ -169,7 +169,7 @@ func (p *gatedPick) writeAndWaitPick(t *testing.T, s *Stream, what string) {
 	for {
 		select {
 		case ids := <-p.asked:
-			if slices.Contains(ids, s.StreamID()) {
+			if slices.Contains(ids, testStreamID(t, s)) {
 				return
 			}
 		default:
@@ -247,7 +247,7 @@ func TestPickAskedAgainAfterWithdrawnQuestion(t *testing.T) {
 					buf := make([]byte, 512)
 					for {
 						n, err := s.Read(buf)
-						if s.StreamID() == 4 && n > 0 {
+						if testStreamID(t, s) == 4 && n > 0 {
 							signalB()
 						}
 						if err != nil {
@@ -269,8 +269,8 @@ func TestPickAskedAgainAfterWithdrawnQuestion(t *testing.T) {
 		pol.writeAndWaitPick(t, a, "for the first stream")
 		// Stream b asks meanwhile; the fallback carries all its data.
 		b := open()
-		if b.StreamID() != 4 {
-			t.Fatalf("stream b is %d", b.StreamID())
+		if testStreamID(t, b) != 4 {
+			t.Fatalf("stream b is %d", testStreamID(t, b))
 		}
 		if _, err := b.Write([]byte("b")); err != nil {
 			t.Fatal(err)
@@ -567,7 +567,7 @@ func TestTracerStreamPlacement(t *testing.T) {
 			}
 			select {
 			case ev := <-events:
-				if !enabled || ev.Direction != DirectionSendOnly || ev.PipeID != 0 || ev.StreamID != st.StreamID() || ev.StreamOffset != 0 ||
+				if !enabled || ev.Direction != DirectionSendOnly || ev.PipeID != 0 || ev.StreamID != testStreamID(t, st) || ev.StreamOffset != 0 ||
 					ev.StreamLength < uint64(len(payload)) || ev.StreamAt.IsZero() {
 					t.Fatalf("unexpected stream trace event %+v", ev)
 				}

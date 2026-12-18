@@ -232,16 +232,13 @@ func (s *Session) clearCtl(st *Stream, bits uint8) {
 	st.ctl &^= bits
 }
 
-// ctlWaits reports whether the control frames of st wait for its opening
-// STREAM frame, which queues them (openedCtl): before the identifier is
-// allocated (a frame then would carry no valid ID). Once allocated, a control frame may itself be the
-// stream's first frame.
+// A control frame may open the stream once all earlier identifiers of
+// its type have appeared. Until then only its pending bits are needed.
 func (st *Stream) ctlWaits() bool {
-	return st.local && !st.idSet
+	return st.local && (!st.idSet || !st.sess.openingTurn(st))
 }
 
-// openedCtl queues the control frames that waited for st's opening
-// STREAM frame.
+// openedCtl queues control frames once their identifier can go out.
 func (s *Session) openedCtl(st *Stream) {
 	if st.ctl != 0 {
 		s.queueCtl(st, 0)

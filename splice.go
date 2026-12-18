@@ -289,8 +289,8 @@ func (k SpliceEndKind) String() string {
 // code for SpliceHookReset and SplicePacketError, or for SpliceUpstreamLost
 // and SpliceDownstreamLost the code the other side is ended with: the
 // session's CONNECTION_CLOSE application code when an application (either
-// end) closed it with a nonzero code, else ZMUX_CARRIER_FAILED
-// (EXTENSIONS.md Section 10.3). Other kinds use zero. SpliceLimiterFailed resets the
+// end) closed it with a nonzero code, else ZMUX_CARRIER_FAILED.
+// Other kinds use zero. SpliceLimiterFailed resets the
 // downstream and stops the upstream with ZMUX_CANCELLED; the other
 // direction goes on.
 type SpliceEnd struct {
@@ -392,7 +392,7 @@ func Splice(ctx context.Context, a, b *Stream, opts *SpliceOptions) (SpliceResul
 
 // splice keeps the static byte forwarding path free of control work.
 func splice(ctx context.Context, a, b *Stream, opts *SpliceOptions) (SpliceResult, error) {
-	if a == nil || b == nil || a.h == nil || b.h == nil {
+	if !a.ok() || !b.ok() {
 		return SpliceResult{}, net.ErrClosed
 	}
 	o, err := normalizeSplice(a.h, b.h, opts, false)
@@ -572,7 +572,7 @@ func spliceAbortCode(ctx context.Context, err error) StreamErrorCode {
 
 // spliceAbort resets w with spliceAbortCode and stops r with it, except that
 // a cancellation without a code stops r with 0: an abandoned receiving part
-// is stopped with no code (EXTENSIONS.md Section 7.4).
+// is stopped with no code.
 func spliceAbort(ctx context.Context, r, w *Stream, err error) {
 	code := spliceAbortCode(ctx, err)
 	stop := code

@@ -229,6 +229,16 @@ func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 	// A multipath write call holds max(4 KiB, R_p x 50 ms), so that
 	// a pipe's queue stays within what its failure detection assumes.
 	w.recBound = int(min(max(s.rateOf(p)/20, 4<<10), batchRecBound))
+	if !s.Established() {
+		// A held first flight may already have peer credit. Only the
+		// bootstrap lane can carry it. Retain its frames for later ACKs
+		// without asking the scheduler for an active path.
+		if !p.mp.keepaliveOnly() {
+			s.writeControl(w)
+			s.writeData(w, p, ol)
+		}
+		return
+	}
 	a := p.mp
 	if a.hs {
 		return
@@ -449,7 +459,7 @@ func (s *Session) primaryAckSent(p *Pipe) {
 	s.returnLiveness(p)
 }
 
-// idleFor reports whether p is unproven (MULTIPATH.md Section 6.4): for
+// idleFor reports whether p is unproven: for
 // more than R_p = max(1 s, T_suspect_p) no ack-eliciting byte was sent on
 // it, its acknowledged position did not advance and it was not made live.
 // An advance proves the direction as a sent byte does, so an answer that

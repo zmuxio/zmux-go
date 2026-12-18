@@ -55,11 +55,17 @@ type retryPlan struct {
 
 func (m *dueStarts) prepare(plan reconcilePlan) {
 	key := retryPlan{revision: plan.revision, need: plan.need, upgrade: plan.upgrade}
-	if plan.group != nil {
-		key.group = plan.group.ID
+	group, quota := plan.group, plan.quota
+	if len(plan.choices) != 0 {
+		// Passing a gated group on to the next keeps the opportunity of
+		// the plan's first choice.
+		group, quota = plan.choices[0].group, plan.choices[0].quota
 	}
-	if plan.quota != nil {
-		key.quota = plan.quota.ID
+	if group != nil {
+		key.group = group.ID
+	}
+	if quota != nil {
+		key.quota = quota.ID
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

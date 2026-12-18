@@ -36,6 +36,9 @@ var ErrDatagramStaleSource = core.ErrDatagramStaleSource
 // attachment or channel, a report using its expired generation returns
 // ErrDatagramStaleSource.
 func (p *Pipe) ReportDatagramLoss(delta DatagramLossDelta) error {
+	if !p.ok() {
+		return net.ErrClosed
+	}
 	return p.updateDatagramSource(func(c *Conn) error {
 		at := core.Never
 		if !delta.At.IsZero() {
@@ -51,13 +54,16 @@ func (p *Pipe) ReportDatagramLoss(delta DatagramLossDelta) error {
 // generation. This clears its evidence, including when installing generation 1.
 // Use a zero-count report to declare the first source while retaining evidence.
 func (p *Pipe) SetDatagramSourceGeneration(native bool, generation uint64) error {
+	if !p.ok() {
+		return net.ErrClosed
+	}
 	return p.updateDatagramSource(func(c *Conn) error {
 		return c.s.SetDatagramSourceGeneration(p.id, native, generation)
 	})
 }
 
 func (p *Pipe) updateDatagramSource(update func(*Conn) error) error {
-	if p == nil || p.c == nil {
+	if !p.ok() {
 		return net.ErrClosed
 	}
 	c := p.c
@@ -121,7 +127,7 @@ func (o DatagramSendOptions) validate() error {
 		o.Copy == DatagramDuplicate && o.Copies < 1 || o.Copy != DatagramDuplicate && o.Copies != 0 {
 		return fmt.Errorf("%w: invalid datagram policy, carrier or copy count", ErrInvalidConfig)
 	}
-	if d, ok := o.Deadline.get(); ok && (d.ttl < 0 || d.mode == core.DatagramDeadlineAt && d.at.IsZero()) {
+	if d, ok := o.Deadline.get(); ok && (d.ttl < 0 || d.ttl == time.Duration(core.Never) || d.mode == core.DatagramDeadlineAt && d.at.IsZero()) {
 		return fmt.Errorf("%w: invalid datagram deadline", ErrInvalidConfig)
 	}
 	return nil
@@ -145,7 +151,7 @@ func (c clock) datagramOptions(o DatagramSendOptions) core.DatagramOptions {
 
 // SetDatagramDefaults changes the options inherited by subsequent sends on s.
 func (s *Stream) SetDatagramDefaults(o DatagramSendOptions) error {
-	if s == nil {
+	if !s.ok() {
 		return net.ErrClosed
 	}
 	if err := o.validate(); err != nil {

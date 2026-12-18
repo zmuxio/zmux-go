@@ -22,10 +22,10 @@ type ShapedPipe struct {
 	Carrier CarrierKind
 }
 
-// ShaperFactory returns the Shaper of an outbound pipe; nil: the pipe is
-// not shaped. It is called when the pipe's first record is made after the
-// factory was installed, and may be called concurrently for different
-// sessions.
+// ShaperFactory returns the Shaper of an outbound pipe. Nil leaves the pipe
+// unshaped. SetShaper prepares instances for existing pipes during installation.
+// New pipes get their instance on first use. The factory runs under the
+// session lock and can run concurrently for different sessions.
 type ShaperFactory func(ShapedPipe) shaping.Shaper
 
 // coreFactory adapts f to the core, which keeps a pipe's kind opaque; the
@@ -50,7 +50,10 @@ func (c *Conn) variantLocked(id uint64) string {
 
 // ShapingPolicy selects all shaping behavior for one outbound direction.
 // Factory can select machines by carrier or pipe. Budget is drawn once per
-// installation outside the session lock.
+// installation outside the session lock. A carrier that never becomes a
+// session draws no budget: an inbound carrier refused after its Reply
+// sends that Reply and its close under the offer's shaping without
+// calling Budget or DirectionBudget.
 type ShapingPolicy struct {
 	Factory   ShaperFactory
 	Handshake shaping.HandshakeShaper
@@ -65,7 +68,7 @@ type ShapingPolicy struct {
 
 // SetShaper replaces the entire direction policy. Nil disables it.
 func (c *Conn) SetShaper(policy *ShapingPolicy) error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
 	}
 	var b *shaping.Budget
@@ -99,7 +102,7 @@ func (c *Conn) invalidateHandshakePlans() {
 // looser; they are never sent. The accounts carry over. An invalid l fails
 // with ErrInvalidConfig and changes nothing.
 func (c *Conn) SetShapingLimits(l shaping.Limits) error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
 	}
 	if err := checkLimits(&l); err != nil {
@@ -117,7 +120,7 @@ func (c *Conn) SetShapingLimits(l shaping.Limits) error {
 
 // ShapingLimits returns the session's shaping limits.
 func (c *Conn) ShapingLimits() shaping.Limits {
-	if c == nil {
+	if !c.ok() {
 		return shaping.Limits{}
 	}
 	return lockedValue(c, func() shaping.Limits {
@@ -129,7 +132,7 @@ func (c *Conn) ShapingLimits() shaping.Limits {
 // a pipe account as the sum over the session's attachments, retired ones
 // included (PipeStats.Shaping has those of one pipe).
 func (c *Conn) ShapingReadings() shaping.Readings {
-	if c == nil {
+	if !c.ok() {
 		return shaping.Readings{}
 	}
 	return lockedValue(c, func() shaping.Readings {
@@ -141,7 +144,7 @@ func (c *Conn) ShapingReadings() shaping.Readings {
 // ShapingMeters returns the session's shaping readings that are not
 // accounts (ShapingReadings has those).
 func (c *Conn) ShapingMeters() shaping.Meters {
-	if c == nil {
+	if !c.ok() {
 		return shaping.Meters{}
 	}
 	return lockedValue(c, func() shaping.Meters {
@@ -152,7 +155,7 @@ func (c *Conn) ShapingMeters() shaping.Meters {
 
 // ShapingStats returns the shaping counters.
 func (c *Conn) ShapingStats() shaping.Stats {
-	if c == nil {
+	if !c.ok() {
 		return shaping.Stats{}
 	}
 	return lockedValue(c, func() shaping.Stats {

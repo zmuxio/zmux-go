@@ -71,7 +71,7 @@ func TestChannelNotHeadOfLineBlocked(t *testing.T) {
 			defer cancel()
 			qconf := testQUIC(nil)
 			qconf.EnableDatagrams = useChannel
-			qc, err := quic.DialAddr(ctx, e.ln.Addr().String(), e.cli, qconf)
+			qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, qconf, false)
 			if err != nil {
 				t.Fatalf("dial QUIC: %v", err)
 			}
@@ -181,7 +181,7 @@ func TestChannelSessionsShareConnection(t *testing.T) {
 	e := newEnv(t, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	qc, err := quic.DialAddr(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
+	qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestChannelFallback(t *testing.T) {
 			e := newEnv(t, cfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			qc, err := quic.DialAddr(ctx, e.ln.Addr().String(), e.cli, qconf)
+			qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, qconf, false)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -5,7 +5,7 @@ import "testing"
 func capacitySession() *Session {
 	s := New(DefaultConfig(), 0)
 	s.AttachBootstrap(CarrierInfo{}, CarrierInfo{}, nil)
-	s.peerSeen, s.bootSetup, s.state = true, true, StateActive
+	s.exchange, s.state = exchanged, StateActive
 	return s
 }
 func capacityExtra(s *Session) *Pipe {

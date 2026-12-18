@@ -700,8 +700,8 @@ func (c *Conn) endPipeLocked(id uint64, failed bool, cause error) {
 	for _, lo := range pd.lanes {
 		lo.writer.wake.FireLocked()
 	}
-	// Pipe.Done closes once the driver's goroutines have ended too.
-	e.drv.Load().gs.finishThen(e.end)
+	// Pipe.Done also waits for physical close and the last worker.
+	e.drv.Load().gs.whenFinished(e.end)
 }
 
 // drainEventsLocked moves the core's events into the queue and reports
@@ -760,7 +760,10 @@ func (c *Conn) drainEventsLocked() bool {
 		case core.EvJoinAuthFailed:
 			q.push(Event{Kind: EventJoinAuthFailed, Reason: JoinAuthReason(e.Reason), Count: 1})
 		case core.EvEstablished:
-			c.establishedAt = c.clk.wall(c.s.Now())
+			c.detachSetupLocked()
+			if pd := c.pipes.get(0); pd != nil && pd.channel != nil && pd.channel.pending != nil {
+				pd.channel.pending.activate(pd)
+			}
 			c.hk.trace(traceItem{est: true})
 		case core.EvSuspended:
 			c.tightenAttemptDeadlinesLocked(e.At.Add(e.Wait))
@@ -945,7 +948,7 @@ func (c *Conn) pipeStateEvent(e core.Event) {
 // is called. Concurrent callers each receive different events. Calling NextEvent
 // enables path quality advice until StopEvents.
 func (c *Conn) NextEvent(ctx context.Context) (Event, error) {
-	if c == nil {
+	if !c.ok() {
 		return Event{}, net.ErrClosed
 	}
 	sig := core.NewSignal()

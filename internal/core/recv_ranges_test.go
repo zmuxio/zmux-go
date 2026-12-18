@@ -14,7 +14,7 @@ func TestRecvRangesBounded(t *testing.T) {
 		cfg.Local.InitialMaxData = window
 		cfg.Budget = NewBudget(8 << 20)
 		s := admitBudgetSession(t, cfg)
-		s.peerSeen = true
+		s.exchange = awaitingLocal
 		s.feat.Multipath = true
 		used := cfg.Budget.Used()
 		if !cfg.Budget.SetLimit(used) {
@@ -238,7 +238,7 @@ func TestPackedSparseRedemption(t *testing.T) {
 	b := cfg.Budget
 	used := b.Used()
 	b.SetLimit(used)
-	s.peerSeen = true
+	s.exchange = awaitingLocal
 	s.feat.Multipath = true
 	for id := uint64(1); id < 4096; id += 4 {
 		for off := uint64(15); ; off -= 2 {
@@ -277,7 +277,7 @@ func TestOneBytePerStreamRedemption(t *testing.T) {
 	if !b.SetLimit(used) {
 		t.Fatal("freeze")
 	}
-	s.peerSeen = true
+	s.exchange = awaitingLocal
 	for i := range n {
 		f := wire.Frame{Kind: wire.KindStream, StreamID: uint64(4*i + 1), Data: []byte{byte(i)}}
 		if err := onStreamTest(s, &f); err != nil {
@@ -374,7 +374,7 @@ func TestPackedWordBoundaries(t *testing.T) {
 			t.Fatal("slots")
 		}
 		publishReceiveCredit(s)
-		s.peerSeen, s.feat.Multipath = true, true
+		s.exchange, s.feat.Multipath = awaitingLocal, true
 		used := cfg.Budget.Used()
 		if !cfg.Budget.SetLimit(used) {
 			t.Fatal("freeze")

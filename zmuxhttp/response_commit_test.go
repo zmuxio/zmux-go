@@ -64,12 +64,11 @@ func TestTakeoverResponseCommit(t *testing.T) {
 						defer cancel()
 						called := make(chan struct{}, 2)
 						cfg := mpConfig()
-						cfg.HandshakeTimeout = time.Second
 						up := carrier == "exchange-up" || carrier == "exchange-up64"
 						cfgAd := &zmux.Admission{Decide: func(context.Context, zmux.CarrierInfo, []byte) zmux.Decision {
 							return zmux.Decision{Verdict: zmux.VerdictTakeover}
 						}}
-						l := mustNewListener(&zmux.ListenerConfig{Config: cfg, MaxPending: 1, Admission: cfgAd, Fallback: func(_ context.Context, take *zmux.Takeover) {
+						l := mustNewListener(&zmux.ListenerConfig{Config: cfg, HandshakeTimeout: time.Second, MaxPending: 1, Admission: cfgAd, Fallback: func(_ context.Context, take *zmux.Takeover) {
 							if up {
 								var b [4]byte
 								if _, err := io.ReadFull(take.Pipe().R, b[:]); err != nil || string(b[:]) != "data" {

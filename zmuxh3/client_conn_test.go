@@ -434,7 +434,7 @@ func TestBorrowedQUICBindingUsesHostSettings(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = ln.Close() }()
-			qc, err := quic.DialAddr(ctx, ln.Addr().String(), cliTLS, nil)
+			qc, err := dialLoopback(ctx, ln.Addr().String(), cliTLS, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/join"
+	"github.com/zmuxio/zmux-go/internal/shapereceipt"
 )
 
 // UnitPlan is the size and timing of one unit written to a carrier. Lengths
@@ -426,58 +427,27 @@ func HandshakeRoom(base, physicalRoom int, p *UnitPlan) int {
 // HandshakeWrite transfers one completed outbound Establish message: when
 // it was written, its ordinary bytes, the optional bytes the protocol and
 // its charge allowed and those it carries, the charge it paid under and
-// its delay.
+// its delay. At is sampled with time.Now at dispatch. The session
+// translates elapsed host time into its own accounting windows.
+// The encoder enforces protocol capacity before writing. The session
+// checks the declared allowance, limits and receipts at attachment.
 type HandshakeWrite struct {
 	At               time.Time
 	Baseline         uint64
 	Allowance, Extra uint64
 	Delay            time.Duration
-	Charge           Charge
-	// Binding identifies the charge across budget installations. Without
-	// one, Charge must already belong to the receiving session.
-	Binding *HandshakeCharge
+	// Charge records the original payment. It is required for any Extra.
+	Charge HandshakeCharge
 }
 
-// HandshakeCharge identifies the budget charge selected for an Establish
-// message, including a default selected by the sender. Its handle may differ
-// at attachment. The session must have the same named charge and account
-// chains, and applies its own balances and local limits.
-type HandshakeCharge struct {
-	Name   string
-	Chains [][]AccountIdentity
-}
-
-// AccountIdentity identifies an account across budget installations.
-type AccountIdentity struct {
-	Name  string
-	Scope AccountScope
-	Kind  AccountKind
-}
+// HandshakeCharge is an immutable payment receipt for a handshake
+// message. The sender's payer (zmux.HandshakePayer) records its actual
+// payment. The session matches the charge and account chains by name,
+// scope and kind and funds the same amounts. Its local limits also apply.
+type HandshakeCharge shapereceipt.Charge
 
 // HandshakeWrites holds the at most two outbound messages of an Establish.
 type HandshakeWrites [2]HandshakeWrite
-
-// Fits validates the messages' order and protocol room. While shaping is
-// enabled (b is nonnil), it also checks the delay and local prohibitions.
-func (h HandshakeWrites) Fits(b *Budget, l Limits) bool {
-	limit := time.Duration(math.MaxInt64)
-	if b != nil {
-		limit = l.DelayLimit(*b)
-		if l.NoPause {
-			limit = 0
-		}
-	}
-	for i, u := range h {
-		if u == (HandshakeWrite{}) {
-			continue
-		}
-		if u.At.IsZero() || i > 0 && (h[0].At.IsZero() || u.At.Before(h[0].At)) || u.Allowance > join.HandshakeFloor ||
-			u.Extra > u.Allowance || b != nil && l.NoPadding && u.Extra != 0 || u.Delay < 0 || u.Delay > limit {
-			return false
-		}
-	}
-	return true
-}
 
 // Limits are local bounds over a session. They only tighten: a switch set
 // on either side is set, the smaller added delay applies, and every

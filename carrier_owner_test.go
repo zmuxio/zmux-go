@@ -195,12 +195,11 @@ func TestListenerCloseKeepsLiveStreams(t *testing.T) {
 	})
 }
 
-// A WrapPipe layer that closes its PipeConn when the handshake bound ends
+// A WrapPipe layer that closes its PipeConn when the first-record bound ends
 // it shares the carrier's closer with the bound and the failure path.
 func TestWrapPipeBoundAndLayerCloseCarrierOnce(t *testing.T) {
 	cfg := mpConfig()
-	cfg.HandshakeTimeout = 10 * time.Millisecond
-	lst := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: time.Second,
+	lst := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 10 * time.Millisecond,
 		WrapPipe: WrapPipeFunc(func(ctx context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
 			nc := PipeConn(p)
 			<-ctx.Done()

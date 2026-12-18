@@ -2,7 +2,9 @@ package zmux
 
 import (
 	"context"
+	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,13 +20,25 @@ func shapedMPConfig() *Config {
 	return c
 }
 
+func paidWrite(b shaping.Budget, n uint64) shaping.HandshakeWrite {
+	var h HandshakePayer
+	if h.Allowance(b, shaping.Limits{}, nil, 0) < n {
+		panic("insufficient test handshake budget")
+	}
+	r, ok := h.Receipt(0, n)
+	if !ok {
+		panic("unpaid test handshake")
+	}
+	return shaping.HandshakeWrite{At: time.Now(), Allowance: n, Extra: n, Charge: r}
+}
+
 // A handshake's padding is metered once by the session its carrier becomes part
 // of: at the start, and on either side of a join.
 func TestHandshakePaddingOnEveryAttachment(t *testing.T) {
 	const serverPad, clientPad = 700, 1000
 	e := newMPEnvOn(t, shapedMPConfig(), &ListenerConfig{Config: shapedMPConfig(), InstanceID: []byte("instance"),
 		WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
-			p.HandshakeWrites[0] = shaping.HandshakeWrite{At: time.Now(), Allowance: serverPad, Extra: serverPad}
+			p.HandshakeWrites[0] = paidWrite(shaping.Lightweight(), serverPad)
 			return p, nil
 		})})
 	if got := e.server.ShapingReadings().Accounts["handshake"].ConsumedBytes; got != serverPad {
@@ -37,7 +51,7 @@ func TestHandshakePaddingOnEveryAttachment(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	p := NetPipe(nc)
-	p.HandshakeWrites[0] = shaping.HandshakeWrite{At: time.Now(), Allowance: clientPad, Extra: clientPad}
+	p.HandshakeWrites[0] = paidWrite(shaping.Lightweight(), clientPad)
 	added, err := e.client.AddPipe(ctx, p, PipeOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +83,7 @@ func TestHandshakePaddingNotSpentOnFailedJoin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	p := NetPipe(a)
-	p.HandshakeWrites[0] = shaping.HandshakeWrite{At: time.Now(), Allowance: 1000, Extra: 1000}
+	p.HandshakeWrites[0] = paidWrite(shaping.Lightweight(), 1000)
 	if _, err := e.client.AddPipe(ctx, p, PipeOptions{}); err == nil {
 		t.Fatal("join on a dead carrier succeeded")
 	}
@@ -98,34 +112,231 @@ func TestSetShaperNilBudgetIsUnset(t *testing.T) {
 	}
 }
 
-// The layer asks for parameters before sending its Reply. Even if none can
-// be carried, that request has already drawn the session's direction budget.
+// An offer the layer cannot fit still selects the session's base Config.
+// Asking for the record must not draw its direction budget.
 func TestEstablishKeepsFirstBudget(t *testing.T) {
 	const extra = 248
 	cfg := mpConfig()
 	var draws int
-	cfg.Shaping = &ShapingPolicy{Budget: func() shaping.Budget {
-		draws++
-		if draws > 1 {
-			return shaping.Lightweight()
-		}
+	budget := func() shaping.Budget {
 		return shaping.Budget{
 			Accounts: map[string]shaping.Account{"handshake": {Kind: shaping.KindBalance, Ceiling: 100000, Initial: 100000}},
 			Charges:  map[string][][]string{"handshake": {{"handshake"}}},
 			Defaults: map[shaping.UnitClass]string{shaping.ClassHandshake: "handshake"},
 		}
+	}
+	cfg.Shaping = &ShapingPolicy{Budget: func() shaping.Budget {
+		draws++
+		if draws > 1 {
+			return shaping.Lightweight()
+		}
+		return budget()
 	}}
 	e := newMPEnvOn(t, mpConfig(), &ListenerConfig{
-		Config:        mpConfig(),
-		SessionConfig: func(context.Context, *CarrierInfo, any) (*Config, error) { return cfg, nil },
+		Config:      mpConfig(),
+		OfferConfig: func(context.Context, *OfferRequest) *Config { return cfg },
 		WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, h PipeHint) (PipeIO, error) {
-			h.FirstBytes.Bytes(RecordSealed, nil)
-			p.HandshakeWrites[0] = shaping.HandshakeWrite{At: time.Now(), Allowance: extra, Extra: extra}
+			if o, err := h.Setup.Offer(RecordSealed, FramingRecords, nil); err != nil || len(o.Record()) == 0 || draws != 0 {
+				t.Error("expected an offer before the direction budget was drawn")
+			}
+			p.HandshakeWrites[0] = paidWrite(budget(), extra)
 			return p, nil
 		}),
 	})
 	a := e.server.ShapingReadings().Accounts
 	if _, ongoing := a["ongoing"]; ongoing || draws != 1 || a["handshake"].ConsumedBytes != extra || a["handshake"].Left != 100000-extra {
 		t.Fatalf("%d budget draws, accounts %+v", draws, a)
+	}
+}
+
+// A real shortfall must reach the caller of HandlePipe and the listener
+// counters even when standalone parameters reached the peer first.
+func TestHandshakeBudgetRejection(t *testing.T) {
+	cfg := &Config{Shaping: &ShapingPolicy{Budget: func() shaping.Budget {
+		b := shaping.Lightweight()
+		b.Accounts["handshake"] = shaping.Account{Kind: shaping.KindBalance, Initial: 1, Ceiling: 1}
+		return b
+	}}}
+	l := mustNewListener(&ListenerConfig{Config: cfg, WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
+		b := shaping.Lightweight()
+		b.Accounts["handshake"] = shaping.Account{Initial: 2, Ceiling: 2}
+		p.HandshakeWrites[0] = paidWrite(b, 2)
+		return p, nil
+	})})
+	defer func() { _ = l.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	a, b := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- l.HandlePipe(ctx, NetPipe(b), PipeHint{}) }()
+	client, err := Start(ctx, NetPipe(a), RoleClient, nil)
+	if err == nil {
+		err = client.Wait()
+	}
+	serverErr := <-done
+	if err == nil || serverErr == nil || !strings.Contains(serverErr.Error(), "shaping") || l.Stats().Rejected != 1 {
+		t.Fatalf("Start = %v, HandlePipe = %v, stats %+v", err, serverErr, l.Stats())
+	}
+}
+
+func TestHandshakeFailureBeforeEarlyReturn(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	p := NetPipe(a)
+	p.HandshakeWrites[0] = paidWrite(shaping.Lightweight(), 2)
+	cfg := &Config{ReturnBeforeEstablished: true, Shaping: &ShapingPolicy{Budget: func() shaping.Budget {
+		budget := shaping.Lightweight()
+		budget.Accounts["handshake"] = shaping.Account{Kind: shaping.KindBalance, Initial: 1, Ceiling: 1}
+		return budget
+	}}}
+	c, err := Start(t.Context(), p, RoleClient, cfg)
+	if c != nil {
+		defer c.Abort(0, "")
+	}
+	if c != nil || !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Start returned connection %v, error %v", c != nil, err)
+	}
+}
+
+func TestHandshakeChargePreservesPayment(t *testing.T) {
+	b := shaping.Lightweight()
+	b.Accounts["handshake"] = shaping.Account{Initial: 20, Ceiling: 100}
+	b.Accounts["second"] = shaping.Account{Initial: 100, Ceiling: 100}
+	b.Charges[b.Defaults[shaping.ClassHandshake]] = [][]string{{"handshake", "second"}}
+	var writes shaping.HandshakeWrites
+	var h HandshakePayer
+	for i, extra := range []uint64{10, 110} {
+		allowance := h.Allowance(b, shaping.Limits{}, writes[:i], 0)
+		if allowance < extra || i == 1 && allowance != 110 {
+			t.Fatalf("message %d allowance %d", i, allowance)
+		}
+		r, ok := h.Receipt(0, extra)
+		if !ok {
+			t.Fatalf("message %d unpaid", i)
+		}
+		writes[i] = shaping.HandshakeWrite{At: time.Now(), Extra: extra, Allowance: extra, Charge: r}
+	}
+	// Neither the sender's later edits nor the receiver's larger balance
+	// may redirect the second message's payment.
+	final := b.Clone()
+	b.Charges[b.Defaults[shaping.ClassHandshake]][0][0] = "changed"
+	final.Accounts["handshake"] = shaping.Account{Initial: 100, Ceiling: 100}
+	cfg := shapedMPConfig()
+	cfg.Shaping.Budget = func() shaping.Budget { return final }
+	e := newMPEnvOn(t, shapedMPConfig(), &ListenerConfig{Config: cfg,
+		WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
+			p.HandshakeWrites = writes
+			return p, nil
+		})})
+	r := e.server.ShapingReadings().Accounts
+	if r["handshake"].ConsumedBytes != 20 || r["handshake"].ShortBytes != 100 || r["second"].ConsumedBytes != 100 {
+		t.Fatalf("payment changed: %+v", r)
+	}
+}
+
+func TestCarriedGrantKeepsPendingLocator(t *testing.T) {
+	cfg := mpConfig()
+	cfg.MaxIncomingStreams = 256
+	cfg.InitialConnectionReceiveWindow = 32 << 20
+	cfg.JoinTimeout = time.Second
+	l := mustNewListener(&ListenerConfig{Config: cfg, MemoryBudget: NewMemoryBudget(16 << 20)})
+	defer func() { _ = l.Close() }()
+	for _, tc := range []struct {
+		streams, window int64
+		wantErr         bool
+	}{
+		{256, 32 << 20, false},
+		{512, 24 << 20, false},
+		{127, 32 << 20, true},
+		{256, 1 << 20, true},
+	} {
+		bp := l.newBootstrap(newAttachment(l, false))
+		offer, err := bp.replyOffer(t.Context(), nil, RecordSealed, FramingRecords, nil, new(SetupControl))
+		if err != nil || len(offer.Record()) == 0 || bp.cc.Local.MaxStreamsBidi != 128 {
+			t.Fatal("missing initial grant")
+		}
+		if err := offer.Prepare(); err != nil {
+			t.Fatal(err)
+		}
+		offer.Commit()
+		window := bp.cc.Local.InitialMaxData
+		if window <= 1<<20 || window >= 24<<20 {
+			t.Fatalf("expected a memory-limited grant, got %d", window)
+		}
+		loc := string(bp.cc.Local.Locator)
+		before := l.registry.joinTarget(loc)
+		final := cfg.Clone()
+		final.MaxIncomingStreams, final.InitialConnectionReceiveWindow = tc.streams, tc.window
+		final.JoinTimeout = 10 * time.Second
+		err = bp.adoptOffer(final)
+		after := l.registry.joinTarget(loc)
+		bp.discardTest()
+		if tc.wantErr {
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("accepted grant above target %+v: %v", tc, err)
+			}
+			continue
+		}
+		if err != nil || bp.cc.Local.MaxStreamsBidi != 128 || bp.cc.Local.InitialMaxData != window ||
+			before == nil || after != before {
+			t.Errorf("target %+v: adopt %v, pending locator %v -> %v", tc, err, before, after)
+		}
+	}
+	if got := l.cfg.MemoryBudget.Used(); got != 0 {
+		t.Fatalf("offer leaked %d bytes", got)
+	}
+}
+
+func TestJoinPaymentFailureIsLocal(t *testing.T) {
+	for _, name := range []string{"outgoing", "incoming", "incoming with activation"} {
+		t.Run(name, func(t *testing.T) {
+			cc, sc := shapedMPConfig(), shapedMPConfig()
+			short := func() shaping.Budget {
+				b := shaping.Lightweight()
+				b.Accounts["handshake"] = shaping.Account{Initial: 1, Ceiling: 2}
+				return b
+			}
+			cc.Shaping.Budget, sc.Shaping.Budget = short, short
+			if name == "incoming with activation" {
+				sc.BeforeActive = func(_ context.Context, p ActivePoint) error {
+					if !p.Bootstrap {
+						t.Error("activation ran before payment")
+					}
+					return nil
+				}
+			}
+			e := newMemMPEnv(t, cc, sc)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			budget := short()
+			budget.Accounts["handshake"] = shaping.Account{Initial: 2, Ceiling: 2}
+			write := paidWrite(budget, 2)
+			a, b := net.Pipe()
+			cp, sp := NetPipe(a), NetPipe(b)
+			if name == "outgoing" {
+				cp.HandshakeWrites[0] = write
+			} else {
+				sp.HandshakeWrites[0] = write
+			}
+			done := make(chan error, 1)
+			go func() { done <- e.lst.HandlePipe(ctx, sp, PipeHint{}) }()
+			_, clientErr := e.client.AddPipe(ctx, cp, PipeOptions{})
+			serverErr := <-done
+			local := serverErr
+			if name == "outgoing" {
+				local = clientErr
+			}
+			if !errors.Is(local, ErrInvalidConfig) {
+				t.Errorf("lost payment error: client %v, server %v", clientErr, serverErr)
+			}
+			for _, c := range []*Conn{e.client, e.server} {
+				if _, err := c.Ping(ctx); err != nil {
+					t.Fatalf("bootstrap failed: %v", err)
+				}
+				if got := c.ShapingReadings().Accounts["handshake"]; got.Left != 1 || got.ConsumedBytes != 0 {
+					t.Fatalf("partial transfer: %+v", got)
+				}
+			}
+		})
 	}
 }

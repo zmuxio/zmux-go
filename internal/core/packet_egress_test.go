@@ -8,7 +8,7 @@ import (
 func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 	s, large := statsMP()
 	small, tcp := s.pipes[0], capacityExtra(s)
-	s.peerSeen, s.bootSetup, s.state = true, true, StateActive
+	s.exchange, s.state = exchanged, StateActive
 	s.peerMaxDgram, s.peerMaxRecord = 65535, 65535
 	s.feat = Features{Family: true, CarrierDatagrams: true, Multipath: true}
 	for _, p := range s.pipes {

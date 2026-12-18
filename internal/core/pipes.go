@@ -56,7 +56,7 @@ type CarrierInfo struct {
 	// HalfClose: ending the write side makes the peer's read end (a
 	// half-close, or a separate write half that is closed). Without it the
 	// peer's end may never arrive on a carrier whose close is whole, and the
-	// peer's CONNECTION_CLOSE ends the linger (SPEC.md Section 6.5 step 3).
+	// peer's CONNECTION_CLOSE ends the linger.
 	HalfClose bool
 	// OwnFailure: the carrier reports its own failure, as an error or an
 	// unexpected end of its reads or writes (a stream of an outer session,
@@ -176,7 +176,7 @@ type inDir struct {
 	ended         bool
 	// ccRead: the peer's CONNECTION_CLOSE was read on lane 0 (the peer sends
 	// nothing after it); closed: the pipe's carrier was closed on that
-	// account (SPEC.md Section 6.5 step 3).
+	// account.
 	ccRead bool
 	closed bool
 }
@@ -259,6 +259,11 @@ type outLane struct {
 // AttachBootstrap attaches pipe 0 (both directions) and returns it. The
 // driver then polls it for the first record (QX_TRANSPORT_PARAMETERS).
 func (s *Session) AttachBootstrap(in, out CarrierInfo, writer *WriteSignal) *Pipe {
+	addCarrierDatagramParams(&s.cfg.Local, out.Channel)
+	return s.attachBootstrap(in, out, writer)
+}
+
+func (s *Session) attachBootstrap(in, out CarrierInfo, writer *WriteSignal) *Pipe {
 	p := &Pipe{id: 0}
 	s.stats.PipesAdded++
 	p.in = &inDir{lanes: []*inLane{{info: in.inbound(), expectTP: true}}}
@@ -267,34 +272,59 @@ func (s *Session) AttachBootstrap(in, out CarrierInfo, writer *WriteSignal) *Pip
 	s.pipes = append(s.pipes, p)
 	s.addMemberPipe(nil, p, DirectionBoth)
 	s.updateDatagramReportLimit()
-	if !s.paramsPresented {
-		s.addCarrierDatagramParams(out.Channel)
-	}
 	s.requestPoll(p.id, 0, writer)
 	return p
+}
+
+// A Reply and a standalone write both reserve a position. Only the latter
+// has a separate payment to transfer on completion.
+type parameterReservation struct {
+	size  uint64
+	offer *OfferedRecord
+}
+
+// ReserveParameters reserves the position of the first record for ordering
+// and ACK validation. A pending write contributes no traffic yet.
+func (s *Session) ReserveParameters(info CarrierInfo, writer *WriteSignal, n int, offer *OfferedRecord) uint64 {
+	p := s.attachBootstrap(info, info, writer)
+	ol := p.out.lanes[0] // a fresh bootstrap pipe has only lane 0
+	s.paramsSent(ol)
+	if info.Framing == FramingRecords {
+		n = recordPositionBytes(n)
+	}
+	ol.pos, ol.elicitPos = uint64(n), uint64(n)
+	s.pendingParams = &parameterReservation{size: uint64(n), offer: offer}
+	return uint64(n)
+}
+
+func (s *Session) accountParameters(n uint64, complete bool) {
+	s.stats.BytesSent += n
+	if complete {
+		s.stats.RecordsSent++
+	}
+	if p := s.pipe(0); p != nil && p.out != nil {
+		if complete {
+			p.out.records++
+		}
+		if ol := p.out.lane(0); ol != nil {
+			ol.pos, ol.elicitPos = n, n
+		}
+	}
 }
 
 // addCarrierDatagramParams offers carrier datagrams when a pipe carrier can
 // have a datagram channel: the bootstrap's (channel), or one a multipath
 // session joins.
-func (s *Session) addCarrierDatagramParams(channel bool) {
-	if l := &s.cfg.Local; l.Has&wire.HasDatagram != 0 && (channel || l.Has&wire.HasMultipath != 0) {
+func addCarrierDatagramParams(l *wire.Params, channel bool) {
+	if l.Has&wire.HasDatagram != 0 && (channel || l.Has&wire.HasMultipath != 0) {
 		l.Has |= wire.HasCarrierDatagrams | wire.HasCarrierDatagramPadding
 	}
 }
 
-// PresentParams fixes the transport parameters before the bootstrap pipe
-// is attached, for a layer that carries the first record ahead of it
-// (PipeHint.FirstBytes), and returns them: the record the layer carries is
-// then the one the session takes as written. The bootstrap carrier's own
-// channel is not known yet, so only a multipath session offers carrier
-// datagrams; AttachBootstrap changes nothing after it.
-func (s *Session) PresentParams() *wire.Params {
-	if !s.paramsPresented {
-		s.addCarrierDatagramParams(false)
-		s.paramsPresented = true
-	}
-	return &s.cfg.Local
+// PresentParams fixes the transport parameters for a layer that can
+// carry them before its own datagram channel is known.
+func (c *Config) PresentParams(channel bool) {
+	addCarrierDatagramParams(&c.Local, channel)
 }
 
 // pipe returns the attachment with id.

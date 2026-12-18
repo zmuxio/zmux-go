@@ -57,7 +57,7 @@ func draft16Peers(t *testing.T, ctx context.Context, config *quic.Config, before
 	if err != nil {
 		t.Fatal(err)
 	}
-	qc, err := quic.DialAddr(ctx, authority, tr.TLSClientConfig, wtQUICConfig(nil))
+	qc, err := dialLoopback(ctx, authority, tr.TLSClientConfig, wtQUICConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestDraft16LegacyConnect(t *testing.T) {
 				t.Fatal(err)
 			}
 			req.Proto = "webtransport"
-			qc, err := quic.DialAddr(ctx, authority, tr.TLSClientConfig, wtQUICConfig(&quic.Config{}))
+			qc, err := dialLoopback(ctx, authority, tr.TLSClientConfig, wtQUICConfig(&quic.Config{}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -337,7 +337,7 @@ func TestDraft16ReorderedStreamAndUnknownFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	qc, err := quic.DialAddr(ctx, authority, tr.TLSClientConfig, wtQUICConfig(nil))
+	qc, err := dialLoopback(ctx, authority, tr.TLSClientConfig, wtQUICConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}

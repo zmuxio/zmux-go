@@ -26,7 +26,7 @@ func TestGrowthFullBudget(t *testing.T) {
 		b := NewBudget(UnlimitedBudget)
 		cfg.Budget = b
 		s := admitBudgetSession(t, cfg)
-		s.peerSeen = true
+		s.exchange = awaitingLocal
 		extra := uint64(window) - s.conn.win
 		if !b.SetLimit(b.Used()+(extra+m)*receiveCreditCost+1) || s.connAllowance() != window {
 			t.Fatal("last quote", s.connAllowance())
@@ -246,7 +246,7 @@ func TestGrowthTurnCapChanges(t *testing.T) {
 	b := NewBudget(16 << 20)
 	cfg.Budget = b
 	s := admitBudgetSession(t, cfg)
-	s.peerSeen = true
+	s.exchange = awaitingLocal
 	s.loc[0].limit = 1
 	st, err := s.OpenStream(true)
 	if err != nil || !s.allocID(st) {

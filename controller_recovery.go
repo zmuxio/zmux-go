@@ -297,7 +297,7 @@ func (sc *SessionControl) startRecovery(revision uint64, capacity CapacitySnapsh
 		}
 		*current = tx
 	}
-	return tx.startAlternative(applyPreference(candidate, nil), work.reservedAt, func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+	return tx.startAlternative(applyPreference(candidate, nil), func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 		defer work.releaseWork()
 		return openCandidate(ctx, req, candidate)
 	}, func(expired bool) error { return sc.checkOpenerStart(revision, candidate, work, expired) }, work)

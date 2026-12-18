@@ -609,7 +609,7 @@ func (r *runner) joinerRead(p *rpipe, st map[string]any) error {
 	return r.joinerFeed(p, data)
 }
 
-// joinerFeed runs VerifyReply and JoinFinish over bytes read from a JOINING carrier and checks the
+// joinerFeed runs VerifyReply and JoinConfirm over bytes read from a JOINING carrier and checks the
 // confirmation of a Reply with decision 0.
 func (r *runner) joinerFeed(p *rpipe, data []byte) error {
 	if !p.joining {
@@ -626,7 +626,10 @@ func (r *runner) joinerFeed(p *rpipe, data []byte) error {
 				return nil
 			}
 		case core.JoinProven:
-			confirm, _, err := r.s.JoinFinish(p.id, 0, &core.JoinWrite{})
+			confirm, _, err := r.s.JoinConfirm(p.id, 0, &core.JoinWrite{})
+			if err == nil && r.s.ActivateJoin(p.id, core.HandshakePayment{}) != core.JoinAccepted {
+				return fmt.Errorf("pipe %d: activation failed", p.id)
+			}
 			r.drainEvents()
 			if err != nil {
 				return fmt.Errorf("pipe %d: finish: %w", p.id, err)

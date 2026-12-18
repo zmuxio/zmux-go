@@ -698,7 +698,7 @@ func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 		}
 		testHookOpenerEntry.Store(&hook)
 		defer testHookOpenerEntry.Store(nil)
-		_, err = tx.startMember(0, work.reservedAt, func(context.Context, OpenRequest) ([]PipeIO, error) {
+		_, err = tx.startMember(0, func(context.Context, OpenRequest) ([]PipeIO, error) {
 			t.Error("the opener started")
 			return nil, errors.New("unexpected")
 		}, func(expired bool) error { return sc.checkOpenerStart(0, a, work, expired) }, work)

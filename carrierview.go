@@ -58,9 +58,19 @@ func unprefixed(x any) any {
 
 // halfCaps forwards the capabilities of every view to h, the half under
 // the view (never a view itself).
-type halfCaps struct{ h any }
+type halfCaps struct {
+	h     any
+	taken func()
+}
 
-func viewOf(x any) halfCaps { return halfCaps{h: unprefixed(x)} }
+func viewOf(x any) halfCaps {
+	if v, ok := x.(interface{ caps() halfCaps }); ok {
+		return v.caps()
+	}
+	return halfCaps{h: x}
+}
+
+func (c halfCaps) caps() halfCaps { return c }
 
 func (c halfCaps) viewedHalf() any { return c.h }
 
@@ -144,6 +154,10 @@ func (c halfCaps) CarrierPeer() any {
 // CarrierTaken tells the viewed half that the listener took the carrier
 // (CarrierTaker).
 func (c halfCaps) CarrierTaken() {
+	if c.taken != nil {
+		c.taken()
+		return
+	}
 	if t, ok := c.h.(CarrierTaker); ok {
 		t.CarrierTaken()
 	}
@@ -151,7 +165,10 @@ func (c halfCaps) CarrierTaken() {
 
 // sendCaps forwards, beside halfCaps, the capabilities of a sending half
 // to the viewed one (the views of Takeover: its sending half, Conn).
-type sendCaps struct{ halfCaps }
+type sendCaps struct {
+	halfCaps
+	o *halfOwner
+}
 
 func (c sendCaps) writer() io.Writer { return c.h.(io.Writer) }
 
@@ -178,8 +195,8 @@ func (c sendCaps) Abort(cause error) {
 		x.Abort(cause)
 	case NetConner:
 		_ = x.NetConn().Close()
-	case io.Closer:
-		_ = x.Close()
+	default:
+		c.o.closeW()
 	}
 }
 
@@ -323,7 +340,7 @@ func releasePrefixes(r io.Reader) {
 	case *ownedReader:
 		releasePrefixes(p.r)
 	case *ownedMessages:
-		releasePrefixes(p.h.(io.ReadCloser))
+		releasePrefixes(p.r)
 	}
 }
 
@@ -380,13 +397,12 @@ func (r readOnly) Unwrap() io.ReadCloser { return r.h.(io.ReadCloser) }
 // the prefix is consumed, WriteTo and ReadFrom use c's own (splice and
 // sendfile where c offers them).
 func prefixConn(c net.Conn, prefix []byte, o *halfOwner) *prefixedConn {
-	return &prefixedConn{Conn: c, sendCaps: sendCaps{viewOf(c)}, pre: prefix, o: o}
+	return &prefixedConn{Conn: c, sendCaps: sendCaps{viewOf(c), o}, pre: prefix}
 }
 
 type prefixedConn struct {
 	net.Conn
 	sendCaps
-	o   *halfOwner
 	pre []byte
 }
 
@@ -443,6 +459,7 @@ func (p *prefixedConn) Unwrap() net.Conn { return p.Conn }
 // closer all close through it, each half once, whoever asks first. A
 // receiving half that is the sending half's value is closed with it.
 type halfOwner struct {
+	taken        func()
 	r, w         io.Closer // r nil when it is w; nil for a missing half
 	rOnce, wOnce sync.Once
 	rDone, wDone atomic.Bool
@@ -503,13 +520,14 @@ func (r *ownedReader) Unwrap() io.ReadCloser { return r.h.(io.ReadCloser) }
 // ownedMessages is a message-framed receiving half.
 type ownedMessages struct {
 	halfCaps
+	r io.ReadCloser
 	o *halfOwner
 }
 
 func (r *ownedMessages) Read(_ []byte) (int, error) { return 0, errors.New("zmux: message carrier") }
 func (r *ownedMessages) Close() error               { r.o.closeR(); return nil }
 func (r *ownedMessages) ReadMessage(limit int) (ReceivedMessage, error) {
-	return r.h.(MessageReader).ReadMessage(limit)
+	return r.r.(MessageReader).ReadMessage(limit)
 }
 
 // Unwrap returns the carrier's own receiving half.
@@ -518,7 +536,6 @@ func (r *ownedMessages) Unwrap() io.ReadCloser { return r.h.(io.ReadCloser) }
 // ownedWriter is a byte-stream sending half.
 type ownedWriter struct {
 	sendCaps
-	o *halfOwner
 }
 
 func (w *ownedWriter) Write(b []byte) (int, error) { return w.writer().Write(b) }
@@ -530,7 +547,6 @@ func (w *ownedWriter) Unwrap() io.WriteCloser { return w.h.(io.WriteCloser) }
 // ownedMessageWriter is a message-framed sending half.
 type ownedMessageWriter struct {
 	sendCaps
-	o *halfOwner
 }
 
 func (w *ownedMessageWriter) Write(_ []byte) (int, error) {
@@ -561,28 +577,31 @@ func (w *ownedMessageWriter) Unwrap() io.WriteCloser { return w.h.(io.WriteClose
 // takeoverPipe is p as Takeover.Pipe gives it: halves closed through o,
 // prefix replayed; conn is the view of Takeover.Conn when p is one
 // net.Conn byte stream (both halves are then that view).
-func takeoverPipe(p PipeIO, prefix []byte, o *halfOwner) (q PipeIO, conn *prefixedConn) {
+func takeoverPipe(p PipeIO, prefix []byte, o *halfOwner) (q PipeIO) {
 	q = p
 	q.own = nil
 	if nc, ok := p.R.(net.Conn); ok && p.Framing != FramingRecords && carrierio.SameHalf(p.W, p.R) {
-		conn = prefixConn(nc, prefix, o)
+		conn := prefixConn(nc, prefix, o)
+		conn.taken = o.taken
 		q.R, q.W = conn, conn
-		return q, conn
+		return q
 	}
 	records := p.Framing == FramingRecords
 	if p.R != nil {
+		caps := viewOf(p.R)
+		caps.taken = o.taken
 		if records {
-			q.R = &ownedMessages{halfCaps: viewOf(p.R), o: o}
+			q.R = &ownedMessages{halfCaps: caps, r: p.R, o: o}
 		} else {
-			q.R = &ownedReader{halfCaps: viewOf(p.R), r: p.R, o: o}
+			q.R = &ownedReader{halfCaps: caps, r: p.R, o: o}
 		}
 	}
 	if p.W != nil {
 		if records {
-			q.W = &ownedMessageWriter{sendCaps: sendCaps{viewOf(p.W)}, o: o}
+			q.W = &ownedMessageWriter{sendCaps: sendCaps{viewOf(p.W), o}}
 		} else {
-			q.W = &ownedWriter{sendCaps: sendCaps{viewOf(p.W)}, o: o}
+			q.W = &ownedWriter{sendCaps: sendCaps{viewOf(p.W), o}}
 		}
 	}
-	return withPrefix(q, prefix), nil
+	return withPrefix(q, prefix)
 }

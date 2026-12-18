@@ -64,10 +64,11 @@ func (s *Session) releaseProvisional() {
 func (s *Session) EarlyDiscarded() {
 	s.finishEarlyShape(false)
 	p := s.pipe(0)
-	if p == nil || s.peerSeen || p.out == nil {
+	if p == nil || s.hasPeer() || p.out == nil {
 		return
 	}
 	if l := p.out.lane(0); l != nil {
+		s.exchange = awaitingBoth
 		l.tpSent = false
 		s.wakePipe(p)
 	}
@@ -77,13 +78,13 @@ func (s *Session) EarlyDiscarded() {
 // early data, on the byte stream the restart hook returned:
 // QX_TRANSPORT_PARAMETERS first, and the early streams' data,
 // FIN bits and resets after the peer's parameters. Nothing of the early
-// carrier reached the peer. It reports false, changing nothing, when the
-// session cannot restart: the peer's parameters already arrived on the
-// early carrier (a verdict that contradicts the carrier) or pipe 0 is gone.
+// carrier reached the peer. It reports false if establishment has ended
+// or expired, the peer already sent parameters or pipe 0 is gone. The
+// restart keeps the original handshake deadline.
 func (s *Session) RestartEarly(info CarrierInfo, sig *WriteSignal, replaced bool, now Time) bool {
 	s.SetNow(now)
 	p := s.pipe(0)
-	if p == nil || s.peerSeen || s.state >= StateClosing {
+	if s.state != StateEstablishing || s.expireHandshake() || p == nil || s.hasPeer() {
 		return false
 	}
 	if replaced {
@@ -99,11 +100,15 @@ func (s *Session) RestartEarly(info CarrierInfo, sig *WriteSignal, replaced bool
 	}
 	// The restart continues the attachment's accounts: what the rejected
 	// flight spent is not restored.
+	s.exchange = awaitingBoth
 	p.out = &outDir{lanes: []*outLane{{info: info, confirmed: true}}, sig: sig}
 	p.out.offerLanes(info.Lanes)
 	p.in = &inDir{lanes: []*inLane{{info: info.inbound(), expectTP: true}}}
 	s.finishEarlyShape(false)
 	s.conn.sent = 0
+	for i := range s.loc {
+		s.loc[i].announced = 0
+	}
 	// The early sends are re-issued after the peer's parameters, with the
 	// identifiers and preambles they took under the assumed set.
 	h := &earlyHold{}
@@ -170,7 +175,7 @@ func (s *Session) startEarly(assumed wire.Params) {
 }
 
 // earlyActive reports whether early data may be sent now.
-func (s *Session) earlyActive() bool { return s.early != nil && !s.peerSeen }
+func (s *Session) earlyActive() bool { return s.early != nil && !s.hasPeer() }
 
 func (s *Session) earlyWants() bool { return s.dataPending(nil, nil, nil) }
 
@@ -256,13 +261,13 @@ func (s *Session) earlyAdopt() {
 // early data: streams the peer opens are replayable until the carrier's
 // handshake completes (CarrierHandshakeDone). plainQMux is the carrier's
 // evidence that it bound that early data to a plain QMux resumption
-// context (SPEC.md Section 6.1.2); without it the context is unknown.
+// context; without it the context is unknown.
 func (s *Session) CarrierEarlyIn(plainQMux bool) {
 	s.carrierEarlyIn, s.earlyPlainContext = true, plainQMux
 }
 
-// earlyFrameAllowed is the one rule for every frame of carrier early data
-// (SPEC.md Section 6.1.2): the handshake frames go as usual; an application
+// earlyFrameAllowed is the one rule for every frame of carrier early data:
+// the handshake frames go as usual; an application
 // frame needs the carrier's plain QMux evidence, a plain QMux peer, and
 // must be STREAM.
 func (s *Session) earlyFrameAllowed(k wire.Kind) bool {
@@ -282,14 +287,13 @@ func (s *Session) earlyFrameAllowed(k wire.Kind) bool {
 func (s *Session) CarrierHandshakeDone() { s.carrierEarlyIn = false }
 
 // CarrierHandshakeFailed ends a session whose bootstrap carrier failed its
-// handshake before completion (SPEC.md Section 6.1, carrier handshake
-// completion, rule 5): the carrier is closed without CONNECTION_CLOSE and
+// handshake before completion: the carrier is closed without CONNECTION_CLOSE and
 // the session ends with the local reason HANDSHAKE_FAILED. It does nothing
 // once the peer's parameters were processed, which needs a complete
 // carrier.
 func (s *Session) CarrierHandshakeFailed(now Time) {
 	s.SetNow(now)
-	if s.peerSeen || s.state >= StateClosing {
+	if s.hasPeer() || s.state >= StateClosing {
 		return
 	}
 	s.closeWith(&SessionError{Kind: CloseHandshakeFailed}, nil)

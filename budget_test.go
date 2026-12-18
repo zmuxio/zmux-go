@@ -7,10 +7,12 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
@@ -18,7 +20,14 @@ import (
 func TestListenerMemoryBudget(t *testing.T) {
 	leakcheck.Check(t)
 	const budget = 256 << 10
-	l := mustNewListener(&ListenerConfig{MemoryBudget: NewMemoryBudget(budget), Config: &Config{}})
+	var abandoned atomic.Int32
+	l := mustNewListener(&ListenerConfig{MemoryBudget: NewMemoryBudget(budget), Config: &Config{},
+		OnAbandon: func(_ CarrierIdentity, err error) {
+			if !errors.Is(err, ErrMemoryBudget) {
+				t.Errorf("abandoned for %v", err)
+			}
+			abandoned.Add(1)
+		}})
 	defer func() { _ = l.Close() }()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -35,12 +44,21 @@ func TestListenerMemoryBudget(t *testing.T) {
 		}
 		return c, err
 	}
+	// An unfunded listener refuses after its own parameters:
+	// the client may see both records complete before the close arrives.
 	if c, err := dial(); err == nil {
-		c.Abort(0, "")
-		t.Fatal("admitted a session without room for its minimum receive window")
+		<-c.Done()
+		if err := c.Wait(); !errors.Is(err, ErrConnectionRefused) {
+			t.Fatalf("admitted a session without room for its minimum receive window: %v", err)
+		}
+	} else if !errors.Is(err, ErrConnectionRefused) {
+		t.Fatalf("unfunded session: %v", err)
 	}
 	if n := l.Adapter().MemoryUsed(); n != 0 {
 		t.Fatalf("rejected bootstrap holds %d bytes", n)
+	}
+	if st := l.Stats(); st.Refused != 1 || abandoned.Load() != 1 {
+		t.Fatalf("unfunded session: stats %+v, abandoned %d", st, abandoned.Load())
 	}
 	if err := l.cfg.MemoryBudget.SetLimit(2 << 20); err != nil {
 		t.Fatal(err)
@@ -60,6 +78,9 @@ func TestListenerMemoryBudget(t *testing.T) {
 	}
 	if used := l.Adapter().MemoryUsed(); used > l.cfg.MemoryBudget.Limit() {
 		t.Fatalf("budget exceeded: %d", used)
+	}
+	if n := abandoned.Load(); n != 1 {
+		t.Fatalf("abandoned %d times", n)
 	}
 }
 
@@ -207,14 +228,26 @@ func TestSharedBudgetMultipath(t *testing.T) {
 func TestDefaultAdmission24MiB(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := NewMemoryBudget(24 << 20)
-		cfg := &Config{MemoryBudget: b}
+		// The sessions run on the bubble's clock: the host clock of some
+		// platforms (QueryPerformanceCounter on Windows) does not follow
+		// synctest time, so the delayed PIPE_ACK below would wait real time.
+		cfg := &Config{MemoryBudget: b, ClockDomain: NewClockDomain(timeshim.Real)}
 		t.Cleanup(func() {
 			if b.Used() != 0 {
 				t.Errorf("closed sessions retained %d", b.Used())
 			}
 		})
+		// ACK timing observations are optional backing beyond the carrier: a
+		// session keeps their pages across short gaps and gives them back
+		// under pressure, and whether the handshake left any depends on how
+		// its batches were cut. The unit is the fixed part; the ledger must
+		// still equal what the sessions hold.
+		fixed := func(c *Conn) int64 {
+			m := c.ConnectionStats().Memory
+			return int64(m.Committed - (m.LiveUniqueBacking - m.CarrierBacking))
+		}
 		var unit int64
-		var count int
+		var conns []*Conn
 		for {
 			a, peer := net.Pipe()
 			c, _ := pair(t, a, peer, cfg, nil)
@@ -225,10 +258,10 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 			synctest.Wait()
 			snap := b.Snapshot()
 			mem := c.ConnectionStats().Memory
-			if count == 0 {
-				unit = b.Used()
+			if len(conns) == 0 {
+				unit = fixed(c)
 				t.Logf("core=%d reader=%d unit=%d", mem.CoreCommitted, mem.CarrierCommitted, unit)
-				if unit != int64(mem.Committed) || mem.CarrierCommitted != uint64(receiveFlightSize(a)) {
+				if b.Used() != int64(mem.Committed) || mem.CarrierCommitted != uint64(receiveFlightSize(a)) {
 					t.Fatal("unexpected carrier charge")
 				}
 			}
@@ -237,15 +270,22 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 			}
 			w := c.s.LocalParams().InitialMaxData
 			if w != 1<<20 {
-				t.Logf("full=%d partial=%d used=%d remaining=%d", count, w, b.Used(), b.Limit()-b.Used())
-				if count != int(b.Limit()/unit) || w < 16<<10 || w > 1<<20 {
+				t.Logf("full=%d partial=%d used=%d remaining=%d", len(conns), w, b.Used(), b.Limit()-b.Used())
+				if len(conns) != int(b.Limit()/unit) || w < 16<<10 || w > 1<<20 {
 					t.Fatal("incorrect fit")
 				}
 				break
 			}
-			count++
-			if b.Used() != int64(count)*unit {
-				t.Fatalf("session %d: commitments %d", count, b.Used())
+			conns = append(conns, c)
+			var held uint64
+			for i, x := range conns {
+				if got := fixed(x); got != unit {
+					t.Fatalf("session %d of %d: fixed commitments %d", i+1, len(conns), got)
+				}
+				held += x.ConnectionStats().Memory.Committed
+			}
+			if b.Used() != int64(held) {
+				t.Fatalf("%d sessions hold %d, the budget %d", len(conns), held, b.Used())
 			}
 			// Probe the minimum with the same grant predicate as bootstrap.
 			cc, err := cfg.coreConfig(core.RoleInitiator, core.RoleInitiator)
@@ -255,10 +295,10 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 			left := b.Limit() - b.Used() - receiveFlightSize(a)
 			cc.Budget = core.NewBudget(uint64(max(0, left)))
 			if cc.ReserveReceive() != nil {
-				if count < 8 {
-					t.Fatal("fewer than eight full endpoints", count)
+				if len(conns) < 8 {
+					t.Fatal("fewer than eight full endpoints", len(conns))
 				}
-				t.Logf("full=%d partial=none used=%d remaining=%d", count, b.Used(), b.Limit()-b.Used())
+				t.Logf("full=%d partial=none used=%d remaining=%d", len(conns), b.Used(), b.Limit()-b.Used())
 				break
 			}
 			cc.ReleaseReserved()
@@ -346,11 +386,11 @@ func TestBootstrapReservationFailure(t *testing.T) {
 			if phase == "present" {
 				defer func() { _ = a.Close() }()
 				p.Liveness.SuspectFloor = -1
-				bp := &bootParams{cfg: cfg, cc: cc}
-				new(Listener).present(t.Context(), p, bp, false)
-				bp.release()
-				if !errors.Is(bp.err, ErrInvalidConfig) || cfg.MemoryBudget.Used() != 0 {
-					t.Fatalf("presentation: %v, committed %d", bp.err, cfg.MemoryBudget.Used())
+				bp := &bootstrap{cfg: cfg, cc: cc, owner: newAttachment(nil, false)}
+				err := bp.present(p)
+				bp.discardTest()
+				if !errors.Is(err, ErrInvalidConfig) || cfg.MemoryBudget.Used() != 0 {
+					t.Fatalf("presentation: %v, committed %d", err, cfg.MemoryBudget.Used())
 				}
 				return
 			}

@@ -136,11 +136,6 @@ type CarrierInfo struct {
 	// that carries the request. It is nil where TLS ended at an
 	// intermediary.
 	TLS *tls.ConnectionState
-	// SealPSKIdentity is the PSK identity (Handle) of the carrier's secure
-	// carrier Establish, nil without a PSK; for ListenerConfig.SessionConfig
-	// it is known after message 1 of Profiles 1 and 3, before the session's
-	// parameters go out in message 2.
-	SealPSKIdentity []byte
 	// Request is the request of an HTTP carrier. Its body must not be read
 	// by Decide; the bytes the listener read are the prefix.
 	Request *http.Request
@@ -615,7 +610,7 @@ func peerOf(p PipeIO) netip.AddrPort {
 // without an Admission.
 func (a *ListenerAdapter) StallDuration(source netip.AddrPort) time.Duration {
 	l := (*Listener)(a)
-	if l.cfg.Admission == nil {
+	if !l.ok() || l.cfg.Admission == nil {
 		return 0
 	}
 	return l.stallDuration(l.sourceKey(source))
@@ -656,8 +651,10 @@ type Arrival struct {
 	deferred *deferral   // a head decision deferred to the first carrier
 	variant  string      // Decision.Variant of that acceptance
 	mu       sync.Mutex
-	accepted bool // the admission accepted the carrier
-	detached bool // the host detached the carrier it took over
+	outer    <-chan struct{} // the declared outer handshake (HandshakePending)
+	upgrade  bool            // PrepareCarrier or AdmitFirst completes the HTTP upgrade
+	accepted bool            // the admission accepted the carrier
+	detached bool            // the host detached the carrier it took over
 }
 
 // An accepted HTTP response or host handoff can span adapter stages.
@@ -694,21 +691,24 @@ func (h *admissionHandoff) end(l *Listener) {
 }
 
 // deferral is an upgrade's head decision deferred to its carrier
-// (VerdictDefer): the metadata of the second decision and the deadline
-// that runs on from the head's.
+// (VerdictDefer): the metadata of the second decision and the clock whose
+// peek deadline runs on from the head's.
 type deferral struct {
-	deadline time.Time
-	info     CarrierInfo
+	clock *setupClock
+	info  CarrierInfo
 }
 
 // Arrive takes a slot of source and a slot of the listener for a carrier
 // that arrived from peer (source zero: peer). When every slot of the
 // listener is taken, the oldest stalled carrier is closed to make room; a
-// source without a free slot or a closed listener (net.ErrClosed) refuses
-// the carrier (ListenerStats.Refused), and so does a full listener with no
-// stalled carrier (ListenerStats.Rejected): the caller closes the carrier
-// without a handshake.
+// source without a free slot, a full listener with no stalled carrier and
+// a closed listener (net.ErrClosed) refuse the carrier
+// (ListenerStats.Refused): the caller closes the carrier without a
+// handshake.
 func (a *ListenerAdapter) Arrive(source, peer netip.AddrPort) (*Arrival, error) {
+	if !a.ok() {
+		return nil, net.ErrClosed
+	}
 	return (*Listener)(a).arrive(source, peer)
 }
 
@@ -779,7 +779,7 @@ func (l *Listener) enter(key netip.Prefix) (*attachment, error) {
 		l.st.refused.Add(1)
 		return nil, net.ErrClosed
 	case r == core.EnterFull:
-		l.st.rejected.Add(1)
+		l.st.refused.Add(1)
 		return nil, errRejected
 	case r != core.EnterOK:
 		l.st.refused.Add(1)
@@ -818,10 +818,10 @@ func (a *Arrival) settleAbandonment(takeReservation bool) *attachment {
 		now := a.l.clk.Now()
 		a.mu.Lock()
 		if dfr := a.deferred; dfr != nil {
-			if now.Before(dfr.deadline) {
-				a.l.st.adm.closed.Add(1)
-			} else {
+			if dfr.clock.expired(now) == boundPeek {
 				a.l.st.adm.peekTimedOut.Add(1)
+			} else {
+				a.l.st.adm.closed.Add(1)
 			}
 			a.deferred = nil
 		}
@@ -841,72 +841,158 @@ func (a *Arrival) SetupContext(parent context.Context) (ctx context.Context, unl
 	return a.l.stopContext(parent)
 }
 
+// SetupStopped reports whether the caller or the listener has stopped
+// setup. Check both sources directly when deciding carrier ownership:
+// cancellation of a derived SetupContext may still be in flight.
+func (a *Arrival) SetupStopped(ctx context.Context) bool {
+	return ctx.Err() != nil || a.l.stopCtx.Err() != nil
+}
+
+// HandshakePending declares that the arrival's outer handshake (QUIC, a
+// TLS stack that hands over streams early) is still running and that it
+// completes when complete is closed. Until then setup is bounded by
+// ListenerLimits.HandshakeTimeout counted from Arrive; from completion the
+// admission's PeekTimeout or the FirstRecordTimeout runs. Call it before
+// PrepareCarrier or AdmitFirst. Without it the outer handshake completes
+// when PrepareCarrier returns, or when AdmitFirst hands over the first
+// carrier. A nil a does nothing.
+func (a *Arrival) HandshakePending(complete <-chan struct{}) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.outer = complete
+	a.mu.Unlock()
+}
+
+// awaitOuter completes the declared outer handshake on the clock when
+// complete is closed, until stop. The phase context bounding the
+// adapter's work moves with it.
+func (a *Arrival) awaitOuter(clock *setupClock, complete <-chan struct{}) (stop func()) {
+	end, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-complete:
+			clock.outerComplete(a.l.clk.Now())
+		case <-end:
+		}
+	}()
+	return func() {
+		close(end)
+		<-done
+		// The carrier and the completion may have arrived together.
+		select {
+		case <-complete:
+			clock.outerComplete(a.l.clk.Now())
+		default:
+		}
+	}
+}
+
 // PrepareCarrier runs an adapter's pre-handoff operation while the arrival
 // still accounts for its work. Its context ends on listener stop, parent
-// cancellation, or the earlier of the handshake and deferred peek deadlines.
+// cancellation, or the earliest applicable handshake, deferred peek or
+// first-record deadline.
 func (a *Arrival) PrepareCarrier(ctx context.Context, prepare func(context.Context) error) error {
 	return a.prepareCarrier(ctx, false, prepare)
 }
 
 func (a *Arrival) prepareCarrier(ctx context.Context, first bool, prepare func(context.Context) error) (err error) {
-	now := a.l.clk.Now()
 	a.mu.Lock()
 	owner := a.first
 	if owner == nil || !owner.reserve() {
 		a.mu.Unlock()
 		return net.ErrClosed
 	}
-	if owner.prepareDeadline.IsZero() {
-		owner.prepareDeadline = now.Add(a.l.cfg.Config.handshakeTimeout())
-	}
-	deadline := owner.prepareDeadline
-	if d := a.deferred; d != nil {
-		owner.peekDeadline = d.deadline
-	} else if first && !a.accepted && a.l.cfg.Admission != nil {
-		owner.peekDeadline = now.Add(a.l.cfg.Admission.r.peekTimeout)
-	}
-	if d := owner.peekDeadline; !d.IsZero() && d.Before(deadline) {
-		deadline = d
+	now := a.l.clk.Now()
+	outer := owner.clock.current() == clockArrival
+	upgrade := a.upgrade && outer
+	// A declared outer handshake completes with its signal alone.
+	declared := a.outer != nil && !upgrade
+	var pending <-chan struct{}
+	if declared && outer {
+		pending = a.outer
+		select {
+		case <-pending:
+			owner.clock.outerComplete(now)
+			pending = nil
+		default:
+		}
 	}
 	a.mu.Unlock()
 	defer owner.release()
 	defer func() { owner.handoff.prepare(a.l, err == nil) }()
 	setup, unlink := a.SetupContext(ctx)
 	defer unlink()
-	bound, cancel := timeshim.WithDeadline(setup, a.l.clk, deadline)
-	defer cancel()
-	if err := bound.Err(); err != nil {
-		return err
+	// The clock's phase picks the bound: the carrier's (or an earlier
+	// deferred peek) during the outer handshake, then the admission's
+	// peek or the first-record deadline.
+	// A pending declared handshake moves the bound on completion.
+	var bound context.Context
+	var stop func()
+	if pending != nil {
+		bound, stop = owner.clock.watch(setup, a.l.clk)
+		stop = sequence(a.awaitOuter(&owner.clock, pending), stop)
+	} else {
+		deadline, _ := owner.clock.Deadline()
+		var cancel context.CancelFunc
+		bound, cancel = timeshim.WithDeadline(setup, a.l.clk, deadline)
+		stop = cancel
 	}
-	err = hostCall(a.l.cfg.Logger, "prepare carrier", func() error { return prepare(bound) })
-	if bound.Err() != nil {
-		return bound.Err()
+	if err = carrierio.CheckDeadline(bound, a.l.clk); err == nil {
+		err = hostCall(a.l.cfg.Logger, "prepare carrier", func() error { return prepare(bound) })
+		if bound.Err() != nil {
+			err = context.Cause(bound)
+		}
 	}
-	if a.l.stopCtx.Err() != nil {
+	stop()
+	deadline, _ := bound.Deadline()
+	if setup.Err() != nil {
+		return setup.Err()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now = a.l.clk.Now()
+	if !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	// PrepareCarrier can transfer this owner to Take inside the callback
+	// (HTTP Exchange). Only AdmitFirst still requires a parked owner.
+	if first && a.first != owner || a.l.stopCtx.Err() != nil {
 		return net.ErrClosed
 	}
+	if err == nil && a.first == owner && !declared && (!first || upgrade) {
+		owner.clock.outerComplete(now)
+	}
 	return err
+}
+
+// sequence returns a function that calls each of fs in order.
+func sequence(fs ...func()) func() {
+	return func() {
+		for _, f := range fs {
+			f()
+		}
+	}
 }
 
 // AdmitFirst admits an adapter's first carrier. For a raw connection with
 // admission, complete the outer handshake with PrepareCarrier first.
 // Waiting for the stream and admitting it share one PeekTimeout. For an
-// HTTP upgrade with a head decision, first completes the upgrade
-// or waits for the carrier (the first stream of a WebTransport session)
-// and returns it, within the effective HandshakeTimeout. While the decision is deferred (VerdictDefer) first
-// runs under a context that also ends at the decision's PeekTimeout and
-// when the listener stops taking carriers; a carrier that does not come
-// in time is counted (AdmissionStats.PeekTimedOut, or Closed on the
-// listener's stop). An error of first otherwise is the failure of the
-// arrival's outer handshake (HandshakeFailed), unless ctx ended. On an
-// error first returns no carrier: it closes what it upgraded, and the
-// arrival is released. The carrier then passes the admission as with Admit: on
-// VerdictAccept, and when the head was accepted already, AdmitFirst
-// returns it and true, to be handed on with HandlePipe.
+// HTTP upgrade, first may complete the upgrade and return the carrier.
+// If the upgrade precedes a separate stream wait, run the upgrade with
+// PrepareCarrier, then wait for the first stream here under FirstRecordTimeout.
+// VerdictDefer keeps the original peek deadline across both stages.
+// Expiry counts as AdmissionStats.PeekTimedOut, or ListenerStats.TimedOut
+// for a first-record deadline. Stopping the listener ends the callback
+// context and counts a pending deferral as AdmissionStats.Closed.
+//
+// On error AdmitFirst releases the arrival and closes any returned pipe.
+// The adapter retains its separate connection or upgraded session until
+// handoff or Detach. On success the carrier passes admission as with Admit.
+// If accepted, AdmitFirst returns it and true for HandlePipe.
 func (a *Arrival) AdmitFirst(ctx context.Context, first func(context.Context) (PipeIO, error)) (PipeIO, bool) {
-	a.mu.Lock()
-	preparedRequest := a.first != nil && a.first.handoff != nil
-	a.mu.Unlock()
 	var p PipeIO
 	err := a.prepareCarrier(ctx, true, func(bound context.Context) error {
 		var err error
@@ -914,16 +1000,16 @@ func (a *Arrival) AdmitFirst(ctx context.Context, first func(context.Context) (P
 		return err
 	})
 	if err != nil {
-		closePipe(owned(p))
 		a.mu.Lock()
 		dfr := a.deferred
 		a.mu.Unlock()
-		peekExpired := dfr != nil && !a.l.clk.Now().Before(dfr.deadline)
-		if preparedRequest || ctx.Err() != nil || a.l.stopCtx.Err() != nil || peekExpired {
+		peekExpired := dfr != nil && dfr.clock.expired(a.l.clk.Now()) == boundPeek
+		if a.SetupStopped(ctx) || peekExpired {
 			a.Release()
 		} else {
 			a.HandshakeFailed()
 		}
+		closePipe(owned(p))
 		return PipeIO{}, false
 	}
 	return a.Admit(ctx, p)
@@ -936,7 +1022,6 @@ func (a *Arrival) AdmitFirst(ctx context.Context, first func(context.Context) (P
 func (a *Arrival) HandshakeFailed() {
 	a.mu.Lock()
 	owner := a.moveLocked()
-	dfr := a.deferred
 	a.deferred = nil
 	a.mu.Unlock()
 	if owner == nil {
@@ -944,17 +1029,16 @@ func (a *Arrival) HandshakeFailed() {
 	}
 	defer owner.release()
 	if owner.pipe.own != nil {
-		closePipe(owner.pipe)
+		defer closePipe(owner.pipe)
 	}
-	deadline := owner.peekDeadline
-	if dfr != nil {
-		deadline = dfr.deadline
-	}
+	expired := owner.clock.expired(a.l.clk.Now())
 	switch {
+	case expired == boundPeek:
+		a.l.st.adm.peekTimedOut.Add(1)
+	case expired == boundFirst:
+		a.l.st.timedOut.Add(1)
 	case owner.handoff != nil:
 		owner.handoff.prepare(a.l, false)
-	case !deadline.IsZero() && !a.l.clk.Now().Before(deadline):
-		a.l.st.adm.peekTimedOut.Add(1)
 	case a.l.cfg.Admission != nil:
 		a.l.st.adm.handshakeFailed.Add(1)
 	default:
@@ -1243,7 +1327,7 @@ func (a *Arrival) admit(ctx context.Context, owner *attachment, async bool) admi
 	}
 	switch d.Verdict {
 	case VerdictAccept:
-		owner.outerReadyAt = a.l.clk.Now()
+		owner.clock.startFirst(a.l.clk.Now())
 		a.accept()
 		owner.pipe = q
 		return admissionResult{kind: admissionContinue}
@@ -1281,7 +1365,8 @@ func (a *Arrival) fallback(ctx context.Context, owner *attachment, prefix []byte
 		return admissionResult{kind: admissionFailed, err: net.ErrClosed} // closed already (the listener's stop)
 	}
 	t := &Takeover{Info: *h.info, Value: h.decision.Value, owner: o}
-	t.pipe, t.conn = takeoverPipe(p, prefix, o)
+	t.pipe = takeoverPipe(p, prefix, o)
+	t.conn, _ = t.pipe.R.(*prefixedConn)
 	// The call's context ends with the call, at every entry point: a host
 	// that serves a detached carrier on uses a context of its own.
 	fctx, cancel := context.WithCancel(ctx)
@@ -1342,25 +1427,24 @@ func (a *Arrival) admitPipe(ctx context.Context, owner *attachment) (q PipeIO, p
 	dfr := a.deferred
 	a.deferred = nil
 	a.mu.Unlock()
-	deadline := owner.peekDeadline
-	if dfr != nil {
-		deadline = dfr.deadline
-	}
-	if err := l.carrierHandshake(ctx, p, deadline, nil); err != nil {
-		closePipe(p)
+	// The outer handshake runs to the carrier bound, or an earlier
+	// deferred peek, and the decision to the peek deadline.
+	limit, _ := owner.clock.Deadline()
+	when, err := l.carrierHandshake(ctx, p, limit, nil)
+	if err != nil {
 		switch {
-		case !deadline.IsZero() && !l.clk.Now().Before(deadline):
+		case owner.clock.expired(l.clk.Now()) == boundPeek:
 			l.st.adm.peekTimedOut.Add(1)
 		case dfr != nil && ctx.Err() != nil:
 			l.st.adm.closed.Add(1)
 		default:
 			l.st.adm.handshakeFailed.Add(1)
 		}
+		closePipe(p)
 		return PipeIO{}, nil, Decision{Verdict: verdictFailed}
 	}
-	if deadline.IsZero() {
-		deadline = l.clk.Now().Add(adm.r.peekTimeout)
-	}
+	owner.clock.outerComplete(when)
+	deadline, _ := owner.clock.Deadline()
 	info := &CarrierInfo{Source: a.src, Peer: a.peer, Encrypted: adm.Encrypted}
 	if cs, ok := TerminatedTLS(p); ok {
 		info.TLS = &cs
@@ -1763,7 +1847,7 @@ func (c *admissionCounters) count(d Decision) {
 // completing the stall synchronously.
 func (a *Arrival) stallPipe(ctx context.Context, owner *attachment, variant string, async bool) {
 	p := owner.pipe
-	if !owner.stall(ctx, a.l.stallDuration(a.key), &variant, async && p.R != nil, func(ctx context.Context) {
+	if !owner.stall(ctx, a.l.clk.Now().Add(a.l.stallDuration(a.key)), &variant, async && p.R != nil, func(ctx context.Context) {
 		defer closePipe(p)
 		if p.R == nil {
 			return
@@ -1867,6 +1951,12 @@ func PrefixedMessagePipe(p PipeIO, first ReceivedMessage, end error) PipeIO {
 // nil: http.NotFound) or ended it (VerdictStall, VerdictClose, which abort
 // the request with http.ErrAbortHandler), and the caller returns.
 func (a *ListenerAdapter) AdmitUpgrade(w http.ResponseWriter, r *http.Request, trusted *TrustedProxies, fallback http.Handler) (*Arrival, bool) {
+	if !a.ok() {
+		if w != nil {
+			http.NotFound(w, r)
+		}
+		return nil, false
+	}
 	return (*Listener)(a).admitRequest(w, r, trusted, reqUpgrade, fallback)
 }
 
@@ -1879,6 +1969,12 @@ func (a *ListenerAdapter) AdmitUpgrade(w http.ResponseWriter, r *http.Request, t
 // HTTP fallback serves http.NotFound. VerdictTakeover selects the byte-stream
 // target after the adapter commits the accepted response.
 func (a *ListenerAdapter) AdmitRequest(w http.ResponseWriter, r *http.Request, trusted *TrustedProxies, fallback http.Handler) (*Arrival, bool) {
+	if !a.ok() {
+		if w != nil {
+			http.NotFound(w, r)
+		}
+		return nil, false
+	}
 	return (*Listener)(a).admitRequest(w, r, trusted, reqBody, fallback)
 }
 
@@ -1916,6 +2012,9 @@ func EarlyRequest(r *http.Request) bool {
 // handler. AdmitRequest also validates the actual writer before reading a body.
 // Validation clears any read deadline on the writer when applying this policy.
 func (a *ListenerAdapter) ValidateRequestWriter(w http.ResponseWriter) error {
+	if !a.ok() {
+		return net.ErrClosed
+	}
 	adm := (*Listener)(a).cfg.Admission
 	if adm == nil || adm.Refuse != VerdictFallback || adm.Peek == 0 || adm.PeekTimeout < 0 {
 		return nil
@@ -1964,7 +2063,7 @@ func (a *Arrival) requestAttachment() *attachment {
 
 // DecideRequest runs the admission of the arrival of r, a request taken
 // as a carrier on its head (see AdmitUpgrade), for a host that checks the
-// request between Listener.Arrive and the decision. On VerdictFallback it
+// request between ListenerAdapter.Arrive and the decision. On VerdictFallback it
 // serves r with fallback (nil: http.NotFound); on VerdictStall and
 // VerdictClose it aborts the request with http.ErrAbortHandler. It returns
 // true without an Admission, on VerdictAccept, or on VerdictTakeover when
@@ -1987,21 +2086,34 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 		}
 		return false, net.ErrClosed
 	}
+	upgrade := kind == reqUpgrade
 	a.mu.Lock()
 	owner := a.first
 	reserved := owner != nil && owner.reserve()
+	if reserved {
+		a.upgrade = upgrade
+	}
 	a.mu.Unlock()
 	if !reserved {
 		return false, net.ErrClosed
 	}
 	defer owner.release()
+	// A deferred upgrade starts its peek on the head, before the
+	// adapter has finished the handshake and obtained the first stream.
+	now := l.clk.Now()
+	if !upgrade {
+		owner.clock.outerComplete(now)
+	}
 	if adm == nil {
 		return true, nil
+	}
+	if upgrade {
+		owner.clock.startPeek(now)
 	}
 	requestContext := httpx.WithoutAuthenticatedEnvelope(r.Context())
 	ctx, cancel := l.stopContext(requestContext)
 	defer cancel()
-	deadline := l.clk.Now().Add(adm.r.peekTimeout)
+	deadline, _ := owner.clock.Deadline()
 	// A request without a body is decided on its head: one known to have
 	// none, or one whose body ends before its first byte.
 	head := kind != reqBody || r.Body == nil || r.Body == http.NoBody
@@ -2072,7 +2184,6 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 			head = len(prefix) == 0 && readErr == io.EOF
 		}
 	}
-	upgrade := kind == reqUpgrade
 	// The decision can outlive the handler after a timeout. Give it only
 	// request metadata, and count its work against this reservation.
 	metadata := r.Clone(requestContext)
@@ -2098,6 +2209,14 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 		parked := a.first == owner
 		if parked {
 			owner.handoff = request
+			switch {
+			case takeover:
+				owner.clock.takeover()
+			case upgrade:
+				owner.clock.decided()
+			default:
+				owner.clock.startFirst(l.clk.Now())
+			}
 			if !takeover {
 				a.accepted = true
 				a.value, a.variant = d.Value, d.Variant
@@ -2120,7 +2239,7 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 	}
 	switch d.Verdict {
 	case VerdictDefer: // the decision is the carrier's (AdmitFirst, HandlePipe)
-		dfr := &deferral{info: *info, deadline: deadline}
+		dfr := &deferral{info: *info, clock: &owner.clock}
 		dfr.info.Stage = StageCarrier
 		a.mu.Lock()
 		a.deferred = dfr
@@ -2166,7 +2285,7 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 		}
 	case VerdictStall:
 		owner := a.requestAttachment()
-		owner.stall(ctx, l.stallDuration(a.key), &d.Variant, false, func(ctx context.Context) { <-ctx.Done() })
+		owner.stall(ctx, l.clk.Now().Add(l.stallDuration(a.key)), &d.Variant, false, func(ctx context.Context) { <-ctx.Done() })
 		owner.release()
 		panic(http.ErrAbortHandler)
 	default:

@@ -12,15 +12,12 @@ import (
 // the smaller remaining credit minus what it already holds unsent.
 func (s *Session) SendCapacity(st *Stream) uint64 {
 	sp := &st.snd
-	if !s.writable(st) {
+	if !s.Established() || !s.writable(st) {
 		return 0
 	}
 	unsent := st.unsent()
 	credit := sp.maxData - min64(sp.maxData, sp.sent)
-	switch {
-	case !st.idSet && !s.peerSeen:
-		credit = 0
-	case !st.idSet:
+	if !st.idSet {
 		// Not opened yet: the peer's initial window, less the preamble
 		// the opening frame will carry.
 		w := s.peer.MaxStreamDataBidiRem
@@ -599,14 +596,16 @@ func (s *Session) Reset(st *Stream, code uint64) {
 		sp.errState = &StreamError{Kind: StreamClosedLocally, StreamID: st.id, Code: code}
 	}
 	if !st.idSet {
-		if !st.snd.hasBound || st.snd.boundary == 0 || !s.peerSeen {
+		if !st.snd.hasBound || st.snd.boundary == 0 || !s.Established() {
 			s.cancelUnopened(st)
 			return
 		}
-		// Data below a reliable boundary must be delivered: open now.
-		if !s.allocID(st) {
-			return
-		}
+		// Keep the reliable prefix scheduled until an identifier is
+		// available. Allocation supplies the preamble size to startReset.
+		s.endWaitWrite(st)
+		s.sendChanged(st)
+		s.becomeSend(st)
+		return
 	}
 	s.startReset(st, code, false)
 }

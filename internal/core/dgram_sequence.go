@@ -2,7 +2,11 @@ package core
 
 import "github.com/zmuxio/zmux-go/varint"
 
-const datagramSequenceSpace = varint.MaxVarint + 1
+const (
+	datagramSequenceSpace = varint.MaxVarint + 1
+	// Leave room for each unset field without moving the payload later.
+	datagramVarintRoom = 8
+)
 
 // datagramWindow uses a circular bitmap larger than or equal to the logical
 // acceptance window. Advancing clears the slots that enter the new window.
@@ -94,7 +98,7 @@ func (s *Session) datagramData(o *outDgram) dgramView {
 		return dgramView{}
 	}
 	data := o.data
-	b := data.head[8-n:]
+	b := data.head[datagramVarintRoom-n:]
 	data.head = varint.AppendVarint(b[:0], s.dg.nextSequence)[:len(b)]
 	return data
 }
@@ -118,5 +122,5 @@ func (s *Session) datagramDataLen(o *outDgram) int {
 	if !s.feat.Family {
 		return o.data.len()
 	}
-	return o.data.len() - 8 + s.datagramSequenceWidth()
+	return o.data.len() - datagramVarintRoom + s.datagramSequenceWidth()
 }

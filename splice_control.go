@@ -284,7 +284,7 @@ func StartPacketSplice(ctx context.Context, a, b *Stream, opts *SpliceOptions) (
 }
 
 func startSplice(ctx context.Context, a, b *Stream, opts *SpliceOptions, packet, controlled bool) (*SpliceController, error) {
-	if a == nil || b == nil || a.h == nil || b.h == nil {
+	if !a.ok() || !b.ok() {
 		return nil, net.ErrClosed
 	}
 	o, err := normalizeSplice(a.h, b.h, opts, packet)

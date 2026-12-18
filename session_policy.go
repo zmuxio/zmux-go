@@ -85,7 +85,7 @@ func (p SessionPolicy) resolve() (core.SessionPolicy, error) {
 // applies to subsequent Joins. RevokeJoinAuthorization also invalidates
 // earlier authorizations at Claim and confirmation.
 func (c *Conn) SetSessionPolicy(policy SessionPolicy) error {
-	if c == nil {
+	if !c.ok() {
 		return net.ErrClosed
 	}
 	next, err := policy.resolve()

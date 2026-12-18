@@ -205,7 +205,7 @@ func TestAttemptDeadlineClampsToLastCoreTick(t *testing.T) {
 	now := origin.Add(latest - time.Nanosecond)
 	fake := timeshim.NewFake(now)
 	c := &Conn{clk: clock{base: origin, ext: fake}, s: core.New(core.DefaultConfig(), core.Time(latest-time.Nanosecond))}
-	tx := &CapacityChange{ctx: context.Background(), trialTimeout: time.Duration(core.Never)}
+	tx := &CapacityChange{ctx: context.Background(), cause: AttemptRecovery, trialTimeout: time.Duration(core.Never)}
 	if due, err := c.attemptDeadlineLocked(tx, now); err != nil || !due.Equal(origin.Add(latest)) {
 		t.Fatalf("saturated deadline = %v, %v", due, err)
 	}
@@ -277,4 +277,29 @@ func TestRecoveryAttemptDeadlineIsMinOfThree(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestControllerZeroClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		origin := time.Time{}
+		clk := timeshim.NewFake(origin)
+		cfg := &Config{ClockDomain: NewClockDomain(clk)}
+		a, b := net.Pipe()
+		c, _ := pair(t, a, b, cfg, cfg)
+		deadline := origin.Add(time.Second)
+		setup, cancel := timeshim.WithDeadline(t.Context(), clk, deadline)
+		defer cancel()
+		clk.Advance(time.Second / 2)
+		c.locked(func() {
+			tx := &CapacityChange{ctx: t.Context(), cause: AttemptRecovery, trialTimeout: time.Second}
+			if due, err := c.attemptDeadlineLocked(tx, origin); err != nil || !due.Equal(deadline) {
+				t.Errorf("attempt made at zero ends at %v, %v", due, err)
+			}
+		})
+		clk.Advance(time.Second / 2)
+		synctest.Wait()
+		if !establishedBefore(setup, c) {
+			t.Errorf("session established at zero lost at %v", setup.Err())
+		}
+	})
 }

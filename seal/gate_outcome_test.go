@@ -8,15 +8,14 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go"
-	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/seal"
 	"github.com/zmuxio/zmux-go/seal/proto"
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // resolveGate is a gate whose Resolve answers with a fixed outcome.
@@ -60,6 +59,8 @@ func TestResolveOutcomes(t *testing.T) {
 		{seal.ErrUnknownHandle, "unknown_handle"},
 		{fmt.Errorf("lookup: %w", seal.ErrUnknownHandle), "unknown_handle"},
 		{errors.New("store unreachable"), "gate_error"},
+		{fmt.Errorf("store: %w", proto.ErrMalformed), "gate_error"},
+		{fmt.Errorf("store: %w", seal.ErrVerifyUnavailable), "gate_error"},
 	} {
 		if got := serverReason(t, f, &resolveGate{err: c.err}); got != c.want {
 			t.Errorf("Resolve error %v: reason %q, want %q", c.err, got, c.want)
@@ -92,59 +93,6 @@ func TestZeroStaticKeyRefused(t *testing.T) {
 	}
 }
 
-// slowCommit commits only after the handshake deadline expired, and
-// records whether the commit point was passed before it ran.
-type slowCommit struct {
-	gate
-	passed *atomic.Bool
-	before bool
-}
-
-func (g *slowCommit) Commit(ctx context.Context, _ seal.CommitRequest) (any, error) {
-	g.before = g.passed.Load()
-	<-ctx.Done()
-	return "late", nil
-}
-
-// Commit is the last step that can fail: the commit point is passed
-// before it (the caller's interruption is disarmed), a deadline that
-// expires while it runs reaches it only through its context, and a value
-// it returns accepts the carrier.
-func TestCommitPastDeadlineAccepted(t *testing.T) {
-	f := newFixture(t)
-	var passed atomic.Bool
-	g := &slowCommit{gate: gate{handle: f.handle, psk: f.psk}, passed: &passed} //nolint:modernize // embedlit: the go1.27 compiler rejects the elided form
-	f.server.Gate = g
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	sctx := carrierio.WithCommitPoint(ctx, func() bool { passed.Store(true); return true })
-	a, b := net.Pipe()
-	type res struct {
-		p   zmux.PipeIO
-		err error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		p, err := f.server.WrapPipe(sctx, zmux.NetPipe(b), zmux.PipeHint{})
-		ch <- res{p, err}
-	}()
-	cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer ccancel()
-	if _, err := seal.Establish(cctx, zmux.NetPipe(a), &f.client); err != nil {
-		t.Fatalf("Establish: %v", err)
-	}
-	r := <-ch
-	if r.err != nil {
-		t.Fatalf("WrapPipe after a late Commit: %v", r.err)
-	}
-	if !g.before {
-		t.Fatal("Commit ran before the commit point")
-	}
-	if ctx.Err() == nil {
-		t.Fatal("the deadline did not expire during Commit")
-	}
-}
-
 // lateCommit commits well after the handshake deadline.
 type lateCommit struct {
 	gate
@@ -173,8 +121,8 @@ func TestSessionHandshakeStartsAtCommit(t *testing.T) {
 	// Commit also outlasts the entire first-record interval. Both
 	// clocks must still have their full interval when Seal returns.
 	lc := &zmux.ListenerConfig{
-		WrapPipe: &f.server, FirstRecordTimeout: 250 * time.Millisecond,
-		Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk), HandshakeTimeout: 500 * time.Millisecond},
+		WrapPipe: &f.server, FirstRecordTimeout: 250 * time.Millisecond, HandshakeTimeout: 500 * time.Millisecond,
+		Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)},
 	}
 	l, addr := listen(t, ctx, lc)
 	p, err := seal.Establish(ctx, zmux.NetPipe(dial(t, addr)), &f.client)
@@ -242,4 +190,56 @@ func TestResolvePSKIsCopied(t *testing.T) {
 	}
 	_ = cp.R.Close()
 	_ = sp.R.Close()
+}
+
+func TestValidateServerShaping(t *testing.T) {
+	f := newFixture(t)
+	f.server.Shaper = byName(nil)
+	invalidBudget, invalidLimits := f.server, f.server
+	invalidBudget.ShapingBudget.MaxAddedDelay = -1
+	invalidLimits.ShapingLimits.MaxAddedDelay = shaping.MaxDelay + 1
+	for _, sc := range []*seal.ServerConfig{&invalidBudget, &invalidLimits, nil} {
+		l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: sc})
+		if err == nil {
+			_ = l.Close()
+		}
+		if !errors.Is(err, proto.ErrInvalidConfig) {
+			t.Errorf("NewListener accepted invalid server, error %v", err)
+		}
+	}
+}
+
+// A delayed timer callback cannot authorize entering Commit at the cutoff.
+func TestBootstrapDeadlineBeforeGateCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	f := newFixture(t)
+	clk := timeshim.NewFake(time.Unix(1, 0))
+	f.server.AllowRecordMode = func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool {
+		clk.Advance(time.Second)
+		return true
+	}
+	lc := &zmux.ListenerConfig{WrapPipe: &f.server, HandshakeTimeout: time.Second,
+		Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}}
+	l, err := zmux.NewListener(lc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	a, b := net.Pipe()
+	client := make(chan struct{})
+	go func() {
+		defer close(client)
+		// The client may finish before the server decides. The server's
+		// clock stands still, so only the client's close ends a refusal.
+		_, _ = seal.Establish(ctx, zmux.NetPipe(a), &f.client)
+		_ = a.Close()
+	}()
+	if err := l.HandlePipe(ctx, zmux.NetPipe(b), zmux.PipeHint{}); err == nil {
+		t.Fatal("a carrier past its deadline was accepted")
+	}
+	<-client
+	if n := len(f.server.Gate.(*gate).commits); n != 0 {
+		t.Fatalf("Gate.Commit ran %d times at the deadline", n)
+	}
 }

@@ -61,7 +61,7 @@ func TestPipeEndDone(t *testing.T) {
 	var g pipeGoroutines
 	g.add()
 	ch := e.done()
-	g.finishThen(e.end)
+	g.whenFinished(e.end)
 	select {
 	case <-ch:
 		t.Fatal("Done closed while a goroutine of the pipe runs")
@@ -70,8 +70,14 @@ func TestPipeEndDone(t *testing.T) {
 	g.done()
 	select {
 	case <-ch:
+		t.Fatal("Done closed before the carrier finished closing")
 	default:
-		t.Fatal("Done open after the pipe's last goroutine")
+	}
+	g.finish()
+	select {
+	case <-ch:
+	default:
+		t.Fatal("Done open after physical close and the pipe's last goroutine")
 	}
 	if e.done() != closedChan {
 		t.Fatal("a later Done is not closed")

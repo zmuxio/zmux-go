@@ -97,7 +97,7 @@ func (w gatedWriter) Write(p []byte) (int, error) {
 	return w.WriteCloser.Write(p)
 }
 
-// A session closed while its hold is Presenting (published, its parameters
+// A session closed while its hold is Presenting (provisional, its parameters
 // not yet written, so the hook is not yet due) never calls the hook. Its
 // reader, waiting at the activation point since the peer's parameters,
 // must still go on: the close lingers until it reads the peer's end, and
@@ -115,20 +115,12 @@ func TestBootstrapHoldPresentingCloseEnds(t *testing.T) {
 		}},
 		{"Close", func(t *testing.T, l *Listener) {
 			t.Helper()
-			c, err := l.Accept(t.Context())
-			if err != nil {
-				t.Error(err)
-				return
-			}
+			c := l.registry.snapshot(false)[0]
 			_ = c.Close()
 		}},
 		{"Abort", func(t *testing.T, l *Listener) {
 			t.Helper()
-			c, err := l.Accept(t.Context())
-			if err != nil {
-				t.Error(err)
-				return
-			}
+			c := l.registry.snapshot(false)[0]
 			c.Abort(0, "")
 		}},
 		{"ListenerClose", func(_ *testing.T, l *Listener) { _ = l.Close() }},
@@ -160,15 +152,18 @@ func TestBootstrapHoldPresentingCloseEnds(t *testing.T) {
 					}
 					peer <- err
 				}()
-				// Established on the client's parameters and published while
-				// the server's own are held at the carrier.
-				if err := <-setup; err != nil {
-					t.Fatal(err)
-				}
+				// The provisional session has processed the peer parameters.
+				// No published handle is available while the writer is held.
 				synctest.Wait()
+				if len(setup) != 0 || len(lst.accept) != 0 || len(lst.registry.snapshot(false)) != 1 {
+					t.Error("expected a single provisional session")
+				}
 				go tc.end(t, lst)
 				synctest.Wait()
 				close(gate)
+				if err := <-setup; err == nil {
+					t.Error("closed bootstrap was published")
+				}
 				if err := <-peer; !remoteClose(err) {
 					t.Fatalf("client ended with %v (%T), want a remote CONNECTION_CLOSE", err, err)
 				}

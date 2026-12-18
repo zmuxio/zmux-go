@@ -1,7 +1,6 @@
 package zmuxquic
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -27,7 +26,7 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ql.Close() }()
-	qc, err := quic.DialAddr(ctx, ql.Addr().String(), clientTLS, testQUIC(nil))
+	qc, err := dialLoopback(ctx, ql.Addr().String(), clientTLS, testQUIC(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,20 +53,20 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 				canceled <- ctx.Err()
 				return zmux.PipeIO{}, ctx.Err()
 			}
-			if lane, ok := p.R.(*laneReader); ok && tap.CompareAndSwap(true, false) {
-				n, err := quicvarint.Read(quicvarint.NewReader(lane))
+			if p.W == nil && p.R != nil && tap.CompareAndSwap(true, false) {
+				n, err := quicvarint.Read(quicvarint.NewReader(p.R))
 				if err != nil || n > 32 {
 					return zmux.PipeIO{}, errors.New("invalid lane header in test")
 				}
 				body := make([]byte, n)
-				if _, err := io.ReadFull(lane, body); err != nil {
+				if _, err := io.ReadFull(p.R, body); err != nil {
 					return zmux.PipeIO{}, err
 				}
 				prefix := append(varint.AppendVarint(nil, n), body...)
 				header <- prefix
 				select {
 				case <-resumeLane:
-					p.R = &replayLane{laneReader: lane, r: io.MultiReader(bytes.NewReader(prefix), lane)}
+					p = zmux.PrefixedPipe(p, prefix)
 				case <-ctx.Done():
 					return zmux.PipeIO{}, ctx.Err()
 				}
@@ -140,7 +139,7 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 	unknown := wire.AppendPipeLane(nil, make([]byte, 16), 0, 1)
 	rejectLane(qc, append(varint.AppendVarint(nil, uint64(len(unknown))), unknown...))
 
-	other, err := quic.DialAddr(ctx, ql.Addr().String(), clientTLS, testQUIC(nil))
+	other, err := dialLoopback(ctx, ql.Addr().String(), clientTLS, testQUIC(nil), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,10 +190,3 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 		t.Fatalf("service closed the host's connection: %v", cause)
 	}
 }
-
-type replayLane struct {
-	*laneReader
-	r io.Reader
-}
-
-func (l *replayLane) Read(p []byte) (int, error) { return l.r.Read(p) }

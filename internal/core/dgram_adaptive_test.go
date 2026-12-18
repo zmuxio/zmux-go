@@ -119,7 +119,7 @@ func TestDatagramEvidenceExpiresWhenChannelChanges(t *testing.T) {
 
 func TestDatagramEvidenceExpiresWhenAttachmentChanges(t *testing.T) {
 	s, p := channelSession(t, &testChannel{max: 1200}, true)
-	s.peerSeen = false
+	s.exchange, s.state = awaitingBoth, StateEstablishing
 	reportDatagramLoss(t, s, p, false, 1, 6)
 	reportDatagramLoss(t, s, p, true, 2, 6)
 

@@ -133,7 +133,7 @@ func TestSecureFirstPipeIgnoresConfiguredSource(t *testing.T) {
 	}
 }
 
-// NewListener validates the whole configuration and returns the error.
+// NewListener validates the static configuration and returns the error.
 func TestNewListenerInvalid(t *testing.T) {
 	for _, c := range []struct {
 		name string

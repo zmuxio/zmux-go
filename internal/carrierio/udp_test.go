@@ -43,7 +43,7 @@ func TestDialPacketOwnsSocket(t *testing.T) {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	_, done, err := DialPacket(cctx, "127.0.0.1:9", func(pc net.PacketConn, dst net.Addr) (ctxConn, error) {
-		if pc.LocalAddr().(*net.UDPAddr).IP.To4() == nil || dst.String() != "127.0.0.1:9" {
+		if !pc.LocalAddr().(*net.UDPAddr).IP.Equal(net.IPv4(127, 0, 0, 1)) || dst.String() != "127.0.0.1:9" {
 			t.Errorf("socket %v for %v", pc.LocalAddr(), dst)
 		}
 		sock = pc
@@ -59,5 +59,30 @@ func TestDialPacketOwnsSocket(t *testing.T) {
 	<-done
 	if !closedSocket(sock) {
 		t.Fatal("the socket of an ended connection is open")
+	}
+}
+
+// A loopback destination gets a socket bound to the loopback address of
+// its family, any other destination the wildcard of its family.
+func TestDialPacketLoopbackLocal(t *testing.T) {
+	for _, tc := range []struct{ dst, local string }{
+		{"127.0.0.1:9", "127.0.0.1"},
+		{"127.0.0.2:9", "127.0.0.1"},
+		{"[::1]:9", "::1"},
+		{"192.0.2.1:9", "0.0.0.0"},
+	} {
+		socket, _, err := udpSocket(t.Context(), tc.dst)
+		if err != nil {
+			if tc.local == "::1" {
+				t.Logf("%s: %v (no IPv6 loopback)", tc.dst, err)
+				continue
+			}
+			t.Fatal(err)
+		}
+		got := socket.LocalAddr().(*net.UDPAddr).IP
+		_ = socket.Close()
+		if !got.Equal(net.ParseIP(tc.local)) {
+			t.Errorf("%s: local %v, want %s", tc.dst, got, tc.local)
+		}
 	}
 }

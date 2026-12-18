@@ -621,8 +621,8 @@ func (w *recWriter) frame(n int, elicit bool, f func([]byte) []byte) bool {
 // excluded from original-byte and outbound-activity attribution.
 func (w *recWriter) controlFrame(n int, elicit, repeated bool, f func([]byte) []byte) bool {
 	if n > w.recMax {
-		// No record holds it (the carrier record floor, SPEC.md Section
-		// 3.2, keeps every such frame within recMax): not a wait the
+		// No record holds it (the carrier record floor keeps
+		// every such frame within recMax): not a wait the
 		// caller may retry, so PollTransmit fails the session.
 		w.oversize = true
 		return false

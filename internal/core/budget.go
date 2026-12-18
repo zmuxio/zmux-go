@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"math/bits"
@@ -79,15 +80,43 @@ func (c *Config) ReserveReceive() error {
 	if c.Local.Has&wire.HasMultipath != 0 {
 		c.joinHold = joinFlightSpace
 	}
-	c.receiveTargets = [2]uint64{c.Local.MaxStreamsBidi, c.Local.MaxStreamsUni}
-	if c.StagedUni {
-		c.receiveTargets[1] = max(c.receiveTargets[1], c.UniTarget)
-	}
+	c.setReceiveTargets()
 	c.Local.MaxStreamsBidi, c.Local.MaxStreamsUni = slots[0], slots[1]
 	c.Local.InitialMaxData = granted
 	c.receiveHold = overhead + receiveCreditCost*granted
 	c.receiveSlots = slots
 	return nil
+}
+
+func (c *Config) setReceiveTargets() {
+	c.receiveTargets = [2]uint64{c.Local.MaxStreamsBidi, c.Local.MaxStreamsUni}
+	if c.StagedUni {
+		c.receiveTargets[1] = max(c.receiveTargets[1], c.UniTarget)
+	}
+}
+
+// AdoptParams moves the parameters already on the wire and their backing
+// reservation to the final settings of the same session. Only the funded
+// initial grants are promises. The new targets may grow or shrink as long
+// as they cover those grants and the other wire parameters stay the same.
+func (c *Config) AdoptParams(offer *Config) bool {
+	p, sent := c.Local, &offer.Local
+	p.MaxStreamsBidi = min(p.MaxStreamsBidi, sent.MaxStreamsBidi)
+	p.MaxStreamsUni = min(p.MaxStreamsUni, sent.MaxStreamsUni)
+	p.InitialMaxData = min(p.InitialMaxData, sent.InitialMaxData)
+	p.LaneKey, p.SessionNonce, p.Locator = sent.LaneKey, sent.SessionNonce, sent.Locator
+	p.GreaseID, p.GreaseValue = sent.GreaseID, sent.GreaseValue
+	want, e := wire.AppendParams(nil, sent)
+	got, err := wire.AppendParams(nil, &p)
+	if e != nil || err != nil || !bytes.Equal(want, got) {
+		return false
+	}
+	c.setReceiveTargets()
+	c.Local, c.LocatorPrefix, c.Budget = offer.Local, offer.LocatorPrefix, offer.Budget
+	c.receiveHold, c.joinHold = offer.receiveHold, offer.joinHold
+	c.receiveSlots = offer.receiveSlots
+	offer.TransferReserved()
+	return true
 }
 
 // ReleaseReserved gives back what ReserveReceive took for a session that
@@ -103,6 +132,12 @@ func (c *Config) ReleaseReserved() {
 		b.releaseLocked(c.receiveHold + slots*c.slotCost())
 		b.unlock()
 	}
+	c.TransferReserved()
+}
+
+// TransferReserved disarms a source configuration after its funded copy
+// was accepted by a session or by AdoptParams.
+func (c *Config) TransferReserved() {
 	c.receiveHold, c.joinHold = 0, 0
 	c.receiveSlots = [2]uint64{}
 }
@@ -119,6 +154,7 @@ type Budget struct {
 	*budgetLedger
 	receiveAdmission   uint64
 	receiveGrowthLimit int64
+	readerBalance      int64 // unused Join workspace less unclassified readers, under mu
 }
 
 const (
@@ -450,12 +486,6 @@ func (s *Session) Charged() uint64 {
 	return s.Memory().Committed
 }
 
-// ReserveFlight claims space that stays live until the carrier reader exits.
-func (s *Session) ReserveFlight(n int64) bool { return s.flightMemory.adjust(n) }
-
-// ReleaseFlight returns a carrier reader's claim.
-func (s *Session) ReleaseFlight(n int64) { s.flightMemory.adjust(-n) }
-
 // underPressure reports listener memory pressure for opportunistic growth.
 func (s *Session) underPressure() bool {
 	return s.cfg.Budget != nil && s.cfg.Budget.over.Load()
@@ -472,8 +502,7 @@ func (s *Session) NetReleasable() uint64 {
 	return s.Memory().NetReleasable
 }
 
-// AdjustCarrier accounts for adapters and provisional readers before a
-// session exists. Attaching changes attribution only, not the charge.
+// AdjustCarrier accounts for storage owned by carrier adapters.
 func (b *Budget) AdjustCarrier(delta int64) bool {
 	b.mu.Lock()
 	defer b.unlock()
@@ -492,14 +521,4 @@ func (b *Budget) AdjustCarrier(delta int64) bool {
 		b.releaseLocked(n)
 	}
 	return true
-}
-
-func (s *Session) AttributeReader(n int64) {
-	a := s.flightMemory
-	if a == nil {
-		return
-	}
-	a.mu.Lock()
-	s.externalReaders += n
-	a.mu.Unlock()
 }
