@@ -251,6 +251,7 @@ func (s *Session) earlyAdopt() {
 			}
 			if v > st.snd.maxData {
 				st.snd.maxData = v
+				s.syncCredit(st)
 				s.sched.ensure(st)
 			}
 		}

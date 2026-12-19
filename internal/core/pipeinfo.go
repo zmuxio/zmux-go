@@ -326,6 +326,7 @@ func (s *Session) Gauges() SessionGauges {
 // it follows every change of what unsentPayload reads (the queue's end,
 // the sent offset, the preamble, a reset) and the stream's end.
 func (s *Session) syncUnsent(st *Stream) {
+	s.syncCredit(st)
 	sp := &st.snd
 	cl := classOf(st)
 	pre := st.unsent() - st.unsentPayload()

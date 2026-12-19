@@ -905,9 +905,6 @@ func (s *Session) bindOnSend(d *decision, st *Stream) {
 	if m.bind.set && m.bind.pipe == p.id && !m.bind.moving {
 		return
 	}
-	if m.bind.set {
-		s.invalidateDeliveryBinding(m.bind.pipe)
-	}
 	sampled := d.g != nil && s.allSampled(d.g)
 	m.bind = binding{pipe: p.id, set: true, provisional: !sampled, epoch: s.mp.aff.epoch}
 	if !sampled {
@@ -1018,7 +1015,6 @@ func (s *Session) refreshBindings(g *gate) {
 		if target != nil && target.id != b.pipe {
 			e := s.expectedBytes(st)
 			af.load[b.pipe] -= min64(af.load[b.pipe], e)
-			s.invalidateDeliveryBinding(b.pipe)
 			b.moving, b.moveTo = true, target.id
 			af.load[target.id] += e
 		}
@@ -1289,6 +1285,7 @@ func (s *Session) SetPolicy(p Policy) {
 		for _, st := range s.streams {
 			if st.pol == 0 && st.snd.mps != nil {
 				st.snd.mps.bind = binding{}
+				s.rebindCredit(st)
 				st.snd.mps.pick = pickAnswer{}
 			}
 		}
@@ -1306,6 +1303,7 @@ func (s *Session) SetStreamPolicy(st *Stream, p Policy, inherit bool) {
 	}
 	if m := st.snd.mps; m != nil {
 		m.bind, m.rr, m.rrFill, m.pick = binding{}, nil, rrFill{}, pickAnswer{}
+		s.rebindCredit(st)
 	}
 	s.wakeAllWriters()
 }

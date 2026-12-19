@@ -112,7 +112,7 @@ func (s *Session) acceptQualityEntry(p *Pipe, seq uint64, e wire.QualityEntry, d
 		load = LoadEvidence(e.Load)
 	}
 	q.delivery = MeasuredDelivery{
-		Start: start, End: end, Bytes: e.Delivered,
+		Start: start, End: end, Interval: MulD(int64(e.Interval), Microsecond), Bytes: e.Delivered,
 		BytesPerSecond: float64(e.Delivered) * 1e6 / float64(e.Interval), Load: load,
 	}
 	q.known = true

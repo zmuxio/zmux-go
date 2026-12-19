@@ -25,30 +25,52 @@ func (c qualityCounters) scope() qualityScope { return qualityScope{c.carrier, c
 
 type qualityInterval struct {
 	MeasuredDelivery
-	backlogged bool
-	counters   qualityCounters
+	counters qualityCounters
 }
 
-func (s *Session) queueQuality(p *Pipe, obs MeasuredDelivery, counters qualityCounters) {
-	interval := obs.End.Sub(obs.Start)
-	if interval < Microsecond || interval > wire.MaxQualityIntervalUS*Microsecond ||
+// queueQuality adds a delivery window to p's next report. A window chained
+// to the pending span extends it, its interval and bytes added and the
+// weakest load taken, while the span stays within the interval bound;
+// otherwise the pending span is complete and waits as the ready one. A
+// report carries one span of a pipe and reports are at least 1 s apart, so
+// a span completed while the ready one waits replaces it with its counts:
+// reports are the latest samples, not an account of every byte.
+func (s *Session) queueQuality(p *Pipe, obs MeasuredDelivery, counters qualityCounters, chained bool) {
+	if obs.Interval < Microsecond || obs.Interval > wire.MaxQualityIntervalUS*Microsecond ||
 		obs.Bytes > varint.MaxVarint || obs.Bytes == 0 && obs.Load == LoadApplicationLimited {
 		return
 	}
-	sample := qualityInterval{MeasuredDelivery: obs, backlogged: obs.Load == LoadBacklogged,
-		counters: counters}
 	ps := &p.out.snd
-	if previous := ps.qualityPending; previous != nil && previous.End == obs.Start &&
-		obs.End.Sub(previous.Start) <= wire.MaxQualityIntervalUS*Microsecond &&
-		(previous.backlogged || sample.backlogged) && previous.Bytes <= varint.MaxVarint-obs.Bytes {
-		sample.Start, sample.Bytes = previous.Start, previous.Bytes+obs.Bytes
-		sample.Load, sample.backlogged = min(previous.Load, sample.Load), true
-		sample.counters = sample.counters.merge(previous.counters)
+	if q := ps.qualityPending; q != nil {
+		interval := q.Interval + obs.Interval
+		if chained && interval <= wire.MaxQualityIntervalUS*Microsecond && q.Bytes <= varint.MaxVarint-obs.Bytes {
+			q.counters = counters.merge(q.counters)
+			q.End, q.Interval, q.Bytes = obs.End, interval, q.Bytes+obs.Bytes
+			q.BytesPerSecond, q.Load = float64(q.Bytes)*1e9/float64(interval), min(q.Load, obs.Load)
+			return
+		}
+		ps.qualityReady, ps.qualityPending = q, ps.qualityReady
 	}
 	if ps.qualityPending == nil {
 		ps.qualityPending = new(qualityInterval)
 	}
-	*ps.qualityPending = sample
+	*ps.qualityPending = qualityInterval{MeasuredDelivery: obs, counters: counters}
+}
+
+// qualityReport is the span p's next report carries: the ready one first.
+func (ps *pipeSend) qualityReport() *qualityInterval {
+	if ps.qualityReady != nil {
+		return ps.qualityReady
+	}
+	return ps.qualityPending
+}
+
+func (ps *pipeSend) qualityReported() {
+	if ps.qualityReady != nil {
+		ps.qualityReady = nil
+	} else {
+		ps.qualityPending = nil
+	}
 }
 
 func (s *Session) qualityCounters(p *Pipe, obs MeasuredDelivery) qualityCounters {
@@ -81,7 +103,7 @@ func (c qualityCounters) merge(previous qualityCounters) qualityCounters {
 }
 
 func (q *qualityInterval) entry(id uint64, now Time) wire.QualityEntry {
-	return wire.QualityEntry{PipeID: id, Interval: uint64(q.End.Sub(q.Start) / Microsecond),
+	return wire.QualityEntry{PipeID: id, Interval: uint64(q.Interval / Microsecond),
 		Delay: uint64(now.Sub(q.End) / Microsecond), Delivered: q.Bytes, Load: uint64(q.Load),
 		Sent: q.counters.sent, Lost: q.counters.lost, HasLoss: q.counters.carrier != (carrierstats.CarrierID{})}
 }
@@ -126,7 +148,7 @@ func (a *ackState) writeQuality(w *recWriter) {
 	var local [8]*Pipe
 	pipes := local[:0]
 	for _, p := range a.s.pipes {
-		if p.out != nil && p.out.snd.qualityPending != nil {
+		if p.out != nil && p.out.snd.qualityReport() != nil {
 			pipes = append(pipes, p)
 		}
 	}
@@ -135,7 +157,7 @@ func (a *ackState) writeQuality(w *recWriter) {
 	entries := scratch[:0]
 	n := 0
 	for _, p := range pipes {
-		q := p.out.snd.qualityPending
+		q := p.out.snd.qualityReport()
 		entry := q.entry(p.id, a.s.now)
 		if entry.HasLoss && q.Start < a.qualityLossEnd[q.counters.scope()] {
 			// An earlier batch already reported this carrier interval.
@@ -143,7 +165,7 @@ func (a *ackState) writeQuality(w *recWriter) {
 		}
 		if entry.HasLoss {
 			for _, prior := range pipes[:n] {
-				if qualityLossOverlaps(q, prior.out.snd.qualityPending) {
+				if qualityLossOverlaps(q, prior.out.snd.qualityReport()) {
 					entry.HasLoss = false
 					q.counters = qualityCounters{}
 					break
@@ -175,10 +197,10 @@ func (a *ackState) writeQuality(w *recWriter) {
 		w.recAdded += uint64(w.recordWire(w.recBytes) - w.recordWire(base))
 	}
 	for _, sent := range pipes[:n] {
-		q := sent.out.snd.qualityPending
+		q := sent.out.snd.qualityReport()
 		if q.counters.carrier != (carrierstats.CarrierID{}) {
 			for _, other := range pipes[n:] {
-				if pending := other.out.snd.qualityPending; qualityLossOverlaps(q, pending) {
+				if pending := other.out.snd.qualityReport(); qualityLossOverlaps(q, pending) {
 					pending.counters = qualityCounters{}
 				}
 			}
@@ -190,7 +212,7 @@ func (a *ackState) writeQuality(w *recWriter) {
 			sc := q.counters.scope()
 			a.qualityLossEnd[sc] = max(a.qualityLossEnd[sc], q.End)
 		}
-		sent.out.snd.qualityPending = nil
+		sent.out.snd.qualityReported()
 	}
 	// Intervals are reported within moments of ending; forget older ones.
 	for sc, end := range a.qualityLossEnd {

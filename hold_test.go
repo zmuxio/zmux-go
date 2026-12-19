@@ -250,6 +250,11 @@ func TestPipeStatsLatestRTT(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
 		cc.ClockDomain = NewClockDomain(timeshim.Real)
 		sc.ClockDomain = cc.ClockDomain
+		// No periodic probes: the bootstrap pipe's first one falls anywhere
+		// in the probe interval, and its answer probes the idle second pipe
+		// as well, a new sample there.
+		cc.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+		sc.Liveness = cc.Liveness
 		e := newMemMPEnv(t, cc, sc)
 		if st := pipeStatsOf(t, e.client, 0); !st.HasRTT && st.SinceLastRTT != 0 {
 			t.Fatalf("no sample, age %v", st.SinceLastRTT)

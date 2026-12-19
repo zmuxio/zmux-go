@@ -119,7 +119,7 @@ func TestDirectionObservationsSendOverrun(t *testing.T) {
 			c.locked(func() {
 				now := c.clk.now()
 				c.s.SetNow(now)
-				c.s.RecordDelivery(uint64(p.ID()), now.Add(-core.Millisecond), now, bytes, now.Add(core.Second), false)
+				c.s.PublishDeliveryForTest(uint64(p.ID()), core.DeliveryWindowForTest(now.Add(-core.Millisecond), now, bytes), now.Add(core.Second))
 			})
 		}
 		publish(1)

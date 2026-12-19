@@ -94,6 +94,7 @@ type Pipe struct {
 	datagramCopies     []datagramCopy
 	datagramCopyExpiry *Deadline[datagramExpiry]
 	datagramRecords    int     // flow heads registered on this record writer
+	creditHeld         int     // bound streams awaiting credit (holdCredit)
 	conn               any     // carrier connection of lane 0 (lanes)
 	mp                 *attach // multipath side storage; nil outside multipath
 	in                 *inDir

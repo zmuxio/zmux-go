@@ -137,8 +137,8 @@ func (r ListenerLimits) resolve() (ListenerLimits, error) {
 	}
 	if r.PendingJoinTimeout == 0 {
 		r.PendingJoinTimeout = DefaultJoinTimeout
-	} else if r.PendingJoinTimeout < 0 || r.PendingJoinTimeout > time.Duration(core.MaxJoinDeadline) {
-		return r, fmt.Errorf("%w: PendingJoinTimeout beyond 0..%v", ErrInvalidConfig, time.Duration(core.MaxJoinDeadline))
+	} else if r.PendingJoinTimeout < 0 || r.PendingJoinTimeout > MaxJoinTimeout {
+		return r, fmt.Errorf("%w: PendingJoinTimeout beyond 0..%v", ErrInvalidConfig, MaxJoinTimeout)
 	}
 	var ok4, ok6 bool
 	r.SourcePrefixV4, ok4 = resolvePrefix(r.SourcePrefixV4, defaultSourcePrefixV4, 32)

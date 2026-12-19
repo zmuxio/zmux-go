@@ -96,12 +96,12 @@ func TestPeerReceiveQualityUsesCompatibleCarrierCounters(t *testing.T) {
 		carrierstats.Sample(sampler)
 		synctest.Wait()
 		s.SetNow(Time(Second))
-		s.RecordDelivery(p.id, 0, s.now, 30_000, Never, false)
+		s.publishDelivery(p, DeliveryWindowForTest(0, s.now, 30_000), Never, false)
 		entry := p.out.snd.qualityPending.entry(p.id, s.now)
 		if !entry.HasLoss || entry.Sent != 100 || entry.Lost != 0 {
 			t.Fatalf("compatible carrier counters = %+v", entry)
 		}
-		s.RecordDelivery(p.id, Time(Millisecond), s.now, 30_000, Never, false)
+		s.publishDelivery(p, DeliveryWindowForTest(Time(Millisecond), s.now, 30_000), Never, false)
 		if entry := p.out.snd.qualityPending.entry(p.id, s.now); entry.HasLoss {
 			t.Fatalf("counter interval did not match delivery: %+v", entry)
 		}
@@ -125,7 +125,7 @@ func TestPeerReceiveQualityDoesNotScheduleIdleMultipathACK(t *testing.T) {
 		}
 		sent[i] = s.stats.RecordsSent
 		p := s.pipe(0)
-		s.queueQuality(p, MeasuredDelivery{Start: s.now.Add(-Second), End: s.now, Bytes: 100}, qualityCounters{})
+		s.queueQuality(p, DeliveryWindowForTest(s.now.Add(-Second), s.now, 100), qualityCounters{}, false)
 	}
 	m.run(5*Second, func() bool { return false })
 	for i, s := range m.end {

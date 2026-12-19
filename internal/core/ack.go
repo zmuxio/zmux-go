@@ -53,17 +53,14 @@ const (
 // in send order across its lanes: estimates and
 // detection use its cumulative acknowledgement point.
 type pipeSend struct {
-	qualityPending            *qualityInterval
-	witness                   *backlogWitness
-	deliveryRestrictedThrough uint64
-	pace                      Deadline[*Pipe]
-	lim                       *limiter // carrier queue limiter; nil when not paced
-	deliverySpace             ackSpace[uint64]
-	deliveryEnds              fifo[uint64] // outstanding eliciting record ends in send order
-	sampleSpace               ackSpace[sample]
-	samples                   fifo[sample] // per ack-eliciting batch in flight (ends in send order)
-	re                        rateEst
-	rtt                       rttEst // single-pipe sessions; multipath uses the attachment's
+	pace          Deadline[*Pipe]
+	lim           *limiter // carrier queue limiter; nil when not paced
+	deliverySpace ackSpace[uint64]
+	deliveryEnds  fifo[uint64] // outstanding eliciting record ends in send order
+	sampleSpace   ackSpace[sample]
+	samples       fifo[sample] // per ack-eliciting batch in flight (ends in send order)
+	re            rateEst
+	rtt           rttEst // single-pipe sessions; multipath uses the attachment's
 	// The send time of the last batch an earlier advance acknowledged, and
 	// when that advance arrived (paced).
 	prevSent, prevAckAt Time
@@ -76,6 +73,14 @@ type pipeSend struct {
 	// gated: the carrier, which reports a backlog but has no low-water
 	// mark, holds a mark's worth unsent; pace is the re-check (gateRoom).
 	gated bool
+	// For delivery windows: the send-order positions of the last
+	// application-limited moment and of the last block by peer credit.
+	appBubble, creditBubble uint64
+	// delivery is the open delivery window. qualityPending merges the
+	// windows since the last report; qualityReady is a merged span that
+	// reached the interval bound and waits for the next report.
+	delivery                     deliveryWindow
+	qualityPending, qualityReady *qualityInterval
 }
 
 // sendSeg maps lane positions [pos, end) to send order from so; coarse
@@ -115,8 +120,12 @@ type sample struct {
 	coarse bool // multiple unpriced handoffs, no timing or rate estimate
 	probe  bool
 	stream bool // the sampled batch carried STREAM payload
+	merged bool // absorbed earlier batches, which begin before end-lead
 	// sent while an application-limited bubble was in flight
 	bubble bool
+	// what keeps the bytes it acknowledges from proving a backlog; an
+	// absorbed batch's limits are kept
+	limits deliveryLimits
 	// the pipe's bytes unacknowledged ahead of it when it was sent: its
 	// own backlog, which a queue-proven range must have waited behind
 	backlog uint64
@@ -462,9 +471,6 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 		ol.mapSendOrder(start, so)
 	}
 	ps.so += n
-	if n != 0 && (w.deliveryRestricted) {
-		ps.deliveryRestrictedThrough = ps.so
-	}
 	if w.anyElic {
 		if p.mp != nil {
 			ps.sentDeliveryRecords(a.s, so, w.b.recs)
@@ -475,25 +481,45 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 			end = ps.so
 		}
 		if ps.samples.n == 0 {
+			// Nothing was in flight: the pipe was idle.
 			ps.deliveredAt, ps.firstSentAt = now, now
+			ps.delivery.discard()
 		}
 		ps.elicitEnd = max64(ps.elicitEnd, end)
 		bubble, epoch := ps.re.sendFlags(ps.cum)
+		// A delivery window counts only an observed application-limited
+		// moment or credit block whose bytes are still in flight, not the
+		// bubble a new pipe starts with.
+		var limits deliveryLimits
+		if ps.cum < ps.appBubble {
+			limits = limitBubble
+		}
+		if ps.cum < ps.creditBubble {
+			limits |= limitCredit
+		}
+		if w.deliveryRestricted {
+			limits |= limitRestricted
+		}
 		smp := sample{end: end, lead: end - so, rest: ps.so - end, sent: now, delivered: ps.cum,
-			deliveredAt: ps.deliveredAt, firstSentAt: ps.firstSentAt, epoch: epoch, bubble: bubble, backlog: so - min64(so, ps.cum), ahead: ahead, probe: w.suspPing, stream: w.dataSpent > 0}
+			deliveredAt: ps.deliveredAt, firstSentAt: ps.firstSentAt, epoch: epoch, bubble: bubble, limits: limits, backlog: so - min64(so, ps.cum), ahead: ahead, probe: w.suspPing, stream: w.dataSpent > 0}
 		if k := ps.samples.n; k >= ackKeepMany {
-			*ps.samples.at(k - 1) = smp
+			last := ps.samples.at(k - 1)
+			smp.limits |= last.limits
+			smp.merged = true
+			*last = smp
 		} else if !ps.sampleSpace.push(a.s, &ps.samples, smp) {
 			if k == 0 {
 				// mpAfterBatch already tracks the stall clock. Only
-				// the optional timing observation is lost.
+				// the optional timing and delivery observations are lost.
 				ps.prevOK = false
+				ps.delivery.discard()
 				return
 			}
 			// Preserve the oldest outstanding send time for stall detection.
 			// This combined interval no longer identifies a timing sample.
 			last := ps.samples.at(k - 1)
-			last.end, last.rest, last.coarse = smp.end, smp.rest, true
+			last.end, last.rest, last.coarse, last.merged = smp.end, smp.rest, true, true
+			last.limits |= smp.limits
 		}
 		// On a single pipe only earlier record ends can add evidence.
 		// Fund the batch's timing state first.
@@ -658,15 +684,38 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 		top, topKnown = cum, true
 	}
 	if cum > ps.cum {
-		newly := cum - ps.cum
 		ps.cum = cum
 		var ev limAck
 		ev.roundEnd = ps.re.advance(cum, ps.so)
 		var last *sample
+		var limits deliveryLimits
+		coarse, carried := false, false
 		i := 0
 		for i < ps.samples.n && ps.samples.at(i).end <= cum {
 			last = ps.samples.at(i)
+			limits |= last.limits
+			coarse = coarse || last.coarse
+			carried = carried || last.stream
 			i++
+		}
+		// The delivery window takes the limits of every batch the advance
+		// reaches, a partly acknowledged one included; a coarse batch it
+		// reaches hides which handoffs the window covers. Where the batches
+		// absorbed into a sample begin is not kept: it counts as reached.
+		if i < ps.samples.n {
+			next := ps.samples.at(i)
+			reached := next.end-next.lead < cum
+			if reached || next.merged {
+				limits |= next.limits
+				coarse = coarse || next.coarse
+			}
+			carried = carried || reached && next.stream
+		}
+		if coarse {
+			ps.delivery.discard()
+		} else {
+			ps.delivery.limits |= limits
+			ps.delivery.carried = ps.delivery.carried || carried
 		}
 		covered := ps.ackedDeliveryRecords(s, cum)
 		if i == 0 && covered != 0 && ps.samples.n != 0 {
@@ -748,13 +797,12 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 				rate := float64(ps.cum-last.delivered) * 1e9 / float64(iv)
 				ev.rate = ps.re.delivery(s, p, last, now, rate, rtt-minD(ad, a.peerDelay), known, ad <= a.peerDelay, quality)
 			}
-			if quality != nil || s.feat.PeerQuality || s.directionObserver != nil {
-				if ps.prevOK {
-					s.RecordDelivery(p.id, ps.deliveredAt, now, newly, now.Add(rateWindow), last.bubble)
-				} else {
-					s.rememberBacklog(p)
-				}
-			}
+		}
+		// Delivery evidence: the window is examined at R_p's round end and
+		// once its due time has passed; other advances only move the
+		// cumulative point it reads.
+		if (ev.roundEnd || now >= ps.delivery.due) && (s.feat.PeerQuality || s.directionObserver != nil || p.pathQuality() != nil) {
+			a.deliveryAdvance(p, e, now, ev.roundEnd)
 		}
 		if i != 0 && last != nil {
 			ps.firstSentAt = last.sent

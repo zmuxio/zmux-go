@@ -37,8 +37,14 @@ const (
 	// and the time HandleLane waits for a lane's header.
 	DefaultFirstRecordTimeout = time.Duration(core.DefaultFirstRecordTimeout)
 	// DefaultJoinTimeout is the default Config.JoinTimeout and
-	// ListenerConfig.PendingJoinTimeout.
+	// ListenerLimits.PendingJoinTimeout.
 	DefaultJoinTimeout = time.Duration(core.DefaultHandshakeTimeout)
+	// MaxJoinTimeout is the longest Config.JoinTimeout,
+	// ListenerLimits.PendingJoinTimeout, ChangeRequest.Timeout and
+	// ControllerLimits.AttemptTimeout. An endpoint keeps accepting the previous
+	// epoch for three of these after it moves to a new one, so a join that
+	// started on the old epoch can still finish.
+	MaxJoinTimeout = time.Duration(core.MaxJoinDeadline)
 	// DefaultMinBackoff is the first wait for ordinary retries.
 	// Each wait doubles up to DefaultMaxBackoff.
 	DefaultMinBackoff = time.Second
@@ -574,8 +580,8 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	if c.ResumeTimeout > 0 && c.ResumeTimeout < time.Millisecond {
 		return cc, fmt.Errorf("%w: ResumeTimeout %v below 1 ms", ErrInvalidConfig, c.ResumeTimeout)
 	}
-	if c.JoinTimeout > time.Duration(core.MaxJoinDeadline) {
-		return cc, fmt.Errorf("%w: JoinTimeout %v above the maximum join deadline %v", ErrInvalidConfig, c.JoinTimeout, time.Duration(core.MaxJoinDeadline))
+	if c.JoinTimeout > MaxJoinTimeout {
+		return cc, fmt.Errorf("%w: JoinTimeout %v above the maximum join deadline %v", ErrInvalidConfig, c.JoinTimeout, MaxJoinTimeout)
 	}
 	if c.Accounting.SourceLimit < 0 {
 		return cc, fmt.Errorf("%w: negative AccountingPolicy.SourceLimit", ErrInvalidConfig)

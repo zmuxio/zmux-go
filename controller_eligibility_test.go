@@ -16,7 +16,7 @@ func eligibilitySendReference(t *testing.T, c *Conn, validFor time.Duration) Qua
 	c.locked(func() {
 		now := c.clk.now()
 		c.s.SetNow(now)
-		c.s.RecordDelivery(0, now.Add(-core.Millisecond), now, 10, now.Add(core.Duration(validFor)), false)
+		c.s.PublishDeliveryForTest(0, core.DeliveryWindowForTest(now.Add(-core.Millisecond), now, 10), now.Add(core.Duration(validFor)))
 	})
 	v, err := c.Capacity()
 	if err != nil {

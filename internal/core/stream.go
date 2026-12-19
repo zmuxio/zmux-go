@@ -197,6 +197,7 @@ type sendPart struct {
 	maxData         uint64 // peer's limit
 	blocked         uint64 // limit+1 at which STREAM_DATA_BLOCKED was queued
 	blockedReported uint64
+	creditHold      *int // the count st is in while it awaits credit (holdCredit)
 	preLen          uint64
 	boundary        uint64 // SetReliableBoundary (wire offset)
 	// Reset state.
@@ -678,6 +679,7 @@ func (st *Stream) applyPeerParams() {
 		default:
 			st.snd.maxData = s.peer.MaxStreamDataBidiLoc
 		}
+		s.syncCredit(st)
 	}
 	if r := &st.rcv; st.hasR && r.adv == 0 {
 		// Receive windows come from the local parameters, which are what

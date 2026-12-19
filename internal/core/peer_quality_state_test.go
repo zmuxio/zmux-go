@@ -30,7 +30,7 @@ func TestPeerQualityStateAdmission(t *testing.T) {
 	h := newQualitySenderMP(t)
 	s, p := h.session, h.primary
 	other := h.addOutput(2)
-	s.queueQuality(other, MeasuredDelivery{Start: 0, End: Time(100 * Millisecond), Bytes: 1200}, qualityCounters{})
+	s.queueQuality(other, DeliveryWindowForTest(0, Time(100*Millisecond), 1200), qualityCounters{}, false)
 
 	p.mp.out = OutSuspect
 	if h.reported(t, "suspect-with-active", p) {
@@ -41,7 +41,7 @@ func TestPeerQualityStateAdmission(t *testing.T) {
 		t.Fatal("the last usable SUSPECT pipe carried no report")
 	}
 
-	s.queueQuality(other, MeasuredDelivery{Start: 0, End: Time(100 * Millisecond), Bytes: 1200}, qualityCounters{})
+	s.queueQuality(other, DeliveryWindowForTest(0, Time(100*Millisecond), 1200), qualityCounters{}, false)
 	s.SetNow(Time(4 * Second))
 	p.mp.out, p.mp.abandonSent, p.mp.abandonRecv = OutDraining, true, true
 	if h.reported(t, "drained", p) {
@@ -56,14 +56,14 @@ func TestPeerQualityLossReportedOnce(t *testing.T) {
 	s, p := h.session, h.primary
 	a, b := h.addOutput(2), h.addOutput(3)
 	counts := qualityCounters{carrier: h.carrier, generation: 1, sent: 100, lost: 1}
-	s.queueQuality(a, MeasuredDelivery{Start: 0, End: Time(100 * Millisecond), Bytes: 1200}, counts)
+	s.queueQuality(a, DeliveryWindowForTest(0, Time(100*Millisecond), 1200), counts, false)
 	h.writeData(t, "first", p, make([]byte, 100))
 	if e, _ := h.results["first"]["entry"].(map[string]any); e == nil || e["flags"] != 1 {
 		t.Fatalf("first report = %v, want loss counts", h.results["first"])
 	}
 
 	s.SetNow(Time(4 * Second))
-	s.queueQuality(b, MeasuredDelivery{Start: Time(50 * Millisecond), End: Time(150 * Millisecond), Bytes: 1200}, counts)
+	s.queueQuality(b, DeliveryWindowForTest(Time(50*Millisecond), Time(150*Millisecond), 1200), counts, false)
 	h.writeData(t, "second", p, make([]byte, 100))
 	e, _ := h.results["second"]["entry"].(map[string]any)
 	if e == nil || e["flags"] != 0 || e["delivered"] != uint64(1200) {
@@ -71,7 +71,7 @@ func TestPeerQualityLossReportedOnce(t *testing.T) {
 	}
 
 	s.SetNow(Time(6 * Second))
-	s.queueQuality(a, MeasuredDelivery{Start: Time(150 * Millisecond), End: Time(250 * Millisecond), Bytes: 1200}, counts)
+	s.queueQuality(a, DeliveryWindowForTest(Time(150*Millisecond), Time(250*Millisecond), 1200), counts, false)
 	h.writeData(t, "third", p, make([]byte, 100))
 	if e, _ := h.results["third"]["entry"].(map[string]any); e == nil || e["flags"] != 1 {
 		t.Fatalf("later interval = %v, want loss counts", h.results["third"])

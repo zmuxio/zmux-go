@@ -229,6 +229,8 @@ func (s *Session) writeCopies(d *decision, w *recWriter, q *[]*copyRec) {
 		if !w.stream(st.id, start, data, blk, fin, -1) {
 			return
 		}
+		// ReplicaPercent bounds the copies: they do not prove p's share.
+		w.deliveryRestricted = true
 		s.replicaBytes(charged, true)
 		sp.q.markHandoffs(w.b, start, start+n)
 		if slot {

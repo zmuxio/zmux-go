@@ -351,10 +351,18 @@ func (s *Session) rateMoment(p *Pipe) {
 	// All lanes share one send order and limiter. An idle lane or a
 	// control-only batch must not renew the application-limited bubble
 	// while another lane has data waiting for its turn.
+	ps := &p.out.snd
 	if s.dataForPipe(p) {
-		p.out.snd.re.blocked()
+		ps.re.blocked()
+		return
+	}
+	ps.re.appLimited(ps.so)
+	// For a delivery window the moment is the peer's while data for p waits
+	// for its credit, and the application's otherwise.
+	if s.creditHolds(p) {
+		ps.creditBubble = ps.so
 	} else {
-		p.out.snd.re.appLimited(p.out.snd.so)
+		ps.appBubble = ps.so
 	}
 }
 
@@ -1393,6 +1401,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 			t := typeIndex(st.bidi)
 			if s.hasPeer() && s.loc[t].next >= s.loc[t].limit {
 				s.markStreamsBlocked(t)
+				s.holdCredit(st)
 			}
 			if (s.hasPeer() || s.earlyActive()) && s.loc[t].next < s.loc[t].limit {
 				// DATA_BLOCKED names the connection alone.
@@ -1427,6 +1436,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	if p.preBlocked {
 		if p.avail >= sp.preLen || sp.finWr {
 			s.blockedOn(st, p.credit < sp.preLen, p.connCredit < sp.preLen)
+			s.holdCredit(st)
 		}
 		return chunkSkip
 	}
@@ -1511,10 +1521,14 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	if off == 0 && !p.resend && s.shp != nil {
 		s.firstFrameOut(st.id, s.pipe(w.b.Pipe))
 	}
+	// The share is judged once the chunk is placed: placing it may bind
+	// the stream to the pipe. A single pipe needs only the policy.
 	if w.pipe != nil {
 		defer func() {
 			w.deliveryRestricted = w.deliveryRestricted || !s.unrestrictedDeliveryStream(w.pipe, st)
 		}()
+	} else if !s.unrestrictedDeliveryStream(nil, st) {
+		w.deliveryRestricted = true
 	}
 	sp.q.markHandoffs(w.b, off, off+n)
 	// The rest of the chunk from the following buffer segments joins the

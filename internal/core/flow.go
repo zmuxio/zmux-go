@@ -17,6 +17,7 @@ type connFlow struct {
 	blocked         uint64 // limit+1 at which DATA_BLOCKED was queued
 	blockedReported uint64
 	creditAt        Time // when credit last arrived while data waited for it
+	creditHeld      int  // streams awaiting credit that may go on any pipe (holdCredit)
 	// Send-buffer water-filling.
 	leased    uint64
 	smallHeld uint64 // bytes held by small directions

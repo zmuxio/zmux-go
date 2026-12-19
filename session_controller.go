@@ -227,7 +227,7 @@ func (ctl *SessionController) candidates() *candidateRegistry { return ctl.regis
 // NewSessionController registers candidates and binds the single domain owner.
 func NewSessionController(opts ControllerOptions) (*SessionController, error) {
 	if opts.Domain == "" || opts.Choice > ChoiceD160 || opts.Limits.ConcurrentOpeners < 0 || opts.Limits.PendingOwners < 0 || opts.Limits.CleanupAttachments < 0 ||
-		opts.Limits.AttemptTimeout < 0 || opts.Limits.AttemptTimeout > time.Duration(core.MaxJoinDeadline) {
+		opts.Limits.AttemptTimeout < 0 || opts.Limits.AttemptTimeout > MaxJoinTimeout {
 		return nil, ErrInvalidConfig
 	}
 	if ratio, ok := opts.UpgradeRatio.get(); ok {

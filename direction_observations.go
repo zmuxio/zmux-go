@@ -21,7 +21,11 @@ type DirectionCursor struct {
 }
 
 // DirectionObservation is one publication of directional evidence. Delivery
-// and Load describe the same acknowledged interval. Timing and physical loss
+// and Load describe the same delivery window: for Send, the bytes the peer
+// acknowledged between two acknowledgements at least one round trip and the
+// peer's maximum ACK delay apart and at most 1 s, timed by the peer's
+// receipt (the ACK Delay removed); for a peer report, the windows the peer
+// merged since its previous report. Timing and physical loss
 // are independent publications. Source is relative to this connection, and
 // Direction is always the local data direction. CarrierID identifies the
 // attachment's carrier, or the measured lane's carrier for QueueDelay.
@@ -275,7 +279,7 @@ func (c *Conn) seedCarrierLossLocked(pd *pipeDrv) {
 
 // Native counters are snapshots sampled by the existing carrier statistics
 // path. An ACK publication can discover a newer snapshot, but the delta
-// documents the sampler's interval, independently of the ACK interval.
+// documents the sampler's interval, independently of the delivery window.
 func (c *Conn) recordCachedCarrierLossLocked(pd *pipeDrv, ref QualityReference, carrier CarrierID, now core.Time, window time.Duration) {
 	sample := carrierstats.Cached(pd.sampler)
 	if !sample.At.After(*pd.lossCursor) {

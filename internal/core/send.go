@@ -359,11 +359,77 @@ func (s *Session) holdFreshCredit(st *Stream) bool {
 	}
 	if stream {
 		s.sched.remove(st)
+		s.holdCredit(st)
 	} else {
 		s.sched.waitConnectionCredit(st)
 	}
 	s.blockedOn(st, stream, conn)
 	return true
+}
+
+// awaitsCredit reports whether st holds unsent data that its own stream
+// credit, or before it has an identifier the stream limit, keeps back.
+func (s *Session) awaitsCredit(st *Stream) bool {
+	if st.cancelled || st.discarded || s.state == StateClosed || st.unsent() == 0 {
+		return false
+	}
+	if !st.idSet {
+		lc := &s.loc[typeIndex(st.bidi)]
+		return lc.next >= lc.limit
+	}
+	sp := &st.snd
+	off := max(sp.sent, sp.q.base)
+	return off >= sp.maxData || off == 0 && sp.preLen > sp.maxData
+}
+
+// holdCredit counts st while it awaits credit (awaitsCredit): on the pipe
+// an affinity direction is bound to, on the session, for every pipe, when
+// it may go on any. syncCredit ends the count.
+func (s *Session) holdCredit(st *Stream) {
+	sp := &st.snd
+	if sp.creditHold != nil || !s.awaitsCredit(st) {
+		return
+	}
+	sp.creditHold = &s.conn.creditHeld
+	if id, bound := affinityTargetID(st); bound && s.policyOf(st) == PolicyAffinity {
+		if p := s.pipe(id); p != nil {
+			sp.creditHold = &p.creditHeld
+		}
+	}
+	*sp.creditHold++
+}
+
+// syncCredit ends st's count once it no longer awaits credit; it follows
+// every change of the stream's credit and, through syncUnsent, of its
+// unsent bytes.
+func (s *Session) syncCredit(st *Stream) {
+	if st.snd.creditHold != nil && !s.awaitsCredit(st) {
+		st.dropCreditHold()
+	}
+}
+
+func (st *Stream) dropCreditHold() {
+	*st.snd.creditHold--
+	st.snd.creditHold = nil
+}
+
+// rebindCredit moves st's count after its binding changed.
+func (s *Session) rebindCredit(st *Stream) {
+	if st.snd.creditHold != nil {
+		st.dropCreditHold()
+		s.holdCredit(st)
+	}
+}
+
+// connCreditHolds reports whether the session's credit holds data back.
+func (s *Session) connCreditHolds() bool {
+	return s.conn.sent >= s.conn.sendMax && s.unsent != 0
+}
+
+// creditHolds reports whether the peer's credit holds back data that may
+// go on p.
+func (s *Session) creditHolds(p *Pipe) bool {
+	return s.conn.creditHeld != 0 || p.creditHeld != 0 || s.connCreditHolds()
 }
 
 // smallHeld is the most a "small" stream direction holds.
@@ -708,6 +774,7 @@ func (s *Session) onSendCredit(st *Stream, v uint64) bool {
 		st.snd.creditAt = s.now
 	}
 	st.snd.maxData = v
+	s.syncCredit(st)
 	s.sched.ensure(st)
 	s.sendChanged(st)
 	s.wakeAllWriters()

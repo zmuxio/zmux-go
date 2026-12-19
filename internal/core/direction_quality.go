@@ -1,6 +1,8 @@
 package core
 
-// LoadEvidence describes the constraints observed during an ACK delivery interval.
+import "github.com/zmuxio/zmux-go/internal/wire"
+
+// LoadEvidence describes the constraints observed during a delivery window.
 type LoadEvidence uint8
 
 const (
@@ -11,9 +13,20 @@ const (
 	LoadBacklogged
 )
 
-// MeasuredDelivery is an ACK interval, independent of any scheduler estimate.
+// MeasuredDelivery is one delivery window, independent of any scheduler
+// estimate: Bytes is the increase of the pipe's cumulative acknowledgement
+// point between two acknowledgements. Start and End place the window on the
+// local clock at the peer's receipt of the acknowledged bytes, the ACK Delay
+// removed; Interval is its duration, on the peer's clock when both
+// acknowledgements carry ACK Time, and BytesPerSecond is Bytes over
+// Interval. A window spans at least one whole round trip and the peer's
+// maximum ACK delay, at most 1 s, and never an idle gap or a stall of a
+// multipath send direction. A single pipe has no stall signal: a pause of
+// its carrier, such as the carrier's own loss recovery, stays within the
+// window and lowers its rate.
 type MeasuredDelivery struct {
 	Start, End     Time
+	Interval       Duration
 	Bytes          uint64
 	BytesPerSecond float64
 	Load           LoadEvidence
@@ -39,14 +52,6 @@ type MeasuredQuality struct {
 	HasRTT, HasMinimum                          bool
 }
 
-// A byte already queued and within credit at the start, and still unsent
-// at the end, proves continuous backlog. Keep offsets, never a stream lease.
-type backlogWitness struct {
-	at                                Time
-	stream, end, connCredit, topology uint64
-	eligible                          bool
-}
-
 // A fixed affinity binding gives the stream unrestricted share on its
 // attachment. Moving bindings and explicit scheduling shares are unproven.
 func (s *Session) unrestrictedDeliveryStream(p *Pipe, st *Stream) bool {
@@ -66,73 +71,11 @@ func (s *Session) deliveryUnrestricted(p *Pipe) bool {
 		(p.mp == nil || p.mp.peerAttached(p.id) && maySend(p, false))
 }
 
-func (s *Session) deliveryShareAvailable(p *Pipe) bool {
-	if len(s.pipes) == 1 {
-		return true
-	}
-	class, ok := s.usableClass()
-	return ok && s.classUsable(class, p)
-}
-
 func (s *Session) deliveryTopology() uint64 {
 	if s.mp != nil {
 		return s.mp.stateGen
 	}
 	return 0
-}
-
-func (s *Session) rememberBacklog(p *Pipe) {
-	w := backlogWitness{at: s.now, topology: s.deliveryTopology(), connCredit: s.conn.sendMax}
-	if s.deliveryUnrestricted(p) && s.deliveryShareAvailable(p) && s.conn.sent < w.connCredit {
-		for it := s.sched.iter(); ; {
-			st := it.next()
-			if st == nil {
-				break
-			}
-			end := min(st.snd.sendEnd(), st.snd.maxData)
-			if st.idSet && !st.snd.reset && end > st.snd.sent && s.unrestrictedDeliveryStream(p, st) {
-				w.stream, w.end, w.eligible = st.id, end, true
-				break
-			}
-		}
-	}
-	ps := &p.out.snd
-	if ps.witness == nil {
-		if !w.eligible {
-			return
-		}
-		ps.witness = new(backlogWitness)
-	}
-	*ps.witness = w
-}
-
-func (s *Session) invalidateDeliveryBinding(id uint64) {
-	if p := s.pipe(id); p != nil && p.out != nil {
-		if w := p.out.snd.witness; w != nil {
-			*w = backlogWitness{}
-		}
-	}
-}
-
-func (s *Session) deliveryLoad(p *Pipe, start Time, bytes uint64, bubble bool) LoadEvidence {
-	if s.conn.sent >= s.conn.sendMax && s.unsent != 0 {
-		return LoadCreditLimited
-	}
-	if p.sh != nil || p.out.snd.re.lo > 0 || s.paced(p) {
-		return LoadLocallyLimited
-	}
-	ps := &p.out.snd
-	unrestricted := ps.cum-min(ps.cum, bytes) >= ps.deliveryRestrictedThrough
-	w := ps.witness
-	if unrestricted && w != nil && w.eligible && w.at <= start && w.topology == s.deliveryTopology() && s.deliveryUnrestricted(p) && s.deliveryShareAvailable(p) && s.conn.sent < w.connCredit {
-		if st := s.streams[w.stream]; st != nil && !st.snd.reset && max(st.snd.sent, st.snd.q.base) < w.end && st.snd.sendEnd() >= w.end && s.unrestrictedDeliveryStream(p, st) {
-			return LoadBacklogged
-		}
-	}
-	if bubble && s.unsent == 0 {
-		return LoadApplicationLimited
-	}
-	return LoadUnknown
 }
 
 func (s *Session) DirectionQuality(id uint64) MeasuredQuality {
@@ -220,7 +163,10 @@ func (s *Session) WithdrawMeasurement(id uint64, field MeasurementField) {
 		m.HasMinimum = false
 		m.MinimumVersion++
 	case DeliveryEvidence:
-		if m.Delivery.End <= m.Delivery.Start {
+		if p.out != nil {
+			p.out.snd.delivery.discard()
+		}
+		if m.Delivery.Interval <= 0 {
 			return
 		}
 		m.Delivery = MeasuredDelivery{}
@@ -267,20 +213,160 @@ func (s *Session) RecordMinimumRTT(id uint64, rtt Duration, at, expires Time) {
 	s.NotifyCapacity()
 }
 
-// RecordDelivery records the raw ACK interval. Only proven unrestricted demand
-// supplies a rate estimate to the candidate cache.
-func (s *Session) RecordDelivery(id uint64, start, end Time, bytes uint64, expires Time, bubble bool) {
-	p := s.pipe(id)
-	if p == nil || p.out == nil || end <= start {
+// deliveryWindow accumulates the cumulative acknowledgement point of an
+// outbound pipe into delivery windows. A window opens at one advance of the
+// point and closes at a later one, after a whole round trip of R_p's count
+// and at least the peer's maximum ACK delay, or at the first advance near
+// the 1 s bound when the round trip is longer. The closing advance opens
+// the next window, so consecutive windows share their boundary. An idle
+// pipe, a change of topology or direction generation, a multipath pipe
+// that is not active, a withdrawal and a window past the bound discard the
+// open window: a window never spans a gap or a multipath stall.
+type deliveryWindow struct {
+	// due: the first advance at or after it is examined; R_p's round end
+	// is examined as well. 0 while no window is open.
+	due    Time
+	start  Time   // receipt of the opening advance, local clock
+	opened Time   // arrival of the opening advance
+	peer   uint64 // receipt of the opening advance in the peer's clock (µs), when timed
+	cum    uint64 // the cumulative point at the opening advance
+	// round: R_p's round count the window must pass, the round of a
+	// window opened at a round end and the next one otherwise, so that a
+	// whole round trip lies within it.
+	round uint64
+	// The direction's state at the opening advance.
+	topology, generation uint64
+	// limits gathers the limits of the batches acknowledged since the
+	// opening advance.
+	limits  deliveryLimits
+	carried bool // one of them carried stream data
+	open    bool
+	timed   bool
+	chained bool // opened at the close of the previous window
+}
+
+// deliveryLimits are what keeps a batch's bytes from proving a backlog: an
+// application-limited moment or a block by peer credit in flight when it was
+// sent, or stream data whose share of the pipe is not proven.
+type deliveryLimits uint8
+
+const (
+	limitBubble deliveryLimits = 1 << iota
+	limitRestricted
+	limitCredit
+)
+
+func (w *deliveryWindow) discard() { *w = deliveryWindow{} }
+
+// deliveryWindowMax is the longest delivery window: the longest interval
+// a PIPE_QUALITY entry carries.
+const deliveryWindowMax = wire.MaxQualityIntervalUS * Microsecond
+
+// sendGeneration is the generation of p's send direction health.
+func (p *Pipe) sendGeneration() uint64 {
+	if p.mp != nil {
+		return p.mp.health.send.generation
+	}
+	return 0
+}
+
+// deliveryAdvance examines an advance of p's cumulative acknowledgement
+// point for its delivery window; roundEnd: the advance ended a round trip
+// of R_p. The hot path calls it only at R_p's round end and when the
+// window's due time has passed.
+func (a *ackState) deliveryAdvance(p *Pipe, e wire.AckEntry, now Time, roundEnd bool) {
+	s := a.s
+	ps := &p.out.snd
+	w := &ps.delivery
+	// A window neither opens nor closes outside ACTIVE: one open when the
+	// pipe turned suspect spans the stall, and the advance that recovers the
+	// pipe is examined before the recovery.
+	if p.mp != nil && p.mp.out != OutActive {
+		w.discard()
 		return
 	}
-	rate := float64(bytes) * 1e9 / float64(end.Sub(start))
-	load := s.deliveryLoad(p, start, bytes, bubble)
-	observation := MeasuredDelivery{Start: start, End: end, Bytes: bytes, BytesPerSecond: rate, Load: load}
-	if s.feat.PeerQuality {
-		s.queueQuality(p, observation, s.qualityCounters(p, observation))
+	// The receipt of the acknowledged bytes: the arrival less the entry's
+	// ACK Delay (at most the peer's maximum), and with ACK Time the peer's
+	// own clock, free of the acknowledgement's return trip.
+	at := now.Add(-minD(MulD(int64(e.Delay), Microsecond), a.peerDelay))
+	peer, timed := a.ackTime-e.Delay, a.timed && a.ackTime >= e.Delay
+	// The floor keeps a window clear of the peer's acknowledgement
+	// batching; it leaves room for a delayed acknowledgement within the
+	// bound. A window whose round trip outlasts the bound closes at the
+	// first advance past the room the floor leaves.
+	floor := minD(a.peerDelay, deliveryWindowMax/2)
+	limit := deliveryWindowMax - floor
+	if !w.open {
+		s.openDelivery(p, at, now, limit, peer, timed, roundEnd, false)
+		return
 	}
-	s.rememberBacklog(p)
+	// The duration is measured on the peer's clock when both advances carry
+	// it; the local receipt times only place the window, so consecutive
+	// windows stay contiguous on the local clock.
+	d := at.Sub(w.start)
+	if timed && w.timed && peer > w.peer {
+		d = MulD(int64(peer-w.peer), Microsecond)
+	}
+	if d > deliveryWindowMax || w.topology != s.deliveryTopology() || w.generation != p.sendGeneration() {
+		s.openDelivery(p, at, now, limit, peer, timed, roundEnd, false)
+		return
+	}
+	round := ps.re.round > w.round
+	if d >= max(floor, Microsecond) && (round || d >= limit) {
+		bytes := ps.cum - w.cum
+		s.publishDelivery(p, MeasuredDelivery{Start: w.start, End: at, Interval: d, Bytes: bytes,
+			BytesPerSecond: float64(bytes) * 1e9 / float64(d), Load: s.deliveryLoad(p, w.limits, w.carried)}, now.Add(rateWindow), w.chained)
+		s.openDelivery(p, at, now, limit, peer, timed, roundEnd, true)
+		return
+	}
+	if round {
+		w.due = now.Add(max(floor-d, 0))
+	} else {
+		w.due = w.opened.Add(limit)
+	}
+}
+
+// openDelivery opens p's window at an advance received at, arriving now;
+// limit is when, without a round trip, the window closes.
+func (s *Session) openDelivery(p *Pipe, at, now Time, limit Duration, peer uint64, timed, roundEnd, chained bool) {
+	ps := &p.out.snd
+	round := ps.re.round
+	if !roundEnd {
+		round++
+	}
+	ps.delivery = deliveryWindow{due: now.Add(limit), start: at, opened: now, peer: peer, cum: ps.cum, round: round,
+		topology: s.deliveryTopology(), generation: p.sendGeneration(), open: true, timed: timed, chained: chained}
+}
+
+// deliveryLoad classifies a closing window: peer credit and local limits
+// blocking at its end, else Backlogged when it acknowledges stream data
+// (carried) and no batch it acknowledges was limited, CreditLimited when one
+// was sent behind a credit block, and ApplicationLimited when one was sent
+// in a bubble and nothing waits now.
+func (s *Session) deliveryLoad(p *Pipe, limits deliveryLimits, carried bool) LoadEvidence {
+	switch {
+	case s.connCreditHolds():
+		return LoadCreditLimited
+	case p.sh != nil || p.out.snd.re.lo > 0 || s.paced(p):
+		return LoadLocallyLimited
+	case limits == 0 && carried:
+		return LoadBacklogged
+	case limits&limitCredit != 0:
+		return LoadCreditLimited
+	case limits&limitBubble != 0 && s.unsent == 0:
+		return LoadApplicationLimited
+	default:
+		return LoadUnknown
+	}
+}
+
+// publishDelivery publishes a closed window to the peer report, the
+// direction's measurement and the candidate cache; chained: it starts where
+// the previous published window of p ended.
+func (s *Session) publishDelivery(p *Pipe, observation MeasuredDelivery, expires Time, chained bool) {
+	if s.feat.PeerQuality {
+		s.queueQuality(p, observation, s.qualityCounters(p, observation), chained)
+	}
 	q := p.pathQuality()
 	if q == nil {
 		if s.canPublishDirection() {
@@ -292,14 +378,14 @@ func (s *Session) RecordDelivery(id uint64, start, end Time, bytes uint64, expir
 	q.measured.DeliveryExpiry = expires
 	s.publishDirection(p, DirectionSend, DeliveryEvidence, 0)
 	capacity := 0.0
-	if load == LoadBacklogged {
-		capacity = rate
+	if observation.Load == LoadBacklogged {
+		capacity = observation.BytesPerSecond
 	}
 	var valid Duration
 	if expires != 0 {
-		valid = expires.Sub(end)
+		valid = expires.Sub(observation.End)
 	}
-	s.observedQuality(p, QualityObservation{At: end, Rate: capacity, ValidFor: valid})
+	s.observedQuality(p, QualityObservation{At: observation.End, Rate: capacity, ValidFor: valid})
 }
 
 func (s *Session) observedQuality(p *Pipe, ob QualityObservation) {

@@ -168,7 +168,7 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if req.Timeout < 0 || req.Timeout > time.Duration(core.MaxJoinDeadline) {
+	if req.Timeout < 0 || req.Timeout > MaxJoinTimeout {
 		return nil, fmt.Errorf("%w: invalid change timeout", ErrInvalidConfig)
 	}
 	plans := slices.Clone(req.Add)

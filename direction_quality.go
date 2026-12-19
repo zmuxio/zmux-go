@@ -15,7 +15,7 @@ var ErrStaleDecision = errors.New("zmux: stale_decision")
 // LoadEvidence identifies an interval-wide constraint on delivery.
 type LoadEvidence = core.LoadEvidence
 
-// Load classifications for a measured ACK interval.
+// Load classifications for a delivery window.
 const (
 	LoadUnknown            = core.LoadUnknown
 	LoadApplicationLimited = core.LoadApplicationLimited
@@ -60,7 +60,11 @@ const (
 // Source reports the origin of the referenced evidence.
 func (r QualityReference) Source() QualitySource { return r.source }
 
-// QualityMeasurement contains an observed value over its original interval and validity.
+// QualityMeasurement contains an observed value over its original interval
+// and validity. At is the end of the interval on the local clock. Interval
+// is its duration, which for delivery evidence may be timed on the peer's
+// clock: At less Interval need not be where the interval began on the local
+// clock, nor the previous observation's At.
 type QualityMeasurement[T any] struct {
 	Value          T
 	At, ValidUntil time.Time
@@ -75,7 +79,13 @@ type DirectionQuality struct {
 	Generation      uint64
 	RTT, MinimumRTT *QualityMeasurement[time.Duration]
 	QueueDelay      *QualityMeasurement[time.Duration]
-	Delivery        *QualityMeasurement[float64] // ACK-delivered bytes per second
+	// Delivery is ACK-delivered bytes per second over Interval: one
+	// delivery window for Send, the windows a peer report merged for Receive.
+	// With ACK Time the sender times Interval on the peer's clock, which
+	// leaves out the acknowledgements' return trip; consecutive Send windows
+	// adjoin on the local clock, so At less Interval may differ from the
+	// previous window's At by the return trip's variation.
+	Delivery        *QualityMeasurement[float64]
 	DeliveredBytes  uint64
 	LoadMeasurement *QualityMeasurement[LoadEvidence]
 	PhysicalLoss    *CarrierLoss
@@ -195,9 +205,9 @@ func (c *Conn) projectSendQuality(d *DirectionQuality, ref QualityReference, m c
 	if projectsField(field, core.MinimumRTTEvidence) && m.HasMinimum && now < m.MinimumExpiry {
 		d.MinimumRTT = qualityMeasurement(ref.withField(core.MinimumRTTEvidence, m.MinimumVersion), time.Duration(m.Minimum), c.clk.wall(m.MinimumAt), c.clk.wall(m.MinimumExpiry), 0)
 	}
-	if projectsField(field, core.DeliveryEvidence) && m.Delivery.End > m.Delivery.Start && now < m.DeliveryExpiry {
+	if projectsField(field, core.DeliveryEvidence) && m.Delivery.Interval > 0 && now < m.DeliveryExpiry {
 		d.Load, d.DeliveredBytes = m.Delivery.Load, m.Delivery.Bytes
-		d.Delivery = qualityMeasurement(ref.withField(core.DeliveryEvidence, m.DeliveryVersion), m.Delivery.BytesPerSecond, c.clk.wall(m.Delivery.End), c.clk.wall(m.DeliveryExpiry), time.Duration(m.Delivery.End.Sub(m.Delivery.Start)))
+		d.Delivery = qualityMeasurement(ref.withField(core.DeliveryEvidence, m.DeliveryVersion), m.Delivery.BytesPerSecond, c.clk.wall(m.Delivery.End), c.clk.wall(m.DeliveryExpiry), time.Duration(m.Delivery.Interval))
 		d.LoadMeasurement = qualityMeasurement(ref.withField(core.DeliveryEvidence, m.DeliveryVersion), d.Load, d.Delivery.At, d.Delivery.ValidUntil, d.Delivery.Interval)
 	}
 }
@@ -215,7 +225,7 @@ func (c *Conn) projectReceiveQuality(d *DirectionQuality, ref QualityReference, 
 	peer.source = QualityPeer
 	if sample := q.Delivery; projectsField(field, core.DeliveryEvidence) && q.HasDelivery && now < sample.End.Add(core.Duration(window)) {
 		at, until := c.clk.wall(sample.End), c.clk.wall(sample.End.Add(core.Duration(window)))
-		interval := time.Duration(sample.End.Sub(sample.Start))
+		interval := time.Duration(sample.Interval)
 		d.Load, d.DeliveredBytes = sample.Load, sample.Bytes
 		d.Delivery = qualityMeasurement(peer.withField(core.DeliveryEvidence, q.Sequence), sample.BytesPerSecond, at, until, interval)
 		d.LoadMeasurement = qualityMeasurement(peer.withField(core.LoadEvidenceField, q.Sequence), sample.Load, at, until, interval)
@@ -322,7 +332,7 @@ func (r QualityReference) available(m core.MeasuredQuality) bool {
 	case core.MinimumRTTEvidence:
 		return m.HasMinimum && m.MinimumVersion == r.version
 	case core.DeliveryEvidence:
-		return m.Delivery.End > m.Delivery.Start && m.DeliveryVersion == r.version
+		return m.Delivery.Interval > 0 && m.DeliveryVersion == r.version
 	default:
 		return false
 	}
