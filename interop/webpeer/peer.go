@@ -90,7 +90,7 @@ func Serve(ctx context.Context, l *zmux.Listener) {
 		}
 		go func() {
 			defer func() { _ = c.Close() }()
-			st, err := c.AcceptStream(ctx)
+			st, err := c.AcceptBi(ctx)
 			if err != nil {
 				return
 			}
@@ -108,7 +108,7 @@ func Serve(ctx context.Context, l *zmux.Listener) {
 
 // Ping sends "ping" on a stream of c and checks the echo.
 func Ping(ctx context.Context, c *zmux.Conn) error {
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		return err
 	}
@@ -135,10 +135,9 @@ var JoinPSK = bytes.Repeat([]byte{7}, 32)
 // MPConfig is the session configuration of the TLS peers: multipath with
 // JoinPSK, and joins in Bound only on a carrier that declares the contract.
 func MPConfig() *zmux.Config {
-	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{PSK: JoinPSK, EndToEnd: true},
-		AllowRecordMode: func(in zmux.RecordPolicyInput, m zmux.RecordMode, _ any) bool {
-			return m == zmux.RecordSealed || m == zmux.RecordBound && in.Secure && in.HasExporter
-		}}
+	return &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{PSK: JoinPSK, EndToEnd: true}}, Security: zmux.SecurityConfig{AllowRecordMode: func(in zmux.RecordPolicyInput, m zmux.RecordMode, _ any) bool {
+		return m == zmux.RecordSealed || m == zmux.RecordBound && in.Secure && in.HasExporter
+	}}}
 }
 
 // SelfSignedTLS is a TLS 1.3 server configuration with a fresh certificate
@@ -177,7 +176,7 @@ func serveEcho(ctx context.Context, l *zmux.Listener, w io.Writer) {
 		go func() {
 			defer func() { _ = c.Close() }()
 			for {
-				st, err := c.AcceptStream(ctx)
+				st, err := c.AcceptBi(ctx)
 				if err != nil {
 					return
 				}

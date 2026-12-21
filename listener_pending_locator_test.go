@@ -33,7 +33,7 @@ func (h *heldRead) Read(p []byte) (int, error) {
 // listener's early parameters, which carry the Locator.
 func pendingEnv(t *testing.T, lc ListenerConfig, fail bool) (*Listener, *heldRead, func() (*Pipe, error)) {
 	t.Helper()
-	lc.FirstRecordTimeout = time.Hour
+	lc.Limits.FirstRecordTimeout = time.Hour
 	l := mustNewListener(&lc)
 	t.Cleanup(func() { _ = l.Close() })
 	ctx := t.Context()
@@ -41,8 +41,8 @@ func pendingEnv(t *testing.T, lc ListenerConfig, fail bool) (*Listener, *heldRea
 	h := &heldRead{Conn: b, release: make(chan struct{}), fail: fail}
 	go func() { _ = l.HandlePipe(ctx, NetPipe(h), PipeHint{}) }()
 	ccfg := mpConfig() // the client's own clock and timeouts
-	ccfg.HandshakeTimeout = time.Minute
-	c, err := Client(ctx, a, ccfg)
+	ccfg.Timeouts.HandshakeTimeout = time.Minute
+	c, err := Start(ctx, NetPipe(a), RoleClient, ccfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func pendingEnv(t *testing.T, lc ListenerConfig, fail bool) (*Listener, *heldRea
 // yet (its session's first record unread) waits for the registration and
 // then succeeds (SPEC.md Section 6.1, after rule 4).
 func TestJoinWaitsForPresentedLocator(t *testing.T) {
-	l, h, join := pendingEnv(t, ListenerConfig{Config: mpConfig(), HandshakeTimeout: time.Minute}, false)
+	l, h, join := pendingEnv(t, ListenerConfig{Config: mpConfig(), Limits: ListenerLimits{HandshakeTimeout: time.Minute}}, false)
 	res := make(chan error, 1)
 	go func() { _, err := join(); res <- err }()
 	waitPendingJoin(t, l)
@@ -77,7 +77,7 @@ func TestJoinWaitsForPresentedLocator(t *testing.T) {
 // A presentation dropped (the first record never arrives) refuses the
 // joins that wait for it at once, not at their handshake timeout.
 func TestJoinRefusedWhenPresentationDropped(t *testing.T) {
-	l, h, join := pendingEnv(t, ListenerConfig{Config: mpConfig(), HandshakeTimeout: time.Minute}, true)
+	l, h, join := pendingEnv(t, ListenerConfig{Config: mpConfig(), Limits: ListenerLimits{HandshakeTimeout: time.Minute}}, true)
 	res := make(chan error, 1)
 	go func() { _, err := join(); res <- err }()
 	waitPendingJoin(t, l)
@@ -97,10 +97,10 @@ func TestJoinRefusedWhenPresentationDropped(t *testing.T) {
 func TestJoinPendingLocatorTimesOut(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
 	cfg := mpConfig()
-	cfg.ClockDomain = NewClockDomain(clk)
-	cfg.JoinTimeout = time.Minute
+	cfg.Runtime.ClockDomain = NewClockDomain(clk)
+	cfg.Timeouts.JoinTimeout = time.Minute
 	const pending = 3 * time.Second
-	l, h, join := pendingEnv(t, ListenerConfig{Config: cfg, HandshakeTimeout: 30 * time.Second, PendingJoinTimeout: pending}, false)
+	l, h, join := pendingEnv(t, ListenerConfig{Config: cfg, Limits: ListenerLimits{HandshakeTimeout: 30 * time.Second, PendingJoinTimeout: pending}}, false)
 	defer close(h.release)
 	due := clk.Now().Add(pending) // the waiting join's deadline
 	res := make(chan error, 1)
@@ -139,16 +139,16 @@ func TestJoinPendingLocatorTimesOut(t *testing.T) {
 func TestJoinDeadlineSurvivesPublication(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
 	cfg := mpConfig()
-	cfg.ClockDomain = NewClockDomain(clk)
+	cfg.Runtime.ClockDomain = NewClockDomain(clk)
 	const pending = 3 * time.Second
 	authorized := make(chan time.Time, 1)
-	cfg.SessionPolicy.AuthorizeJoin = func(ctx context.Context, _ JoinAuthorization) (JoinVerdict, error) {
+	cfg.Multipath.AuthorizeJoin = func(ctx context.Context, _ JoinAuthorization) (JoinVerdict, error) {
 		due, _ := ctx.Deadline()
 		authorized <- due
 		<-ctx.Done()
 		return JoinDeny, ctx.Err()
 	}
-	l, h, join := pendingEnv(t, ListenerConfig{Config: cfg, PendingJoinTimeout: pending}, false)
+	l, h, join := pendingEnv(t, ListenerConfig{Config: cfg, Limits: ListenerLimits{PendingJoinTimeout: pending}}, false)
 	due := clk.Now().Add(pending)
 	result := make(chan error, 1)
 	go func() { _, err := join(); result <- err }()

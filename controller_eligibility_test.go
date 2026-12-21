@@ -1,3 +1,5 @@
+//go:build zmux_interop
+
 package zmux
 
 import (
@@ -16,9 +18,9 @@ func eligibilitySendReference(t *testing.T, c *Conn, validFor time.Duration) Qua
 	c.locked(func() {
 		now := c.clk.now()
 		c.s.SetNow(now)
-		c.s.PublishDeliveryForTest(0, core.DeliveryWindowForTest(now.Add(-core.Millisecond), now, 10), now.Add(core.Duration(validFor)))
+		c.s.PublishDeliveryForTest(0, core.MeasureDelivery(now.Add(-core.Millisecond), now, 10), now.Add(core.Duration(validFor)))
 	})
-	v, err := c.Capacity()
+	v, err := c.Membership().Capacity()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,8 +38,8 @@ func eligibilitySendReference(t *testing.T, c *Conn, validFor time.Duration) Qua
 func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 		})
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -45,12 +47,12 @@ func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
 		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		started := make(chan OpenRequest, 1)
 		candidate := recoveryTestCandidate("bound", "bound", Both)
-		candidate.Open = func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
+		candidate.Opener = func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 			started <- r
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		opts := ControllerOptions{Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{candidate}}
+		opts := ControllerOptions{Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate}}
 		ctl := newRecoveryTestController(t, opts)
 		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
 		if err != nil {
@@ -106,7 +108,7 @@ func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
 		degraded.Reference = eligibilitySendReference(t, c, time.Minute)
 		opts.Domain += "/next"
 		nextCtl := newRecoveryTestController(t, opts)
-		next, err := nextCtl.TakeOver(sc, SessionTarget{})
+		next, err := nextCtl.TakeOver(sc, SessionTarget{}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,22 +125,22 @@ func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
 func TestCandidateEligibilityDirectionalSelectionAndFence(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 		})
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
 		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		a, b := recoveryTestCandidate("a", "a", Both), recoveryTestCandidate("b", "b", Both)
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain})
 		for range 3 {
 			if err := cache.update(candKey(a.CacheKey, a), CacheUsable, CarrierObservation{}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		ctl := newRecoveryTestController(t, ControllerOptions{
-			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{a, b},
+			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a, b},
 			Cache: cache, Choice: ChoiceD160,
 		})
 		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
@@ -224,9 +226,9 @@ func TestCandidateEligibilityRetryAfterRetirement(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk, cfg, server := fakeConfigs(func(c *Config) {
-					c.MaxIdleTimeout = -1
-					c.ResumeTimeout = time.Minute
-					c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+					c.Timeouts.MaxIdleTimeout = -1
+					c.Multipath.ResumeTimeout = time.Minute
+					c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 				})
 				env := newMemMPEnv(t, cfg, server)
 				cleanupFakeMPEnv(t, env, clk)
@@ -235,13 +237,13 @@ func TestCandidateEligibilityRetryAfterRetirement(t *testing.T) {
 				spare := env.addPipe(t, PipeOptions{})
 				started := make(chan OpenRequest, 1)
 				candidate := recoveryTestCandidate("bound", "bound", Both)
-				candidate.Open = func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
+				candidate.Opener = func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 					started <- r
 					<-ctx.Done()
 					return nil, ctx.Err()
 				}
 				ctl := newRecoveryTestController(t, ControllerOptions{
-					Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{candidate},
+					Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate},
 				})
 				sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
 				if err != nil {
@@ -328,9 +330,9 @@ func TestCandidateEligibilityRetryAfterRetirement(t *testing.T) {
 func TestCandidateEligibilityExpiryCreatesNoDemand(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.ResumeTimeout = time.Minute
-			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.ResumeTimeout = time.Minute
+			c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 		})
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -339,13 +341,13 @@ func TestCandidateEligibilityExpiryCreatesNoDemand(t *testing.T) {
 		env.addPipe(t, PipeOptions{})
 		started := make(chan OpenRequest, 1)
 		candidate := recoveryTestCandidate("old", "old", Both)
-		candidate.Open = func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
+		candidate.Opener = func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 			started <- r
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
 		ctl := newRecoveryTestController(t, ControllerOptions{
-			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{candidate},
+			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate},
 		})
 		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
 		if err != nil {
@@ -401,15 +403,15 @@ func TestCandidateEligibilityRetryInvalidation(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk, cfg, server := fakeConfigs(func(c *Config) {
-					c.MaxIdleTimeout = -1
-					c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+					c.Timeouts.MaxIdleTimeout = -1
+					c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 				})
 				env := newMemMPEnv(t, cfg, server)
 				cleanupFakeMPEnv(t, env, clk)
 				c := env.client
 				c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 				candidate := recoveryTestCandidate("bound", "bound", Both)
-				opts := ControllerOptions{Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{candidate}}
+				opts := ControllerOptions{Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate}}
 				ctl := newRecoveryTestController(t, opts)
 				sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
 				if err != nil {
@@ -445,19 +447,19 @@ func TestCandidateEligibilityRetryInvalidation(t *testing.T) {
 				case "binding":
 					opts.Domain += "/next"
 					next := newRecoveryTestController(t, opts)
-					sc, err = next.TakeOver(sc, SessionTarget{})
+					sc, err = next.TakeOver(sc, SessionTarget{}, ManageOptions{})
 					if err != nil {
 						t.Fatal(err)
 					}
 				case "policy", "authorization":
-					v, err := c.Capacity()
+					v, err := c.Membership().Capacity()
 					if err != nil {
 						t.Fatal(err)
 					}
 					policy := SessionPolicy{
 						Revision: v.PolicyRevision + 1, Limits: v.Limits, RevokeJoinAuthorization: change == "authorization",
 					}
-					if err := c.SetSessionPolicy(policy); err != nil {
+					if err := c.Membership().SetSessionPolicy(policy); err != nil {
 						t.Fatal(err)
 					}
 					if change == "authorization" {
@@ -490,8 +492,8 @@ func TestCandidateEligibilityRetryInvalidation(t *testing.T) {
 func TestCandidateEligibilityRanksWithinStageAndTier(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 		})
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -504,7 +506,7 @@ func TestCandidateEligibilityRanksWithinStageAndTier(t *testing.T) {
 		standby.Standby = true
 		peer := recoveryTestCandidate("peer", "peer", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
-			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{a, peer, worse, standby},
+			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a, peer, worse, standby},
 		})
 		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
 		if err != nil {
@@ -544,8 +546,8 @@ func TestCandidateEligibilityRanksWithinStageAndTier(t *testing.T) {
 func TestCandidateDegradationGatesBeforePeerRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 		})
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -553,7 +555,7 @@ func TestCandidateDegradationGatesBeforePeerRetry(t *testing.T) {
 		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		candidate := recoveryTestCandidate("bound", "bound", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
-			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{candidate},
+			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate},
 		})
 		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
 		if err != nil {
@@ -597,8 +599,8 @@ func TestCandidateDegradationGatesBeforePeerRetry(t *testing.T) {
 func TestOpenerFenceGateOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 		})
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -606,7 +608,7 @@ func TestOpenerFenceGateOrder(t *testing.T) {
 		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		a := recoveryTestCandidate("a", "a", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
-			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{a},
+			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a},
 		})
 		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
 		if err != nil {
@@ -645,8 +647,8 @@ func TestOpenerFenceGateOrder(t *testing.T) {
 func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 		})
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -654,7 +656,7 @@ func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		a := recoveryTestCandidate("a", "a", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
-			Domain: t.Name(), ClockDomain: cfg.ClockDomain, Candidates: []Candidate{a},
+			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a},
 		})
 		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
 		if err != nil {
@@ -667,7 +669,7 @@ func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 			t.Fatalf("pick: %v", err)
 		}
 		defer func() { work.releaseKey(); work.releaseWork(); work.releaseCleanup() }()
-		v, err := c.Capacity()
+		v, err := c.Membership().Capacity()
 		if err != nil {
 			t.Fatal(err)
 		}

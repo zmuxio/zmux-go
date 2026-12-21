@@ -60,14 +60,14 @@ type ListenerLimits struct {
 	// phase or from split pairing, it bounds a split half's wait for its
 	// partner and the new session's parameter exchange, including
 	// SessionConfig and shaping delays. Zero selects 10 s; a negative value
-	// disables it. Outgoing sessions use Config.HandshakeTimeout instead,
+	// disables it. Outgoing sessions use Config.Timeouts.HandshakeTimeout instead,
 	// which the listener's Config and every Config that OfferConfig or
 	// SessionConfig returns must leave zero.
 	HandshakeTimeout time.Duration
 	// PendingJoinTimeout bounds a Join whose locator names a session this
 	// listener has offered but not yet published, from classification of
 	// the Join to its confirmation. A Join to a published session uses that
-	// session's Config.JoinTimeout. Which one applies is fixed when the
+	// session's Config.Timeouts.JoinTimeout. Which one applies is fixed when the
 	// Join looks up its locator: a Join that waits for a session keeps
 	// PendingJoinTimeout after that session is published. Zero selects DefaultJoinTimeout (10 s);
 	// it cannot be no timeout, so a negative value is invalid, and so is one
@@ -110,7 +110,7 @@ func resolvePrefix(p *int, def, maxBits int) (*int, bool) {
 // resolve validates the limits and fills in the defaults.
 func (r ListenerLimits) resolve() (ListenerLimits, error) {
 	if r.MaxSuspended < 0 {
-		return r, fmt.Errorf("%w: negative ListenerConfig count", ErrInvalidConfig)
+		return r, configNonnegative("ListenerConfig.Limits.MaxSuspended", r.MaxSuspended)
 	}
 	if r.MaxSuspended == 0 {
 		r.MaxSuspended = defaultMaxSuspended
@@ -123,7 +123,7 @@ func (r ListenerLimits) resolve() (ListenerLimits, error) {
 	if r.MaxPendingPerSource == 0 {
 		r.MaxPendingPerSource = core.DefaultMaxPendingPerSource
 	} else if r.MaxPendingPerSource < 2 {
-		return r, fmt.Errorf("%w: MaxPendingPerSource must be at least 2", ErrInvalidConfig)
+		return r, fmt.Errorf("%w: ListenerConfig.Limits.MaxPendingPerSource=%d, use zero or at least 2", ErrInvalidConfig, r.MaxPendingPerSource)
 	}
 	if r.FirstRecordTimeout == 0 {
 		r.FirstRecordTimeout = DefaultFirstRecordTimeout
@@ -138,38 +138,33 @@ func (r ListenerLimits) resolve() (ListenerLimits, error) {
 	if r.PendingJoinTimeout == 0 {
 		r.PendingJoinTimeout = DefaultJoinTimeout
 	} else if r.PendingJoinTimeout < 0 || r.PendingJoinTimeout > MaxJoinTimeout {
-		return r, fmt.Errorf("%w: PendingJoinTimeout beyond 0..%v", ErrInvalidConfig, MaxJoinTimeout)
+		return r, configRange("ListenerConfig.Limits.PendingJoinTimeout", r.PendingJoinTimeout, 0, MaxJoinTimeout)
 	}
 	var ok4, ok6 bool
 	r.SourcePrefixV4, ok4 = resolvePrefix(r.SourcePrefixV4, defaultSourcePrefixV4, 32)
 	r.SourcePrefixV6, ok6 = resolvePrefix(r.SourcePrefixV6, defaultSourcePrefixV6, 128)
-	if !ok4 || !ok6 {
-		return r, fmt.Errorf("%w: SourcePrefixV4 beyond 0..32 or SourcePrefixV6 beyond 0..128", ErrInvalidConfig)
+	if !ok4 {
+		return r, configRange("ListenerConfig.Limits.SourcePrefixV4", *r.SourcePrefixV4, 0, 32)
 	}
-
+	if !ok6 {
+		return r, configRange("ListenerConfig.Limits.SourcePrefixV6", *r.SourcePrefixV6, 0, 128)
+	}
 	if r.SessionReceiveGrowthLimit < 0 {
 		r.SessionReceiveGrowthLimit = -1
 	}
 	return r, nil
 }
 
-// firstRecord is the effective FirstRecordTimeout of resolved limits.
-func (r ListenerLimits) firstRecord() time.Duration {
-	return setting.Timeout(r.FirstRecordTimeout, DefaultFirstRecordTimeout)
-}
-
-// handshake is the effective HandshakeTimeout of resolved limits.
-func (r ListenerLimits) handshake() time.Duration {
-	return setting.Timeout(r.HandshakeTimeout, time.Duration(core.DefaultHandshakeTimeout))
-}
-
-// pendingJoin is the effective PendingJoinTimeout of resolved limits.
-func (r ListenerLimits) pendingJoin() time.Duration {
-	if r.PendingJoinTimeout <= 0 {
-		return DefaultJoinTimeout
+func resolvedTimeout(v time.Duration) time.Duration {
+	if v < 0 {
+		return setting.NoTimeout
 	}
-	return r.PendingJoinTimeout
+	return v
 }
+
+func (r ListenerLimits) firstRecord() time.Duration { return resolvedTimeout(r.FirstRecordTimeout) }
+func (r ListenerLimits) handshake() time.Duration   { return resolvedTimeout(r.HandshakeTimeout) }
+func (r ListenerLimits) pendingJoin() time.Duration { return r.PendingJoinTimeout }
 
 // Limits returns the limits in effect, defaults filled in: a zero count
 // or timeout reads as its default, no timeout as -1, unlimited

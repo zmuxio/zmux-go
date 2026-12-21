@@ -9,6 +9,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go"
 )
 
@@ -16,6 +18,7 @@ func Adapter(t *testing.T, client, server zmux.PipeIO) {
 	t.Helper()
 	ctx, stop := context.WithTimeout(t.Context(), time.Minute)
 	defer stop()
+	domain := zmux.NewClockDomain(timeshim.Real)
 	b := zmux.NewMemoryBudget(16 << 20)
 	listener, err := zmux.NewListener(&zmux.ListenerConfig{MemoryBudget: b})
 	if err != nil {
@@ -28,10 +31,10 @@ func Adapter(t *testing.T, client, server zmux.PipeIO) {
 	}
 	peer := make(chan result, 1)
 	go func() {
-		c, err := zmux.Start(ctx, server, zmux.RoleServer, &zmux.Config{EnableDatagrams: true})
+		c, err := zmux.Start(ctx, server, zmux.RoleServer, &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: domain}, EnableDatagrams: true})
 		peer <- result{c, err}
 	}()
-	c, err := zmux.Start(ctx, client, zmux.RoleClient, &zmux.Config{MemoryBudget: b, EnableDatagrams: true})
+	c, err := zmux.Start(ctx, client, zmux.RoleClient, &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: domain}, MemoryBudget: b, EnableDatagrams: true})
 	s := <-peer
 	stopConn := func(conn *zmux.Conn) {
 		if conn != nil {
@@ -50,7 +53,7 @@ func Adapter(t *testing.T, client, server zmux.PipeIO) {
 		t.Fatal(err)
 	}
 	// No other owner can release a byte. Sleeping here is self-dependence.
-	if err = c.SendDatagramWait(ctx, []byte("never")); !errors.Is(err, zmux.ErrMemoryBudget) {
+	if err = c.SendDatagramWait(ctx, []byte("never"), zmux.DatagramSendOptions{}); !errors.Is(err, zmux.ErrMemoryBudget) {
 		t.Fatal("impossible", err, initial, b.Snapshot())
 	}
 	const spare = 4096
@@ -59,7 +62,7 @@ func Adapter(t *testing.T, client, server zmux.PipeIO) {
 	}
 	start := func(ctx context.Context, p string) <-chan error {
 		out := make(chan error, 1)
-		go func() { out <- c.SendDatagramWait(ctx, []byte(p)) }()
+		go func() { out <- c.SendDatagramWait(ctx, []byte(p), zmux.DatagramSendOptions{}) }()
 		synctest.Wait()
 		if len(out) != 0 {
 			t.Fatal("early completion", <-out)
@@ -96,7 +99,7 @@ func Adapter(t *testing.T, client, server zmux.PipeIO) {
 		t.Fatal("residual grant", initial, b.Snapshot())
 	}
 	c.Abort(0, "")
-	if err = c.SendDatagramWait(ctx, []byte("closed")); err == nil {
+	if err = c.SendDatagramWait(ctx, []byte("closed"), zmux.DatagramSendOptions{}); err == nil {
 		t.Fatal("terminal")
 	}
 }

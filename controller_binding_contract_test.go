@@ -13,13 +13,13 @@ import (
 // The losing comparison must release its grant without disturbing the winner.
 func TestTakeOverCompetingPreparedHandles(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, client, server := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		clk, client, server := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		old := installTestController(t, "initial", env, nil)
 		candidate := old.ctl.candidates().list[0]
 		newCtl := func(name string) *SessionController {
-			ctl, err := NewSessionController(ControllerOptions{ClockDomain: client.ClockDomain, Domain: name, Candidates: []Candidate{candidate}})
+			ctl, err := NewSessionController(ControllerOptions{ClockDomain: client.Runtime.ClockDomain, Domain: name, Candidates: []Candidate{candidate}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -34,7 +34,10 @@ func TestTakeOverCompetingPreparedHandles(t *testing.T) {
 		first, second := newCtl("first"), newCtl("second")
 		env.client.locked(func() {
 			for _, ctl := range []*SessionController{first, second} {
-				go func() { h, e := ctl.TakeOver(old, SessionTarget{Revision: 1}); results <- result{h, e} }()
+				go func() {
+					h, e := ctl.TakeOver(old, SessionTarget{Revision: 1}, ManageOptions{})
+					results <- result{h, e}
+				}()
 				for {
 					s := ctl.Snapshot()
 					if s.ProvisionalEntries == 1 {
@@ -75,7 +78,7 @@ func TestTakeOverCompetingPreparedHandles(t *testing.T) {
 
 func TestTakeOverFailureLeavesBindingUntouched(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, client, server := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		clk, client, server := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		old := installTestController(t, "current", env, nil)
@@ -87,19 +90,19 @@ func TestTakeOverFailureLeavesBindingUntouched(t *testing.T) {
 		// A different cache key is no conflict: see TestTakeOverAcrossCacheKeys.
 		for _, bad := range []string{"kind", "layout", "clock", "unregistered", "closed", "queue-full"} {
 			candidate := old.ctl.candidates().list[0]
-			domain := client.ClockDomain
-			var options []ManageOptions
+			domain := client.Runtime.ClockDomain
+			var options ManageOptions
 			want := ErrInvalidConfig
 			switch bad {
 			case "kind":
 				candidate.Kind = CarrierQUIC
 			case "layout":
-				candidate.Attachments = []AttachmentSpec{{Directions: Send}, {Directions: Receive}}
+				candidate.Layout = []AttachmentSpec{{Directions: Send}, {Directions: Receive}}
 			case "clock":
 				domain = NewClockDomain(timeshim.NewFake(clk.Now()))
 				want = ErrClockDomainMismatch
 			case "unregistered":
-				options = []ManageOptions{{BootstrapCandidate: "missing"}}
+				options = ManageOptions{BootstrapCandidate: "missing"}
 				want = ErrNoEligibleCandidate
 			case "closed":
 				want = net.ErrClosed
@@ -119,7 +122,7 @@ func TestTakeOverFailureLeavesBindingUntouched(t *testing.T) {
 				ctl.preparing++ // another owner holds the only pending slot
 				ctl.mu.Unlock()
 			}
-			h, err := ctl.TakeOver(old, SessionTarget{Revision: 1}, options...)
+			h, err := ctl.TakeOver(old, SessionTarget{Revision: 1}, options)
 			if bad == "queue-full" {
 				ctl.mu.Lock()
 				ctl.preparing--

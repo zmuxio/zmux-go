@@ -14,7 +14,7 @@ import (
 
 func pipeStatsOf(t *testing.T, c *Conn, id PipeID) PipeStats {
 	t.Helper()
-	for _, ps := range c.PipeStats() {
+	for _, ps := range c.Observation().PipeStats() {
 		if ps.PipeID == id {
 			return ps
 		}
@@ -49,7 +49,7 @@ func TestHeldJoinEndToEnd(t *testing.T) {
 		if cs := pipeStatsOf(t, e.client, p.ID()); !cs.Held || cs.HeldBy != HoldLocal {
 			t.Fatalf("client stats held %v by %v", cs.Held, cs.HeldBy)
 		}
-		if v, err := e.server.Capacity(); err != nil || v.Held != 1 {
+		if v, err := e.server.Membership().Capacity(); err != nil || v.Held != 1 {
 			t.Fatalf("server capacity held %d: %v", v.Held, err)
 		}
 		// The peer cannot release the client's hold.
@@ -65,7 +65,7 @@ func TestHeldJoinEndToEnd(t *testing.T) {
 		}
 		before := pipeStatsOf(t, e.client, p.ID())
 		for range 4 {
-			st, err := e.client.OpenStreamSync(t.Context())
+			st, err := e.client.OpenBi(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -73,7 +73,7 @@ func TestHeldJoinEndToEnd(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = st.Close()
-			ss, err := e.server.AcceptStream(t.Context())
+			ss, err := e.server.AcceptBi(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -88,7 +88,7 @@ func TestHeldJoinEndToEnd(t *testing.T) {
 			t.Fatal("the held pipe was not probed")
 		}
 		for _, c := range []*Conn{e.client, e.server} {
-			if n := c.ConnectionStats().HeldArrivals; n != 0 {
+			if n := c.Stats().HeldArrivals; n != 0 {
 				t.Fatalf("%d frames outside S1a arrived on the held pipe", n)
 			}
 		}
@@ -234,27 +234,27 @@ func checkRTTAge(t *testing.T, c *Conn, id PipeID, floor time.Duration) {
 }
 
 // PipeStats reports each pipe's latest RTT sample, its age on the session
-// clock and the member owning the pipe (Conn.MemberOf), on a single pipe
+// clock and the member owning the pipe (Conn.Membership().MemberOf), on a single pipe
 // and under multipath, before and after another pipe joined.
 func TestPipeStatsLatestRTT(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		c, _ := pair(t, newDelayConn(a, 10*time.Millisecond, 1e9, 1<<20), b, cfg, cfg)
-		if _, err := c.Ping(t.Context()); err != nil {
+		if _, err := c.Observation().Ping(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		checkRTTAge(t, c, 0, 10*time.Millisecond)
 	})
 	synctest.Test(t, func(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
-		cc.ClockDomain = NewClockDomain(timeshim.Real)
-		sc.ClockDomain = cc.ClockDomain
+		cc.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		sc.Runtime.ClockDomain = cc.Runtime.ClockDomain
 		// No periodic probes: the bootstrap pipe's first one falls anywhere
 		// in the probe interval, and its answer probes the idle second pipe
 		// as well, a new sample there.
-		cc.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
-		sc.Liveness = cc.Liveness
+		cc.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+		sc.Scheduling.Liveness = cc.Scheduling.Liveness
 		e := newMemMPEnv(t, cc, sc)
 		if st := pipeStatsOf(t, e.client, 0); !st.HasRTT && st.SinceLastRTT != 0 {
 			t.Fatalf("no sample, age %v", st.SinceLastRTT)
@@ -274,7 +274,7 @@ func TestPipeStatsLatestRTT(t *testing.T) {
 		}
 		checkRTTAge(t, e.client, p.ID(), 20*time.Millisecond)
 		st := pipeStatsOf(t, e.client, p.ID())
-		if m, err := e.client.MemberOf(p.ID()); err == nil && st.MemberID != m || err != nil && st.MemberID != 0 {
+		if m, err := e.client.Membership().MemberOf(p.ID()); err == nil && st.MemberID != m || err != nil && st.MemberID != 0 {
 			t.Fatalf("MemberID %v, MemberOf %v, %v", st.MemberID, m, err)
 		}
 	})

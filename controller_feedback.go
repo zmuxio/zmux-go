@@ -46,8 +46,8 @@ func (sc *SessionControl) observeAttemptLocked(a AttemptSnapshot, key CarrierCac
 			return
 		}
 		for _, m := range sc.c.s.Members(nil) {
-			if m.ID == a.Member {
-				sc.trackMemberLocked(a.Member, a.Candidate, m.Expected, m.Covered, m.Stable)
+			if MemberID(m.ID) == a.Member {
+				sc.trackMemberLocked(a.Member, a.Candidate, Directions(m.Expected), Directions(m.Covered), Directions(m.Stable))
 				break
 			}
 		}
@@ -76,7 +76,7 @@ func (sc *SessionControl) trackMemberLocked(id MemberID, candidate CandidateID, 
 		return
 	}
 	key := candKey(c.CacheKey, c)
-	if m := sc.c.s.CandidateIdentity(id); m != nil {
+	if m := sc.c.s.CandidateIdentity(core.MemberID(id)); m != nil {
 		if m.AttributionLayout == "" {
 			c.recordAttribution(m)
 		}
@@ -101,13 +101,13 @@ func (sc *SessionControl) trackMemberLocked(id MemberID, candidate CandidateID, 
 
 func (sc *SessionControl) observeMembersLocked(edges []core.MemberHealthChange) {
 	for _, edge := range edges {
-		f := sc.feedback[edge.ID]
+		f := sc.feedback[MemberID(edge.ID)]
 		if f == nil {
 			continue
 		}
 		at := sc.c.clk.wall(edge.At)
 		sc.advanceFeedback(f, at)
-		stable := !edge.Failed && !edge.Retired && edge.Stable == f.expected && edge.Covered == f.expected
+		stable := !edge.Failed && !edge.Retired && Directions(edge.Stable) == f.expected && Directions(edge.Covered) == f.expected
 		if f.stable && !stable {
 			sc.ctl.cache.observeHealthyMember(f, at, false)
 			sc.closeRisk(f, at)
@@ -138,7 +138,7 @@ func (sc *SessionControl) observeMembersLocked(edges []core.MemberHealthChange) 
 		}
 		f.stable = stable
 		if edge.Retired {
-			delete(sc.feedback, edge.ID)
+			delete(sc.feedback, MemberID(edge.ID))
 		}
 	}
 	if sc.c.control == sc {
@@ -227,7 +227,7 @@ func (sc *SessionControl) transferFeedbackLocked(next *SessionControl) {
 	now := sc.c.clk.source().Now()
 	next.feedback = make(map[MemberID]*memberFeedback)
 	for _, m := range sc.c.s.Members(nil) {
-		f := sc.feedback[m.ID]
+		f := sc.feedback[MemberID(m.ID)]
 		if f == nil {
 			continue
 		}
@@ -250,7 +250,7 @@ func (sc *SessionControl) transferFeedbackLocked(next *SessionControl) {
 				next.ctl.cache.observeHealthyMember(f, now, true)
 			}
 		}
-		next.feedback[m.ID] = f
+		next.feedback[MemberID(m.ID)] = f
 	}
 	clear(sc.feedback)
 	if sc.ctl.cache == next.ctl.cache {

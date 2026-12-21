@@ -33,8 +33,8 @@ func testJoinAuthorizationGeneration(t *testing.T, stage string) {
 			return JoinDeny, ctx.Err()
 		}
 	}
-	scfg.SessionPolicy.Revision = 1
-	scfg.SessionPolicy.AuthorizeJoin = authorize
+	scfg.Multipath.Revision = 1
+	scfg.Multipath.AuthorizeJoin = authorize
 	e := newMemMPEnv(t, ccfg, scfg)
 	a, b := net.Pipe()
 	defer func() { _ = a.Close() }()
@@ -59,10 +59,10 @@ func testJoinAuthorizationGeneration(t *testing.T, stage string) {
 			}
 		})
 	}
-	policy := scfg.SessionPolicy
+	policy := scfg.Multipath.policy()
 	policy.Revision++
 	policy.RevokeJoinAuthorization = true
-	if err := e.server.SetSessionPolicy(policy); err != nil {
+	if err := e.server.Membership().SetSessionPolicy(policy); err != nil {
 		t.Fatal(err)
 	}
 	if stage == "before_claim" {
@@ -105,7 +105,7 @@ func TestReplacingJoinAuthorizerKeepsPendingAuthorization(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		scfg := mpConfig()
 		entered, release := make(chan JoinAuthorization, 1), make(chan struct{})
-		scfg.SessionPolicy.AuthorizeJoin = func(ctx context.Context, req JoinAuthorization) (JoinVerdict, error) {
+		scfg.Multipath.AuthorizeJoin = func(ctx context.Context, req JoinAuthorization) (JoinVerdict, error) {
 			entered <- req
 			select {
 			case <-release:
@@ -125,18 +125,18 @@ func TestReplacingJoinAuthorizerKeepsPendingAuthorization(t *testing.T) {
 			result <- err
 		}()
 		first := <-entered
-		policy := scfg.SessionPolicy
+		policy := scfg.Multipath.policy()
 		policy.Revision++
 		newAuthorizer := make(chan JoinAuthorization, 1)
 		policy.AuthorizeJoin = func(_ context.Context, req JoinAuthorization) (JoinVerdict, error) {
 			newAuthorizer <- req
 			return JoinPermit, nil
 		}
-		if err := e.server.SetSessionPolicy(policy); err != nil {
+		if err := e.server.Membership().SetSessionPolicy(policy); err != nil {
 			t.Fatal(err)
 		}
 		policy.RevokeJoinAuthorization = true
-		if err := e.server.SetSessionPolicy(policy); !errors.Is(err, ErrSessionPolicyConflict) {
+		if err := e.server.Membership().SetSessionPolicy(policy); !errors.Is(err, ErrSessionPolicyConflict) {
 			t.Fatalf("same-revision revocation: %v", err)
 		}
 		close(release)
@@ -145,7 +145,7 @@ func TestReplacingJoinAuthorizerKeepsPendingAuthorization(t *testing.T) {
 		}
 		e.addPipe(t, PipeOptions{})
 		second := <-newAuthorizer
-		view, err := e.server.Capacity()
+		view, err := e.server.Membership().Capacity()
 		if err != nil || view.AuthGeneration != first.AuthGeneration || second.AuthGeneration != first.AuthGeneration {
 			t.Fatalf("authorization generation changed: %d, %d, %+v, %v", first.AuthGeneration, second.AuthGeneration, view, err)
 		}

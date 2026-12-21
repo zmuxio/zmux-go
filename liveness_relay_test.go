@@ -25,7 +25,7 @@ func suspectAfter(t *testing.T, e *relayEnv, id uint64, limit time.Duration) tim
 	for {
 		ev, err := e.client.NextEvent(ctx)
 		if err != nil {
-			t.Fatalf("waiting for pipe %d suspicion: %v; pipes %+v", id, err, e.client.PipeStats())
+			t.Fatalf("waiting for pipe %d suspicion: %v; pipes %+v", id, err, e.client.Observation().PipeStats())
 		}
 		if ev.Kind == zmux.EventPipeSuspect && uint64(ev.PipeID) == id {
 			return time.Since(start)
@@ -38,7 +38,7 @@ func busy(t *testing.T, e *relayEnv) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	go echoAll(ctx, e.server)
-	st, err := e.client.OpenStreamSync(ctx)
+	st, err := e.client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,8 +63,8 @@ func busy(t *testing.T, e *relayEnv) {
 	}()
 	t.Cleanup(func() {
 		cancel()
-		st.CancelWrite(0)
-		st.CancelRead(0)
+		st.Reset(0)
+		st.Stop(0)
 		<-done
 	})
 }
@@ -113,7 +113,7 @@ func TestLivenessStandbyBusy(t *testing.T) {
 func TestLivenessSingleKeepAlive(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		cfg := func() *zmux.Config { return &zmux.Config{MaxIdleTimeout: 2 * time.Second} }
+		cfg := func() *zmux.Config { return &zmux.Config{Timeouts: zmux.Timeouts{MaxIdleTimeout: 2 * time.Second}} }
 		e := newMemRelayEnv(t, cfg(), cfg(), true)
 		done := make(chan error, 1)
 		go func() { done <- e.client.Wait() }()
@@ -145,9 +145,9 @@ func TestRelaySetLivenessDeadTimeout(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		c := relayConfig(0)
-		c.Liveness.ProbeInterval = time.Second
+		c.Scheduling.Liveness.ProbeInterval = time.Second
 		e := newMemRelayEnv(t, c, relayConfig(0), true)
-		if err := e.client.SetLiveness(zmux.Liveness{ProbeInterval: time.Second, DeadTimeout: time.Second}); err != nil {
+		if err := e.client.Tuning().SetLiveness(zmux.Liveness{ProbeInterval: time.Second, DeadTimeout: time.Second}); err != nil {
 			t.Fatal(err)
 		}
 		e.relay.Blackhole(true, true)

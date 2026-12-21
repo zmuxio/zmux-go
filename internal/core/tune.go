@@ -68,8 +68,6 @@ type tuneState struct {
 	asking               bool
 }
 
-func (s *Session) tuneOn() bool { return !s.cfg.NoAutotune }
-
 // SetCarrierMinRTT reports the bootstrap carrier's minimum RTT (TCP_INFO
 // tcpi_min_rtt and equivalents). Zero is a sample; a carrier that reports
 // none does not call it.
@@ -392,7 +390,7 @@ func (s *Session) tuneConsume() {
 // tuneStreamUpdate grows a stream window before an update and records it.
 func (s *Session) tuneStreamUpdate(st *Stream) {
 	r := &st.rcv
-	if !s.tuneOn() || r.tune == nil {
+	if r.tune == nil {
 		return
 	}
 	maxW := s.cfg.StreamWindowCap
@@ -420,7 +418,7 @@ func (s *Session) tuneStreamUpdate(st *Stream) {
 // tuneConnUpdate grows the session window before an update.
 func (s *Session) tuneConnUpdate() {
 	c := &s.conn
-	if !s.tuneOn() || c.tune == nil {
+	if c.tune == nil {
 		return
 	}
 	s.growConnWindow(s.tuneGrow(c.tune, c.win, s.cfg.ConnWindowCap, ^uint64(0)))

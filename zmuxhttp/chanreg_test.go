@@ -3,7 +3,7 @@ package zmuxhttp
 import (
 	"testing"
 
-	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 )
 
 // countChannel counts the receivers it runs.
@@ -23,9 +23,11 @@ func (c *countChannel) ReceiveChannelDatagrams(func([]byte)) func() {
 	}
 }
 
-type channelProvider struct{ c zmux.DatagramChannel }
+type channelProvider struct {
+	c adapter.DatagramChannel
+}
 
-func (p channelProvider) DatagramChannel() (zmux.DatagramChannel, error) { return p.c, nil }
+func (p channelProvider) DatagramChannel() (adapter.DatagramChannel, error) { return p.c, nil }
 
 // The stop of a replaced registration leaves the later receiver running,
 // both before the channel exists and after.
@@ -33,7 +35,7 @@ func TestChanWriterStaleStop(t *testing.T) {
 	for _, early := range []bool{true, false} {
 		c := &countChannel{}
 		h := &httpChanWriter{&httpRespWriter{}}
-		var ch zmux.DatagramChannel = c
+		var ch adapter.DatagramChannel = c
 		if !early {
 			h.ch.Store(&ch)
 		}

@@ -16,8 +16,8 @@ func TestAttemptDeadlineTightensOnSuspensionAndNeverExtends(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const grace = 2 * time.Second
 		clk, client, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.ResumeTimeout = grace
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.ResumeTimeout = grace
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -44,7 +44,7 @@ func TestAttemptDeadlineTightensOnSuspensionAndNeverExtends(t *testing.T) {
 		if err := boot.Abort(); err != nil {
 			t.Fatal(err)
 		}
-		if !env.client.ConnectionState().Suspended {
+		if !env.client.Info().Suspended {
 			t.Fatal("bootstrap failure did not suspend")
 		}
 		want := clk.Now().Add(grace - time.Nanosecond)
@@ -52,7 +52,7 @@ func TestAttemptDeadlineTightensOnSuspensionAndNeverExtends(t *testing.T) {
 			t.Fatalf("opener deadline %v, want %v", now, want)
 		}
 		_ = testMember(t, env, "", Both)
-		if env.client.ConnectionState().Suspended {
+		if env.client.Info().Suspended {
 			t.Fatal("independent carrier did not resume the session")
 		}
 		if now, _ := ctx.Deadline(); !now.Equal(want) {
@@ -76,8 +76,8 @@ func TestSuspendedAttemptWithNoRepresentableTimeDoesNotStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const grace = time.Second
 		clk, client, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.ResumeTimeout = grace
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.ResumeTimeout = grace
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -110,7 +110,7 @@ func TestBootstrapOpenerAndHandshakeShareAttemptDeadline(t *testing.T) {
 		left, right := net.Pipe() // the peer deliberately never handshakes
 		defer func() { _ = left.Close(); _ = right.Close() }()
 		candidate := Candidate{ID: "bootstrap", CacheKey: "bootstrap", Kind: CarrierRaw, CanStart: true,
-			Open: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+			Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 				deadline, _ := ctx.Deadline()
 				entered <- deadline
 				select {
@@ -128,7 +128,7 @@ func TestBootstrapOpenerAndHandshakeShareAttemptDeadline(t *testing.T) {
 		defer func() { _ = ctl.Close(); <-ctl.Done() }()
 		done := make(chan error, 1)
 		go func() {
-			c, _, err := ctl.Open(t.Context(), &Config{ClockDomain: domain}, SessionTarget{})
+			c, _, err := ctl.Open(t.Context(), &Config{Runtime: RuntimeConfig{ClockDomain: domain}}, SessionTarget{})
 			if c != nil {
 				c.Abort(0, "unexpected establishment")
 			}
@@ -161,8 +161,8 @@ func TestPendingJoinUsesTightenedAttemptDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const grace = time.Second
 		clock, client, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.ResumeTimeout = grace
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.ResumeTimeout = grace
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clock)
@@ -183,7 +183,7 @@ func TestPendingJoinUsesTightenedAttemptDeadline(t *testing.T) {
 		if err := boot.Abort(); err != nil {
 			t.Fatal(err)
 		}
-		if !env.client.ConnectionState().Suspended {
+		if !env.client.Info().Suspended {
 			t.Fatal("the pending send-only Join kept the receive direction alive")
 		}
 		advanceClock(clock, grace-2*time.Nanosecond)
@@ -193,7 +193,7 @@ func TestPendingJoinUsesTightenedAttemptDeadline(t *testing.T) {
 		advanceClock(clock, time.Nanosecond)
 		result := attempt.Snapshot().Result
 		if result.Reason != ReasonDeadline || !errors.Is(result.Err, context.DeadlineExceeded) ||
-			!env.client.ConnectionState().Suspended {
+			!env.client.Info().Suspended {
 			t.Fatalf("Join outcome at the strict grace fence: %+v", result)
 		}
 	})
@@ -233,8 +233,8 @@ func TestRecoveryAttemptDeadlineIsMinOfThree(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk, client, server := fakeConfigs(func(c *Config) {
-					c.MaxIdleTimeout = -1
-					c.ResumeTimeout = grace
+					c.Timeouts.MaxIdleTimeout = -1
+					c.Multipath.ResumeTimeout = grace
 				})
 				env := newMemMPEnv(t, client, server)
 				cleanupFakeMPEnv(t, env, clk)
@@ -242,17 +242,17 @@ func TestRecoveryAttemptDeadlineIsMinOfThree(t *testing.T) {
 				if err := boot.Abort(); err != nil {
 					t.Fatal(err)
 				}
-				if !env.client.ConnectionState().Suspended {
+				if !env.client.Info().Suspended {
 					t.Fatal("bootstrap failure did not suspend")
 				}
 				now := clk.Now()
 				ctx, cancel := context.WithDeadline(t.Context(), now.Add(tc.caller))
 				defer cancel()
-				v, err := env.client.Capacity()
+				v, err := env.client.Membership().Capacity()
 				if err != nil {
 					t.Fatal(err)
 				}
-				tx, err := env.client.BeginChange(ctx, ChangeRequest{PolicyRevision: v.PolicyRevision, Observed: v.Observed,
+				tx, err := env.client.Membership().BeginChange(ctx, ChangeRequest{PolicyRevision: v.PolicyRevision, Observed: v.Observed,
 					Add: []MemberSpec{testMemberSpec("", Both)}, Timeout: tc.timeout})
 				if err != nil {
 					t.Fatal(err)
@@ -269,7 +269,7 @@ func TestRecoveryAttemptDeadlineIsMinOfThree(t *testing.T) {
 				}
 				want := now.Add(tc.want)
 				if tc.graceBound {
-					want = want.Add(-client.ClockDomain.resolution())
+					want = want.Add(-client.Runtime.ClockDomain.resolution())
 				}
 				if got := <-seen; !got.Equal(want) {
 					t.Fatalf("opener deadline %v, want %v", got.Sub(now), want.Sub(now))
@@ -283,7 +283,7 @@ func TestControllerZeroClock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		origin := time.Time{}
 		clk := timeshim.NewFake(origin)
-		cfg := &Config{ClockDomain: NewClockDomain(clk)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}
 		a, b := net.Pipe()
 		c, _ := pair(t, a, b, cfg, cfg)
 		deadline := origin.Add(time.Second)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/seal"
@@ -137,10 +138,10 @@ func TestCarriedRefusalUsesOfferPolicy(t *testing.T) {
 				}
 			},
 			OfferConfig: func(context.Context, *zmux.OfferRequest) *zmux.Config {
-				return &zmux.Config{Shaping: &zmux.ShapingPolicy{
+				return &zmux.Config{Shaping: zmux.ShapingConfig{Shaper: &zmux.ShapingPolicy{
 					Budget:  func() shaping.Budget { draws++; return shaping.Lightweight() },
 					Factory: func(zmux.ShapedPipe) shaping.Shaper { return firstRecordPadding{start} },
-				}}
+				}}}
 			},
 			SessionConfig: func(_ context.Context, r *zmux.SessionRequest) (*zmux.Config, error) {
 				if r.Admitted.(*seal.Peer).Value == "client 1" {
@@ -159,7 +160,7 @@ func TestCarriedRefusalUsesOfferPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err, <-done)
 		}
-		c, err := zmux.Start(ctx, p, zmux.RoleClient, nil)
+		c, err := zmux.Start(ctx, p, zmux.RoleClient, bubbleConfig())
 		checkRemoteClose(t, ctx, c, err, zmux.TransportConnectionRefused)
 		// The close behind the Reply is shaped like the Reply, under the
 		// implicit Lightweight budget of a carrier no session owns.
@@ -182,7 +183,7 @@ func TestSealedFirstRecordProtocolClose(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		f := newFixture(t)
-		l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: &f.server})
+		l, err := zmux.NewListener(&zmux.ListenerConfig{Config: bubbleConfig(), WrapPipe: &f.server})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -201,7 +202,7 @@ func TestSealedFirstRecordProtocolClose(t *testing.T) {
 		if err != nil || core.ClassifyMessage(params.Bytes(), zmux.MaxRecordSize) != core.ClassSession {
 			t.Fatalf("parameters %x, %v", params.Bytes(), err)
 		}
-		if err = p.W.(zmux.MessageWriter).WriteMessage([]byte{0}); err != nil {
+		if err = p.W.(adapter.MessageWriter).WriteMessage([]byte{0}); err != nil {
 			t.Fatal(err)
 		}
 		m, err := r.ReadMessage(zmux.MaxRecordSize)

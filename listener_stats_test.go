@@ -6,10 +6,12 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/timeshim"
 
+	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
@@ -20,9 +22,9 @@ func TestListenerStats(t *testing.T) {
 	defer cancel()
 	clock := timeshim.NewFake(time.Now())
 	cfg := mpConfig()
-	cfg.ClockDomain = NewClockDomain(clock)
+	cfg.Runtime.ClockDomain = NewClockDomain(clock)
 	const firstTimeout = time.Second
-	lst := mustNewListener(&ListenerConfig{FirstRecordTimeout: firstTimeout, Config: cfg})
+	lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{FirstRecordTimeout: firstTimeout}, Config: cfg})
 	defer func() { _ = lst.Close() }()
 
 	handle := func(nc net.Conn) <-chan error {
@@ -40,12 +42,13 @@ func TestListenerStats(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
+		waitPendingEmpty(t, ctx, lst)
 	}
 
 	// A session.
 	a, b := tcpPair(t)
 	done := handle(b)
-	c, err := Client(ctx, a, mpConfig())
+	c, err := Start(ctx, NetPipe(a), RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +109,7 @@ func TestListenerStats(t *testing.T) {
 	_, _ = a1.Write([]byte("not a client hello"))
 	_ = a1.Close()
 	<-served
+	waitPendingEmpty(t, ctx, lst)
 
 	// After Close every carrier is refused.
 	_ = lst.Close()
@@ -118,6 +122,24 @@ func TestListenerStats(t *testing.T) {
 	want := ListenerStats{Sessions: 1, Joins: 1, SetupFailures: 1, Rejected: 1, Refused: 1, TimedOut: 1, PeakPending: 1}
 	if got != want {
 		t.Fatalf("stats %+v, want %+v", got, want)
+	}
+}
+
+// waitPendingEmpty waits for the slots of a refused carrier, which its
+// parameter write may hold past the return of HandlePipe.
+func waitPendingEmpty(t *testing.T, ctx context.Context, l *Listener) {
+	t.Helper()
+	for {
+		l.pmu.Lock()
+		n := l.pending.Total()
+		l.pmu.Unlock()
+		if n == 0 {
+			return
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("setup still holds %d pending slots", n)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -179,4 +201,26 @@ func TestEarlyJoinWaitCancelled(t *testing.T) {
 	if got := e.lst.Stats(); got != want {
 		t.Fatalf("stats %+v, want %+v", got, want)
 	}
+}
+
+// A join sent in early data whose handshake outlasts the listener's limit
+// counts as timed out, and nowhere else.
+func TestEarlyJoinWaitTimedOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newMemMPEnv(t, mpConfig(), mpConfig())
+		want := e.lst.Stats()
+		want.TimedOut++
+		cli, srv := net.Pipe()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { _, _ = e.client.AddPipe(ctx, NetPipe(cli), PipeOptions{}) }()
+		half := &earlyHalf{Conn: srv, asked: make(chan struct{})}
+		start := time.Now()
+		if err := e.lst.HandlePipe(ctx, PipeIO{R: srv, W: half}, PipeHint{}); err == nil {
+			t.Fatal("a join was taken before its handshake completed")
+		}
+		if got := e.lst.Stats(); got != want || time.Since(start) != time.Duration(core.DefaultHandshakeTimeout) {
+			t.Fatalf("stats %+v after %v, want %+v", got, time.Since(start), want)
+		}
+	})
 }

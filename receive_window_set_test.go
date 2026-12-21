@@ -16,17 +16,17 @@ func receiveWindowPart(t *testing.T) *Stream {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 	scfg := mpConfig()
-	scfg.InitialStreamReceiveWindow = 32 << 10
-	scfg.MaxStreamReceiveWindow = 64 << 10
+	scfg.Windows.InitialStreamReceiveWindow = 32 << 10
+	scfg.Windows.MaxStreamReceiveWindow = 64 << 10
 	e := newMPEnv(t, mpConfig(), scfg)
-	st, err := e.client.OpenStreamSync(ctx)
+	st, err := e.client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	as, err := e.server.AcceptStream(ctx)
+	as, err := e.server.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -47,14 +47,14 @@ func RunBulkShaped(b *testing.B, factory ShaperFactory) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		st, err := srv.AcceptStream(context.Background())
+		st, err := srv.AcceptBi(context.Background())
 		if err != nil {
 			return
 		}
 		_, _ = io.Copy(io.Discard, st)
 		_ = st.Close()
 	}()
-	st, _ := c.OpenStreamSync(context.Background())
+	st, _ := c.OpenBi(context.Background())
 	buf := make([]byte, 64<<10)
 	b.SetBytes(int64(len(buf)))
 	w0, ok := writeCalls()
@@ -77,14 +77,14 @@ func BenchmarkBulkTCP1M(b *testing.B) {
 	a, s := tcpPair(b)
 	c, srv := pair(b, a, s, nil, nil)
 	go func() {
-		st, err := srv.AcceptStream(context.Background())
+		st, err := srv.AcceptBi(context.Background())
 		if err != nil {
 			return
 		}
 		_, _ = io.Copy(io.Discard, st)
 		_ = st.Close()
 	}()
-	st, _ := c.OpenStreamSync(context.Background())
+	st, _ := c.OpenBi(context.Background())
 	buf := make([]byte, 1<<20)
 	b.SetBytes(int64(len(buf)))
 	b.ResetTimer()
@@ -101,7 +101,7 @@ func BenchmarkBulkTCP1M(b *testing.B) {
 func BenchmarkShapingTimerPrecision(b *testing.B) {
 	a, peer := tcpPair(b)
 	cover := shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20, PerSec: 4096}
-	cfg := &Config{ShapingPreciseTimer: true, ShapingLimits: coverLimits(cover)}
+	cfg := &Config{Shaping: ShapingConfig{PreciseTimer: true, Limits: coverLimits(cover)}}
 	c, _ := pair(b, a, peer, cfg, nil)
 	const every = 10 * time.Millisecond
 	samples := b.N + 1

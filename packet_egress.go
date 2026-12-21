@@ -6,6 +6,7 @@ import (
 	"runtime"
 
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // PacketEgressForms is a set of representations allowed on a candidate.
@@ -41,7 +42,7 @@ type PacketEgressPolicy struct {
 }
 
 // SetPacketEgressPolicy replaces the outgoing policy for packet writes
-// and for DATAGRAM ingress forwarded to s by SplicePackets. The policy is
+// and for DATAGRAM ingress forwarded to s by helpers.SplicePackets. The policy is
 // copied. Nil restores ordinary packet routing. An empty candidate list
 // refuses data packets. Writes with PacketStreamOnly and reliable splice
 // input continue to use the reliable stream. Guarded DATAGRAMs use only the
@@ -49,7 +50,7 @@ type PacketEgressPolicy struct {
 // Replacing the policy can discard data still queued under the old policy.
 // It is a Go-only local extension with no wire effect; packets under it
 // still pass every datagram gate: the OPEN fence, the copy budget, their
-// deadline and DatagramSendBytes.
+// deadline and Datagram.SendBytes.
 func (s *Stream) SetPacketEgressPolicy(policy *PacketEgressPolicy) error {
 	if !s.ok() {
 		return net.ErrClosed
@@ -71,7 +72,7 @@ func (s *Stream) SetPacketEgressPolicy(policy *PacketEgressPolicy) error {
 			}
 		}
 	}
-	return s.h.do(func(session *core.Session) error {
-		return session.SetPacketEgressPolicy(s.h.st, p)
+	return streamref.Get(s).do(func(session *core.Session) error {
+		return session.SetPacketEgressPolicy(streamref.Get(s).st, p)
 	})
 }

@@ -6,12 +6,12 @@ import (
 	"testing/synctest"
 )
 
-func TestDirectionalSchedulerUsesOnlyLocalSendPolicy(t *testing.T) {
+func TestSchedulerUsesOnlyLocalSendPolicy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		placed := make(chan Event, 8)
 		cfg := mpConfig()
-		cfg.ReceiveScheduler = SchedulerSessionAffinity()
-		cfg.Tracer = &Tracer{StreamEvents: true, Event: func(_ SessionID, ev Event) {
+		cfg.Scheduling.ReceiveScheduler = SchedulerSessionAffinity()
+		cfg.Hooks.Tracer = &Tracer{StreamEvents: true, Event: func(_ SessionID, ev Event) {
 			if ev.Kind == EventStreamPlaced {
 				select {
 				case placed <- ev:
@@ -21,22 +21,22 @@ func TestDirectionalSchedulerUsesOnlyLocalSendPolicy(t *testing.T) {
 		}}
 		e := newMemMPEnv(t, cfg, mpConfig())
 		standby := e.addPipe(t, PipeOptions{SendPriority: Set(uint64(1)), SendStandby: Set(true)})
-		if s, err := e.client.DirectionalScheduler(DirectionReceiveOnly); err != nil || s != SchedulerSessionAffinity() {
+		if s, err := e.client.Tuning().Scheduler(DirectionReceiveOnly); err != nil || s != SchedulerSessionAffinity() {
 			t.Fatalf("initial receive scheduler: %v, %v", s, err)
 		}
-		if err := e.client.SetDirectionalScheduler(DirectionSendOnly, SchedulerSpreadRoundRobin()); err != nil {
+		if err := e.client.Tuning().SetScheduler(DirectionSendOnly, SchedulerSpreadRoundRobin()); err != nil {
 			t.Fatal(err)
 		}
-		if err := e.client.SetDirectionalScheduler(DirectionReceiveOnly, SchedulerSpreadETA()); err != nil {
+		if err := e.client.Tuning().SetScheduler(DirectionReceiveOnly, SchedulerSpreadETA()); err != nil {
 			t.Fatal(err)
 		}
-		if s, err := e.client.DirectionalScheduler(DirectionReceiveOnly); err != nil || s != SchedulerSpreadETA() {
+		if s, err := e.client.Tuning().Scheduler(DirectionReceiveOnly); err != nil || s != SchedulerSpreadETA() {
 			t.Fatalf("receive scheduler: %v, %v", s, err)
 		}
-		if e.client.Scheduler() != SchedulerSpreadRoundRobin() || e.server.Scheduler() != SchedulerAffinity() {
+		if checkedScheduler(t, e.client) != SchedulerSpreadRoundRobin() || checkedScheduler(t, e.server) != SchedulerAffinity() {
 			t.Fatal("receive preference changed a send scheduler")
 		}
-		stream, err := e.client.OpenUniStream()
+		stream, err := e.client.TryOpenUni()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,7 +46,7 @@ func TestDirectionalSchedulerUsesOnlyLocalSendPolicy(t *testing.T) {
 		if err := stream.Close(); err != nil {
 			t.Fatal(err)
 		}
-		received, err := e.server.AcceptUniStream(t.Context())
+		received, err := e.server.AcceptUni(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -57,7 +57,7 @@ func TestDirectionalSchedulerUsesOnlyLocalSendPolicy(t *testing.T) {
 		synctest.Wait()
 		select {
 		case ev := <-placed:
-			if ev.PipeID != 0 || ev.StreamID != testStreamID(t, stream) {
+			if ev.PipeID != 0 || ev.StreamID != testPinID(t, stream) {
 				t.Fatalf("placement %+v with standby pipe %v", ev, standby.ID())
 			}
 		default:

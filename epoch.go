@@ -7,7 +7,8 @@ import "net"
 // exchange is reported by EventEpochCommitted and EventEpochDeleted. It fails
 // with ErrNotNegotiated when multipath is not in use and with ErrJoinPending
 // before the session has its join keys.
-func (c *Conn) AdvanceEpoch() error {
+func (view Security) AdvanceEpoch() error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -18,7 +19,8 @@ func (c *Conn) AdvanceEpoch() error {
 }
 
 // Epoch is the epoch new local joins use.
-func (c *Conn) Epoch() uint64 {
+func (view Security) Epoch() uint64 {
+	c := view.c
 	if !c.ok() {
 		return 0
 	}

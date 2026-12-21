@@ -311,7 +311,7 @@ func (w *recWriter) renderLayout(g *ordinaryGroup, l *ordinaryLayout, inc int) {
 	w.b.n, w.budget = g.startBytes, g.budget
 	w.open, w.rendering = false, true
 	w.elicit, w.dataOut, w.controlOut, w.setup = false, false, false, false
-	w.recordOwn = 0
+	w.recordOwn, w.recordPaced = 0, 0
 	w.flags = 0
 	boundCover := w.mergeCover
 	coverID := ps.req.ID
@@ -562,6 +562,7 @@ const (
 	flagPingResponse
 	flagPipePing
 	flagEpoch
+	flagStream
 )
 
 func controlRecordFlags(t uint64) recordFlags {

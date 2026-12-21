@@ -11,7 +11,9 @@ import (
 	"testing/synctest"
 
 	"github.com/djylb/netx/wsconn"
+	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 )
 
 // countConn records the writes to a connection.
@@ -108,7 +110,7 @@ func TestWriteMessages(t *testing.T) {
 	srv, cli, cc := countedPair(t)
 	msgs := [][]byte{[]byte("one"), {}, bytes.Repeat([]byte{9}, zmux.MaxRecordSize), []byte("four")}
 	written := make(chan error, 1)
-	go func() { written <- cli.W.(zmux.MessageBatchWriter).WriteMessages(msgs) }()
+	go func() { written <- cli.W.(adapter.MessageBatchWriter).WriteMessages(msgs) }()
 	r := srv.R.(zmux.MessageReader)
 	for _, m := range msgs {
 		got, err := r.ReadMessage(zmux.MaxRecordSize)
@@ -136,20 +138,23 @@ func TestHoldFirstFlightWebSocket(t *testing.T) {
 		ctx := testContext(t)
 		srv, cli, cc := countedPair(t)
 		cfg := mpConfig()
-		cfg.EarlyData = zmux.EarlyData{PlainQMux: true, HoldFirstFlight: true}
+		cfg.Runtime.ClockDomain = zmux.NewClockDomain(timeshim.Real)
+		cfg.Security.EarlyData = zmux.EarlyData{PlainQMux: true, HoldFirstFlight: true}
 		c, err := zmux.Start(ctx, cli, zmux.RoleClient, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		sch := make(chan *zmux.Conn, 1)
 		go func() {
-			s, err := zmux.Start(ctx, srv, zmux.RoleServer, singlePipe(mpConfig()))
+			scfg := singlePipe(mpConfig())
+			scfg.Runtime.ClockDomain = cfg.Runtime.ClockDomain
+			s, err := zmux.Start(ctx, srv, zmux.RoleServer, scfg)
 			if err != nil {
 				t.Error(err)
 			}
 			sch <- s
 		}()
-		st, err := c.OpenStream()
+		st, err := c.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,14 +168,14 @@ func TestHoldFirstFlightWebSocket(t *testing.T) {
 		if n := len(cc.log()); n != 0 {
 			t.Fatalf("%d writes before the release", n)
 		}
-		c.ReleaseFirstFlight()
+		c.Security().ReleaseFirstFlight()
 		s := <-sch
 		if s == nil {
 			_ = c.Close()
 			return
 		}
 		defer closeBoth(c, s)
-		ss, err := s.AcceptStream(ctx)
+		ss, err := s.AcceptBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -190,7 +195,7 @@ func TestHoldFirstFlightWebSocket(t *testing.T) {
 // time, as before.
 type plainCarrier struct {
 	zmux.MessageReader
-	zmux.MessageWriter
+	adapter.MessageWriter
 	io interface {
 		Read([]byte) (int, error)
 		Write([]byte) (int, error)
@@ -209,7 +214,7 @@ func TestBatchInterop(t *testing.T) {
 	cr := cli.W.(*carrier)
 	pc := &plainCarrier{MessageReader: cr, MessageWriter: cr, io: cr}
 	cli = zmux.PipeIO{R: pc, W: pc, Framing: zmux.FramingRecords, Carrier: zmux.CarrierWebSocket}
-	if _, ok := cli.W.(zmux.MessageBatchWriter); ok {
+	if _, ok := cli.W.(adapter.MessageBatchWriter); ok {
 		t.Fatal("plain carrier batches")
 	}
 	sch := make(chan *zmux.Conn, 1)
@@ -237,6 +242,6 @@ func TestBatchInterop(t *testing.T) {
 // singlePipe is cfg for a server session without a Listener, which takes
 // no joins: no multipath and no resume.
 func singlePipe(cfg *zmux.Config) *zmux.Config {
-	cfg.SessionPolicy.Limits.SteadyAttachments, cfg.ResumeTimeout = 0, 0
+	cfg.Multipath.SteadyAttachments, cfg.Multipath.ResumeTimeout = 0, 0
 	return cfg
 }

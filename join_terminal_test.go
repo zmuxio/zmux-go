@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/djylb/timeshim"
+	"github.com/zmuxio/zmux-go/internal/carrierstats"
+	"github.com/zmuxio/zmux-go/internal/core"
 )
 
 // A ready channel is a wakeup. Neither the wakeup selected nor a late
@@ -84,6 +86,9 @@ type joinFailureConn struct {
 }
 
 func (f *joinFailureConn) Write(p []byte) (int, error) {
+	if cls, _ := core.Classify(p, MaxRecordSize); cls == core.ClassSession {
+		return f.Conn.Write(p)
+	}
 	if f.reply {
 		return 0, f.err
 	}
@@ -104,12 +109,12 @@ func TestAuthorizedJoinCarrierFailure(t *testing.T) {
 				reports := make(chan error, 2)
 				rejected := make(chan string, 1)
 				cfg := mpConfig()
-				cfg.JoinReport = func(_ *Conn, r JoinReport) { reports <- r.Err }
+				cfg.Hooks.JoinReport = func(_ *Conn, r JoinReport) { reports <- r.Err }
 				e := newMemMPEnvOn(t, mpConfig(), &ListenerConfig{Config: cfg, OnReject: func(i RejectInfo) RejectAction {
 					rejected <- i.Reason
 					return RejectClose
 				}})
-				e.lst.Drain("") // no provisional parameter write on this carrier
+				e.lst.Drain("")
 				x, y := net.Pipe()
 				failure := errors.New("carrier failed during Join")
 				p := NetPipe(&joinFailureConn{Conn: y, reply: phase == "reply", err: failure})
@@ -132,4 +137,36 @@ func TestAuthorizedJoinCarrierFailure(t *testing.T) {
 			})
 		})
 	}
+}
+
+// preparePipe samples the carrier after ReadConfirm and before publication.
+type delayedAttachConn struct {
+	net.Conn
+	expire func()
+}
+
+func (c *delayedAttachConn) CarrierSampler() *carrierstats.Sampler {
+	c.expire()
+	return nil
+}
+
+func TestAcceptedConfirmBeforeAttachment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := timeshim.NewFake(time.Now())
+		due := clk.Now().Add(time.Second)
+		cfg := mpConfig()
+		cfg.Runtime.ClockDomain = NewClockDomain(clk)
+		cfg.Timeouts.JoinTimeout = time.Second
+		e := newMemMPEnv(t, mpConfig(), cfg)
+		cleanupFakeMPEnv(t, e, clk)
+		x, y := net.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			done <- e.lst.HandlePipe(t.Context(), NetPipe(&delayedAttachConn{y, func() { clk.AdvanceTo(due) }}), PipeHint{})
+		}()
+		_, err := e.client.AddPipe(t.Context(), NetPipe(x), PipeOptions{})
+		if got := <-done; got != nil || err != nil || clk.Now().Before(due) {
+			t.Fatalf("handle %v, add %v, time %v", got, err, clk.Now())
+		}
+	})
 }

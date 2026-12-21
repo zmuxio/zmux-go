@@ -48,7 +48,7 @@ func TestWriteFailureLetsInboundCloseDecide(t *testing.T) {
 	g := &gatedCarrier{c: x, failed: make(chan struct{})}
 	srv := make(chan *Conn, 1)
 	go func() {
-		s, err := Server(ctx, y, nil)
+		s, err := Start(ctx, NetPipe(y), RoleServer, nil)
 		if err != nil {
 			t.Error(err)
 		}
@@ -65,7 +65,7 @@ func TestWriteFailureLetsInboundCloseDecide(t *testing.T) {
 	g.armed.Store(true)
 	closed := make(chan error, 1)
 	go func() { closed <- s.CloseWithError(9, "bye") }()
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err == nil {
 		_, _ = st.Write([]byte("x")) // the write that fails first
 	}

@@ -13,7 +13,7 @@ func TestJoinTimeoutIndependent(t *testing.T) {
 		hto, jto, want time.Duration
 	}{{0, 0, DefaultJoinTimeout}, {-1, 0, DefaultJoinTimeout}, {time.Second, 0, DefaultJoinTimeout},
 		{-1, 2 * time.Second, 2 * time.Second}, {time.Second, 3 * time.Second, 3 * time.Second}} {
-		cfg := &Config{HandshakeTimeout: c.hto, JoinTimeout: c.jto}
+		cfg := &Config{Timeouts: Timeouts{HandshakeTimeout: c.hto, JoinTimeout: c.jto}}
 		cc, err := cfg.coreConfig(0, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -22,7 +22,7 @@ func TestJoinTimeoutIndependent(t *testing.T) {
 			t.Errorf("HandshakeTimeout %v JoinTimeout %v: %v, want %v", c.hto, c.jto, got, c.want)
 		}
 	}
-	if _, err := (&Config{JoinTimeout: -1}).coreConfig(0, 0); !errors.Is(err, ErrInvalidConfig) {
+	if _, err := (&Config{Timeouts: Timeouts{JoinTimeout: -1}}).coreConfig(0, 0); !errors.Is(err, ErrInvalidConfig) {
 		t.Errorf("negative JoinTimeout: %v", err)
 	}
 }

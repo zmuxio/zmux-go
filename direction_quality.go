@@ -13,15 +13,15 @@ import (
 var ErrStaleDecision = errors.New("zmux: stale_decision")
 
 // LoadEvidence identifies an interval-wide constraint on delivery.
-type LoadEvidence = core.LoadEvidence
+type LoadEvidence core.LoadEvidence
 
 // Load classifications for a delivery window.
 const (
-	LoadUnknown            = core.LoadUnknown
-	LoadApplicationLimited = core.LoadApplicationLimited
-	LoadCreditLimited      = core.LoadCreditLimited
-	LoadLocallyLimited     = core.LoadLocallyLimited
-	LoadBacklogged         = core.LoadBacklogged
+	LoadUnknown            = LoadEvidence(core.LoadUnknown)
+	LoadApplicationLimited = LoadEvidence(core.LoadApplicationLimited)
+	LoadCreditLimited      = LoadEvidence(core.LoadCreditLimited)
+	LoadLocallyLimited     = LoadEvidence(core.LoadLocallyLimited)
+	LoadBacklogged         = LoadEvidence(core.LoadBacklogged)
 )
 
 // QualityReference identifies the binding, direction, generation and validity
@@ -88,11 +88,12 @@ type DirectionQuality struct {
 	Delivery        *QualityMeasurement[float64]
 	DeliveredBytes  uint64
 	LoadMeasurement *QualityMeasurement[LoadEvidence]
-	PhysicalLoss    *CarrierLoss
-	LossReference   QualityReference
-	Reference       QualityReference
-	Advisory        PipePathQualityReason
-	Load            LoadEvidence
+	// PhysicalLoss has its own interval and expiry, independent of Delivery.
+	PhysicalLoss  *CarrierLoss
+	LossReference QualityReference
+	Reference     QualityReference
+	Advisory      PipePathQualityReason
+	Load          LoadEvidence
 }
 
 // AttachmentQuality projects the present directions of one member attachment.
@@ -108,8 +109,8 @@ func qualityMeasurement[T any](ref QualityReference, value T, at, until time.Tim
 
 type directionLossView struct {
 	local  map[CarrierID]*CarrierLoss
-	peer   map[CarrierID]core.PeerPhysicalLoss
-	shared map[CarrierID]*CarrierLoss
+	peer   map[core.LossScope]core.PeerPhysicalLoss
+	shared map[core.LossScope]*CarrierLoss
 }
 
 func (c *Conn) attachmentQualityLocked(member MemberID, pipe PipeID, physical *directionLossView) AttachmentQuality {
@@ -134,10 +135,10 @@ func (c *Conn) attachmentQualityLocked(member MemberID, pipe PipeID, physical *d
 	c.projectSendQuality(d, ref, m, now, window, core.DirectionEvidence)
 	if pd := c.pipes.get(uint64(pipe)); pd != nil && pd.sampler != nil {
 		obs := carrierstats.Cached(pd.sampler)
-		loss, seen := physical.local[obs.ID]
+		loss, seen := physical.local[CarrierID(obs.ID)]
 		if !seen {
 			loss = physicalLoss(obs, window, c.clk.wall(now))
-			physical.local[obs.ID] = loss
+			physical.local[CarrierID(obs.ID)] = loss
 		}
 		d.PhysicalLoss = loss
 		if loss != nil {
@@ -152,14 +153,14 @@ func (c *Conn) receiveQualityLocked(ref QualityReference, health core.DirectionH
 	d := &DirectionQuality{Health: c.clk.directionHealth(health), Generation: health.Generation, Reference: ref}
 	q := c.s.ReceiveDirectionQuality(uint64(ref.pipe))
 	c.projectReceiveQuality(d, ref, q, now, window, core.DirectionEvidence)
-	if loss := physical.peer[q.Carrier]; loss.Sequence != 0 && now < loss.End.Add(core.Duration(window)) {
+	if loss := physical.peer[q.LossScope]; loss.Sequence != 0 && now < loss.End.Add(core.Duration(window)) {
 		if physical.shared == nil {
-			physical.shared = make(map[CarrierID]*CarrierLoss)
+			physical.shared = make(map[core.LossScope]*CarrierLoss)
 		}
-		d.PhysicalLoss = physical.shared[q.Carrier]
+		d.PhysicalLoss = physical.shared[q.LossScope]
 		if d.PhysicalLoss == nil {
 			d.PhysicalLoss = c.peerCarrierLoss(loss, window)
-			physical.shared[q.Carrier] = d.PhysicalLoss
+			physical.shared[q.LossScope] = d.PhysicalLoss
 		}
 		d.LossReference = peerLossReference(ref, loss, d.PhysicalLoss)
 	}
@@ -206,7 +207,7 @@ func (c *Conn) projectSendQuality(d *DirectionQuality, ref QualityReference, m c
 		d.MinimumRTT = qualityMeasurement(ref.withField(core.MinimumRTTEvidence, m.MinimumVersion), time.Duration(m.Minimum), c.clk.wall(m.MinimumAt), c.clk.wall(m.MinimumExpiry), 0)
 	}
 	if projectsField(field, core.DeliveryEvidence) && m.Delivery.Interval > 0 && now < m.DeliveryExpiry {
-		d.Load, d.DeliveredBytes = m.Delivery.Load, m.Delivery.Bytes
+		d.Load, d.DeliveredBytes = LoadEvidence(m.Delivery.Load), m.Delivery.Bytes
 		d.Delivery = qualityMeasurement(ref.withField(core.DeliveryEvidence, m.DeliveryVersion), m.Delivery.BytesPerSecond, c.clk.wall(m.Delivery.End), c.clk.wall(m.DeliveryExpiry), time.Duration(m.Delivery.Interval))
 		d.LoadMeasurement = qualityMeasurement(ref.withField(core.DeliveryEvidence, m.DeliveryVersion), d.Load, d.Delivery.At, d.Delivery.ValidUntil, d.Delivery.Interval)
 	}
@@ -226,9 +227,9 @@ func (c *Conn) projectReceiveQuality(d *DirectionQuality, ref QualityReference, 
 	if sample := q.Delivery; projectsField(field, core.DeliveryEvidence) && q.HasDelivery && now < sample.End.Add(core.Duration(window)) {
 		at, until := c.clk.wall(sample.End), c.clk.wall(sample.End.Add(core.Duration(window)))
 		interval := time.Duration(sample.Interval)
-		d.Load, d.DeliveredBytes = sample.Load, sample.Bytes
+		d.Load, d.DeliveredBytes = LoadEvidence(sample.Load), sample.Bytes
 		d.Delivery = qualityMeasurement(peer.withField(core.DeliveryEvidence, q.Sequence), sample.BytesPerSecond, at, until, interval)
-		d.LoadMeasurement = qualityMeasurement(peer.withField(core.LoadEvidenceField, q.Sequence), sample.Load, at, until, interval)
+		d.LoadMeasurement = qualityMeasurement(peer.withField(core.LoadEvidenceField, q.Sequence), LoadEvidence(sample.Load), at, until, interval)
 	}
 }
 
@@ -240,7 +241,7 @@ func localLossReference(ref QualityReference, loss *CarrierLoss) QualityReferenc
 }
 
 func (c *Conn) peerCarrierLoss(loss core.PeerPhysicalLoss, window time.Duration) *CarrierLoss {
-	return &CarrierLoss{CarrierID: loss.Carrier,
+	return &CarrierLoss{CarrierID: CarrierID(loss.Carrier),
 		Source: CarrierSourceUnknown, EvidenceSource: QualityPeer,
 		SampledAt: c.clk.wall(loss.End), ValidUntil: c.clk.wall(loss.End.Add(core.Duration(window))),
 		Interval: time.Duration(loss.End.Sub(loss.Start)), Sent: loss.Sent, Lost: loss.Lost}
@@ -279,7 +280,7 @@ func (sc *SessionControl) checkQualityLocked(t SessionTarget, accept bool) error
 func (sc *SessionControl) validQualityReferenceLocked(ref QualityReference, now time.Time) bool {
 	c := sc.c
 	if ref.bindingID != sc.identity || ref.binding != sc.view.BindingGeneration ||
-		c.s.MemberOf(uint64(ref.pipe)) != ref.member || !ref.until.IsZero() && !now.Before(ref.until) {
+		MemberID(c.s.MemberOf(uint64(ref.pipe))) != ref.member || !ref.until.IsZero() && !now.Before(ref.until) {
 		return false
 	}
 	if c.s.SessionPolicy().Revision != ref.policy || c.s.AuthGeneration() != ref.authorization {
@@ -319,7 +320,7 @@ func (sc *SessionControl) validQualityReferenceLocked(ref QualityReference, now 
 }
 
 func (r QualityReference) matchesLoss(obs carrierstats.Observation) bool {
-	return obs.ID == r.carrier && obs.Generation == r.counterGeneration &&
+	return CarrierID(obs.ID) == r.carrier && obs.Generation == r.counterGeneration &&
 		obs.Known && obs.Interval > 0 && obs.LossVersion == r.version
 }
 
@@ -345,7 +346,7 @@ type bindingObservation struct {
 }
 
 func (sc *SessionControl) observeMemberLocked(o core.QualityObservation) *bindingObservation {
-	if f := sc.feedback[o.Member]; f != nil {
+	if f := sc.feedback[MemberID(o.Member)]; f != nil {
 		return &bindingObservation{cache: sc.ctl.cache, key: f.key, observation: CarrierObservation{At: sc.c.clk.wall(o.At), RTT: time.Duration(o.RTT), HasRTT: o.HasRTT, Rate: o.Rate, ValidFor: time.Duration(o.ValidFor)}}
 	}
 	return nil
@@ -362,3 +363,5 @@ func (sc *SessionControl) observeQualityLocked() {
 		sc.observeMemberLocked(o).record()
 	}
 }
+
+func (x LoadEvidence) String() string { return core.LoadEvidence(x).String() }

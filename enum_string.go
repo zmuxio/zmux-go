@@ -2,7 +2,11 @@
 
 package zmux
 
-import "strconv"
+import (
+	"strconv"
+
+	"github.com/zmuxio/zmux-go/internal/enum"
+)
 
 // String returns the name of x, or AdmissionStage(n) for a value without one.
 func (x AdmissionStage) String() string {
@@ -93,7 +97,7 @@ func (x DatagramCarrierMode) String() string {
 	case DatagramRequireNative:
 		return "require_native"
 	}
-	if s := setString(uint64(x), []string{0: "prefer_native", 1: "require_native"}); s != "" {
+	if s := enum.Set(uint64(x), []string{0: "prefer_native", 1: "require_native"}); s != "" {
 		return s
 	}
 	return "DatagramCarrierMode(" + strconv.FormatUint(uint64(x), 10) + ")"
@@ -144,7 +148,7 @@ func (x HoldSource) String() string {
 	case HoldPeer:
 		return "peer"
 	}
-	if s := setString(uint64(x), []string{0: "local", 1: "peer"}); s != "" {
+	if s := enum.Set(uint64(x), []string{0: "local", 1: "peer"}); s != "" {
 		return s
 	}
 	return "HoldSource(" + strconv.FormatUint(uint64(x), 10) + ")"
@@ -169,7 +173,7 @@ func (x OpenStage) String() string {
 	case OpenJoin:
 		return "join"
 	}
-	if s := setString(uint64(x), []string{0: "bootstrap", 1: "join"}); s != "" {
+	if s := enum.Set(uint64(x), []string{0: "bootstrap", 1: "join"}); s != "" {
 		return s
 	}
 	return "OpenStage(" + strconv.FormatUint(uint64(x), 10) + ")"
@@ -227,59 +231,6 @@ func (x Role) String() string {
 	return "Role(" + strconv.FormatUint(uint64(x), 10) + ")"
 }
 
-// String returns the name of x, or SpliceAction(n) for a value without one.
-func (x SpliceAction) String() string {
-	switch x {
-	case SpliceForward:
-		return "forward"
-	case SpliceDrop:
-		return "drop"
-	case SpliceResetByHook:
-		return "reset_by_hook"
-	}
-	return "SpliceAction(" + strconv.FormatUint(uint64(x), 10) + ")"
-}
-
-// String returns the name of x, or SpliceMirrorPhase(n) for a value without one.
-func (x SpliceMirrorPhase) String() string {
-	switch x {
-	case SpliceMirrorInput:
-		return "input"
-	case SpliceMirrorOutput:
-		return "output"
-	case SpliceMirrorDrop:
-		return "drop"
-	}
-	if s := setString(uint64(x), []string{0: "input", 1: "output", 2: "drop"}); s != "" {
-		return s
-	}
-	return "SpliceMirrorPhase(" + strconv.FormatUint(uint64(x), 10) + ")"
-}
-
-// String returns the name of x, or SpliceOrigin(n) for a value without one.
-func (x SpliceOrigin) String() string {
-	switch x {
-	case SpliceReceived:
-		return "received"
-	case SpliceInjected:
-		return "injected"
-	}
-	return "SpliceOrigin(" + strconv.FormatUint(uint64(x), 10) + ")"
-}
-
-// String returns the name of x, or SpliceUnitKind(n) for a value without one.
-func (x SpliceUnitKind) String() string {
-	switch x {
-	case SpliceStream:
-		return "stream"
-	case SpliceCapsule:
-		return "capsule"
-	case SpliceDatagram:
-		return "datagram"
-	}
-	return "SpliceUnitKind(" + strconv.FormatUint(uint64(x), 10) + ")"
-}
-
 // String returns the name of x, or StreamErrorKind(n) for a value without one.
 func (x StreamErrorKind) String() string {
 	switch x {
@@ -288,7 +239,7 @@ func (x StreamErrorKind) String() string {
 	case StreamErrorStopped:
 		return "stopped"
 	}
-	if s := setString(uint64(x), []string{0: "reset", 1: "stopped"}); s != "" {
+	if s := enum.Set(uint64(x), []string{0: "reset", 1: "stopped"}); s != "" {
 		return s
 	}
 	return "StreamErrorKind(" + strconv.FormatUint(uint64(x), 10) + ")"
@@ -303,23 +254,4 @@ func (x Switch) String() string {
 		return "off"
 	}
 	return "Switch(" + strconv.FormatInt(int64(x), 10) + ")"
-}
-
-// setString names the set bits of x by names (index: bit), joined with "|";
-// "" when a set bit has no name.
-func setString(x uint64, names []string) string {
-	var s string
-	for i := 0; x != 0; i, x = i+1, x>>1 {
-		if x&1 == 0 {
-			continue
-		}
-		if i >= len(names) || names[i] == "" {
-			return ""
-		}
-		if s != "" {
-			s += "|"
-		}
-		s += names[i]
-	}
-	return s
 }

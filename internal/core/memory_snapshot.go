@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sync"
 )
 
 type allowanceKind uint8
@@ -11,6 +12,7 @@ type allowanceKind uint8
 const (
 	coreAllowance allowanceKind = iota
 	datagramAllowance
+	historyGrowth
 )
 
 type reserveTotals struct {
@@ -55,7 +57,7 @@ func (a *budgetAllowance) replaceGrant(old, next, floor, credit, prepaid int64, 
 
 	live := uint64((floor - next) - (a.floor - old))
 	switch a.kind {
-	case coreAllowance:
+	case coreAllowance, historyGrowth:
 		// Core backing is the remainder after the carrier share.
 	case datagramAllowance:
 		r.datagram += live
@@ -108,9 +110,10 @@ type SessionMemory struct {
 
 type MemorySnapshot struct {
 	SessionMemory
-	Limit                                  int64
-	Pressure                               bool
-	Sequence, PressureCoalesced, IdleCache uint64
+	Limit                                                            int64
+	Pressure                                                         bool
+	Sequence, PressureCoalesced, IdleCache                           uint64
+	WaitingConsumers, WaitingObservers, OfferedBytes, ProtectedBytes uint64
 }
 
 func (s *Session) logicalCut() logicalMemory {
@@ -138,6 +141,11 @@ func (s *Session) PublishMemory() {
 	b := s.cfg.Budget
 	if s.sendMemory == nil {
 		return
+	}
+	// Warm receive indexes can reuse prepaid space. Never carry
+	// a shared charge for spare entries across owner turns.
+	if m := &s.conn.rx; m.recvIndex != nil && m.account != nil && m.account.memory != nil && m.account.memory.available.Load() < 0 {
+		m.trimSpare()
 	}
 	next := s.logicalCut()
 	old := logicalMemory{outstanding: s.initConnWin}
@@ -213,9 +221,15 @@ func (s *Session) BeginMemory() {
 	}
 }
 
-func (s *Session) CommitMemory() {
+// CommitMemory releases the session before opening the notification cut.
+func (s *Session) CommitMemory(owner *sync.Mutex) {
 	if s != nil && s.sendMemory != nil {
 		defer s.cfg.Budget.cut.RUnlock()
+	}
+	if owner != nil {
+		defer owner.Unlock()
+	}
+	if s != nil {
 		s.PublishMemory()
 	}
 }
@@ -234,6 +248,7 @@ func (b *Budget) Snapshot() MemorySnapshot {
 	v.outstanding = b.outstanding
 	idle, epoch := b.cacheCut()
 	return MemorySnapshot{
+		WaitingConsumers: b.consumers, WaitingObservers: b.watching, OfferedBytes: b.offered, ProtectedBytes: min(b.protected(), b.free()),
 		SessionMemory: b.reserves.snapshot(b.generation+epoch, b.high, b.low, v),
 		Limit:         int64(b.Limit()), Pressure: b.Pressure(), Sequence: b.sequence.Load(), PressureCoalesced: b.notifications.coalescedCount(), IdleCache: idle,
 	}
@@ -295,7 +310,7 @@ func (s *Session) Memory() SessionMemory {
 		lo, carry = bits.Add64(lo, uint64(w.floor+debt(n)), 0)
 		hi += carry
 		switch w.kind {
-		case coreAllowance:
+		case coreAllowance, historyGrowth:
 			// Already included in the session total above.
 		case datagramAllowance:
 			r.datagram = uint64(w.floor - n - descriptor)

@@ -69,10 +69,12 @@ func heapNow() uint64 {
 	return m.HeapAlloc
 }
 
-func fpConfig() *Config { return &Config{MaxIdleTimeout: -1, Liveness: Liveness{KeepAlivePeriod: -1}} }
+func fpConfig() *Config {
+	return &Config{Timeouts: Timeouts{MaxIdleTimeout: -1}, Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}}
+}
 
 func fpMPConfig() *Config {
-	return &Config{MaxIdleTimeout: -1, Liveness: Liveness{KeepAlivePeriod: -1}, SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{PSK: []byte("a pre-shared key of 32 bytes...."), EndToEnd: true}}
+	return &Config{Timeouts: Timeouts{MaxIdleTimeout: -1}, Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}, Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{PSK: []byte("a pre-shared key of 32 bytes...."), EndToEnd: true}}}
 }
 
 func fpPairs(t *testing.T, n int) [][2]*Conn {
@@ -88,13 +90,13 @@ func fpPairsOver(t *testing.T, n int, ln net.Listener) [][2]*Conn {
 		a, b := fpCarrier(t, ln)
 		ch := make(chan *Conn, 1)
 		go func() {
-			s, err := Server(ctx, b, fpConfig())
+			s, err := Start(ctx, NetPipe(b), RoleServer, fpConfig())
 			if err != nil {
 				t.Error(err)
 			}
 			ch <- s
 		}()
-		c, err := Client(ctx, a, fpConfig())
+		c, err := Start(ctx, NetPipe(a), RoleClient, fpConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -127,7 +129,7 @@ func fpMPPairs(t *testing.T, l *Listener, ln net.Listener, n int) [][2]*Conn {
 	for i := range out {
 		a, b := fpCarrier(t, ln)
 		go func() { _ = l.HandlePipe(ctx, NetPipe(b), PipeHint{}) }()
-		c, err := Client(ctx, a, fpMPConfig())
+		c, err := Start(ctx, NetPipe(a), RoleClient, fpMPConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -190,14 +192,14 @@ func fpStreamBatch(t *testing.T, idle time.Duration, measure bool) (before, afte
 	streams := make([][2]*Stream, fpStreams)
 	var buf [1]byte
 	for i := range streams {
-		x, err := c.OpenStreamSync(ctx)
+		x, err := c.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err = x.Write(buf[:]); err != nil {
 			t.Fatal(err)
 		}
-		y, err := s.AcceptStream(ctx)
+		y, err := s.AcceptBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -246,9 +248,9 @@ func TestFootprint(t *testing.T) {
 	// one.
 	warmup := fpPairs(t, fpN)
 	for _, p := range warmup {
-		st, _ := p[0].OpenStreamSync(context.Background())
+		st, _ := p[0].OpenBi(context.Background())
 		_, _ = st.Write([]byte{1})
-		ss, _ := p[1].AcceptStream(context.Background())
+		ss, _ := p[1].AcceptBi(context.Background())
 		_, _ = io.ReadFull(ss, make([]byte, 1))
 	}
 	closePairs(warmup)
@@ -499,7 +501,7 @@ func TestQuietSessionsFireNoTimer(t *testing.T) {
 		before := timerFires.Load()
 		a, b := net.Pipe()
 		cfg := fpConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		pair(t, a, b, cfg, cfg)
 		time.Sleep(time.Second + writerIdle)
 		synctest.Wait()
@@ -522,7 +524,7 @@ func TestStreamHeap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const n = 10000
 		cfg := fpConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		cfg.MaxIncomingStreams = 2 * n
 		a, b := net.Pipe()
 		c, s := pair(t, a, b, cfg, cfg)
@@ -532,14 +534,14 @@ func TestStreamHeap(t *testing.T) {
 		v := make([][2]*Stream, n)
 		var buf [1]byte
 		for i := range v {
-			x, e := c.OpenStreamSync(ctx)
+			x, e := c.OpenBi(ctx)
 			if e != nil {
 				t.Fatal(e)
 			}
 			if _, e = x.Write(buf[:]); e != nil {
 				t.Fatal(e)
 			}
-			y, e := s.AcceptStream(ctx)
+			y, e := s.AcceptBi(ctx)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -578,13 +580,13 @@ func TestStreamHeap(t *testing.T) {
 
 func TestDriverSettingsShared(t *testing.T) {
 	cfg := fpMPConfig()
-	cfg.EarlyData.Remembered = []byte{1}
-	if compileDriverConfig(cfg) != &defaultDriverConfig {
+	cfg.Security.EarlyData.Remembered = []byte{1}
+	if compileDriverConfig(cfg, cfg.handshakeTimeout(), cfg.joinTimeout()) != &defaultDriverConfig {
 		t.Fatal("admission-only fields defeated sharing")
 	}
-	cfg.JoinTimeout = time.Second
-	d := compileDriverConfig(cfg)
-	cfg.JoinTimeout = 2 * time.Second
+	cfg.Timeouts.JoinTimeout = time.Second
+	d := compileDriverConfig(cfg, cfg.handshakeTimeout(), cfg.joinTimeout())
+	cfg.Timeouts.JoinTimeout = 2 * time.Second
 	if d == nil || d == &defaultDriverConfig || d.joinTimeout() != time.Second || d.handshakeTimeout() != cfg.handshakeTimeout() {
 		t.Fatal("driver settings changed after admission")
 	}

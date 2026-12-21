@@ -85,7 +85,6 @@ func (s *Session) offer(st *Stream) {
 // without offering it.
 func (s *Session) stackRejectStream(st *Stream) {
 	st.stackReject = true
-	st.releasedR, st.releasedS = true, true
 	if st.hasS {
 		st.snd.errState = &StreamError{Kind: StreamRejected, StreamID: st.id}
 		s.startReset(st, wire.CodeRejected, false)
@@ -93,9 +92,9 @@ func (s *Session) stackRejectStream(st *Stream) {
 	s.stopRecv(st, wire.CodeRejected)
 }
 
-// AcceptStream pops an offered peer stream; ok is false when none waits.
+// TryAccept pops an offered peer stream; ok is false when none waits.
 // The first call for unidirectional streams raises staged credit.
-func (s *Session) AcceptStream(bidi bool) (*Stream, bool) {
+func (s *Session) TryAccept(bidi bool) (*Stream, bool) {
 	if s.state >= StateClosing {
 		return nil, false // the queue was discarded: accept fails
 	}
@@ -111,6 +110,7 @@ func (s *Session) AcceptStream(bidi bool) (*Stream, bool) {
 		return nil, false
 	}
 	st.accepted = true
+	s.maybeDiscard(st)
 	if len(s.acceptW[t]) > 0 && s.acceptQ[t].n > 0 {
 		s.wake(s.acceptW[t][0])
 	}
@@ -299,9 +299,7 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 	if s.conn.rx.refused {
 		return false, wire.NewError(wire.ExcessiveLoad, "receive backing budget exhausted")
 	}
-	if s.tuneOn() {
-		s.tuneData(st, fresh, raised, end > top)
-	}
+	s.tuneData(st, fresh, raised, end > top)
 	if f.Fin && !r.preDone && s.feat.Preamble && !st.local && end == 0 && !r.stopped {
 		return false, wire.NewError(wire.ProtocolViolation, "opener's sending part has final size 0", "stream", st.id)
 	}
@@ -356,7 +354,7 @@ func (s *Session) recvProgress(st *Stream) {
 	if r.finKnown && r.state == recvSizeKnown && r.arrived.prefix() >= r.final {
 		r.state = recvDataRecvd
 	}
-	if (r.stopped || st.releasedR) && (r.state == recvDataRecvd || r.state == recvResetRecvd) {
+	if r.stopped && (r.state == recvDataRecvd || r.state == recvResetRecvd) {
 		if r.state == recvDataRecvd {
 			r.state = recvDataRead
 		} else {
@@ -434,7 +432,7 @@ func (s *Session) onReset(f *wire.Frame, at bool) (bool, *wire.Error) {
 	if d := r.buf.discardFrom(max64(st.ext.resetRel, r.readOff)); d > 0 {
 		s.bufSub(d)
 	}
-	if r.state != recvDataRead {
+	if !st.recvDone() {
 		r.state = recvResetRecvd
 		r.errState = &StreamError{Kind: StreamReset, StreamID: st.id, Code: st.ext.resetCode, Remote: true,
 			Reliable: st.ext.resetRel}
@@ -466,6 +464,9 @@ func (s *Session) consume(st *Stream, dst []byte, limit int, loan bool, splice *
 	if r.state == recvDataRead {
 		return 0, Span{}, true, nil
 	}
+	if r.state == recvResetRead {
+		return 0, Span{}, false, r.errState
+	}
 	if r.reset {
 		limit = int(min(uint64(limit), st.ext.resetRel-min(st.ext.resetRel, r.readOff)))
 	}
@@ -490,7 +491,7 @@ func (s *Session) consume(st *Stream, dst []byte, limit int, loan bool, splice *
 		if r.drainWait {
 			s.drainRead(st)
 		}
-		if loan || r.reset {
+		if r.reset {
 			return n, data, false, nil
 		}
 	}
@@ -504,12 +505,13 @@ func (s *Session) consume(st *Stream, dst []byte, limit int, loan bool, splice *
 		r.state = recvDataRead
 		s.maybeDiscard(st)
 		s.drainRead(st)
-		return n, Span{}, true, nil
+		// Loan callers receive the final span first and EOF on the next call.
+		return n, data, !loan || n == 0, nil
 	}
 	if n == 0 && s.err != nil {
 		return 0, Span{}, false, s.err
 	}
-	return n, Span{}, false, nil
+	return n, data, false, nil
 }
 
 // Readable reports how many bytes a Read would return now.
@@ -518,7 +520,7 @@ func (s *Session) Readable(st *Stream) uint64 {
 	return r.buf.contiguous(r.readOff) - r.readOff
 }
 
-// Stop abandons the receiving part with code (CancelRead).
+// Stop abandons the receiving part with code (Stop).
 func (s *Session) Stop(st *Stream, code uint64) {
 	if !st.hasR {
 		return
@@ -532,9 +534,11 @@ func (s *Session) Stop(st *Stream, code uint64) {
 func (s *Session) StopInvalidPacket(st *Stream) {
 	r := &st.rcv
 	if st.idSet && st.hasR && !st.discarded && !st.cancelled && !r.stopped && (r.state == recvDataRead || r.state == recvDataRecvd) {
-		s.stopRecv(st, wire.CodePacketError)
-		r.stopped, st.x().stopCode = true, wire.CodePacketError
+		st.x().stopCode = wire.CodePacketError
 		s.queueCtl(st, ctlStop)
+		s.stopRecv(st, wire.CodePacketError)
+		r.stopped = true
+		s.maybeDiscard(st)
 		return
 	}
 	s.Stop(st, wire.CodePacketError)
@@ -565,101 +569,85 @@ func (s *Session) stopRecv(st *Stream, code uint64) {
 	s.dgramChanged(st) // the stream's datagram flow ended with the part
 }
 
-// Release drops every handle: an unfinished sending part is reset with
-// ZMUX_CANCELLED and an unread receiving part stopped with code 0.
-func (s *Session) Release(st *Stream) bool {
-	if st.appReleased() {
-		return false
-	}
-	st.releasedS, st.releasedR = true, true
-	s.release(st)
-	return true
+// StreamObserver retires driver timers and cleanup under the session lock.
+type StreamObserver interface {
+	StreamDirectionsChanged(read, write bool)
 }
 
-// ReleaseSend and ReleaseRecv record that the application is done with
-// one part (closed or cancelled it, read its end or failure); the stream
-// is released (Release) once it is done with both. They report whether
-// that happened now: the application's one record of which parts it
-// still holds.
-func (s *Session) ReleaseSend(st *Stream) bool {
-	if st.releasedS {
-		return false
-	}
-	st.releasedS = true
-	return s.releaseIfDone(st)
-}
+func (st *Stream) SetObserver(o StreamObserver) { st.observer = o }
 
-func (s *Session) ReleaseRecv(st *Stream) bool {
-	if st.releasedR {
-		return false
-	}
-	st.releasedR = true
-	return s.releaseIfDone(st)
-}
-
-func (s *Session) releaseIfDone(st *Stream) bool {
-	if !st.appReleased() {
-		return false
-	}
-	s.release(st)
-	return true
-}
-
-// AppDirections returns the directions still owned by the application.
-// A closed direction no longer needs a driver deadline.
+// AppDirections reports which halves still accept application operations.
+// A pending capsule can delay FIN transmission after Close.
 func (st *Stream) AppDirections() (read, write bool) {
-	return st.hasR && !st.releasedR, st.hasS && !st.releasedS
+	if st.discarded {
+		return false, false
+	}
+	read = !st.recvDone() && !st.rcv.stopped
+	write = !st.sendDone() && st.canWrite()
+	return read, write
 }
 
-// appReleased reports whether the application is done with every part
-// the stream has.
-func (st *Stream) appReleased() bool {
+func (st *Stream) recvDone() bool {
+	return !st.hasR || st.rcv.state == recvDataRead || st.rcv.state == recvResetRead
+}
+
+func (st *Stream) sendDone() bool {
+	return !st.hasS || st.snd.state == sendDataRecvd || st.snd.state == sendResetRecvd
+}
+
+func (st *Stream) flowEnded() bool {
 	read, write := st.AppDirections()
 	return !read && !write
 }
 
-// release ends what the application left of a stream it is done with.
-func (s *Session) release(st *Stream) {
-	if st.hasS && !st.snd.finWr && !st.snd.reset {
+// Release abandons the unfinished directions of an orphan.
+func (s *Session) Release(st *Stream) {
+	read, write := st.AppDirections()
+	if write {
 		s.Reset(st, wire.CodeCancelled)
 	}
-	if st.hasR && st.rcv.state != recvDataRead && st.rcv.state != recvResetRead {
+	if read {
 		s.Stop(st, 0)
 	}
-	s.maybeDiscard(st)
 }
 
-// Reject declines an accepted stream before reading; it reports whether
-// the stream was released now (Release).
-func (s *Session) Reject(st *Stream) bool {
-	if st.appReleased() {
-		return false
-	}
-	if st.hasS && !st.snd.reset {
+// Reject declines an accepted stream before reading.
+func (s *Session) Reject(st *Stream) {
+	read, write := st.AppDirections()
+	if write {
 		st.snd.errState = &StreamError{Kind: StreamRejected, StreamID: st.id}
 		s.startReset(st, wire.CodeRejected, false)
 	}
-	st.releasedS, st.releasedR = true, true
-	if st.hasR {
-		s.stopRecv(st, wire.CodeRejected)
+	if read {
+		s.Stop(st, wire.CodeRejected)
 	}
-	s.maybeDiscard(st)
-	return true
 }
 
-// maybeDiscard discards the stream's state once both parts are terminal and
-// the application released it.
+func (st *Stream) notifyDirections(read, write bool) {
+	if o := st.observer; o != nil {
+		if !read && !write {
+			st.observer = nil
+		}
+		o.StreamDirectionsChanged(read, write)
+	}
+}
+
+// maybeDiscard retires application waits as directions end. Protocol state
+// lives until delivery is settled and a peer stream has left the accept queue.
 func (s *Session) maybeDiscard(st *Stream) {
-	if st.discarded || !st.idSet {
+	if st.discarded {
 		return
 	}
-	sendDone := !st.hasS || st.snd.state == sendDataRecvd || st.snd.state == sendResetRecvd
-	recvDone := !st.hasR || st.rcv.state == recvDataRead || st.rcv.state == recvResetRead
-	released := st.appReleased() || st.stackReject
-	if !st.local && !st.offered && !st.stackReject {
-		released = false
+	read, write := st.AppDirections()
+	if !read && !write {
+		s.releaseDatagramWaits(st)
+		s.dgramChanged(st)
 	}
-	if !sendDone || !recvDone || !released {
+	st.notifyDirections(read, write)
+	if !st.idSet || !st.sendDone() || !st.recvDone() {
+		return
+	}
+	if !st.local && !st.accepted && !st.stackReject && s.err == nil {
 		return
 	}
 	if st.ctl&ctlStop != 0 && st.ext.stopCode == wire.CodePacketError {
@@ -668,6 +656,7 @@ func (s *Session) maybeDiscard(st *Stream) {
 	st.discarded = true
 	s.releaseTuner(&st.rcv.tune)
 	st.releaseIndex()
+	st.cnt.received = st.receivedBytes()
 	st.rcv.arrived.freeIndex()
 	s.syncUnsent(st)
 	delete(s.streams, st.id)
@@ -763,9 +752,12 @@ func (s *Session) releaseAll() {
 	// Each stream leaves the scheduler and the control list through their
 	// own exits, so its links never claim a membership the lists dropped.
 	drop := func(st *Stream) {
+		st.discarded = true
+		st.notifyDirections(false, false)
 		s.endStreamDgrams(st)
 		s.releaseTuner(&st.rcv.tune)
 		if st.hasR {
+			st.cnt.received = st.receivedBytes()
 			st.rcv.arrived.freeIndex()
 			st.rcv.buf.clear()
 		}

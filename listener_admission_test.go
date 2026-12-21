@@ -104,7 +104,7 @@ func TestAdmissionSource(t *testing.T) {
 		}
 		return Decision{Verdict: VerdictClose}
 	}}
-	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Admission: adm, MaxPendingPerSource: 2})
+	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Admission: adm, Limits: ListenerLimits{MaxPendingPerSource: 2}})
 	defer func() { _ = lst.Close() }()
 	ctx := context.Background()
 	src := netip.MustParseAddrPort("203.0.113.7:0")
@@ -161,7 +161,7 @@ func TestAdmissionSlotBeforeHandshake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srvTLS, _ := selfSignedTLS(t)
 		var decided atomic.Int32
-		lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Admission: decideWith(VerdictClose, &decided), MaxPendingPerSource: 2})
+		lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Admission: decideWith(VerdictClose, &decided), Limits: ListenerLimits{MaxPendingPerSource: 2}})
 		defer func() { _ = lst.Close() }()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -282,8 +282,8 @@ func newFakeEnv(t *testing.T, adm *Admission, firstRecord time.Duration) *fakeEn
 	t.Helper()
 	clk := timeshim.NewFake(time.Unix(1767225600, 0))
 	cfg := mpConfig()
-	cfg.ClockDomain = NewClockDomain(clk)
-	e := &fakeEnv{clk: clk, lst: mustNewListener(&ListenerConfig{Config: cfg, Admission: adm, FirstRecordTimeout: firstRecord}),
+	cfg.Runtime.ClockDomain = NewClockDomain(clk)
+	e := &fakeEnv{clk: clk, lst: mustNewListener(&ListenerConfig{Config: cfg, Admission: adm, Limits: ListenerLimits{FirstRecordTimeout: firstRecord}}),
 		done: make(chan struct{})}
 	a, b := net.Pipe()
 	e.peer = b
@@ -457,7 +457,7 @@ func TestShutdownDrainsBootstrap(t *testing.T) {
 		}
 		return nc
 	}
-	c, err := Client(ctx, dial(), mpConfig())
+	c, err := Start(ctx, NetPipe(dial()), RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,14 +466,14 @@ func TestShutdownDrainsBootstrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An open stream keeps the session, and so Shutdown, going.
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	ss, err := s.AcceptStream(ctx)
+	ss, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,7 +484,7 @@ func TestShutdownDrainsBootstrap(t *testing.T) {
 	}
 	// A new session is refused.
 	lst.Undrain()
-	refused, err := Client(ctx, dial(), mpConfig())
+	refused, err := Start(ctx, NetPipe(dial()), RoleClient, mpConfig())
 	if err == nil {
 		err = refused.Wait()
 	}
@@ -529,7 +529,7 @@ func TestAdmissionFallbackOnPeekTimeout(t *testing.T) {
 		t.Helper()
 		clk := timeshim.NewFake(time.Unix(1767225600, 0))
 		cfg := mpConfig()
-		cfg.ClockDomain = NewClockDomain(clk)
+		cfg.Runtime.ClockDomain = NewClockDomain(clk)
 		got := make(chan net.Conn, 1)
 		hold := make(chan struct{}) // the carrier is the fallback's while it runs
 		e := &fakeEnv{clk: clk, done: make(chan struct{}),

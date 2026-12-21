@@ -39,7 +39,7 @@ func TestDeferredAdmitFirstCountsCloseBeforeReturn(t *testing.T) {
 			entered: make(chan struct{}), resume: make(chan struct{})}
 		unhold := sync.OnceFunc(func() { close(clock.resume) })
 		defer unhold()
-		l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(clock)},
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clock)}},
 			Admission: &Admission{PeekTimeout: time.Minute, Decide: func(context.Context, CarrierInfo, []byte) Decision {
 				return Decision{Verdict: VerdictDefer}
 			}}})
@@ -163,7 +163,7 @@ func TestAdmissionDeferredByteStreamTimeout(t *testing.T) {
 			const timeout = time.Second
 			clk := timeshim.NewFake(time.Now())
 			cfg := mpConfig()
-			cfg.ClockDomain = NewClockDomain(clk)
+			cfg.Runtime.ClockDomain = NewClockDomain(clk)
 			called := make(chan struct{}, 1)
 			lst := mustNewListener(&ListenerConfig{Config: cfg,
 				Admission: &Admission{Peek: tc.peek, MaxPeek: 4, PeekTimeout: timeout, FallbackOnPeekTimeout: true,
@@ -424,7 +424,7 @@ func TestAdmissionAdmitFirst(t *testing.T) {
 		t.Run(x.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := mpConfig()
-				cfg.ClockDomain = NewClockDomain(timeshim.Real)
+				cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 				lst := mustNewListener(&ListenerConfig{Config: cfg, Admission: &Admission{PeekTimeout: x.timeout,
 					Decide: func(context.Context, CarrierInfo, []byte) Decision { return Decision{Verdict: x.verdict} }}})
 				defer func() { _ = lst.Close() }()

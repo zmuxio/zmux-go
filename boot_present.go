@@ -10,6 +10,7 @@ import (
 	"github.com/djylb/timeshim"
 
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
 )
@@ -47,13 +48,6 @@ func (w *parameterWrite) withdraw() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.withdrawLocked()
-}
-
-// planned reports whether the write is neither submitted nor withdrawn.
-func (w *parameterWrite) planned() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.state == writePlanned
 }
 
 // submitted reports whether the write has passed its irreversible boundary.
@@ -197,7 +191,7 @@ func (w *parameterWrite) plan(bp *bootstrap, p PipeIO, record []byte) ([]byte, t
 // offerWriter shapes the records of a carrier no session owns under the
 // selected policy; nil without one.
 func (bp *bootstrap) offerWriter(p PipeIO, origin time.Time) *core.OfferWriter {
-	policy := bp.cfg.Shaping
+	policy := bp.cfg.Shaping.Shaper
 	if policy == nil || policy.Factory == nil {
 		return nil
 	}
@@ -205,7 +199,7 @@ func (bp *bootstrap) offerWriter(p PipeIO, origin time.Time) *core.OfferWriter {
 	factory := func(id uint64, kind uint8, over int) shaping.Shaper {
 		return policy.Factory(ShapedPipe{PipeID: PipeID(id), Carrier: CarrierKind(kind), WriteOverhead: over, Variant: p.Variant})
 	}
-	return core.NewOfferWriter(info, uint8(p.Carrier), factory, bp.cfg.ShapingLimits, origin)
+	return core.NewOfferWriter(info, uint8(p.Carrier), factory, bp.cfg.Shaping.Limits, origin)
 }
 
 // dispatch writes record once, after its planned delay, unless withdrawn
@@ -230,10 +224,11 @@ func (w *parameterWrite) dispatch(ctx context.Context, l *Listener, p PipeIO, re
 		wait.reserve()
 	}
 	go func() {
+		// Whoever waits for the write finds the slots returned.
+		defer close(w.done)
 		if wait != nil {
 			defer wait.release()
 		}
-		defer close(w.done)
 		if !immediate {
 			timer := timeshim.NewTimerAt(clk, planned.Add(w.receipt.Delay))
 			select {
@@ -408,6 +403,8 @@ func (d *bootstrapDriver) rollback(p PipeIO, readDone <-chan struct{}, refuse *c
 				c.s.CancelSetup()
 			case refuse.app:
 				c.s.Close(refuse.code, []byte(refuse.reason))
+			case refuse.code == wire.ConnectionRefused:
+				c.s.Refuse(refuse.reason)
 			default:
 				c.s.CloseTransport(refuse.code)
 			}

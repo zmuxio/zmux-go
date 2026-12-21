@@ -17,8 +17,8 @@ import (
 func TestShapeBudgetContinuousAcrossPipeLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.ResumeTimeout = time.Minute
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.ResumeTimeout = time.Minute
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -83,13 +83,13 @@ func TestShapeBudgetContinuousAcrossPipeLifecycle(t *testing.T) {
 			_ = p.Abort()
 		}
 		synctest.Wait()
-		if !c.ConnectionState().Suspended {
+		if !c.Info().Suspended {
 			t.Fatal("losing every pipe did not suspend the session")
 		}
 		advanceClock(clk, 3*time.Second)
 		check("suspended", false)
 		_ = testMember(t, env, "", Both)
-		if c.ConnectionState().Suspended {
+		if c.Info().Suspended {
 			t.Fatal("the session did not resume")
 		}
 		check("resumed", false)

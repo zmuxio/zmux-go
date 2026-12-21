@@ -21,8 +21,8 @@ type outageRig struct {
 func newOutageRig(t *testing.T, draws ...float64) *outageRig {
 	t.Helper()
 	clk, cc, server := fakeConfigs(func(cfg *Config) {
-		cfg.MaxIdleTimeout = -1
-		cfg.ResumeTimeout = 30 * time.Second
+		cfg.Timeouts.MaxIdleTimeout = -1
+		cfg.Multipath.ResumeTimeout = 30 * time.Second
 	})
 	env := newMemMPEnv(t, cc, server)
 	cleanupFakeMPEnv(t, env, clk)
@@ -30,12 +30,12 @@ func newOutageRig(t *testing.T, draws ...float64) *outageRig {
 	for _, u := range draws {
 		samples <- u
 	}
-	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain, RecoverySamples: samples})
+	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, RecoverySamples: samples})
 	a, b := recoveryTestCandidate("a", "a", Both), recoveryTestCandidate("b", "b", Both)
 	later := clk.Now().Add(24 * time.Hour)
-	ctl := newRecoveryTestController(t, ControllerOptions{Domain: "outage", ClockDomain: cc.ClockDomain, Cache: cache,
+	ctl := newRecoveryTestController(t, ControllerOptions{Domain: "outage", ClockDomain: cc.Runtime.ClockDomain, Cache: cache,
 		Candidates: []Candidate{a, b}, DialAfter: map[CandidateID]time.Time{a.ID: later, b.ID: later}})
-	sc, err := ctl.Manage(env.client, SessionTarget{})
+	sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestOutageOnsetDropIsRetracted(t *testing.T) {
 			r.sc.trackMemberLocked(member, r.a.ID, Both, Both, Both)
 			// The member drops while the bootstrap pipe still covers both
 			// directions, so this drop is not yet known to start an outage.
-			r.sc.observeMembersLocked([]core.MemberHealthChange{{ID: member, At: c.clk.now(), Failed: true}})
+			r.sc.observeMembersLocked([]core.MemberHealthChange{{ID: core.MemberID(member), At: c.clk.now(), Failed: true}})
 		})
 		if s := r.score(r.a); s.CooldownLevel != 1 || s.ShortDropWeight == 0 {
 			t.Fatalf("drop not observed: %+v", s)
@@ -235,7 +235,7 @@ func TestOutageCloseCommitsDeferredRounds(t *testing.T) {
 		c := r.env.client
 		c.locked(func() {
 			r.sc.trackMemberLocked(member, r.a.ID, Both, Both, Both)
-			r.sc.observeMembersLocked([]core.MemberHealthChange{{ID: member, At: c.clk.now(), Failed: true}})
+			r.sc.observeMembersLocked([]core.MemberHealthChange{{ID: core.MemberID(member), At: c.clk.now(), Failed: true}})
 		})
 		r.disconnect()
 		r.fail(r.b)
@@ -392,7 +392,7 @@ func TestTakeoverCarriesOutageJournalToLateObservations(t *testing.T) {
 		r.disconnect()
 		next := newRecoveryTestController(t, ControllerOptions{Domain: "next", ClockDomain: r.sc.ctl.opts.ClockDomain, Cache: r.cache,
 			Candidates: []Candidate{r.a, r.b}, DialAfter: map[CandidateID]time.Time{r.a.ID: r.env.client.clk.source().Now().Add(time.Hour), r.b.ID: r.env.client.clk.source().Now().Add(time.Hour)}})
-		cur, err := next.TakeOver(r.sc, SessionTarget{})
+		cur, err := next.TakeOver(r.sc, SessionTarget{}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -418,7 +418,7 @@ func TestPipeGainMakesEarlierDropsFinal(t *testing.T) {
 			r.sc.trackMemberLocked(7, r.a.ID, Both, Both, Both)
 			r.sc.trackMemberLocked(8, r.b.ID, Both, 0, 0)
 			r.sc.observeMembersLocked([]core.MemberHealthChange{{ID: 7, At: c.clk.now(), Failed: true}})
-			r.sc.observeMembersLocked([]core.MemberHealthChange{{ID: 8, At: c.clk.now(), Covered: Both, Stable: Both}})
+			r.sc.observeMembersLocked([]core.MemberHealthChange{{ID: 8, At: c.clk.now(), Covered: core.Directions(Both), Stable: core.Directions(Both)}})
 		})
 		r.disconnect()
 		r.observe(r.b, ReasonConfirmed, AttributionNone)

@@ -14,13 +14,13 @@ func TestOpenCreditCountsIdentifiersEverOpened(t *testing.T) {
 	s.loc[0].limit = 2
 	var open []*Stream
 	for range 2 {
-		st, err := s.OpenStream(true)
+		st, err := s.TryOpen(true, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		open = append(open, st)
 	}
-	if _, err := s.OpenStream(true); !errors.Is(err, ErrStreamLimit) {
+	if _, err := s.TryOpen(true, nil, nil); !errors.Is(err, ErrStreamLimit) {
 		t.Fatalf("third open err=%v, want ErrStreamLimit", err)
 	}
 	for _, st := range open {
@@ -33,17 +33,17 @@ func TestOpenCreditCountsIdentifiersEverOpened(t *testing.T) {
 	}
 	for _, st := range open {
 		st.snd.state, st.rcv.state = sendDataRecvd, recvDataRead
-		st.releasedS, st.releasedR = true, true
+
 		s.maybeDiscard(st)
 		if !st.discarded {
 			t.Fatal("stream not discarded")
 		}
 	}
-	if _, err := s.OpenStream(true); !errors.Is(err, ErrStreamLimit) {
+	if _, err := s.TryOpen(true, nil, nil); !errors.Is(err, ErrStreamLimit) {
 		t.Fatalf("open after local discard err=%v, want ErrStreamLimit", err)
 	}
 	s.loc[0].limit = 3
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/djylb/netx"
 	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // idlePairT is streamPairT with the server side's first byte read: nothing
@@ -82,19 +83,19 @@ func TestNotifyReadableTriggers(t *testing.T) {
 		}, check: func(n int, err error) bool { return n == 1 && err == nil }},
 		{name: "fin", event: func(_ *testing.T, cs, _ *Stream) { _ = cs.Close() },
 			check: func(n int, err error) bool { return n == 0 && errors.Is(err, io.EOF) }},
-		{name: "reset", event: func(_ *testing.T, cs, _ *Stream) { cs.CancelWrite(7) },
+		{name: "reset", event: func(_ *testing.T, cs, _ *Stream) { cs.Reset(7) },
 			check: func(_ int, err error) bool {
 				var se *StreamError
 				return errors.As(err, &se) && se.ErrorCode == 7
 			}},
-		{name: "cancel read", event: func(_ *testing.T, _, ss *Stream) { ss.CancelRead(3) },
+		{name: "cancel read", event: func(_ *testing.T, _, ss *Stream) { ss.Stop(3) },
 			check: func(n int, err error) bool { return n == 0 && err != nil && !errors.Is(err, ErrWouldBlock) }},
 		{name: "conn close", event: func(_ *testing.T, _, ss *Stream) {
 			_ = StreamConn(ss, nil, nil).Close()
 		}, check: func(n int, err error) bool { return n == 0 && err != nil && !errors.Is(err, ErrWouldBlock) }},
-		{name: "session close", event: func(_ *testing.T, _, ss *Stream) { _ = ss.h.c.Close() },
+		{name: "session close", event: func(_ *testing.T, _, ss *Stream) { _ = streamref.Get(ss).c.Close() },
 			check: func(n int, err error) bool { return n == 0 && err != nil && !errors.Is(err, ErrWouldBlock) }},
-		{name: "peer session close", event: func(_ *testing.T, cs, _ *Stream) { _ = cs.h.c.Close() },
+		{name: "peer session close", event: func(_ *testing.T, cs, _ *Stream) { _ = streamref.Get(cs).c.Close() },
 			check: func(n int, err error) bool { return n == 0 && err != nil && !errors.Is(err, ErrWouldBlock) }},
 		{name: "deadline", event: func(_ *testing.T, _, ss *Stream) {
 			_ = ss.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
@@ -240,7 +241,7 @@ func TestNotifyReadableReRegister(t *testing.T) {
 func TestNotifyReadableNotTriggered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		cfg := &Config{EnableDatagrams: true, ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{EnableDatagrams: true, Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		client, server := pair(t, a, b, cfg, cfg)
 		cs, ss := openPackets(t, t.Context(), client, server)
 		// The byte follows the preamble on the same stream. The read
@@ -256,7 +257,7 @@ func TestNotifyReadableNotTriggered(t *testing.T) {
 		if err := ss.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := cs.SendDatagram(0, []byte("d")); err != nil {
+		if err := cs.TrySendDatagram(0, []byte("d"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := ss.ReceiveDatagram(t.Context()); err != nil {
@@ -453,8 +454,8 @@ func TestRelayStreamIdleNoGoroutine(t *testing.T) {
 		waitIdle := func(previous *func()) *func() {
 			t.Helper()
 			synctest.Wait()
-			armed := ss.h.rsig.Hook.Load()
-			if armed == nil || armed == previous || ss.h.readableNow() {
+			armed := streamref.Get(ss).rsig.Hook.Load()
+			if armed == nil || armed == previous || streamref.Get(ss).readableNow() {
 				t.Fatal("idle relay did not park on a fresh notification")
 			}
 			if got := relayStreamReaders(); got != "" {
@@ -501,13 +502,13 @@ func TestRelayStreamEnds(t *testing.T) {
 		check func(err error) bool
 		name  string
 	}{
-		{name: "peer session close", event: func(r *relayRig) { _ = r.cs.h.c.Close() },
+		{name: "peer session close", event: func(r *relayRig) { _ = streamref.Get(r.cs).c.Close() },
 			check: func(err error) bool { return err != nil }},
-		{name: "local session close", event: func(r *relayRig) { _ = r.ss.h.c.Close() },
+		{name: "local session close", event: func(r *relayRig) { _ = streamref.Get(r.ss).c.Close() },
 			check: func(err error) bool { return err != nil }},
 		{name: "local stream close", event: func(r *relayRig) { _ = StreamConn(r.ss, nil, nil).Close() },
 			check: func(err error) bool { return err != nil }},
-		{name: "peer reset", event: func(r *relayRig) { r.cs.CancelWrite(7) },
+		{name: "peer reset", event: func(r *relayRig) { r.cs.Reset(7) },
 			check: func(err error) bool {
 				var se *StreamError
 				return errors.As(err, &se) && se.ErrorCode == 7

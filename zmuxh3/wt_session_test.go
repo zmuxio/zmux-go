@@ -309,7 +309,7 @@ func TestDraft16ConnectStatus(t *testing.T) {
 				w.WriteHeader(http.StatusEarlyHints)
 				w.WriteHeader(status)
 			})
-			session, err := DialSession(ctx, tr, u, nil, nil)
+			session, err := Dial(ctx, tr, u, nil, nil)
 			if status == http.StatusNoContent {
 				if err != nil || session == nil {
 					t.Fatalf("2xx CONNECT: %v", err)

@@ -40,7 +40,7 @@ func TestShaperFromFirstRecord(t *testing.T) {
 	a, b := tcpPair(t)
 	rs := &recConn{Conn: b}
 	k := &kindRecorder{padTo: 700}
-	lst := mustNewListener(&ListenerConfig{Config: &Config{Shaping: &ShapingPolicy{Factory: k.factory}}})
+	lst := mustNewListener(&ListenerConfig{Config: &Config{Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: k.factory}}}})
 	defer func() { _ = lst.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -68,7 +68,7 @@ func TestShaperFromFirstRecord(t *testing.T) {
 		t.Fatalf("factory saw %v", got)
 	}
 	for _, x := range []*Conn{c, s} {
-		if st := x.PipeStats(); len(st) != 1 || st[0].Carrier != CarrierRaw {
+		if st := x.Observation().PipeStats(); len(st) != 1 || st[0].Carrier != CarrierRaw {
 			t.Fatalf("pipe stats %+v", st)
 		}
 	}

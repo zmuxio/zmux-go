@@ -2,26 +2,30 @@ package core
 
 import (
 	"encoding/json"
+	"runtime"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/wire"
+	"github.com/zmuxio/zmux-go/shaping"
+	"github.com/zmuxio/zmux-go/varint"
 )
 
 type peerQualityCase struct {
 	ID    string
 	Setup struct {
-		Attachments []uint64
-		RTT         int64             `json:"measured_srtt_us"`
-		Received    map[uint64]uint64 `json:"received_zmux_bytes"`
-		Window      uint64            `json:"receive_window_bytes"`
-		Shared      [][]uint64        `json:"share_carrier"`
-		Pending     []uint64          `json:"pending_observations"`
-		PendingPipe uint64            `json:"pending_observation_pipe"`
-		Timed       bool              `json:"ack_timing"`
-		Multipath   bool
+		Attachments  []uint64
+		RTT          int64             `json:"measured_srtt_us"`
+		Received     map[uint64]uint64 `json:"received_zmux_bytes"`
+		Window       uint64            `json:"receive_window_bytes"`
+		Shared       [][]uint64        `json:"share_carrier"`
+		Unidentified []uint64          `json:"unidentified_carriers"`
+		Pending      []uint64          `json:"pending_observations"`
+		PendingPipe  uint64            `json:"pending_observation_pipe"`
+		Timed        bool              `json:"ack_timing"`
+		Multipath    bool
+		Shaping      bool
 	}
 	Steps []peerQualityStep
 }
@@ -31,6 +35,7 @@ type peerQualityStep struct {
 	At                 int64 `json:"at_us"`
 	Args               struct {
 		Entries      []qualityFixtureEntry
+		Losses       []qualityFixtureLoss
 		Sequence     uint64 `json:"batch_sequence"`
 		Time         uint64 `json:"ack_time_us"`
 		AckPlacement string `json:"ack_placement"`
@@ -46,6 +51,7 @@ type peerQualityStep struct {
 		Delivered    uint64
 		Load         string
 		Sent, Lost   uint64
+		Source       string
 		Bind, Field  string
 		Intent       string
 		Replacement  uint64 `json:"replacement_pipe"`
@@ -61,6 +67,7 @@ func newQualityFixtureSession(t *testing.T, tc peerQualityCase) (*Session, *Pipe
 		cfg.Local.InitialMaxData = tc.Setup.Window
 	}
 	cfg.ProbeInterval = -1
+	cfg.ClockOrigin = time.Unix(0, 0)
 	s, p := probeSession(cfg)
 	s.role, s.roleKnown = RoleResponder, true
 	if !tc.Setup.Multipath {
@@ -78,34 +85,37 @@ func newQualityFixtureSession(t *testing.T, tc peerQualityCase) (*Session, *Pipe
 	return s, p
 }
 
-func TestPeerReceiveQualityUsesCompatibleCarrierCounters(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, p := newQualityFixtureSession(t, peerQualityCase{})
-		s.cfg.ClockOrigin = time.Now()
-		counts := &carrierstats.Readout{Known: true}
-		sampler := carrierstats.For(counts, carrierstats.SourceQUICGo, func(r *carrierstats.Readout) carrierstats.Readout {
-			return *r
-		})
-		carrierstats.Prime(sampler)
-		lane := p.out.lanes[0]
-		lane.info.CounterSampler = sampler
-		lane.info.CarrierIdentity = carrierstats.Cached(sampler).ID
+// testCarrier is a physical carrier whose counters a test sets. Its samples
+// are taken on the session clock and completed at once.
+type testCarrier struct {
+	counts  *carrierstats.Readout
+	sampler *carrierstats.Sampler
+}
 
-		time.Sleep(time.Second)
-		counts.Sent, counts.Lost = 100, 0
-		carrierstats.Sample(sampler)
-		synctest.Wait()
-		s.SetNow(Time(Second))
-		s.publishDelivery(p, DeliveryWindowForTest(0, s.now, 30_000), Never, false)
-		entry := p.out.snd.qualityPending.entry(p.id, s.now)
-		if !entry.HasLoss || entry.Sent != 100 || entry.Lost != 0 {
-			t.Fatalf("compatible carrier counters = %+v", entry)
-		}
-		s.publishDelivery(p, DeliveryWindowForTest(Time(Millisecond), s.now, 30_000), Never, false)
-		if entry := p.out.snd.qualityPending.entry(p.id, s.now); entry.HasLoss {
-			t.Fatalf("counter interval did not match delivery: %+v", entry)
-		}
-	})
+func newTestCarrier(source carrierstats.Source) *testCarrier {
+	c := &testCarrier{counts: &carrierstats.Readout{Known: true}}
+	c.sampler = carrierstats.For(c.counts, source, func(r *carrierstats.Readout) carrierstats.Readout { return *r })
+	return c
+}
+
+// publish completes a sample of the counters at s's current time.
+func (c *testCarrier) publish(t *testing.T, s *Session, sent, lost uint64) {
+	t.Helper()
+	c.counts.Sent, c.counts.Lost = sent, lost
+	at := s.cfg.ClockOrigin.Add(time.Duration(s.now))
+	c.sampler.SampleWith(func() time.Time { return at }, func(query func()) { query() })
+	runtime.KeepAlive(c.counts)
+	if got := carrierstats.Cached(c.sampler); !got.At.Equal(at) || got.Sent != sent || got.Lost != lost {
+		t.Fatalf("published sample %+v, want %d sent, %d lost at %v", got, sent, lost, at)
+	}
+}
+
+// carry attaches pipes to the carrier at its latest sample.
+func (c *testCarrier) carry(pipes ...*Pipe) {
+	for _, p := range pipes {
+		info := &p.out.lanes[0].info
+		info.CounterSampler, info.CounterStart = c.sampler, carrierstats.Cached(c.sampler)
+	}
 }
 
 func TestPeerReceiveQualityDoesNotScheduleIdleMultipathACK(t *testing.T) {
@@ -125,7 +135,7 @@ func TestPeerReceiveQualityDoesNotScheduleIdleMultipathACK(t *testing.T) {
 		}
 		sent[i] = s.stats.RecordsSent
 		p := s.pipe(0)
-		s.queueQuality(p, DeliveryWindowForTest(s.now.Add(-Second), s.now, 100), qualityCounters{}, false)
+		s.queueQuality(p, MeasureDelivery(s.now.Add(-Second), s.now, 100), false)
 	}
 	m.run(5*Second, func() bool { return false })
 	for i, s := range m.end {
@@ -150,7 +160,7 @@ func TestPeerReceiveQualityRidesDownloadDataRecords(t *testing.T) {
 	if !server.feat.PeerQuality || !server.feat.PipeAck {
 		t.Fatalf("peer quality %v, pipe ack %v", server.feat.PeerQuality, server.feat.PipeAck)
 	}
-	st, err := server.OpenStream(true)
+	st, err := server.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,14 +214,18 @@ type qualityFixtureEntry struct {
 	Interval        uint64      `json:"interval_us"`
 	Delay           json.Number `json:"report_delay_us"`
 	Pipe, Delivered uint64
-	Load, Flags     uint64
-	Sent, Lost      uint64
+	Load            uint64
+}
+
+type qualityFixtureLoss struct {
+	Interval         uint64 `json:"interval_us"`
+	Delay            uint64 `json:"delay_us"`
+	Pipe, Sent, Lost uint64
 }
 
 type senderQualityFixture struct {
 	session    *Session
 	primary    *Pipe
-	carrier    carrierstats.CarrierID
 	results    map[string]map[string]any
 	batchCount map[string]int
 	ackCount   map[string]int
@@ -244,6 +258,40 @@ func (h *senderQualityFixture) writeData(t *testing.T, target string, p *Pipe, p
 	h.observeBatch(t, target, &b)
 }
 
+func (h *senderQualityFixture) offer(t *testing.T, target string, p *Pipe, padding int) {
+	t.Helper()
+	s := h.session
+	lane := h.primary.in.lanes[0]
+	if lane.pos == 0 {
+		lane.pos = 2
+	}
+	var b Batch
+	var w recWriter
+	budget := DefaultBatch
+	if padding >= 0 {
+		entry := wire.AckEntry{Position: lane.pos, Delay: uint64(s.now.Sub(lane.posAt) / Microsecond)}
+		budget = varint.SizeVarint(wire.TypePipeAck) + 1 + wire.AckEntryLen(entry) + padding
+		plan := &fixedPlan{plan: shaping.RecordPlan{UnitPlan: shaping.UnitPlan{PadTo: budget}}}
+		s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return plan })
+	}
+	w.init(&b, FramingRecords, wire.MaxRecordSize, budget)
+	w.quality, w.qualityOn = s.ack, p
+	if padding >= 0 {
+		w.sh = s.shapeOf(p)
+	}
+	if !s.ack.writeSnapshot(&w, true) {
+		t.Fatal("fixture ACK did not fit")
+	}
+	w.end()
+	h.observeBatch(t, target, &b)
+	if padding >= 0 {
+		values := h.results[target]
+		values["record_growth_bytes"] = b.Len() - budget
+		values["cover_budget_added"] = b.recs[0].own
+		values["ack_on_original_schedule"] = s.ack.at == Never
+	}
+}
+
 func (h *senderQualityFixture) observeBatch(t *testing.T, target string, b *Batch) {
 	t.Helper()
 	values := h.results[target]
@@ -273,14 +321,22 @@ func (h *senderQualityFixture) observeBatch(t *testing.T, target string, b *Batc
 				hasQuality = true
 				h.batchCount[target]++
 				it := f.QualityEntries()
-				var ids []uint64
+				ids, lossIDs := make([]uint64, 0, 1), make([]uint64, 0, 1)
+				delete(values, "entry")
+				delete(values, "loss")
 				for e, ok := it.Next(); ok; e, ok = it.Next() {
 					if len(ids) == 0 {
 						values["entry"] = qualityEntryObject(e)
 					}
 					ids = append(ids, e.PipeID)
 				}
-				values["report_pipes"], values["batch_sequence"] = ids, f.Seq
+				for l, ok := it.NextLoss(); ok; l, ok = it.NextLoss() {
+					if len(lossIDs) == 0 {
+						values["loss"] = map[string]any{"pipe": l.PipeID, "interval_us": l.Interval, "delay_us": l.Delay, "sent": l.Sent, "lost": l.Lost}
+					}
+					lossIDs = append(lossIDs, l.PipeID)
+				}
+				values["report_pipes"], values["loss_pipes"], values["batch_sequence"] = ids, lossIDs, f.Seq
 				values["quality_frame_bytes"] = n
 			default:
 			}
@@ -294,10 +350,6 @@ func (h *senderQualityFixture) observeBatch(t *testing.T, target string, b *Batc
 }
 
 func qualityEntryObject(e wire.QualityEntry) map[string]any {
-	out := map[string]any{"pipe": e.PipeID, "interval_us": e.Interval, "report_delay_us": e.Delay,
-		"delivered": e.Delivered, "load": e.Load, "flags": 0}
-	if e.HasLoss {
-		out["flags"], out["sent"], out["lost"] = 1, e.Sent, e.Lost
-	}
-	return out
+	return map[string]any{"pipe": e.PipeID, "interval_us": e.Interval, "report_delay_us": e.Delay,
+		"delivered": e.Delivered, "load": e.Load}
 }

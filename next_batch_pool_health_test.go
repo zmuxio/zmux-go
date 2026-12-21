@@ -34,11 +34,13 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const hold = 5 * time.Second
 		clk, cc, sc := fakeConfigs(func(c *Config) {
-			c.SessionPolicy.StabilityPolicy.HoldFor = Set(hold)
-			c.JoinTimeout = time.Minute
-			c.SessionPolicy.Limits.SteadyAttachments = 6
-			c.Liveness.ProbeInterval = -1
-			c.Liveness.KeepAlivePeriod = -1
+			c.Multipath.StabilityPolicy.HoldFor = Set(hold)
+			c.Timeouts.JoinTimeout = time.Minute
+			c.Multipath.SteadyAttachments = 6
+			c.Scheduling.Liveness.ProbeInterval = -1
+			c.Scheduling.Liveness.StandbyProbe = -1
+			c.Scheduling.Liveness.ProbeJitter = -1
+			c.Scheduling.Liveness.KeepAlivePeriod = -1
 		})
 		e := newMemMPEnv(t, cc, sc)
 		cleanupFakeMPEnv(t, e, clk)
@@ -47,9 +49,21 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 		replacement := startTestMember(t, tx, testMemberOpener(e))
 		rx, _ := e.client.Pipe(replacement.Pipes[1])
 		txPeer, _ := e.server.Pipe(replacement.Pipes[1])
-		// Drain delayed setup ACKs while the new member is still settling.
-		// Any record delivered after Revalidate is valid new receive proof.
+		// A pending commit probes the send half. Its redundant ACK can arrive
+		// on rx, where any record after Revalidate would be fresh proof.
+		// Exercise that route by ranking the old return path last.
+		oldPeer, _ := e.server.Pipe(old.Pipes[1])
+		if err := oldPeer.Update(PipeUpdate{SendPriority: Set(uint64(1))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Commit(); !errors.Is(err, ErrChangePending) || controllerReason(err) != BlockStability {
+			t.Fatalf("before send proof: %v", err)
+		}
 		advanceClock(clk, hold/2)
+		send, _ := e.client.Pipe(replacement.Pipes[0])
+		if h, ok := send.Health(); !ok || h.Send.Proof != PipeHealthProofProbe {
+			t.Fatalf("missing send proof before receive revalidation: %+v", h)
+		}
 		first, ok := rx.Health()
 		if !ok || first.Receive.Proof != PipeHealthProofRecord || first.AttachedAt.IsZero() ||
 			!first.Receive.StableSince.Equal(first.AttachedAt) || first.Receive.Settled {
@@ -86,7 +100,6 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 		advanceClock(clk, time.Microsecond)
 		result, err := tx.Commit()
 		if err != nil || len(result.Draining) != 1 || result.Draining[0] != old.Member || result.Capacity.Covered != Both {
-			send, _ := e.client.Pipe(replacement.Pipes[0])
 			sendHealth, _ := send.Health()
 			stats, _ := send.Stats()
 			t.Fatalf("replacement commit: %+v, %v, send health %+v, probes %d/%d", result, err, sendHealth,
@@ -97,7 +110,7 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 
 func TestAttemptIDExhaustionDoesNotCallOpener(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, cc, sc := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		clk, cc, sc := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 		e := newMemMPEnv(t, cc, sc)
 		cleanupFakeMPEnv(t, e, clk)
 		tx := testChange(t, e.client, []MemberSpec{testMemberSpec("candidate", Both)})
@@ -120,9 +133,9 @@ func TestReplacementCommitsWhenDrainedMemberAlreadyLeft(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const hold = 5 * time.Second
 		clk, cc, sc := fakeConfigs(func(c *Config) {
-			c.SessionPolicy.StabilityPolicy.HoldFor = Set(hold)
-			c.JoinTimeout = time.Minute
-			c.MaxIdleTimeout = -1
+			c.Multipath.StabilityPolicy.HoldFor = Set(hold)
+			c.Timeouts.JoinTimeout = time.Minute
+			c.Timeouts.MaxIdleTimeout = -1
 		})
 		e := newMemMPEnv(t, cc, sc)
 		cleanupFakeMPEnv(t, e, clk)
@@ -134,7 +147,7 @@ func TestReplacementCommitsWhenDrainedMemberAlreadyLeft(t *testing.T) {
 			t.Fatal(err)
 		}
 		advanceClock(clk, hold)
-		if _, err := e.client.MemberOf(old.Pipes[0]); !errors.Is(err, ErrUnknownMember) {
+		if _, err := e.client.Membership().MemberOf(old.Pipes[0]); !errors.Is(err, ErrUnknownMember) {
 			t.Fatalf("aborted member still indexed: %v", err)
 		}
 		result, err := tx.Commit()

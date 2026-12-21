@@ -78,7 +78,7 @@ func TestSealedCloseCodeDelivered(t *testing.T) {
 			}
 			recv := make(chan int, 1)
 			go func() {
-				s, err := cl.AcceptStream(ctx)
+				s, err := cl.AcceptBi(ctx)
 				if err != nil {
 					recv <- -1
 					return
@@ -88,7 +88,7 @@ func TestSealedCloseCodeDelivered(t *testing.T) {
 				recv <- len(b)
 			}()
 			payload := bytes.Repeat([]byte("data"), 16<<10)
-			s, err := sv.OpenStreamSync(ctx)
+			s, err := sv.OpenBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}

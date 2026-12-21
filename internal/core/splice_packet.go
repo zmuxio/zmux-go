@@ -56,7 +56,7 @@ func (s *Session) StageSpliceCapsules(r DatagramRequest, g PacketEgressSelection
 	d := s.dgState()
 	// A failed group must not publish a partial queue or wait for a
 	// single child whose grant could never cover the whole group.
-	if !s.fundPacket(r, s.sendMemory, need, true, int64(len(members))*capsuleCost) {
+	if !s.fundWhole(s.sendMemory, need, int64(len(members))*capsuleCost, true, r.Funding, r.prior) {
 		return ErrMemoryBudget
 	}
 	for i := range members {

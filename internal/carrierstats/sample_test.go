@@ -23,29 +23,29 @@ func TestSharedObservation(t *testing.T) {
 	a := &testConn{readout: Readout{Sent: 42, Lost: 6, Known: true}}
 	s := For(a, SourceQUICGo, readTestConn)
 	s.prime(clock)
-	first := s.sample(clock, runQuery)
+	first := s.SampleWith(clock, runQuery)
 	now = now.Add(time.Second - 1)
 	a.readout.Lost = 2
-	if got := For(a, SourceQUICGo, readTestConn).sample(clock, runQuery); got != first || a.reads != 1 {
+	if got := For(a, SourceQUICGo, readTestConn).SampleWith(clock, runQuery); got != first || a.reads != 1 {
 		t.Fatalf("cached observation = %+v, reads = %d", got, a.reads)
 	}
 	now = now.Add(1)
-	s.sample(clock, runQuery) // the refresh itself still returns first
-	next := s.sample(clock, runQuery)
+	s.SampleWith(clock, runQuery) // the refresh itself still returns first
+	next := s.SampleWith(clock, runQuery)
 	if next.ID != first.ID || next.Generation != 0 || next.Lost != first.Lost || !next.At.Equal(first.At) || a.reads != 2 {
 		t.Fatalf("QUIC correction refreshed an interval without sends: %+v, reads = %d", next, a.reads)
 	}
 	now = now.Add(time.Second)
 	a.readout.Sent = 3
-	s.sample(clock, runQuery)
-	if got := s.sample(clock, runQuery); got.ID != first.ID || got.Generation != 1 {
+	s.SampleWith(clock, runQuery)
+	if got := s.SampleWith(clock, runQuery); got.ID != first.ID || got.Generation != 1 {
 		t.Fatalf("reset = %+v", got)
 	}
 	runtime.KeepAlive(a)
 	b := &testConn{}
 	replacement := For(b, SourceQUICGo, readTestConn)
 	replacement.prime(clock)
-	if got := replacement.sample(clock, runQuery); got.ID == first.ID || got.Generation != 0 || got.Known {
+	if got := replacement.SampleWith(clock, runQuery); got.ID == first.ID || got.Generation != 0 || got.Known {
 		t.Fatalf("replacement = %+v", got)
 	}
 	runtime.KeepAlive(b)
@@ -57,17 +57,17 @@ func TestLinuxWrapAndReset(t *testing.T) {
 	c := &testConn{readout: Readout{Sent: 1<<32 - 5, Lost: 1<<32 - 10, Known: true}}
 	s := For(c, SourceLinuxTCPInfo, readTestConn)
 	s.prime(clock)
-	first := s.sample(clock, runQuery)
+	first := s.SampleWith(clock, runQuery)
 	now = now.Add(time.Second)
 	c.readout.Sent, c.readout.Lost = 10, 3
-	s.sample(clock, runQuery)
-	if got := s.sample(clock, runQuery); got.Sent != 1<<32+10 || got.Lost != 1<<32+3 || got.Generation != 0 {
+	s.SampleWith(clock, runQuery)
+	if got := s.SampleWith(clock, runQuery); got.Sent != 1<<32+10 || got.Lost != 1<<32+3 || got.Generation != 0 {
 		t.Fatalf("wrap = %+v", got)
 	}
 	now = now.Add(time.Second)
 	c.readout.Sent, c.readout.Lost = 2, 0
-	s.sample(clock, runQuery)
-	if got := s.sample(clock, runQuery); got.ID != first.ID || got.Sent != 2 || got.Lost != 0 || got.Generation != 1 {
+	s.SampleWith(clock, runQuery)
+	if got := s.SampleWith(clock, runQuery); got.ID != first.ID || got.Sent != 2 || got.Lost != 0 || got.Generation != 1 {
 		t.Fatalf("reset = %+v", got)
 	}
 	runtime.KeepAlive(c)
@@ -79,17 +79,17 @@ func TestKnownProviderAdoptsConnection(t *testing.T) {
 	conn := &testConn{readout: Readout{Known: true}}
 	unknown := Unknown(conn)
 	unknown.prime(clock)
-	first := unknown.sample(clock, runQuery)
+	first := unknown.SampleWith(clock, runQuery)
 	s := For(conn, SourceQUICGo, readTestConn)
 	var query func()
-	if got := s.sample(clock, func(run func()) { query = run }); !got.At.IsZero() || conn.reads != 0 || query == nil {
+	if got := s.SampleWith(clock, func(run func()) { query = run }); !got.At.IsZero() || conn.reads != 0 || query == nil {
 		t.Fatalf("observation during upgrade = %+v, reads = %d", got, conn.reads)
 	}
 	if got := Cached(s); !got.At.IsZero() {
 		t.Fatalf("cached observation during upgrade = %+v", got)
 	}
 	query()
-	got := Unknown(conn).sample(clock, runQuery)
+	got := Unknown(conn).SampleWith(clock, runQuery)
 	if got.ID != first.ID || got.Source != SourceQUICGo || !got.Known || conn.reads != 1 {
 		t.Fatalf("observed provider = %+v, reads = %d", got, conn.reads)
 	}
@@ -187,7 +187,7 @@ func TestUnavailableProviderPublishesOnce(t *testing.T) {
 			s.prime(clock)
 			first := Cached(s)
 			now = now.Add(time.Hour)
-			if got := s.sample(clock, runQuery); got != first || got.Source != source || got.Known || reads != 1 {
+			if got := s.SampleWith(clock, runQuery); got != first || got.Source != source || got.Known || reads != 1 {
 				t.Fatalf("unavailable observation = %+v, reads = %d", got, reads)
 			}
 		})
@@ -267,7 +267,7 @@ func TestProviderUpgradeDuringRead(t *testing.T) {
 	defer runtime.KeepAlive(conn)
 	s := Unknown(conn)
 	var complete func()
-	first := s.sample(time.Now, func(run func()) { complete = run })
+	first := s.SampleWith(time.Now, func(run func()) { complete = run })
 	if complete == nil || first.Source != SourceUnknown {
 		t.Fatal("unknown read did not start")
 	}

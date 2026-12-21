@@ -79,7 +79,7 @@ func exporterEarlyPair(t *testing.T, ctx context.Context, cfg *Config) (*Conn, *
 		ch <- s
 	}()
 	c, err := Start(context.Background(), PipeIO{R: cc, W: cc}, RoleClient,
-		&Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true}, ClockDomain: cfg.ClockDomain, ReturnBeforeEstablished: true})
+		&Config{Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true}}, Runtime: RuntimeConfig{ClockDomain: cfg.Runtime.ClockDomain}, Security: SecurityConfig{EarlyData: EarlyData{ReturnBeforeEstablished: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func exporterEarlyPair(t *testing.T, ctx context.Context, cfg *Config) (*Conn, *
 }
 
 func earlyServerConfig() *Config {
-	return &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true}, EarlyData: EarlyData{Replayable: true}, ClockDomain: NewClockDomain(timeshim.Real)}
+	return &Config{Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true}}, Security: SecurityConfig{EarlyData: EarlyData{Replayable: true}}, Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 }
 
 // Parameters that arrive before the handshake gives the exporter wait for
@@ -154,7 +154,7 @@ func TestExporterEarlyHandshakeTimeout(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		cfg := earlyServerConfig()
-		cfg.HandshakeTimeout = 200 * time.Millisecond
+		cfg.Timeouts.HandshakeTimeout = 200 * time.Millisecond
 		c, sc, ch := exporterEarlyPair(t, ctx, cfg)
 		select {
 		case s := <-ch:

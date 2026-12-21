@@ -47,7 +47,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 				return
 			}
 			if tx != nil && !tx.done {
-				p.need = tx.batch.RecoveryNeed()
+				p.need = Directions(tx.batch.RecoveryNeed())
 				for _, a := range active {
 					if !a.done && !a.canSupply(p.need) {
 						a.finishLocked(ReasonNoLongerNeeded, nil, 0)
@@ -74,7 +74,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 		for _, a := range active {
 			v := a.Snapshot()
 			if v.Finished.IsZero() {
-				running |= a.member.Expected
+				running |= Directions(a.member.Expected)
 				keep = append(keep, a)
 				continue
 			}
@@ -86,7 +86,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 			case ReasonNoLongerNeeded:
 				delete(round.tried, v.Candidate)
 			default:
-				failed |= a.member.Expected
+				failed |= Directions(a.member.Expected)
 				round.lastFailure = v.Result.Err
 				round.noteFailure(sc.c.clk.source().Now(), sc.recoveryWake(sc.ctl.candidate(v.Candidate)))
 			}
@@ -234,7 +234,7 @@ func (sc *SessionControl) parkRecoveryRound(tx *CapacityChange, p reconcilePlan,
 			return
 		}
 		covered, _ := sc.c.s.Coverage(nil)
-		if sc.c.s.RequiredDirections()&^covered != p.need {
+		if Directions(sc.c.s.RequiredDirections()&^covered) != p.need {
 			return
 		}
 		_, capacity = sc.c.s.WatchCapacity()

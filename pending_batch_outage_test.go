@@ -36,12 +36,12 @@ func confirmedBatchOutage(t *testing.T, growth bool) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Hour
-			cfg.JoinTimeout = time.Minute
-			cfg.SessionPolicy.StabilityPolicy.HoldFor = Set(time.Hour)
-			cfg.Liveness.ProbeInterval = -1
-			cfg.Liveness.KeepAlivePeriod = -1
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Hour
+			cfg.Timeouts.JoinTimeout = time.Minute
+			cfg.Multipath.StabilityPolicy.HoldFor = Set(time.Hour)
+			cfg.Scheduling.Liveness.ProbeInterval = -1
+			cfg.Scheduling.Liveness.KeepAlivePeriod = -1
 		})
 		var mu sync.Mutex
 		causes := map[AttemptID]AttemptCause{}
@@ -51,7 +51,7 @@ func confirmedBatchOutage(t *testing.T, growth bool) {
 		}
 		var events []seen
 		batches := map[uint64]int{}
-		client.Tracer = &Tracer{Event: func(_ SessionID, ev Event) {
+		client.Hooks.Tracer = &Tracer{Event: func(_ SessionID, ev Event) {
 			mu.Lock()
 			defer mu.Unlock()
 			if ev.Kind < EventTargetChanged || ev.Kind > EventRedialFinished {
@@ -88,15 +88,15 @@ func confirmedBatchOutage(t *testing.T, growth bool) {
 		}
 		ctl, err := NewSessionController(ControllerOptions{Domain: "pending-outage", ClockDomain: env.client.clk.domain, Candidates: []Candidate{
 			// base ranks behind c, so recovery redials c whatever evidence scores them.
-			{ID: "base", CacheKey: "base", Attachments: testMemberSpec("", Both).Attachments, Kind: CarrierRaw, Tier: 1, Open: record},
-			{ID: "c", CacheKey: "c", Attachments: layout, Kind: CarrierRaw, Open: record},
+			{ID: "base", CacheKey: "base", Layout: testMemberSpec("", Both).Attachments, Kind: CarrierRaw, Tier: 1, Opener: record},
+			{ID: "c", CacheKey: "c", Layout: layout, Kind: CarrierRaw, Opener: record},
 		}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
 		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
-		base, err := env.client.MemberOf(0)
+		base, err := env.client.Membership().MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -181,20 +181,20 @@ func confirmedBatchOutage(t *testing.T, growth bool) {
 func TestOutageEndsAPendingGrowthWhoseMemberDropped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Hour
-			cfg.JoinTimeout = time.Minute
-			cfg.Liveness.ProbeInterval = -1
-			cfg.Liveness.KeepAlivePeriod = -1
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Hour
+			cfg.Timeouts.JoinTimeout = time.Minute
+			cfg.Scheduling.Liveness.ProbeInterval = -1
+			cfg.Scheduling.Liveness.KeepAlivePeriod = -1
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		var dials atomic.Int32
 		open := testMemberOpener(env)
 		ctl, err := NewSessionController(ControllerOptions{Domain: "pending-growth", ClockDomain: env.client.clk.domain, Candidates: []Candidate{
-			{ID: "repair", CacheKey: "repair", Attachments: testMemberSpec("", Both).Attachments, Kind: CarrierRaw, Open: open},
-			{ID: "split", CacheKey: "split", Attachments: testMemberSpec("", Send, Receive).Attachments, Kind: CarrierRaw,
-				Open: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+			{ID: "repair", CacheKey: "repair", Layout: testMemberSpec("", Both).Attachments, Kind: CarrierRaw, Opener: open},
+			{ID: "split", CacheKey: "split", Layout: testMemberSpec("", Send, Receive).Attachments, Kind: CarrierRaw,
+				Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 					dials.Add(1)
 					return open(ctx, req)
 				}},

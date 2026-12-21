@@ -4,13 +4,14 @@ import "testing"
 
 func TestCancelUnopenedEndsReceiveAndWakesCapacity(t *testing.T) {
 	s := New(DefaultConfig(), 0)
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	read, capacity := NewSignal(), NewSignal()
 	st.SetSignals(read, capacity, nil)
-	if s.WaitSendCapacity(st, 1) {
+	s.WatchSendCredit(st, capacity, 1)
+	if s.CapacityReady(st, 1) {
 		t.Fatal("unestablished stream unexpectedly has capacity")
 	}
 	s.Reset(st, 91)
@@ -41,7 +42,7 @@ func TestCancelUnopenedEndsReceiveAndWakesCapacity(t *testing.T) {
 
 func TestCloseWakesProvisionalObservers(t *testing.T) {
 	s := New(DefaultConfig(), 0)
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +62,7 @@ func TestCloseWakesProvisionalObservers(t *testing.T) {
 
 func TestShutdownRetainsUnemittedStreamsAndRefusesOpeners(t *testing.T) {
 	s := New(DefaultConfig(), 0)
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +72,7 @@ func TestShutdownRetainsUnemittedStreamsAndRefusesOpeners(t *testing.T) {
 	if s.isClosing() {
 		t.Fatal("shutdown discarded an already opened provisional stream")
 	}
-	if _, err = s.OpenStream(true); err == nil {
+	if _, err = s.TryOpen(true, nil, nil); err == nil {
 		t.Fatal("shutdown allowed a new stream")
 	}
 	found := false

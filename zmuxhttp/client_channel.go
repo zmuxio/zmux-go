@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/labels"
 )
@@ -13,11 +13,14 @@ import (
 // response is accepted. A redirect discards its old request and its channel.
 type httpClientChanWriter struct{ *httpReqWriter }
 
-func (w *httpClientChanWriter) channel() zmux.DatagramChannel {
+func (w *httpClientChanWriter) channel() adapter.DatagramChannel {
+	type provider interface {
+		DatagramChannel() adapter.DatagramChannel
+	}
 	select {
 	case <-w.call.done:
 		if w.call.resp != nil {
-			if p, ok := w.call.resp.Body.(interface{ DatagramChannel() zmux.DatagramChannel }); ok {
+			if p, ok := w.call.resp.Body.(provider); ok {
 				return p.DatagramChannel()
 			}
 		}
@@ -32,7 +35,7 @@ func (w *httpClientChanWriter) ChannelDatagramCapacity() (limit, room int) {
 	return channelCapacity(w.call.done, w.channel)
 }
 
-func channelCapacity(open <-chan struct{}, current func() zmux.DatagramChannel) (limit, room int) {
+func channelCapacity(open <-chan struct{}, current func() adapter.DatagramChannel) (limit, room int) {
 	select {
 	case <-open:
 		if ch := current(); ch != nil {
@@ -56,7 +59,7 @@ func (w *httpClientChanWriter) ChannelCapacityChanged() <-chan struct{} {
 	return channelChange(w.call.done, w.channel)
 }
 
-func channelChange(open <-chan struct{}, current func() zmux.DatagramChannel) <-chan struct{} {
+func channelChange(open <-chan struct{}, current func() adapter.DatagramChannel) <-chan struct{} {
 	select {
 	case <-open:
 		return carrierio.ChannelCapacityChanged(current())

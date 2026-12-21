@@ -54,9 +54,9 @@ func TestSessionConfigMixed(t *testing.T) {
 		if c == nil {
 			return nil, errors.New("no offered parameters")
 		}
-		c.ShapingLimits = plainLim
+		c.Shaping.Limits = plainLim
 		if r.Info.TLS != nil {
-			c.ShapingLimits = tlsLim
+			c.Shaping.Limits = tlsLim
 		}
 		return c, nil
 	}})
@@ -91,13 +91,13 @@ func TestSessionConfigMixed(t *testing.T) {
 	}
 	defer func() { _ = cd.Close(); _ = sd.Close(); waitDone(t, cd); waitDone(t, sd) }()
 	echoOnce(t, ctx, cd, sd)
-	if !reflect.DeepEqual(se.ShapingLimits(), tlsLim) || !reflect.DeepEqual(sd.ShapingLimits(), plainLim) {
-		t.Fatalf("limits %+v, %+v", se.ShapingLimits(), sd.ShapingLimits())
+	if !reflect.DeepEqual(se.Shaping().Limits(), tlsLim) || !reflect.DeepEqual(sd.Shaping().Limits(), plainLim) {
+		t.Fatalf("limits %+v, %+v", se.Shaping().Limits(), sd.Shaping().Limits())
 	}
-	if se.ConnectionState().JoinPending || !sd.ConnectionState().JoinPending {
+	if se.Info().JoinPending || !sd.Info().JoinPending {
 		t.Fatal("PipeAuth not per session")
 	}
-	if err := se.SetJoinSecret(joinSecret); !errors.Is(err, ErrInvalidConfig) {
+	if err := se.Security().SetJoinSecret(joinSecret); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("SetJoinSecret on the exporter session: %v", err)
 	}
 	if _, err := ce.AddPipe(ctx, NetPipe(tlsPair()), PipeOptions{}); err != nil {
@@ -126,10 +126,10 @@ func TestSessionConfigOutcomes(t *testing.T) {
 		{name: "nil", f: func() (*Config, error) { return nil, nil }, ok: true}, //nolint:nilnil // the case under test: no config and no error
 		{name: "error", f: func() (*Config, error) { return nil, errors.New("no") }, ok: false},
 		{name: "panic", f: func() (*Config, error) { panic("no") }, ok: false},
-		{name: "clock", f: func() (*Config, error) { c := mpConfig(); c.ClockDomain = NewClockDomain(other); return c, nil }, ok: false},
+		{name: "clock", f: func() (*Config, error) { c := mpConfig(); c.Runtime.ClockDomain = NewClockDomain(other); return c, nil }, ok: false},
 		{name: "invalid", f: func() (*Config, error) {
 			c := mpConfig()
-			c.PipeAuth = PipeAuth{DeferredPSK: true, PSK: joinSecret}
+			c.Multipath.PipeAuth = PipeAuth{DeferredPSK: true, PSK: joinSecret}
 			return c, nil
 		}, ok: false},
 	} {

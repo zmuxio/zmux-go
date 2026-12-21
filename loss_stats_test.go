@@ -26,7 +26,7 @@ func TestPipeStatsLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	go echoAll(ctx, e.server)
-	st, err := e.client.OpenStreamSync(ctx)
+	st, err := e.client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

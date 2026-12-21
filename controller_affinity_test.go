@@ -15,22 +15,22 @@ import (
 func TestQuotaAffinityManagedGrowth(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
-			cfg.SessionPolicy.StabilityPolicy.HoldFor = Set(time.Millisecond)
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			cfg.Multipath.StabilityPolicy.HoldFor = Set(time.Millisecond)
 		})
 		env := newMemMPEnv(t, cc, server)
 		cleanupFakeMPEnv(t, env, clk)
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain})
 		var candidates []Candidate
 		for _, id := range []CandidateID{"x", "y"} {
 			candidates = append(candidates, Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw,
-				Attachments: testMemberSpec(id, Both).Attachments, Open: testMemberOpener(env)})
+				Layout: testMemberSpec(id, Both).Attachments, Opener: testMemberOpener(env)})
 		}
 		for range 3 {
 			_ = cache.update(CarrierCacheKey{Key: "y", Kind: CarrierRaw}, CacheUsable, CarrierObservation{})
 		}
-		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.ClockDomain, Cache: cache, Candidates: candidates, Choice: ChoiceD160})
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: candidates, Choice: ChoiceD160})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,18 +113,18 @@ func TestAffinityBlockerClasses(t *testing.T) {
 func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
-			cfg.SessionPolicy.StabilityPolicy.HoldFor = Set(time.Millisecond)
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			cfg.Multipath.StabilityPolicy.HoldFor = Set(time.Millisecond)
 		})
 		env := newMemMPEnv(t, cc, server)
 		cleanupFakeMPEnv(t, env, clk)
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain})
 		gate := make(chan struct{})
 		var xStarts, yStarts int
 		open := testMemberOpener(env)
 		candidates := []Candidate{
-			{ID: "x", CacheKey: "x", Kind: CarrierRaw, Attachments: testMemberSpec("x", Both).Attachments, Open: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+			{ID: "x", CacheKey: "x", Kind: CarrierRaw, Layout: testMemberSpec("x", Both).Attachments, Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 				xStarts++
 				select {
 				case <-gate:
@@ -133,7 +133,7 @@ func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 				}
 				return open(ctx, req)
 			}},
-			{ID: "y", CacheKey: "y", Kind: CarrierRaw, Attachments: testMemberSpec("y", Both).Attachments, Open: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+			{ID: "y", CacheKey: "y", Kind: CarrierRaw, Layout: testMemberSpec("y", Both).Attachments, Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 				yStarts++
 				return open(ctx, req)
 			}},
@@ -141,7 +141,7 @@ func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 		for range 3 {
 			_ = cache.update(CarrierCacheKey{Key: "y", Kind: CarrierRaw}, CacheUsable, CarrierObservation{})
 		}
-		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.ClockDomain, Cache: cache, Candidates: candidates, Choice: ChoiceD160})
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: candidates, Choice: ChoiceD160})
 		if err != nil {
 			t.Fatal(err)
 		}

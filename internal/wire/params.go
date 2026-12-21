@@ -34,7 +34,7 @@ const (
 	ParamCarrierDatagrams       uint64 = 0x3d274c5f
 	ParamCarrierDatagramPadding uint64 = 0x2071d4ee
 	ParamAckTime                uint64 = 0x3746be20
-	ParamPeerQuality            uint64 = 0x0e078660
+	ParamPeerQuality            uint64 = 0x1e5eeece
 )
 
 // RecordFloor is the carrier record floor: every carrier takes records of

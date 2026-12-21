@@ -36,7 +36,7 @@ func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 	write := func(n int, form PacketForm, want error) error {
 		t.Helper()
 		r.Payload = make([]byte, n)
-		f, _, err := s.WritePacket(r, false)
+		f, _, err := s.SendPacket(r, false)
 		if f != form || want != nil && !errors.Is(err, want) || want == nil && form != 0 && err != nil {
 			t.Fatalf("write %d: form %v, err %v; want %v, %v", n, f, err, form, want)
 		}

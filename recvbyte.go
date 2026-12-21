@@ -8,7 +8,7 @@ import (
 )
 
 // byteReceiver owns the append-only buffers of one reader. A carry is
-// the tail of a full block, never more than one incomplete record. Its
+// an incomplete prefix, never more than one incomplete record. Its
 // successor is large enough to complete that record without moving bytes.
 type byteReceiver struct {
 	carry, current core.Span
@@ -123,27 +123,33 @@ func (r *byteReceiver) advance(n int) {
 		r.carry = core.Span{}
 	}
 	r.current.Start += n
+	if n > 0 {
+		r.bulk = n >= core.RecvIdleSize
+	}
 	space := len(r.current.Buf.B) - r.current.End
 	switch {
 	case r.current.Len() == 0:
-		// Keep reading into the untouched tail during a bulk transfer.
-		// A short record switches back to the idle class, and a nearly
-		// full block rolls over without reading through an idle block.
-		r.bulk = len(r.current.Buf.B) == core.RecvBlockSize && n >= core.RecvIdleSize
+		// A blocking Read has no active-turn boundary, so the reader
+		// keeps a block only while reads stay bulk: a bulk transfer
+		// reads on into the tail, or rewinds a block no view still
+		// shares. A short read means the carrier went quiet; it waits
+		// with the prepaid idle header and no published block.
 		switch {
-		case !r.bulk:
+		case r.current.Buf.IdleHeader():
+			r.current.Start, r.current.End = 0, 0
+		case !r.bulk || len(r.current.Buf.B) != core.RecvBlockSize:
 			r.current.Buf.Unref()
 			r.current = core.Span{}
 		case space >= core.RecvIdleSize:
 		case r.current.Buf.Refs() == 1:
-			// All published views have gone away. Rewind the exclusive
-			// backing without returning and reacquiring its charge.
 			r.current.Start, r.current.End = 0, 0
 		default:
 			r.current.Buf.Unref()
 			r.current = core.Span{}
 		}
-	case space == 0:
+	case space == 0 || r.bulk && len(r.current.Buf.B) == core.RecvIdleSize:
+		// A header followed by a separate bulk write can go straight
+		// to the second prepaid block without splitting its payload.
 		r.carry, r.current = r.current, core.Span{}
 	}
 }

@@ -19,28 +19,28 @@ const testRecordCap = MinMaxRecord + 64 // the floor and the room a Sealed join 
 // of at most testRecordCap.
 func checkRecordCap(t *testing.T, ctx context.Context, capped, other *Conn) {
 	t.Helper()
-	m := capped.ConnectionState().MaxDatagramPayload
+	m := capped.MaxDatagramPayload()
 	if m <= 0 || m >= testRecordCap {
 		t.Fatalf("capped MaxDatagramPayload %d", m)
 	}
-	if o := other.ConnectionState().MaxDatagramPayload; o <= testRecordCap {
+	if o := other.MaxDatagramPayload(); o <= testRecordCap {
 		t.Fatalf("uncapped MaxDatagramPayload %d", o)
 	}
-	if err := capped.SendDatagram(make([]byte, m)); err != nil {
+	if err := capped.TrySendDatagram(make([]byte, m), DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	var tl *DatagramTooLargeError
-	if err := capped.SendDatagram(make([]byte, m+1)); !errors.As(err, &tl) {
+	if err := capped.TrySendDatagram(make([]byte, m+1), DatagramSendOptions{}); !errors.As(err, &tl) {
 		t.Fatalf("one byte above: %v", err)
 	}
 	const n = 200_000
 	before := pipe0Records(t, capped)
-	st, err := capped.OpenStreamSync(ctx)
+	st, err := capped.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go func() { _, _ = st.Write(make([]byte, n)); _ = st.Close() }()
-	rs, err := other.AcceptStream(ctx)
+	rs, err := other.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestPipeMaxRecordAddedPipe(t *testing.T) {
 	}
 	ccfg := mpConfig()
 	ccfg.EnableDatagrams = true
-	cli, err := Client(ctx, carrier(), ccfg)
+	cli, err := Start(ctx, NetPipe(carrier()), RoleClient, ccfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,12 +165,12 @@ func TestPipeMaxRecordAddedPipe(t *testing.T) {
 	// records stay within its bound (a record is its Size field and at
 	// most testRecordCap bytes).
 	const n = 4 << 20
-	st, err := cli.OpenStreamSync(ctx)
+	st, err := cli.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go func() { _, _ = st.Write(make([]byte, n)); _ = st.Close() }()
-	rs, err := srv.AcceptStream(ctx)
+	rs, err := srv.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,19 +263,19 @@ func TestPipeMaxRecordAboveImplementationMax(t *testing.T) {
 		}
 		s := <-ch
 		defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
-		st, err := c.OpenStreamSync(ctx)
+		st, err := c.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		go func() { _, _ = st.Write(make([]byte, 300_000)); _ = st.Close() }()
-		rs, err := s.AcceptStream(ctx)
+		rs, err := s.AcceptBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if b, err := io.ReadAll(rs); err != nil || len(b) != 300_000 {
 			t.Fatalf("read %d, %v", len(b), err)
 		}
-		return c.ConnectionState().MaxDatagramPayload
+		return c.MaxDatagramPayload()
 	}
 	base := state(0)
 	for _, v := range []int{MaxRecordSize + 1, 1 << 20, math.MaxInt32} {

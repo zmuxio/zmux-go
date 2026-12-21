@@ -16,18 +16,14 @@ import (
 
 func TestListenerSetLimitsResumesFundedStagedUni(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &Config{
-			ClockDomain:                    NewClockDomain(timeshim.Real),
-			InitialConnectionReceiveWindow: core.MinConnWindow,
-			MaxIncomingStreams:             -1,
-		}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Windows: Windows{InitialConnectionReceiveWindow: core.MinConnWindow}, MaxIncomingStreams: -1}
 		l := mustNewListener(&ListenerConfig{Config: cfg, MemoryBudget: NewMemoryBudget(16 << 20)})
 		defer func() { _ = l.Close() }()
 		a, b := net.Pipe()
 		defer func() { _ = a.Close(); _ = b.Close() }()
 		handled := make(chan error, 1)
 		go func() { handled <- l.HandlePipe(t.Context(), NetPipe(b), PipeHint{}) }()
-		c, err := Client(t.Context(), a, &Config{ClockDomain: cfg.ClockDomain})
+		c, err := Start(t.Context(), NetPipe(a), RoleClient, &Config{Runtime: RuntimeConfig{ClockDomain: cfg.Runtime.ClockDomain}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -48,7 +44,7 @@ func TestListenerSetLimitsResumesFundedStagedUni(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		accepted := make(chan error, 1)
-		go func() { _, err := s.AcceptUniStream(ctx); accepted <- err }()
+		go func() { _, err := s.AcceptUni(ctx); accepted <- err }()
 		synctest.Wait()
 		if wait := lockedValue(s, s.s.MemoryWait).Slots[1]; wait == nil {
 			t.Fatal("first accept did not wait for budget")
@@ -67,7 +63,7 @@ func TestListenerSetLimitsResumesFundedStagedUni(t *testing.T) {
 		}
 		var streams [17]*SendStream
 		for i := range streams {
-			streams[i], err = c.OpenUniStream()
+			streams[i], err = c.TryOpenUni()
 			if err != nil {
 				t.Fatalf("open %d after SetLimits, without peer traffic: %v", i+1, err)
 			}
@@ -83,7 +79,7 @@ func TestListenerSetLimitsResumesFundedStagedUni(t *testing.T) {
 // SetLimits validates, fills defaults, reaches the slot table and trims
 // the suspension list at once.
 func TestListenerSetLimits(t *testing.T) {
-	l := mustNewListener(&ListenerConfig{MaxSuspended: 3})
+	l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxSuspended: 3}})
 	defer func() { _ = l.Close() }()
 	if got := l.Limits(); got.MaxSuspended != 3 || got.FirstRecordTimeout != DefaultFirstRecordTimeout {
 		t.Fatalf("initial %+v", got)
@@ -146,13 +142,13 @@ func TestListenerSetMemoryBudget(t *testing.T) {
 }
 
 func TestListenerPendingPerSourceMinimum(t *testing.T) {
-	if l, err := NewListener(&ListenerConfig{MaxPendingPerSource: 1}); !errors.Is(err, ErrInvalidConfig) {
+	if l, err := NewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 1}}); !errors.Is(err, ErrInvalidConfig) {
 		if l != nil {
 			_ = l.Close()
 		}
 		t.Fatalf("source limit of one: %v", err)
 	}
-	l := mustNewListener(&ListenerConfig{MaxPendingPerSource: 2})
+	l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 2}})
 	defer func() { _ = l.Close() }()
 	lim := l.Limits()
 	if lim.MaxPendingPerSource != 2 {

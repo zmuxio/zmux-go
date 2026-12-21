@@ -7,6 +7,8 @@ import (
 	"net"
 	"testing"
 	"testing/synctest"
+
+	"github.com/djylb/timeshim"
 )
 
 // SessionConfig sees the parameters OfferConfig had sent, and may raise
@@ -14,7 +16,7 @@ import (
 func TestSessionConfigSeesOffered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		offered := make(chan *Config, 1)
-		l := mustNewListener(&ListenerConfig{Config: &Config{MaxIncomingStreams: 16},
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, MaxIncomingStreams: 16},
 			OfferConfig: func(context.Context, *OfferRequest) *Config { return &Config{MaxIncomingStreams: 5} },
 			SessionConfig: func(_ context.Context, r *SessionRequest) (*Config, error) {
 				offered <- r.Offered
@@ -55,8 +57,8 @@ func TestSessionConfigSeesOffered(t *testing.T) {
 // a byte, counted as rejected; no session is selected.
 func TestInvalidOfferConfigClosesCarrier(t *testing.T) {
 	for _, bad := range []func() *Config{
-		func() *Config { return &Config{HandshakeTimeout: 1} },
-		func() *Config { return &Config{QueueDelayWindow: -1} },
+		func() *Config { return &Config{Timeouts: Timeouts{HandshakeTimeout: 1}} },
+		func() *Config { return &Config{Scheduling: Scheduling{QueueDelayWindow: -1}} },
 		func() *Config { panic("offer") },
 	} {
 		synctest.Test(t, func(t *testing.T) {

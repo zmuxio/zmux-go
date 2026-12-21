@@ -67,7 +67,7 @@ func shapeTrace(t *testing.T, d *diffShaper) string {
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 30
 	s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return d })
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -108,7 +108,7 @@ func TestAccountingSaturatesOnRetirement(t *testing.T) {
 
 func TestNextBatchHBootstrapAccounting(t *testing.T) {
 	a, b := net.Pipe()
-	cfg := &Config{Accounting: AccountingPolicy{Enabled: true}}
+	cfg := &Config{Runtime: RuntimeConfig{Accounting: AccountingPolicy{Enabled: true}}}
 	client, server := pair(t, a, b, cfg, cfg)
 	first, _ := client.Pipe(0)
 	last, _ := server.Pipe(0)
@@ -143,12 +143,12 @@ func TestNextBatchHBootstrapAccounting(t *testing.T) {
 func TestAccountingTicketStartsAtCarrierHandoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
-		cfg.Accounting.Enabled = true
+		cfg.Runtime.Accounting.Enabled = true
 		server := mpConfig()
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		defer close(release)
-		server.SessionPolicy.AuthorizeJoin = func(ctx context.Context, _ JoinAuthorization) (JoinVerdict, error) {
+		server.Multipath.AuthorizeJoin = func(ctx context.Context, _ JoinAuthorization) (JoinVerdict, error) {
 			close(entered)
 			select {
 			case <-release:

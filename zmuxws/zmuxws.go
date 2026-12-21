@@ -6,15 +6,18 @@
 // ("qmux-02"), "qmux-02.<application>" or an application's own identifier,
 // each also accepted as its draft-01 alias (zmux.ALPNAlias).
 //
-// Handler serves upgrade requests to a zmux.Listener; Dial and DialPipe
-// open a WebSocket to a ws:// or wss:// URL; Pipe adapts a connection
+// Handler serves upgrade requests to a zmux.Listener; Dial
+// opens a WebSocket to a ws:// or wss:// URL; ConnPipe adapts a connection
 // established otherwise. A client's credential travels
 // in its header form, such as admit.PrefixAuth's Zmux-Prefix-Auth field.
+//
+// For WSS, use zmuxhttp.ServeTLS(srv, ln, certFile, keyFile) so a
+// deadline can check input below TLS after the HTTP/1.1 upgrade.
 //
 // A carrier has the state of the TLS beneath it that this process
 // terminates (ConnectionState): a client's wss connection, or the TLS
 // connection of a server's request (r.TLS), so that zmux.PipeAuth.Exporter works over wss.
-// Such a carrier declares the Bound contract (zmux.CarrierSecure, zmux.BoundTLS). Where TLS ends elsewhere (a ws URL, or a server behind a
+// Such a carrier declares the Bound contract (adapter.CarrierSecure, zmux.BoundTLS). Where TLS ends elsewhere (a ws URL, or a server behind a
 // TLS-terminating proxy) the state is not HandshakeComplete, and both fail
 // rather than bind to TLS that is not the peer's. Only the exporter
 // binding, or a client that pins the server, proves the TLS end to end.
@@ -25,6 +28,9 @@
 package zmuxws
 
 import (
+	"bufio"
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -42,6 +48,8 @@ import (
 	"github.com/djylb/netx/wsconn"
 	"github.com/djylb/netx/wsconn/wshttp"
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/zmuxhttp"
 )
@@ -152,7 +160,41 @@ type handler struct {
 	none bool
 }
 
+// Keep the original TCP connection on the write side: wsconn selects
+// writev by concrete type. Only replace the hijacked reader's source.
+type upgradeWriter struct {
+	http.ResponseWriter
+	input *carrierio.Input
+}
+
+func (w *upgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return c, rw, err
+	}
+	//goland:noinspection GoResourceLeak // the caller of Hijack owns the connection
+	conn := carrierio.DecoderConn(c)
+	w.input = carrierio.InputOf(conn)
+	if _, ok := c.(*net.TCPConn); ok {
+		if rw == nil {
+			rw = bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(c))
+		} else {
+			var src io.Reader = conn
+			if n := rw.Reader.Buffered(); n != 0 {
+				prefix, _ := rw.Peek(n)
+				src = io.MultiReader(bytes.NewReader(bytes.Clone(prefix)), conn)
+			}
+			rw.Reader.Reset(src)
+		}
+	}
+	return c, rw, nil
+}
+
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.ServeUpgrade(w, r, &h.o)
+}
+
+func (h *handler) ServeUpgrade(w http.ResponseWriter, r *http.Request, o *zmuxhttp.Options) {
 	// The 101 carries Date, as an origin server's responses do (RFC 9110
 	// 6.6.1).
 	so := h.so
@@ -161,10 +203,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Check reports no subprotocol both for a request that offers none and
 	// for one whose offers are all unaccepted.
 	if err != nil || hs.Subprotocol == "" && (!h.none || len(r.Header.Values("Sec-WebSocket-Protocol")) != 0) {
-		h.o.Fallback(w, r)
+		o.Fallback(w, r)
 		return
 	}
-	a, ok := h.l.Adapter().AdmitUpgrade(w, r, h.o.Trusted, h.o.Next)
+	a, ok := h.l.Adapter().AdmitUpgrade(w, r, o.Trusted, o.Next)
 	if !ok {
 		return
 	}
@@ -185,14 +227,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req = r.WithContext(setup)
 		}
 		var err error
-		if c, err = wshttp.Accept(w, req, hs); err != nil {
+		upgrade := upgradeWriter{ResponseWriter: w}
+		response := w
+		if !hs.ExtendedConnect {
+			response = &upgrade
+		}
+		if c, err = wshttp.Accept(response, req, hs); err != nil {
 			if _, ok := errors.AsType[*wsconn.HandshakeError](err); ok {
 				// Nothing was answered.
-				h.o.Fallback(w, r)
+				o.Fallback(w, r)
 			}
 			return zmux.PipeIO{}, err // the upgrade failed: no pipe input
 		}
-		return pipe(c, r.TLS), nil
+		return pipe(c, r.TLS, upgrade.input), nil
 	})
 	if c == nil {
 		return
@@ -206,13 +253,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // ---- client ----
 
-// DialOptions configure Dial and DialPipe. The zero value offers
+// DialOptions configure Dial. The zero value offers
 // zmux.DefaultALPN and dials with a net.Dialer.
 type DialOptions struct {
-	// CarrierCredential is presented in the upgrade request (its Header form,
+	// Credential is presented in the upgrade request (its Header form,
 	// bound to the TLS connection of a wss URL) for the server's
-	// admission; nil: none. Dial takes zmux.Config.CarrierCredential instead.
-	CarrierCredential zmux.CarrierCredential
+	// admission; nil inherits the credential of the operation, if any.
+	Credential zmux.CarrierCredential
 	// Dialer dials the TCP connection, such as through a proxy; nil is a
 	// net.Dialer.
 	Dialer interface {
@@ -237,49 +284,27 @@ type DialOptions struct {
 	HandshakeTimeout time.Duration
 	// MaxRedirects bounds the redirects of the upgrade followed, each on a
 	// new connection with the credential presented anew, as
-	// zmuxhttp.CheckRedirect allows. Zero is zmuxhttp.DefaultRedirects
+	// dialWebSocket follows the redirects zmuxhttp.CheckRedirect allows. Zero is zmuxhttp.DefaultRedirects
 	// (5); a negative value follows none. A refused one is a
 	// *zmuxhttp.RedirectError.
 	MaxRedirects int
 }
 
-// DialPipe opens a WebSocket to rawURL (ws:// or wss://) and returns it as
+// Dial opens a WebSocket to rawURL (ws:// or wss://) and returns it as
 // a pipe input: for zmux.Start, Conn.AddPipe, or a carrier pool. The
-// upgrade request carries o.CarrierCredential.
-func DialPipe(ctx context.Context, rawURL string, o *DialOptions) (zmux.PipeIO, error) {
-	if o == nil {
-		o = &DialOptions{}
-	}
-	p, _, err := dialPipe(ctx, rawURL, o, o.CarrierCredential)
+// upgrade request carries o.Credential.
+func Dial(ctx context.Context, rawURL string, o *DialOptions) (zmux.PipeIO, error) {
+	p, _, err := dialWebSocket(ctx, rawURL, o, nil)
 	return p, err
 }
 
-// Dial opens a WebSocket to rawURL and starts a zmux client session on
-// it, as zmux.Dial does over TCP; the upgrade request carries
-// cfg.CarrierCredential. A Credential in o as well is a zmux.ErrInvalidConfig
-// error.
-func Dial(ctx context.Context, rawURL string, o *DialOptions, cfg *zmux.Config) (*zmux.Conn, error) {
+// dialWebSocket follows the redirects zmuxhttp.CheckRedirect allows, each over a new connection with the
+// credential presented anew; it returns the final URL.
+func dialWebSocket(ctx context.Context, rawURL string, o *DialOptions, cred zmux.CarrierCredential) (zmux.PipeIO, string, error) {
 	if o == nil {
 		o = &DialOptions{}
 	}
-	var cred zmux.CarrierCredential
-	if cfg != nil {
-		cred = cfg.CarrierCredential
-	}
-	if o.CarrierCredential != nil {
-		return nil, fmt.Errorf("%w: zmuxws.Dial takes Config.CarrierCredential, not DialOptions.CarrierCredential", zmux.ErrInvalidConfig)
-	}
-	p, _, err := dialPipe(ctx, rawURL, o, cred)
-	if err != nil {
-		return nil, err
-	}
-	return zmux.Start(ctx, p, zmux.RoleClient, cfg)
-}
-
-// dialPipe dials rawURL, following redirects of the upgrade as
-// zmuxhttp.CheckRedirect allows, each over a new connection with the
-// credential presented anew; it returns the final URL.
-func dialPipe(ctx context.Context, rawURL string, o *DialOptions, cred zmux.CarrierCredential) (zmux.PipeIO, string, error) {
+	cred = cmp.Or(o.Credential, cred)
 	timeout := o.HandshakeTimeout
 	if timeout == 0 {
 		timeout = wsconn.DefaultHandshakeTimeout
@@ -373,11 +398,11 @@ func dialOnce(ctx context.Context, rawURL string, o *DialOptions, cred zmux.Carr
 
 func handshake(ctx context.Context, nc net.Conn, rawURL string, co *wsconn.ClientOptions) (zmux.PipeIO, error) {
 	//goland:noinspection GoResourceLeak // Client closes nc on failure; the returned PipeIO owns c on success.
-	c, _, err := wsconn.Client(ctx, nc, rawURL, co)
+	c, _, err := wsconn.Client(ctx, carrierio.DecoderConn(nc), rawURL, co)
 	if err != nil {
 		return zmux.PipeIO{}, err
 	}
-	return pipe(c, tlsState(nc)), nil
+	return ConnPipe(c), nil
 }
 
 // tlsDialer dials TLS over forward (a net.Dialer when nil).
@@ -389,31 +414,15 @@ type tlsDialer struct {
 }
 
 func (d *tlsDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	if d.forward == nil {
-		td := &tls.Dialer{Config: d.config}
-		return td.DialContext(ctx, network, addr)
+	dialer := d.forward
+	if dialer == nil {
+		dialer = &net.Dialer{}
 	}
-	raw, err := d.forward.DialContext(ctx, network, addr)
+	raw, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
-	cfg := d.config
-	if cfg == nil || cfg.ServerName == "" {
-		if cfg == nil {
-			cfg = &tls.Config{}
-		} else {
-			cfg = cfg.Clone()
-		}
-		if host, _, err := net.SplitHostPort(addr); err == nil {
-			cfg.ServerName = host
-		}
-	}
-	tc := tls.Client(raw, cfg)
-	if err := tc.HandshakeContext(ctx); err != nil {
-		_ = tc.Close()
-		return nil, err
-	}
-	return tc, nil
+	return carrierio.ClientTLS(ctx, raw, addr, d.config)
 }
 
 // ---- carrier ----
@@ -424,13 +433,15 @@ func (d *tlsDialer) DialContext(ctx context.Context, network, addr string) (net.
 // transform (wsconn's default
 // is above it). Its ConnectionState is that of c's own connection when
 // that is a TLS connection, else not HandshakeComplete.
-func ConnPipe(c *wsconn.Conn) zmux.PipeIO { return pipe(c, tlsState(c.NetConn())) }
+func ConnPipe(c *wsconn.Conn) zmux.PipeIO {
+	return pipe(c, tlsState(c.NetConn()), carrierio.InputOf(c.NetConn()))
+}
 
-func pipe(c *wsconn.Conn, st *tls.ConnectionState) zmux.PipeIO {
+func pipe(c *wsconn.Conn, st *tls.ConnectionState, input *carrierio.Input) zmux.PipeIO {
 	if st != nil && !st.HandshakeComplete {
 		st = nil
 	}
-	p := &carrier{c: c, tls: st}
+	p := &carrier{c: c, tls: st, input: input}
 	return zmux.PipeIO{R: p, W: p, Framing: zmux.FramingRecords, Carrier: zmux.CarrierWebSocket, Protocol: c.Subprotocol()}
 }
 
@@ -447,9 +458,12 @@ func tlsState(nc net.Conn) *tls.ConnectionState {
 // carrier is both halves of a pipe over a WebSocket connection: one
 // binary message per record.
 type carrier struct {
-	c   *wsconn.Conn
-	tls *tls.ConnectionState // nil: no TLS terminated here
+	input *carrierio.Input
+	c     *wsconn.Conn
+	tls   *tls.ConnectionState // nil: no TLS terminated here
 }
+
+func (p *carrier) CarrierInput() *carrierio.Input { return p.input }
 
 // CarrierSecure reports the Bound contract on the TLS this process terminates.
 func (p *carrier) CarrierSecure() bool { return p.tls != nil && zmux.BoundTLS(*p.tls) }
@@ -503,17 +517,17 @@ func (p *carrier) message(typ wsconn.MessageType, m []byte, err error) ([]byte, 
 func (p *carrier) WriteMessage(m []byte) error { return p.c.WriteMessage(wsconn.Binary, m) }
 
 // WriteMessages sends msgs as binary messages in one write to the
-// connection beneath (zmux.MessageBatchWriter).
+// connection beneath (adapter.MessageBatchWriter).
 func (p *carrier) WriteMessages(msgs [][]byte) error {
 	return p.c.WriteMessages(wsconn.Binary, msgs)
 }
 
-var _ zmux.MessageBatchWriter = (*carrier)(nil)
+var _ adapter.MessageBatchWriter = (*carrier)(nil)
 
 func (p *carrier) Read(_ []byte) (int, error) { return 0, errMessageCarrier }
 
 // CarrierConn identifies the connection shared by the WebSocket's halves.
-func (p *carrier) CarrierConn() any { return p.c.NetConn() }
+func (p *carrier) CarrierConn() any { return carrierio.DecoderSource(p.c.NetConn()) }
 
 func (p *carrier) CarrierSampler() *carrierstats.Sampler {
 	return carrierstats.SocketSampler(p.c.NetConn())
@@ -531,7 +545,7 @@ func (p *carrier) Close() error { return p.c.Close() }
 // without a close frame.
 func (p *carrier) Abort(_ error) {
 	nc := p.c.NetConn()
-	if tc, ok := nc.(zmux.NetConner); ok {
+	if tc, ok := nc.(adapter.NetConner); ok {
 		nc = tc.NetConn()
 	}
 	_ = nc.Close()
@@ -540,9 +554,9 @@ func (p *carrier) Abort(_ error) {
 // SetReadDeadline bounds reads, as zmux.Admission.AdmitPipe needs.
 func (p *carrier) SetReadDeadline(t time.Time) error { return p.c.SetReadDeadline(t) }
 
-// Candidate is a WebSocket to rawURL for the session controller, dialed as DialPipe
-// does with o (nil: the zero DialOptions) and the session's credential in
-// place of o.CarrierCredential. A refused upgrade is reported as a
+// Candidate is a WebSocket to rawURL for the session controller, dialed as Dial
+// does with o (nil: the zero DialOptions), inheriting the request credential
+// when o.Credential is unset. A refused upgrade is reported as a
 // *zmuxhttp.StatusError, so that the controller observes the refusal.
 func Candidate(rawURL string, o *DialOptions) zmux.Candidate {
 	var opts DialOptions
@@ -550,8 +564,8 @@ func Candidate(rawURL string, o *DialOptions) zmux.Candidate {
 		opts = *o
 	}
 	t := zmuxhttp.NewTarget(rawURL)
-	return zmux.Candidate{Kind: zmux.CarrierWebSocket, CanStart: true, Attachments: []zmux.AttachmentSpec{{Directions: zmux.Both}}, Open: func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
-		p, final, err := dialPipe(ctx, t.URL(), &opts, req.Credential)
+	return zmux.Candidate{Kind: zmux.CarrierWebSocket, CanStart: true, Layout: []zmux.AttachmentSpec{{Directions: zmux.Both}}, Opener: func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
+		p, final, err := dialWebSocket(ctx, t.URL(), &opts, req.Credential)
 		if err == nil {
 			t.Redirected(final)
 		} else {

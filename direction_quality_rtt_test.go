@@ -15,12 +15,12 @@ import (
 func TestDirectionQualityRTTExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
+			c.Timeouts.MaxIdleTimeout = -1
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		sc := installTestController(t, "rtt-expiry", env, nil)
-		member, err := env.client.MemberOf(0)
+		member, err := env.client.Membership().MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -83,16 +83,16 @@ func TestConfiguredDirectionRTTEvidenceExpiry(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk, cc, sc := fakeConfigs(func(c *Config) {
 					if tc.name == "configured" {
-						c.RTTEvidenceValidity, c.MinRTTEvidenceValidity = tc.current, tc.minimum
+						c.Scheduling.RTTEvidenceValidity, c.Scheduling.MinRTTEvidenceValidity = tc.current, tc.minimum
 					}
-					c.MaxIdleTimeout = -1
-					c.Liveness.KeepAlivePeriod = -1
-					c.Liveness.ProbeInterval = -1
+					c.Timeouts.MaxIdleTimeout = -1
+					c.Scheduling.Liveness.KeepAlivePeriod = -1
+					c.Scheduling.Liveness.ProbeInterval = -1
 				})
 				env := newMemMPEnv(t, cc, sc)
 				cleanupFakeMPEnv(t, env, clk)
 				control := installTestController(t, "rtt-validity", env, nil)
-				member, err := env.client.MemberOf(0)
+				member, err := env.client.Membership().MemberOf(0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -132,7 +132,7 @@ func TestConfiguredDirectionRTTEvidenceExpiry(t *testing.T) {
 }
 
 func TestNegativeRTTEvidenceValidity(t *testing.T) {
-	for _, c := range []Config{{RTTEvidenceValidity: -1}, {MinRTTEvidenceValidity: -1}} {
+	for _, c := range []Config{{Scheduling: Scheduling{RTTEvidenceValidity: -1}}, {Scheduling: Scheduling{MinRTTEvidenceValidity: -1}}} {
 		if _, err := c.coreConfig(core.RoleInitiator, core.RoleInitiator); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("negative RTT evidence validity: %v", err)
 		}

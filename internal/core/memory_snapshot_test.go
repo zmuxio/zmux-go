@@ -131,14 +131,14 @@ func TestSnapshotWaitsForLogicalCommit(t *testing.T) {
 		if c.Budget.cut.TryLock() || len(observed) != 0 {
 			t.Fatal("observed physical backing before logical commit")
 		}
-		s.CommitMemory()
+		s.CommitMemory(nil)
 		if v := <-observed; v.SendBuffered != 1 || v.LiveUniqueBacking != sendBlockCharge || v.SessionMemory != s.Memory() {
 			t.Fatal(v)
 		}
 		s.BeginMemory()
 		st.snd.q.drop()
 		s.finishClose()
-		s.CommitMemory()
+		s.CommitMemory(nil)
 		if v := c.Budget.Snapshot(); v.Committed != 0 || v.SendBuffered != 0 {
 			t.Fatal(v)
 		}

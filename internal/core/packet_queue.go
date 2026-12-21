@@ -110,24 +110,26 @@ func (s *Session) PacketStats(st *Stream) PacketSendStats {
 	return r
 }
 
-// WritePacket sends a packet of a packet stream (EnablePacketStream). With
+// SendPacket sends a packet of a packet stream (EnablePacketStream). With
 // wait, a capsule that is not committed at once queues a non-evictable
 // entry whose CapsuleWait the caller waits on (CancelCapsule removes it);
 // otherwise it queues an evictable one.
-func (s *Session) WritePacket(r DatagramRequest, wait bool) (PacketForm, *CapsuleWait, error) {
+func (s *Session) SendPacket(r DatagramRequest, wait bool) (PacketForm, *CapsuleWait, error) {
 	st := r.Stream
 	pq := st.optional().pkt
 	if pq == nil {
 		return 0, nil, ErrInvalid
 	}
-	var egress PacketEgressSelection
-	r.FirstDatagram, r.Egress = nil, &egress
-	result, err := s.AdmitDatagram(r)
+	r.FirstDatagram = nil
+	plan, result, err := s.planDatagram(r, len(r.Payload))
+	if result == DatagramQueued {
+		result, err = s.admitOriginal(r, plan)
+	}
 	switch result {
 	case DatagramQueued:
 		return PacketDatagram, nil, nil
 	case DatagramCapsule:
-		return s.queueCapsule(pq, r, egress, wait)
+		return s.queueCapsule(pq, r, plan, wait)
 	case DatagramRefused, DatagramWaiting:
 	}
 	if _, ok := errors.AsType[*DatagramTooLargeError](err); ok {
@@ -138,7 +140,7 @@ func (s *Session) WritePacket(r DatagramRequest, wait bool) (PacketForm, *Capsul
 	return 0, nil, err
 }
 
-func (s *Session) queueCapsule(pq *packetQueue, r DatagramRequest, egress PacketEgressSelection, wait bool) (PacketForm, *CapsuleWait, error) {
+func (s *Session) queueCapsule(pq *packetQueue, r DatagramRequest, plan datagramPlan, wait bool) (PacketForm, *CapsuleWait, error) {
 	st := pq.st
 	if err := s.writeErr(st); err != nil {
 		return 0, nil, err
@@ -147,20 +149,14 @@ func (s *Session) queueCapsule(pq *packetQueue, r DatagramRequest, egress Packet
 	buf := s.packetCapsule(r)
 	if buf == nil {
 		if r.Funding != nil && *r.Funding != nil {
-			*r.WaitDeadline, _ = s.DatagramOptions(st, r.Options).ResolveDeadline(r.At)
+			*r.WaitDeadline = plan.deadline
 		}
 		return 0, nil, ErrMemoryBudget
-	}
-	o := s.DatagramOptions(st, r.Options)
-	deadline, err := o.ResolveDeadline(r.At)
-	if err != nil {
-		buf.Unref()
-		return 0, nil, err
 	}
 	d := s.dgState()
 	s.makePacketRoom(st, n)
 	d.nextAdmission++
-	e := capsuleEntry{buf: buf, admission: d.nextAdmission, deadline: deadline, n: n, egress: egress, blocking: wait}
+	e := capsuleEntry{buf: buf, admission: d.nextAdmission, deadline: plan.deadline, n: n, egress: plan.egress, blocking: wait}
 	if wait {
 		e.wait = &CapsuleWait{}
 	}
@@ -179,10 +175,12 @@ func (s *Session) queueCapsule(pq *packetQueue, r DatagramRequest, egress Packet
 func (s *Session) packetCapsule(r DatagramRequest) *Buf {
 	context, payload := r.Context, r.Payload
 	h := wire.CapsuleHeaderLen(wire.CapsuleDatagram, context, len(payload))
-	buf := s.packetBacking(r, s.sendMemory, h+len(payload), true)
-	if buf == nil {
+	n := h + len(payload)
+	if !s.fundWhole(s.sendMemory, int64(n)+capsuleCost, capsuleCost, true, r.Funding, r.prior) {
 		return nil
 	}
+	buf := reservedBacking(s.sendMemory, n)
+	buf.capsule, buf.descriptor = true, uint16(capsuleCost)
 	encodeCapsule(buf, context, payload)
 	return buf
 }
@@ -220,6 +218,10 @@ func (s *Session) removeCapsule(pq *packetQueue, i int) capsuleEntry {
 	pq.q[len(pq.q)-1] = capsuleEntry{}
 	pq.q = pq.q[:len(pq.q)-1]
 	pq.queued -= e.n
+	if i == 0 && pq.suffix == nil {
+		s.endRoomTurn(pq.st)
+		s.packetDue(pq)
+	}
 	s.releaseCapsule(e.n)
 	e.buf.Unref()
 	return e
@@ -334,17 +336,39 @@ func (s *Session) DispatchCapsules() {
 	s.pktDue = nil
 }
 
-// Only the FIFO owner may fill this room. A suffix is never eligible for
-// expiry, eviction or cancellation, even when the stream limit shrinks.
-func (s *Session) stageCapsule(pq *packetQueue) bool {
-	st, buf := pq.st, pq.suffix
-	room := s.directionRoom(st)
-	if room == 0 || st.snd.res != nil || !st.snd.q.reserveIndex(nil) {
-		return false
+// The capsule already owns its bytes. Reserve the index once, before
+// committing the head or advancing the irrevocable suffix.
+func (s *Session) capsuleRoom(pq *packetQueue, need uint64) uint64 {
+	st := pq.st
+	if st.snd.res != nil {
+		return 0
 	}
+	minimum := uint64(1)
+	if u := st.unsent(); pq.suffix == nil && u != 0 {
+		if u+need > uint64(pq.capCap) {
+			return 0
+		}
+		minimum = need
+	}
+	room := s.sharedRoom(st, s.directionRoom(st))
+	if room < minimum {
+		s.waitRoom(st, minimum, false)
+		return 0
+	}
+	if ok, _, _ := st.snd.q.reserveIndex(nil, true, true); !ok {
+		// A full index has outstanding entries. Their delivery
+		// requeues the FIFO even without a physical refund.
+		s.endRoomTurn(st)
+		return 0
+	}
+	return room
+}
+
+func (s *Session) stageCapsule(pq *packetQueue, room uint64) bool {
+	st, buf := pq.st, pq.suffix
 	end := pq.cursor + int(min(room, uint64(len(buf.B)-pq.cursor)))
 	last := end == len(buf.B)
-	s.writeAdmitted(st, buf.B[pq.cursor:end], buf, last && pq.fin, last, true, pq.report)
+	s.writeAdmitted(st, buf.B[pq.cursor:end], buf, last && pq.fin, last, pq.report)
 	pq.cursor = end
 	if last {
 		buf.Unref()
@@ -361,7 +385,7 @@ func (s *Session) dispatchCapsules(pq *packetQueue) {
 			s.closePacketQueue(pq, s.writeErr(st))
 			return
 		}
-		if !s.stageCapsule(pq) {
+		if room := s.capsuleRoom(pq, 1); room == 0 || !s.stageCapsule(pq, room) {
 			return
 		}
 	}
@@ -380,11 +404,8 @@ func (s *Session) dispatchCapsules(pq *packetQueue) {
 			continue
 		}
 		need := uint64(len(e.buf.B))
-		room := s.queueRoom(st)
-		if u := st.unsent(); room == 0 || st.snd.res != nil || u != 0 && (u+need > uint64(pq.capCap) || room < need) {
-			return
-		}
-		if !st.snd.q.reserveIndex(nil) {
+		room := s.capsuleRoom(pq, need)
+		if room == 0 {
 			return
 		}
 		buf, n, w, report, commit := e.buf, e.n, e.wait, e.report, e.commit
@@ -405,7 +426,7 @@ func (s *Session) dispatchCapsules(pq *packetQueue) {
 			w.done = true
 			s.sendChanged(st)
 		}
-		if !s.stageCapsule(pq) {
+		if !s.stageCapsule(pq, room) {
 			return
 		}
 	}
@@ -420,6 +441,7 @@ func (s *Session) closePacketQueue(pq *packetQueue, err error) {
 		}
 		b.Unref()
 		pq.suffix, pq.report = nil, nil
+		s.endRoomTurn(pq.st)
 	}
 	for len(pq.q) != 0 {
 		s.dropCapsule(pq, len(pq.q)-1, DatagramDropFlowClosed, err)

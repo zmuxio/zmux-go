@@ -11,7 +11,7 @@ func TestAckIndexPrepaid(t *testing.T) {
 	cfg.Budget = b
 	s := admitBudgetSession(t, cfg)
 	base := b.Snapshot()
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestBudgetObservationLifetimes(t *testing.T) {
 	if p.out.snd.ackedDeliveryRecords(s, 2*uint64(recordPositionBytes(12))) == 0 || b.Used() != p.out.snd.deliverySpace.price(1) {
 		t.Fatal("delivery burst")
 	}
-	s.TrimIdleWriter(p.id, 0)
+	s.ParkWriter(p.id, 0)
 	if b.Used() != 0 {
 		t.Fatal("delivery release")
 	}
@@ -189,7 +189,7 @@ func TestReceivePieceSparePaid(t *testing.T) {
 	}
 	before := s.Memory().LiveUniqueBacking
 	s.trimPeak()
-	if m.spare != nil || m.piecesBytes != 0 || before-s.Memory().LiveUniqueBacking != uint64(piecesCost) {
+	if m.spare != nil || m.piecesBytes != 0 || m.metadata() != 0 || before == 0 || s.Memory().LiveUniqueBacking != 0 {
 		t.Fatal("spare not returned")
 	}
 	s.finishClose()

@@ -17,8 +17,8 @@ import (
 // the key owner's counter counts the opportunity once.
 func TestControllerChooseHasNoSideEffect(t *testing.T) {
 	const id = "send-only"
-	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, Attachments: testMemberSpec(id, Send).Attachments,
-		Open: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, errors.New("not opened") }}
+	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, Layout: testMemberSpec(id, Send).Attachments,
+		Opener: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, errors.New("not opened") }}
 	cache := testCarrierCache(t, CarrierCacheOptions{})
 	ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), Cache: cache, Candidates: []Candidate{candidate}})
 	if err != nil {
@@ -53,8 +53,8 @@ func TestControllerChooseHasNoSideEffect(t *testing.T) {
 // granted twice.
 func TestControllerReserveChecksAgainAfterChoose(t *testing.T) {
 	const id = "shared"
-	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, Attachments: testMemberSpec(id, Send).Attachments,
-		Open: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, errors.New("not opened") }}
+	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, Layout: testMemberSpec(id, Send).Attachments,
+		Opener: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, errors.New("not opened") }}
 	ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), Cache: testCarrierCache(t, CarrierCacheOptions{}),
 		Candidates: []Candidate{candidate}})
 	if err != nil {
@@ -62,11 +62,11 @@ func TestControllerReserveChecksAgainAfterChoose(t *testing.T) {
 	}
 	defer func() { _ = ctl.Close(); <-ctl.Done() }()
 	sc := &SessionControl{ctl: ctl}
-	if _, err := ctl.admissible(candidate, AttemptGrowth, &sc.demand, len(candidate.Attachments), time.Time{}); err != nil {
+	if _, err := ctl.admissible(candidate, AttemptGrowth, &sc.demand, len(candidate.Layout), time.Time{}); err != nil {
 		t.Fatalf("not admissible: %v", err)
 	}
 	var other controllerDemand
-	work, _, err := ctl.acquire(candidate, AttemptGrowth, &other, len(candidate.Attachments), time.Time{})
+	work, _, err := ctl.acquire(candidate, AttemptGrowth, &other, len(candidate.Layout), time.Time{})
 	if err != nil {
 		t.Fatalf("the other demand: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestAffinityWaitingStartsCountOncePerOpportunity(t *testing.T) {
 // and its next start is the later of the two times.
 func TestControllerGateOrderAndLatestRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, client, server := fakeConfigs(func(cfg *Config) { cfg.MaxIdleTimeout = -1 })
+		clk, client, server := fakeConfigs(func(cfg *Config) { cfg.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		sc := installTestController(t, "gates", env, nil)
@@ -147,8 +147,8 @@ func TestControllerGateOrderAndLatestRetry(t *testing.T) {
 // still counting toward the pending owners, and moves to the tail.
 func TestControllerSelfBlockedDemandMovesToTail(t *testing.T) {
 	const id = "cooling"
-	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, Attachments: testMemberSpec(id, Send).Attachments,
-		Open: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, errors.New("not opened") }}
+	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, Layout: testMemberSpec(id, Send).Attachments,
+		Opener: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, errors.New("not opened") }}
 	cache := testCarrierCache(t, CarrierCacheOptions{})
 	ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), Cache: cache, Candidates: []Candidate{candidate}})
 	if err != nil {
@@ -166,7 +166,7 @@ func TestControllerSelfBlockedDemandMovesToTail(t *testing.T) {
 		}
 	}
 	ctl.mu.Unlock()
-	if _, _, err := ctl.acquire(candidate, AttemptGrowth, &first, len(candidate.Attachments), time.Time{}); controllerReason(err) != BlockCooling {
+	if _, _, err := ctl.acquire(candidate, AttemptGrowth, &first, len(candidate.Layout), time.Time{}); controllerReason(err) != BlockCooling {
 		t.Fatalf("acquire: %v", err)
 	}
 	ctl.mu.Lock()
@@ -189,8 +189,8 @@ func TestControllerSelfBlockedSessionsSettle(t *testing.T) {
 		domain := NewClockDomain(timeshim.Real)
 		release := make(chan struct{})
 		candidate := func(id CandidateID) Candidate {
-			return Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, Attachments: testMemberSpec(id, Both).Attachments,
-				Open: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+			return Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, Layout: testMemberSpec(id, Both).Attachments,
+				Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 					select {
 					case <-release:
 					case <-ctx.Done():
@@ -207,8 +207,8 @@ func TestControllerSelfBlockedSessionsSettle(t *testing.T) {
 		defer func() { close(release); _ = ctl.Close(); <-ctl.Done() }()
 		manage := func(id CandidateID, dialAfter bool) {
 			cfg := mpConfig()
-			cfg.ClockDomain = domain
-			sc, err := ctl.Manage(newMemMPEnv(t, cfg, cfg.Clone()).client, SessionTarget{})
+			cfg.Runtime.ClockDomain = domain
+			sc, err := ctl.Manage(newMemMPEnv(t, cfg, cfg.Clone()).client, SessionTarget{}, ManageOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}

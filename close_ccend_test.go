@@ -74,7 +74,7 @@ func probes(t *testing.T, kind string) (a, b net.Conn, pa, pb *probeConn) {
 func closeWithFrozenClock(t *testing.T, a, b net.Conn) (*Conn, *Conn) {
 	t.Helper()
 	clock := timeshim.NewFake(time.Now())
-	client, server := pair(t, a, b, &Config{ClockDomain: NewClockDomain(clock)}, &Config{ClockDomain: NewClockDomain(clock)})
+	client, server := pair(t, a, b, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clock)}}, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clock)}})
 	t.Cleanup(func() {
 		_ = a.Close()
 		_ = b.Close()
@@ -94,7 +94,7 @@ func settledLinger(t *testing.T, c *Conn) time.Duration {
 	t.Helper()
 	time.Sleep(2 * 25 * time.Millisecond) // past the peer's zmux_max_ack_delay (bubble time)
 	synctest.Wait()
-	stats := c.PipeStats()
+	stats := c.Observation().PipeStats()
 	if len(stats) != 1 || !stats[0].HasRTT {
 		t.Fatalf("no RTT sample after the handshake settled: %+v", stats)
 	}
@@ -144,7 +144,7 @@ func TestCloseLingerBoundsSilentPeer(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		a, b, pa, pb := probes(t, "pipe")
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		client, _ := pair(t, a, b, cfg, cfg)
 		want := settledLinger(t, client)
 		pb.mute.Store(true)
@@ -181,7 +181,7 @@ func TestCloseGracefulAbortBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		x, y := net.Pipe()
 		pa := &abortProbe{probeConn: newProbe(x), aborted: make(chan struct{})}
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		client, _ := pair(t, pa, newProbe(y), cfg, cfg)
 		want := settledLinger(t, client)
 		start := time.Now()
@@ -203,7 +203,7 @@ func TestCloseReadDrainReleasesTCPAfterEOF(t *testing.T) {
 	defer cancel()
 	a, b, pa, _ := probes(t, "tcp")
 	client, server := closeWithFrozenClock(t, a, b)
-	send, err := server.OpenStreamSync(ctx)
+	send, err := server.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestCloseReadDrainReleasesTCPAfterEOF(t *testing.T) {
 	if _, err := send.Write([]byte(payload)); err != nil {
 		t.Fatal(err)
 	}
-	recv, err := client.AcceptStream(ctx)
+	recv, err := client.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,26 +252,26 @@ func TestCloseReadDrainKeepsReceivedEnd(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
 				a, b, pa, _ := probes(t, "pipe")
-				cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+				cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 				client, server := pair(t, a, b, cfg, cfg)
-				cs, err := client.OpenStreamSync(ctx)
+				cs, err := client.OpenBi(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if _, err := cs.Write([]byte{7}); err != nil {
 					t.Fatal(err)
 				}
-				ss, err := server.AcceptStream(ctx)
+				ss, err := server.AcceptBi(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
 				// The end alone: the client's stream never receives a byte.
 				if reset {
-					ss.CancelWrite(9)
+					ss.Reset(9)
 				} else if err := ss.Close(); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := client.Ping(ctx); err != nil { // the end reached the client
+				if _, err := client.Observation().Ping(ctx); err != nil { // the end reached the client
 					t.Fatal(err)
 				}
 				_ = server.CloseWithError(0x2a, "bye")

@@ -38,9 +38,9 @@ func TestAdoptedALPN(t *testing.T) {
 			defer func() { _ = listener.Close() }()
 
 			serveErr := ServeConn(ctx, listener, server)
-			pipe, pipeErr := ConnPipe(ctx, client)
+			pipe, pipeErr := OpenPipe(ctx, client, zmux.OpenRequest{})
 			if serveErr != nil || pipeErr != nil {
-				t.Fatalf("ServeConn: %v, ConnPipe: %v", serveErr, pipeErr)
+				t.Fatalf("ServeConn: %v, OpenPipe: %v", serveErr, pipeErr)
 			}
 			_ = pipe.W.Close()
 			_ = pipe.R.Close()

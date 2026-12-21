@@ -94,18 +94,22 @@ func (b *Buf) Refs() int32 {
 // charge assigns the physical storage to one ledger, even if the view
 // subsequently crosses a session or changes from a receive to a send.
 func (b *Buf) charge(memory *budgetAllowance) bool {
+	return b.chargeIndex(memory, 0)
+}
+
+func (b *Buf) chargeIndex(memory *budgetAllowance, index int64) bool {
 	if current := b.memory.Load(); current != nil || memory == nil {
-		return sameDomain(current, memory)
+		return sameDomain(current, memory) && memory.adjust(index)
 	}
 	n := int64(cap(b.B))
-	if memory.adjust(n) {
+	if memory.adjust(n + index) {
 		if b.memory.CompareAndSwap(nil, memory) {
 			return true
 		}
-		memory.adjust(-n)
+		memory.adjust(-n - index)
 	}
 	current := b.memory.Load()
-	return current != nil && sameDomain(current, memory)
+	return current != nil && sameDomain(current, memory) && memory.adjust(index)
 }
 
 func (b *Buf) recycle() {
@@ -138,6 +142,15 @@ func (b *Buf) borrow() bool {
 	if !a.reserveView() {
 		return false
 	}
+	if b.borrowRoot(a) {
+		return true
+	}
+	a.releaseView()
+	return false
+}
+
+// A stack-scoped splice peek needs the root loan but no external view.
+func (b *Buf) borrowRoot(a *recvAccount) bool {
 	n := int64(cap(b.B))
 	for refs := atomic.LoadUint64(&b.refs); ; refs = atomic.LoadUint64(&b.refs) {
 		if refs >= loanRef {
@@ -147,7 +160,6 @@ func (b *Buf) borrow() bool {
 			continue
 		}
 		if !a.reserveLoan(n) {
-			a.releaseView()
 			return false
 		}
 		if atomic.CompareAndSwapUint64(&b.refs, refs, refs+loanRef) {

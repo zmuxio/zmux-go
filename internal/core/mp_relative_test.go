@@ -1,3 +1,5 @@
+//go:build zmux_interop
+
 package core
 
 import (
@@ -77,7 +79,7 @@ func newRelativeReplay(t *testing.T, c relativeFixture) *relativeReplay {
 	s, _, q := quietWriterPipes()
 	s.feat.Multipath, s.feat.Preamble = true, true
 	s.feat.Resume = c.Setup.Resume == nil || *c.Setup.Resume
-	s.editTestHooks().Seed = 13
+	s.rng = schedulingRand(13)
 	s.cfg.ProbeInterval, s.cfg.StandbyProbe, s.cfg.KeepAlive = 0, 0, 0
 	s.cfg.Probation, s.policy.StabilityHold = 5*Second, 5*Second
 	s.cfg.SuspectFloor = 250 * Millisecond
@@ -325,7 +327,7 @@ func (r *relativeReplay) open(source *Pipe, prefix replayPrefix) {
 	n, delay := prefix.bytes, prefix.queueDelay
 	r.t.Helper()
 	s := r.s
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -426,7 +428,7 @@ func TestRelativeStallSameCutWithdrawal(t *testing.T) {
 		t.Run(by, func(t *testing.T) {
 			r := stallReplay(t)
 			s, p, q := r.s, r.pipe["p"], r.pipe["q"]
-			s.editTestHooks().NoPrefixRepair = true
+			s.cfg.Test.NoPrefixRepair = true
 			r.open(p, replayPrefix{name: "s", bytes: 16})
 			pos := r.handoffControl(q, 0)
 			r.advance(r.base.Add(110 * Millisecond))
@@ -514,7 +516,7 @@ func TestRelativeStallCarrierOwnsFailure(t *testing.T) {
 	r := stallReplay(t)
 	s, p, q := r.s, r.pipe["p"], r.pipe["q"]
 	p.mp.ownFail = true
-	s.editTestHooks().NoPrefixRepair = true
+	s.cfg.Test.NoPrefixRepair = true
 	r.open(p, replayPrefix{name: "s", bytes: 16})
 	pos := r.handoffControl(q, 0)
 	r.advance(r.base.Add(200 * Millisecond))
@@ -569,7 +571,7 @@ func TestPrefixRepairFlowCreditUsesSameCap(t *testing.T) {
 func TestRelativeStallDoesNotRebaseFailureClock(t *testing.T) {
 	r := stallReplay(t)
 	s, p, q := r.s, r.pipe["p"], r.pipe["q"]
-	s.editTestHooks().NoPrefixRepair = true
+	s.cfg.Test.NoPrefixRepair = true
 	r.open(p, replayPrefix{name: "s", bytes: 16})
 	pos := r.handoffControl(q, 0)
 	r.advance(r.base.Add(200 * Millisecond))
@@ -635,7 +637,7 @@ func TestRelativeStallRecoveryOrder(t *testing.T) {
 		t.Run(order, func(t *testing.T) {
 			r := stallReplay(t)
 			s, p, q := r.s, r.pipe["p"], r.pipe["q"]
-			s.editTestHooks().NoPrefixRepair = true
+			s.cfg.Test.NoPrefixRepair = true
 			r.open(p, replayPrefix{name: "s", bytes: 16})
 			pos := r.handoffControl(q, 0)
 			r.advance(r.base.Add(200 * Millisecond))

@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/djylb/timeshim"
-
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/internal/labels"
+	"github.com/zmuxio/zmux-go/internal/limit"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -36,7 +38,7 @@ const (
 	RoleAuto
 )
 
-// StreamID is a stream identifier (RFC 9000 Section 2.1).
+// StreamID is a stream identifier (RFC 9000).
 type StreamID int64
 
 // Conn is a zmux session. Its methods are safe for concurrent use.
@@ -124,7 +126,7 @@ type Conn struct {
 	side pipeGoroutines
 	chIn *chIn // received channel datagrams for the session
 	// The bootstrap carrier's protocol and live TLS sources stay available
-	// to ConnectionState after pipe zero retires.
+	// to Info after pipe zero retires.
 	bootProtocols *carrierProtocols
 	nextAttempt   AttemptID // session owner
 	coreTimerAt   core.Time // deadline computed by the core at the last session mutation
@@ -253,8 +255,7 @@ func (c *Conn) drive(f func() bool) (fault error) {
 			}
 			fault = c.endDrive(p)
 		} else if held {
-			c.s.CommitMemory()
-			c.sessMu.Unlock()
+			c.s.CommitMemory(&c.sessMu)
 		}
 	}()
 	if f() {
@@ -351,8 +352,7 @@ func (c *Conn) finishDrive(held *bool) {
 	hk.note(c.s.HasWindowProposal(), c.s.WantsPick())
 	handoffs := c.s.TakeHandoffEvents()
 	c.releaseSetupWakeLocked()
-	c.s.CommitMemory()
-	c.sessMu.Unlock()
+	c.s.CommitMemory(&c.sessMu)
 	*held = false
 	for _, start := range starts {
 		go start.run()
@@ -513,8 +513,7 @@ func (c *Conn) endDrive(p any) error {
 	var timers [2]timeshim.Timer
 	var startEvents bool
 	err := func() error {
-		defer c.sessMu.Unlock()
-		defer c.s.CommitMemory()
+		defer c.s.CommitMemory(&c.sessMu)
 		c.s.EndInternal(reason)
 		if c.setup != nil {
 			c.setupDueLocked()
@@ -678,7 +677,7 @@ func (c *Conn) releaseOwedLocked(apply bool) {
 	c.owedCore, h.owedHost = false, nil
 	if next, host := c.nextCore, h.nextHost; next || len(host) != 0 {
 		c.nextCore, h.nextHost = false, nil
-		if c.deferVerdictsLocked() {
+		if c.deferVerdictsLocked(len(host) != 0 || c.s.InputTimeoutDue(c.clk.now())) {
 			c.owedCore, h.owedHost = next, host
 		} else {
 			verdict(next, host)
@@ -686,11 +685,99 @@ func (c *Conn) releaseOwedLocked(apply bool) {
 	}
 }
 
-// deferVerdictsLocked reports whether a due timer firing leaves its
-// verdicts to readers with announced input (Conn.inputEpoch).
-func (c *Conn) deferVerdictsLocked() bool {
+func (c *Conn) releaseReadLocked(pd *pipeDrv) {
+	if pd.readHeld {
+		pd.readHeld = false
+		if pd.wire != nil {
+			pd.wire.Next.Store(nil)
+		}
+		c.inputAppliedLocked(c.owedSlot)
+	}
+}
+
+// Requesting another read means the decoder cannot publish yet.
+// If a read overlapped the queue sample, reconcile once while the
+// socket is stationary. Later sends can never increase the cutoff.
+func (pd *pipeDrv) needWire(pos uint64) {
+	_ = pd.c.drive(func() bool {
+		if !pd.readHeld {
+			return false
+		}
+		if pd.wireRaced {
+			pd.wireRaced = false
+			pd.wireEnd = min(pd.wireEnd, pos+uint64(tcpQueued(pd.wire.TCP)))
+		}
+		if pos < pd.wireEnd {
+			return false
+		}
+		pd.c.releaseReadLocked(pd)
+		return true
+	})
+}
+
+func (pd *pipeDrv) holdReadLocked() bool {
+	if pd.wire == nil {
+		return pd.readTCP != nil && tcpQueued(pd.readTCP) > 0
+	}
+	// Arm before sampling. A reader crossing the boundary either sees
+	// the request or has already entered the next socket read.
+	next := pd.needWire
+	pd.wire.Next.Store(&next)
+	before, _ := pd.wire.Position()
+	n := tcpQueued(pd.wire.TCP)
+	pos, decoding := pd.wire.Position()
+	pd.wireEnd = pos + uint64(n)
+	pd.wireRaced = pos != before
+	if n == 0 && !decoding {
+		pd.wire.Next.Store(nil)
+		return false
+	}
+	return true
+}
+
+// A shared socket or opaque decoder has no per-reader wire cutoff.
+// Allow one dispatch to publish, even if the read never returns.
+func (c *Conn) finishOpaqueCut(epoch uint64, readers []*pipeDrv) {
+	runtime.Gosched()
+	c.locked(func() {
+		for _, pd := range readers {
+			if !c.timerOwed || c.inputEpoch.Load() != epoch {
+				return
+			}
+			if pd.readHeld && pd.reading.Load() {
+				c.releaseReadLocked(pd)
+			}
+		}
+	})
+}
+
+// Each active reader can contribute once to the same finite epoch.
+func (c *Conn) deferVerdictsLocked(checkSockets bool) bool {
 	if c.timerOwed {
 		panic("zmux: verdicts deferred twice")
+	}
+	if checkSockets {
+		var readers []*pipeDrv
+		for _, pd := range c.pipes.all {
+			if pd.dead || pd.retiring || pd.end.retired || !pd.reading.Load() {
+				continue
+			}
+			if pd.wire == nil && pd.readTCP == nil {
+				readers = append(readers, pd)
+			} else if pd.holdReadLocked() {
+				pd.readHeld = true
+				c.announceInput()
+			}
+		}
+		if len(readers) != 0 {
+			epoch := c.inputEpoch.Load() + 1
+			if c.goSide(c.ctx, "input-cut", func() { c.finishOpaqueCut(epoch, readers) }) {
+				for _, pd := range readers {
+					pd.readHeld = true
+					c.announceInput()
+				}
+			}
+		}
 	}
 	if c.inputAnnounced[0].Load() == 0 && c.inputAnnounced[1].Load() == 0 {
 		return false
@@ -709,7 +796,7 @@ func (c *Conn) deferVerdictsLocked() bool {
 // received is not lost to the timer. f re-checks its own state.
 func (c *Conn) timerVerdictLocked(f func()) {
 	next := c.timerOwed
-	if !next && !c.deferVerdictsLocked() {
+	if !next && !c.deferVerdictsLocked(true) {
 		f()
 		return
 	}
@@ -722,10 +809,6 @@ func (c *Conn) timerVerdictLocked(f func()) {
 		c.owedHost = append(c.owedHost, f)
 	}
 }
-
-// testHookInputAnnounced, when set, runs in a reader between announcing
-// its input and taking the session lock (tests).
-var testHookInputAnnounced atomic.Pointer[func(*Conn, uint64, int)]
 
 func (c *Conn) waitPreciseTimer() {
 	var now core.Time
@@ -793,7 +876,7 @@ func (c *Conn) onTimer() {
 
 // Start establishes a session over any carrier with an explicit role. It
 // normally returns after both directions of the parameter exchange finish.
-// On early return ConnectionState reports Established only after the
+// On early return Info reports Established only after the
 // local write succeeds and the peer parameters have been processed.
 //
 // The carrier belongs to zmux from the call on, whether Start succeeds or
@@ -842,11 +925,11 @@ func start(ctx context.Context, p PipeIO, role Role, cfg *Config) (*Conn, error)
 		return nil, err
 	}
 	if role == RoleClient {
-		_, cc.EarlyCarrier = earlyCarrier(p, &cfg.EarlyData)
+		_, cc.EarlyCarrier = earlyCarrier(p, &cfg.Security.EarlyData)
 	}
 
 	if role != RoleClient && (cc.SessionPolicy.Limits.SteadyAttachments > 1 || cc.Resume > 0) {
-		return nil, fmt.Errorf("%w: a session without a Listener cannot take joins: SteadyAttachments above one or ResumeTimeout in the server or auto role", ErrInvalidConfig)
+		return nil, fmt.Errorf("%w: Config.Multipath.SteadyAttachments=%d, Config.Multipath.ResumeTimeout=%v: use a Listener for inbound joins or set the limits to one and zero", ErrInvalidConfig, cc.SessionPolicy.Limits.SteadyAttachments, time.Duration(cc.Resume))
 	}
 	return setupCore(ctx, p, cfg, cc, nil, nil, nil, nil)
 }
@@ -877,7 +960,7 @@ func startCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 func bootstrapAuth(p PipeIO, cfg *Config, cc *core.Config, initiator bool) (exp, boot *lateExporter, err error) {
 	boot = bootExporters(p, initiator)
 	mode, secure := secureFirstMode(p)
-	a := &cfg.PipeAuth
+	a := &cfg.Multipath.PipeAuth
 	if secure {
 		if boot == nil {
 			return nil, nil, fmt.Errorf("%w: a secure first pipe without an exporter", ErrInvalidConfig)
@@ -902,13 +985,13 @@ func bootstrapAuth(p PipeIO, cfg *Config, cc *core.Config, initiator bool) (exp,
 func (a *PipeAuth) validateUnmanaged(cc *core.Config, hasExporter bool) error {
 	switch {
 	case a.DeferredPSK && len(a.PSK) > 0:
-		return fmt.Errorf("%w: DeferredPSK with a PSK", ErrInvalidConfig)
+		return fmt.Errorf("%w: Config.Multipath.PipeAuth.DeferredPSK=true with PSK set, choose only one", ErrInvalidConfig)
 	case len(a.PSK) > 0 && len(a.PSK) < 16:
-		return fmt.Errorf("%w: PSK shorter than 16 bytes", ErrInvalidConfig)
+		return fmt.Errorf("%w: Config.Multipath.PipeAuth.PSK is too short, use at least 16 bytes", ErrInvalidConfig)
 	case cc.Local.Has&wire.HasMultipath != 0 && !a.Exporter && len(a.PSK) == 0 && !a.DeferredPSK:
-		return fmt.Errorf("%w: multipath and resume need a secret source (PipeAuth.PSK, DeferredPSK or Exporter, or a secure first pipe)", ErrInvalidConfig)
+		return fmt.Errorf("%w: Config.Multipath.SteadyAttachments=%d, Config.Multipath.ResumeTimeout=%v require a secret source: set Config.Multipath.PipeAuth (PSK, DeferredPSK or Exporter) or use a secure first pipe", ErrInvalidConfig, cc.SessionPolicy.Limits.SteadyAttachments, time.Duration(cc.Resume))
 	case a.Exporter && !hasExporter:
-		return fmt.Errorf("%w: PipeAuth.Exporter on a carrier without an exporter", ErrInvalidConfig)
+		return fmt.Errorf("%w: Config.Multipath.PipeAuth.Exporter=true, use an exporter-capable carrier or disable it", ErrInvalidConfig)
 	}
 	return nil
 }
@@ -941,7 +1024,8 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 			defer func() {
 				if bp := wait.boot; bp.phase == bootInstalled {
 					cancelled := wait.cancellation(ctx)
-					o := failureOutcome(err, cancelled)
+					o := bp.failureOutcome(err, cancelled)
+					err = o.err
 					if internal && cancelled == nil {
 						o = closeOutcome(&closeReason{code: wire.InternalError}, err)
 					}
@@ -976,9 +1060,9 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 	}
 	var earlyServer, earlyClient bool
 	var verdict EarlyClientCarrier
-	if !safeLog(cfg.Logger, "early carrier", func() {
+	if !safeLog(cfg.Hooks.Logger, "early carrier", func() {
 		_, earlyServer = earlyIn(p)
-		verdict, earlyClient = earlyCarrier(p, &cfg.EarlyData)
+		verdict, earlyClient = earlyCarrier(p, &cfg.Security.EarlyData)
 	}) {
 		if prep != nil {
 			internal = true
@@ -1031,13 +1115,13 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 			wait.boot.locatorDone() // the session holds the ticket now
 		}
 		if earlyServer {
-			c.s.CarrierEarlyIn(cfg.EarlyData.PlainQMux)
+			c.s.CarrierEarlyIn(cfg.Security.EarlyData.PlainQMux)
 			c.earlyIn = true
 		}
 		if earlyClient {
 			c.verdictDone = make(chan struct{})
 		}
-		if cc.TransportRole == core.RoleResponder && cfg.BeforeActive != nil {
+		if cc.TransportRole == core.RoleResponder && cfg.Hooks.BeforeActive != nil {
 			c.holdBootstrapLocked()
 		}
 		if prep != nil {
@@ -1056,9 +1140,9 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 			}
 		}
 		if cc.HoldFirstFlight {
-			c.firstTimer = c.clk.source().AfterFunc(cfg.handshakeTimeout(), func() { c.releaseFirst(true) })
+			c.firstTimer = c.clk.source().AfterFunc(c.cfg.handshakeTimeout(), func() { c.releaseFirst(true) })
 		}
-		early = lst == nil && (cfg.ReturnBeforeEstablished || cc.HoldFirstFlight || cc.EarlyCarrier)
+		early = lst == nil && (cfg.Security.EarlyData.ReturnBeforeEstablished || cc.HoldFirstFlight || cc.EarlyCarrier)
 		if early && ctx.Done() != nil {
 			c.stopSetup = context.AfterFunc(ctx, func() {
 				c.locked(func() {
@@ -1083,11 +1167,11 @@ func setupCore(ctx context.Context, p PipeIO, cfg *Config, cc core.Config, lst *
 		return c, nil
 	}
 	var stop <-chan struct{}
-	if wait != nil {
-		stop = wait.stopHandshake
+	if lst != nil {
+		stop = lst.drain
 	}
 	if err := c.waitEstablished(ctx, stop); err != nil {
-		c.cancelSetup()
+		err = c.endBootstrap(lst, err)
 		return c, err
 	}
 	return c, nil
@@ -1113,8 +1197,8 @@ func prepareConn(p PipeIO, cfg *Config, cc core.Config, initiator bool) (*Conn, 
 
 // newBootConn creates the session of cc, with its receive reservation.
 func newBootConn(cfg *Config, cc core.Config) (*Conn, error) {
-	clk := newClock(cfg.ClockDomain)
-	cc.DatagramOptions = clk.datagramOptions(cfg.DatagramDefaults)
+	clk := newClock(cfg.Runtime.ClockDomain)
+	cc.DatagramOptions = clk.datagramOptions(cfg.Datagram.Defaults)
 	if _, err := cc.DatagramOptions.ResolveDeadline(clk.now()); err != nil {
 		return nil, apiErr(err)
 	}
@@ -1158,7 +1242,7 @@ func bootAbortReason(err error) string {
 // bootstrap whose halves are two connections the value is the uplink's
 // exporter followed by the downlink's.
 type lateExporter struct {
-	up, down KeyingMaterialExporter // either may be nil
+	up, down adapter.KeyingMaterialExporter // either may be nil
 	err      error
 	b        []byte
 	once     sync.Once
@@ -1204,7 +1288,7 @@ func (e *lateExporter) export(label string, ctxData []byte, length int) ([]byte,
 	return d, nil
 }
 
-func readExporter(x KeyingMaterialExporter, label string, ctxData []byte, length int) ([]byte, error) {
+func readExporter(x adapter.KeyingMaterialExporter, label string, ctxData []byte, length int) ([]byte, error) {
 	if x == nil {
 		return nil, nil
 	}
@@ -1228,75 +1312,68 @@ func (e *lateExporter) value() ([]byte, error) {
 	return e.b, e.err
 }
 
-// Dial connects to addr on the named network (as net.Dialer.DialContext)
-// and starts a client session on the connection, which zmux owns from
-// then on, whether the session starts or not. It returns as Start does;
-// ctx bounds the dial and establishment, not the session.
-func Dial(ctx context.Context, network, addr string, cfg *Config) (*Conn, error) {
-	var d net.Dialer
-	nc, err := d.DialContext(ctx, network, addr)
+// DialOptions controls carrier preparation before ownership passes to the caller.
+type DialOptions struct {
+	Credential CarrierCredential
+}
+
+func carrierIOError(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrCarrierIO, err)
+}
+
+// Dial opens a network carrier. Pass the result to Start or AddPipe.
+func Dial(ctx context.Context, network, addr string, opts DialOptions) (PipeIO, error) {
+	nc, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 	if err != nil {
-		return nil, err
+		return PipeIO{}, carrierIOError(err)
 	}
-	return Client(ctx, nc, cfg)
+	return finishDial(ctx, nc, opts)
 }
 
-// DialTLS connects to addr on the named network, runs the TLS handshake
-// with tlsConf (as tls.Dialer.DialContext) and starts a client session on
-// the TLS connection, which zmux owns from then on. ctx bounds the dial
-// and both handshakes, not the session.
-func DialTLS(ctx context.Context, network, addr string, tlsConf *tls.Config, cfg *Config) (*Conn, error) {
-	d := tls.Dialer{Config: tlsConf}
-	nc, err := d.DialContext(ctx, network, addr)
+// DialTLS completes TLS and presents the credential on the negotiated connection.
+func DialTLS(ctx context.Context, network, addr string, tlsConf *tls.Config, opts DialOptions) (PipeIO, error) {
+	raw, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 	if err != nil {
-		return nil, err
+		return PipeIO{}, carrierIOError(err)
 	}
-	return Client(ctx, nc, cfg)
+	//goland:noinspection GoResourceLeak // ClientTLS closes raw on failure; the returned PipeIO owns nc on success
+	nc, err := carrierio.ClientTLS(ctx, raw, addr, tlsConf)
+	if err != nil {
+		return PipeIO{}, fmt.Errorf("%w: %w", ErrHandshakeFailed, err)
+	}
+	return finishDial(ctx, nc, opts)
 }
 
-// Client starts a client session on a connection the caller established
-// (TCP, TLS, Unix or any net.Conn), like tls.Client; it returns as Start
-// does. With cfg.CarrierCredential, the connection starts with its prefix
-// (PresentPipe; a *tls.Conn is handshaken first). zmux owns c from then
-// on, whether Client succeeds or fails (as Start).
-func Client(ctx context.Context, c net.Conn, cfg *Config) (*Conn, error) {
-	p := NetPipe(c)
-	if cfg != nil {
-		if err := PresentPipe(ctx, p, cfg.CarrierCredential); err != nil {
-			_ = c.Close()
-			return nil, err
-		}
+func finishDial(ctx context.Context, nc net.Conn, opts DialOptions) (PipeIO, error) {
+	p := NetPipe(nc)
+	if err := PresentPipe(ctx, p, opts.Credential); err != nil {
+		_ = nc.Close()
+		return PipeIO{}, err
 	}
-	return Start(ctx, p, RoleClient, cfg)
-}
-
-// Server starts a single-pipe server session on an accepted connection,
-// like tls.Server. For multipath, resume or pipe joins use a Listener
-// (Listener.Serve accepts sessions and joins on a net.Listener): Server
-// rejects SteadyAttachments above one and ResumeTimeout with ErrInvalidConfig.
-// zmux owns c from then on, whether Server succeeds or fails (as Start).
-func Server(ctx context.Context, c net.Conn, cfg *Config) (*Conn, error) {
-	return Start(ctx, NetPipe(c), RoleServer, cfg)
+	return p, nil
 }
 
 func newConn(cfg *Config, cc core.Config, clk clock) *Conn {
-	c := &Conn{cfg: compileDriverConfig(cfg), clk: clk,
+	c := &Conn{cfg: compileDriverConfig(cfg, time.Duration(cc.HandshakeTimeout), time.Duration(cc.JoinTimeout)), clk: clk,
 		coreTimerAt: core.Never, timerAt: core.Never}
 	c.ctx, c.cancel = context.WithCancelCause(context.Background())
 	c.done = c.ctx.Done()
-	c.authorizeJoin = cfg.SessionPolicy.AuthorizeJoin
-	c.receiveScheduler = cfg.ReceiveScheduler
+	c.authorizeJoin = cfg.Multipath.AuthorizeJoin
+	c.receiveScheduler = cfg.Scheduling.ReceiveScheduler
 	c.id = nextSessionID()
 
 	cc.ClockOrigin = c.clk.base
-	if cfg.Shaping != nil {
-		c.handshakeShaper = cfg.Shaping.Handshake
-		cc.ShapeFactory = c.coreFactory(cfg.Shaping.Factory)
+	if cfg.Shaping.Shaper != nil {
+		c.handshakeShaper = cfg.Shaping.Shaper.Handshake
+		cc.ShapeFactory = c.coreFactory(cfg.Shaping.Shaper.Factory)
 	}
 	c.s = core.New(cc, c.clk.now())
 	c.chInMax = c.s.Config().DgramRecvQ
 	c.hk = newHooks(c, nil)
-	if cfg.Tracer != nil {
+	if cfg.Hooks.Tracer != nil {
 		c.events.fresh = []Event{}
 	}
 	return c
@@ -1325,7 +1402,7 @@ func (c *Conn) waitEstablished(ctx context.Context, stop <-chan struct{}) error 
 }
 
 // Context is canceled when the session ends; context.Cause returns its
-// error. It does not inherit the context passed to Start, Client or Dial,
+// error. It does not inherit the context passed to Start,
 // which bounds establishment only.
 func (c *Conn) Context() context.Context {
 	if !c.ok() {
@@ -1381,10 +1458,7 @@ const (
 // Close is CloseWithError(0, ""): the graceful close without error. It
 // always returns nil, and makes Conn an io.Closer.
 func (c *Conn) Close() error {
-	if !c.ok() {
-		return net.ErrClosed
-	}
-	return c.CloseWithError(0, "")
+	return c.closeSession(0, "")
 }
 
 // CloseWithError closes the session gracefully with an application error
@@ -1414,6 +1488,9 @@ func (c *Conn) Close() error {
 // reason. Either returns at once on an ended session. CloseWithError
 // always returns nil.
 func (c *Conn) CloseWithError(code ApplicationErrorCode, reason string) error {
+	return c.closeSession(code, reason)
+}
+func (c *Conn) closeSession(code ApplicationErrorCode, reason string) error {
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -1558,6 +1635,9 @@ func (c *Conn) Abort(code ApplicationErrorCode, reason string) {
 		if c.ending != nil {
 			code, reason = c.closeCode, c.closeMsg // the first call decides
 		}
+		if c.s.State() == core.StateClosed {
+			return
+		}
 		c.aborted = true
 		c.s.SetNow(c.clk.now())
 		c.s.Close(uint64(code), []byte(reason))
@@ -1569,8 +1649,12 @@ func (c *Conn) Abort(code ApplicationErrorCode, reason string) {
 // it, so that the peer opens no new stream, waits until the open streams
 // have ended, then closes with code and msg. When ctx ends first
 // it falls back to the graceful close of Close, with code and msg, and
-// returns ctx's error. The
-// usual call is
+// returns ctx's error: streams were still open and their output may be
+// lost. Check for context.DeadlineExceeded or context.Canceled there.
+// A peer close with code zero also succeeds when all
+// local sends and finishes reached the carrier. A peer error or session
+// failure is preserved. Abandoned or unconfirmed output additionally
+// matches ErrDrainIncomplete. The usual call is
 //
 //	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 //	defer cancel()
@@ -1585,9 +1669,20 @@ func (c *Conn) Shutdown(ctx context.Context, code ApplicationErrorCode, msg stri
 	})
 	select {
 	case <-c.done:
-		return nil
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return lockedError(c, func() error {
+			if c.s.DrainOutcome() != core.DrainHandedOff {
+				return errors.Join(ErrDrainIncomplete, c.err, c.s.DrainCause())
+			}
+			if c.s.CleanClose() {
+				return nil
+			}
+			return c.err
+		})
 	case <-ctx.Done():
-		_ = c.CloseWithError(code, msg)
+		_ = c.closeSession(code, msg)
 		return ctx.Err()
 	}
 }
@@ -1654,7 +1749,8 @@ var (
 
 // Ping sends a QX_PING request (or joins the outstanding one) and returns
 // the measured round-trip time.
-func (c *Conn) Ping(ctx context.Context) (time.Duration, error) {
+func (view Observation) Ping(ctx context.Context) (time.Duration, error) {
+	c := view.c
 	if !c.ok() {
 		return 0, net.ErrClosed
 	}
@@ -1700,12 +1796,12 @@ func (c *Conn) Ping(ctx context.Context) (time.Duration, error) {
 	}
 }
 
-// QMuxVersion is the QMux version zmux implements, the one ConnectionState
+// QMuxVersion is the QMux version zmux implements, the one SessionInfo
 // reports.
 const QMuxVersion = "draft-02"
 
-// ConnectionState reports the negotiation results.
-type ConnectionState struct {
+// SessionInfo reports the negotiation results.
+type SessionInfo struct {
 	// TLS is the state of the TLS (or QUIC) handshake this process ran for
 	// the bootstrap carrier (TerminatedTLS); nil where TLS ended outside
 	// the process or the carrier has none.
@@ -1721,28 +1817,17 @@ type ConnectionState struct {
 	// else, for a raw TLS or QUIC carrier, the ALPN of the handshake this
 	// process ran for it; empty when neither gives one.
 	ApplicationProtocol string
-	// MaxDatagramPayload is the largest session datagram payload the peer
-	// accepts now, 0 when it accepts none; Stream.MaxDatagramPayload gives
-	// the one of a stream.
-	MaxDatagramPayload int
-	// PathDatagramPayload is the largest payload currently fitting an
-	// eligible record or native path. EventDatagramPathChanged reports
-	// changes to these limits.
-	PathDatagramPayload int
-	// NativeDatagramPayload is the largest payload fitting a native channel.
-	NativeDatagramPayload   int
-	NativeDatagramAvailable bool
-	SupportsDatagrams       struct{ Local, Remote bool }
-	SupportsResetAt         struct{ Local, Remote bool }
-	Role                    Role
-	Established             bool
+	SupportsDatagrams   struct{ Local, Remote bool }
+	SupportsResetAt     struct{ Local, Remote bool }
+	Role                Role
+	Established         bool
 	// Suspended: the session has no pipe and waits for one (resume).
 	Suspended          bool
 	Multipath          bool
 	PipeAck            bool
 	Resume             bool
 	JoinSecurityAbsent bool
-	// JoinPending: there are no join keys yet, because Conn.SetJoinSecret has not
+	// JoinPending: there are no join keys yet, because Conn.Security().SetJoinSecret has not
 	// supplied the deferred PSK or an Unmanaged first pipe was not declared end to end.
 	JoinPending bool
 	// WeakestRecordMode is the mode of the session's weakest pipe.
@@ -1766,7 +1851,8 @@ type GoAway struct {
 // DeferredPSK or with a shorter PSK, ErrNotNegotiated after an establishment without
 // multipath, ErrJoinSecretSet when already supplied, and with the session's error
 // once it is closed.
-func (c *Conn) SetJoinSecret(psk []byte) error {
+func (view Security) SetJoinSecret(psk []byte) error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -1785,7 +1871,7 @@ func (c *Conn) SetJoinSecret(psk []byte) error {
 }
 
 // ExportKeyingMaterial exports keying material (RFC 5705, RFC 8446
-// Section 7.5) from the innermost end-to-end handshake of the bootstrap
+// exporters) from the innermost end-to-end handshake of the bootstrap
 // carrier, the source Exporter finds (the carrier's own exporter, a
 // transform's, or the TLS handshake this process runs). For a split
 // bootstrap whose halves are two connections the result is the uplink's
@@ -1796,7 +1882,8 @@ func (c *Conn) SetJoinSecret(psk []byte) error {
 // is incomplete. Both ends obtain the same value. A value that binds a channel to
 // the session takes at least 32 bytes and a label of its own: shorter ones can
 // collide and identify nothing.
-func (c *Conn) ExportKeyingMaterial(label string, ctxData []byte, length int) ([]byte, error) {
+func (view Security) ExportKeyingMaterial(label string, ctxData []byte, length int) ([]byte, error) {
+	c := view.c
 	if !c.ok() {
 		return nil, net.ErrClosed
 	}
@@ -1818,8 +1905,9 @@ func (c *Conn) ExportKeyingMaterial(label string, ctxData []byte, length int) ([
 // includes it in an authentication transcript to bind that
 // authentication to this session. It is public, not a secret. It is nil
 // before establishment and when multipath is not in use, whose parameter
-// carries the nonces (ConnectionState().Multipath).
-func (c *Conn) SessionBinding() []byte {
+// carries the nonces (Info().Multipath).
+func (view Security) SessionBinding() []byte {
+	c := view.c
 	if !c.ok() {
 		return nil
 	}
@@ -1828,9 +1916,9 @@ func (c *Conn) SessionBinding() []byte {
 	})
 }
 
-// ConnectionState returns the negotiation results.
-func (c *Conn) ConnectionState() ConnectionState {
-	var st ConnectionState
+// Info returns the negotiation results.
+func (c *Conn) Info() SessionInfo {
+	var st SessionInfo
 	if !c.ok() {
 		return st
 	}
@@ -1848,7 +1936,7 @@ func (c *Conn) ConnectionState() ConnectionState {
 			st.ApplicationProtocol = boot.protocol
 		}
 	}
-	return lockedValue(c, func() ConnectionState {
+	return lockedValue(c, func() SessionInfo {
 		st.Established = c.s.Established()
 		role := c.s.Config().Role
 		if st.Established {
@@ -1882,8 +1970,6 @@ func (c *Conn) ConnectionState() ConnectionState {
 			st.SupportsResetAt.Remote = p.Has&wire.HasResetAt != 0
 			st.PeerIsZmux = p.IsZmux()
 		}
-		st.MaxDatagramPayload = c.s.MaxDatagramPayload(1)
-		_, st.PathDatagramPayload, st.NativeDatagramPayload, st.NativeDatagramAvailable = c.s.DatagramPath(nil, 0)
 		if g, ok := c.s.PeerGoAway(); ok {
 			st.PeerGoAway = &GoAway{MaxBidi: g.MaxBidi, MaxUni: g.MaxUni, ErrorCode: ApplicationErrorCode(g.Code)}
 		}
@@ -1891,13 +1977,15 @@ func (c *Conn) ConnectionState() ConnectionState {
 	})
 }
 
-// ConnectionStats is a snapshot of a session's statistics.
+// SessionStats is a snapshot of a session's statistics.
 // Each field holds a value it had during the call; relations between
 // counts (a subset, a sum) hold for their final values, not in every
 // snapshot. Counts only increase, from 0 when the session was made;
 // the fields marked gauge are current values. A duration or RTT that is
 // absent (before the first sample) is 0.
-type ConnectionStats struct {
+type SessionStats struct {
+	// DrainOutcome records the final local handoff verdict.
+	DrainOutcome                                     DrainOutcome
 	Memory                                           SessionMemory
 	PacketResourceRefusals, DatagramsDroppedResource uint64
 
@@ -1923,7 +2011,7 @@ type ConnectionStats struct {
 	// DatagramsSent counts session and stream datagrams handed to a
 	// carrier, DatagramsReceived those received and queued for the
 	// application; the Channel counts are those of them on a carrier
-	// datagram channel (DatagramChannel).
+	// datagram channel (adapter.DatagramChannel).
 	DatagramsSent, DatagramsReceived               uint64
 	DatagramsSentChannel, DatagramsReceivedChannel uint64
 	// DatagramsDroppedSend counts every datagram dropped on the send side,
@@ -1938,7 +2026,7 @@ type ConnectionStats struct {
 	// DatagramCopyBudgetDropped, DatagramCopyPathDropped and
 	// DatagramCopyIndependenceDropped count requested extra copies not
 	// dispatched, one each, by the first reason: the copy budget or
-	// DatagramSendBytes; no eligible pipe (size, deadline, writability);
+	// Datagram.SendBytes; no eligible pipe (size, deadline, writability);
 	// no pipe independent of the original's (fate evidence).
 	DatagramCopyBudgetDropped, DatagramCopyPathDropped uint64
 	DatagramCopyIndependenceDropped                    uint64
@@ -1949,7 +2037,7 @@ type ConnectionStats struct {
 	CapsulesSent, CapsuleBytesSent uint64
 	CapsulesDroppedSend            CapsuleDrops
 
-	// LogLinesDropped counts the warnings not delivered to Config.Logger
+	// LogLinesDropped counts the warnings not delivered to Config.Hooks.Logger
 	// because the session's queue of 256 lines was full (the Logger blocked
 	// or slow); it is not configurable.
 	LogLinesDropped uint64
@@ -2008,19 +2096,19 @@ type ConnectionStats struct {
 	SchedulerAnswers   uint64 // custom scheduler answers that named a pipe and were applied; Wait is not counted
 	SchedulerFallbacks uint64 // answers replaced by the affinity choice
 	// FirstFlightTimeouts is 1 when EarlyData.HoldFirstFlight was released
-	// by Config.HandshakeTimeout rather than ReleaseFirstFlight.
+	// by Config.Timeouts.HandshakeTimeout rather than ReleaseFirstFlight.
 	FirstFlightTimeouts uint64
 }
 
-// ConnectionStats returns a snapshot of the session's statistics.
-func (c *Conn) ConnectionStats() ConnectionStats {
+// Stats returns a snapshot of the session's statistics.
+func (c *Conn) Stats() SessionStats {
 	if !c.ok() {
-		return ConnectionStats{}
+		return SessionStats{}
 	}
-	return lockedValue(c, func() ConnectionStats {
+	return lockedValue(c, func() SessionStats {
 		c.s.SetNow(c.clk.now()) // SuspendedTime is current
 		s, g := c.s.SessionStats(), c.s.Gauges()
-		return ConnectionStats{Carrier: c.carrier,
+		return SessionStats{DrainOutcome: DrainOutcome(c.s.DrainOutcome()), Carrier: c.carrier,
 			Memory: SessionMemory(c.s.Memory()), PacketResourceRefusals: s.PacketResourceRefusals, DatagramsDroppedResource: s.DatagramsDroppedResource,
 			BytesSent: s.BytesSent, BytesReceived: s.BytesReceived, RecordsSent: s.RecordsSent,
 			QualityDeliveryDiscarded: s.QualityDeliveryDiscarded,
@@ -2032,12 +2120,12 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 			DatagramsSentChannel: s.DatagramsSentChannel, DatagramsReceivedChannel: s.DatagramsReceivedChannel,
 			DatagramsDroppedSend: s.DatagramsDroppedSend, DatagramsDroppedRecv: s.DatagramsDroppedRecv,
 			DatagramDuplicatesDropped: s.DatagramDuplicatesDropped, DatagramStaleDropped: s.DatagramStaleDropped,
-			DatagramSendDrops: s.DatagramSendDrops, DatagramReceiveDrops: s.DatagramReceiveDrops,
+			DatagramSendDrops: DatagramDrops(s.DatagramSendDrops), DatagramReceiveDrops: DatagramDrops(s.DatagramReceiveDrops),
 			DatagramCopiesSent: s.DatagramCopiesSent, DatagramCopyBytes: s.DatagramCopyBytes,
 			DatagramCopyBudgetDropped: s.DatagramCopyBudgetDropped, DatagramCopyPathDropped: s.DatagramCopyPathDropped,
 			DatagramCopyIndependenceDropped: s.DatagramCopyIndependenceDropped,
 			DatagramsDroppedLimit:           s.DatagramsDroppedLimit, NoEffectBudget: c.s.BudgetTokens(),
-			CapsulesSent: s.CapsulesSent, CapsuleBytesSent: s.CapsuleBytesSent, CapsulesDroppedSend: s.CapsulesDroppedSend,
+			CapsulesSent: s.CapsulesSent, CapsuleBytesSent: s.CapsuleBytesSent, CapsulesDroppedSend: CapsuleDrops(s.CapsulesDroppedSend),
 			SmoothedRTT: time.Duration(g.SmoothedRTT), MinRTT: time.Duration(g.MinRTT),
 			LatestRTT: time.Duration(g.LatestRTT), MeanDeviation: time.Duration(g.MeanDeviation), HasRTT: g.HasRTT,
 			BytesReinjected: s.BytesReinjected, BytesOpportunistic: s.BytesOpportunistic, Penalties: s.Penalties,
@@ -2056,10 +2144,11 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 // ReleaseFirstFlight ends EarlyData.HoldFirstFlight: everything queued so
 // far is built into records and written to the bootstrap carrier in one
 // write (one Write or WriteBuffers on a byte stream, one WriteMessages
-// where the half is a MessageBatchWriter), as far as one batch holds it.
+// where the half is a adapter.MessageBatchWriter), as far as one batch holds it.
 // Calls after the first, and on a session without HoldFirstFlight, do
 // nothing. It never blocks.
-func (c *Conn) ReleaseFirstFlight() {
+func (view Security) ReleaseFirstFlight() {
+	c := view.c
 	if !c.ok() {
 		return
 	}
@@ -2152,22 +2241,22 @@ func (c *Conn) RemoteAddr() net.Addr {
 
 // ---- datagrams ----
 
-// SendDatagram copies p into the bounded send queue without blocking.
-// A full queue drops its oldest datagram. At establishment the session
+// TrySendDatagram copies p into the bounded send queue without blocking.
+// A full queue may evict unprotected datagrams. At establishment the session
 // drops and counts queued datagrams the peer's parameters disallow.
-func (c *Conn) SendDatagram(p []byte) error {
+func (c *Conn) TrySendDatagram(p []byte, o DatagramSendOptions) error {
 	if !c.ok() {
 		return net.ErrClosed
 	}
-	return c.SendDatagramWith(p, DatagramSendOptions{})
+	return c.trySendDatagram(nil, 0, p, o)
 }
 
-// SendDatagramWith queues a datagram with options for this hop.
-func (c *Conn) SendDatagramWith(p []byte, o DatagramSendOptions) error {
+// MaxDatagramPayload reports the framing ceiling without scanning paths.
+func (c *Conn) MaxDatagramPayload() int {
 	if !c.ok() {
-		return net.ErrClosed
+		return 0
 	}
-	return c.sendDatagramWith(nil, 0, p, o)
+	return lockedValue(c, func() int { return c.s.DatagramCeiling(nil, 0) })
 }
 
 // DatagramPath reports the current session datagram payload limits.
@@ -2175,13 +2264,17 @@ func (c *Conn) DatagramPath() DatagramPath {
 	if !c.ok() {
 		return DatagramPath{}
 	}
+	return c.datagramPath(nil, 0)
+}
+
+func (c *Conn) datagramPath(st *core.Stream, contextID uint64) DatagramPath {
 	return lockedValue(c, func() DatagramPath {
-		admission, path, native, available := c.s.DatagramPath(nil, 0)
+		admission, path, native, available := c.s.DatagramPath(st, contextID)
 		return DatagramPath{MaxPayload: admission, PathPayload: path, NativePayload: native, Native: available}
 	})
 }
 
-func (c *Conn) sendDatagramWith(st *core.Stream, cx uint64, p []byte, opts DatagramSendOptions) error {
+func (c *Conn) trySendDatagram(st *core.Stream, cx uint64, p []byte, opts DatagramSendOptions) error {
 	if c == nil {
 		return net.ErrClosed
 	}
@@ -2200,18 +2293,19 @@ func (c *Conn) admitDatagram(ctx context.Context, req core.DatagramRequest) (cor
 	return c.admitDatagramBatch(ctx, req, nil, len(req.Payload), nil, false)
 }
 
-func (c *Conn) admitDatagramBatch(ctx context.Context, req core.DatagramRequest, members []core.DatagramGroupMember, total int, tally *SpliceHandoffs, requireWritable bool) (core.DatagramAdmission, error) {
-	lim := guardedLimiter{c.cfg.DatagramLimiter.Send}
+func (c *Conn) admitDatagramBatch(ctx context.Context, req core.DatagramRequest, members []core.DatagramGroupMember, total int, tally *streamref.Tally, requireWritable bool) (core.DatagramAdmission, error) {
+	lim := limit.Guard{L: c.cfg.DatagramLimiter.Send}
 	var grant int64
-	if lim.l != nil && !req.Limited && req.Representation != core.CapsuleOnly {
+	if lim.L != nil && !req.Limited && req.Representation != core.CapsuleOnly {
 		var ok bool
-		grant, ok = lim.police(total)
+		grant, ok = lim.Police(total)
 		req.Limited = !ok
 	}
 	var result core.DatagramAdmission
 	var err error
 	c.locked(func() {
-		defer claimFunding(req.Funding).Recycle()
+		req.BeginFunding()
+		defer req.EndFunding()
 		if err = ctx.Err(); err != nil {
 			return
 		}
@@ -2233,7 +2327,7 @@ func (c *Conn) admitDatagramBatch(ctx context.Context, req core.DatagramRequest,
 			if m.Queued {
 				grant -= int64(len(m.Payload))
 				if tally != nil {
-					tally.accept(len(m.Payload))
+					tally.Accept(len(m.Payload))
 				}
 			}
 		}
@@ -2247,18 +2341,19 @@ func (c *Conn) admitDatagramBatch(ctx context.Context, req core.DatagramRequest,
 // admitPacket sends a packet of a packet stream under the datagram send
 // limiter, as admitDatagram does for a datagram.
 func (c *Conn) admitPacket(ctx context.Context, req core.DatagramRequest, wait bool) (PacketForm, *core.CapsuleWait, error) {
-	lim := guardedLimiter{c.cfg.DatagramLimiter.Send}
+	lim := limit.Guard{L: c.cfg.DatagramLimiter.Send}
 	var grant int64
-	if lim.l != nil && req.Representation != core.CapsuleOnly && len(req.Payload) <= req.PacketMax {
+	if lim.L != nil && req.Representation != core.CapsuleOnly && len(req.Payload) <= req.PacketMax {
 		var ok bool
-		grant, ok = lim.police(len(req.Payload))
+		grant, ok = lim.Police(len(req.Payload))
 		req.Limited = !ok
 	}
 	var form core.PacketForm
 	var w *core.CapsuleWait
 	var err error
 	c.locked(func() {
-		defer claimFunding(req.Funding).Recycle()
+		req.BeginFunding()
+		defer req.EndFunding()
 		if err = ctx.Err(); err != nil {
 			return
 		}
@@ -2267,7 +2362,7 @@ func (c *Conn) admitPacket(ctx context.Context, req core.DatagramRequest, wait b
 			err = ErrPacketTooLarge
 			return
 		}
-		form, w, err = c.s.WritePacket(req, wait)
+		form, w, err = c.s.SendPacket(req, wait)
 		if form == core.PacketDatagram {
 			grant = 0
 		}
@@ -2280,16 +2375,7 @@ func (c *Conn) admitPacket(ctx context.Context, req core.DatagramRequest, wait b
 
 // SendDatagramWait queues a session datagram, waiting for room in the send
 // queue instead of dropping its oldest entry.
-func (c *Conn) SendDatagramWait(ctx context.Context, p []byte) error {
-	if !c.ok() {
-		return net.ErrClosed
-	}
-	return c.SendDatagramWaitWith(ctx, p, DatagramSendOptions{})
-}
-
-// SendDatagramWaitWith waits for local queue room with the same options as
-// SendDatagramWith. A relative deadline starts at this hop's call.
-func (c *Conn) SendDatagramWaitWith(ctx context.Context, p []byte, opts DatagramSendOptions) error {
+func (c *Conn) SendDatagramWait(ctx context.Context, p []byte, opts DatagramSendOptions) error {
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -2313,7 +2399,7 @@ func (c *Conn) sendDatagramWait(ctx context.Context, st *core.Stream, cx uint64,
 	var funding *core.BudgetWait
 	req := core.DatagramRequest{Stream: st, Context: cx, Payload: p, Options: c.clk.datagramOptions(opts),
 		At: c.clk.now(), Wait: sig, WaitDeadline: &deadline, Funding: &funding}
-	defer func() { funding.Recycle(); c.locked(func() { c.s.CancelDatagramSendWait(sig) }) }()
+	defer func() { c.locked(func() { c.s.CancelDatagramSendWait(sig); sig.Funding = nil; funding.Recycle() }) }()
 	for {
 		admission, err := c.admitDatagram(ctx, req)
 		if admission != core.DatagramWaiting {
@@ -2349,7 +2435,7 @@ func (c *Conn) passDatagrams() {
 	if c.cfg.DatagramLimiter.Receive == nil {
 		return
 	}
-	lim := guardedLimiter{c.cfg.DatagramLimiter.Receive} // a panic drops the datagram, not the session
+	lim := limit.Guard{L: c.cfg.DatagramLimiter.Receive} // a panic drops the datagram, not the session
 	var ds []core.PendingDatagram
 	c.locked(func() { ds = c.s.TakeLimitedDatagrams(nil) })
 	if len(ds) == 0 {
@@ -2360,7 +2446,7 @@ func (c *Conn) passDatagrams() {
 	granted := make([]int64, len(ds))
 	pass := make([]bool, len(ds))
 	for i := range ds {
-		granted[i], pass[i] = lim.police(ds[i].Len())
+		granted[i], pass[i] = lim.Police(ds[i].Len())
 	}
 	c.locked(func() {
 		for i := range ds {
@@ -2419,15 +2505,15 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 
 // ---- streams ----
 
-// OpenStream opens a bidirectional stream without waiting; without stream
+// TryOpenBi opens a bidirectional stream without waiting; without stream
 // credit it returns StreamLimitReachedError, and when the memory budget
 // cannot fund the stream now, ErrMemoryBudget. Nothing is sent before the
 // first write.
 //
 // The peer can accept this stream only after its first frame is sent:
-// data, FIN, or an explicit flush (Stream.Flush; StreamID sends it too). A
+// data, FIN, or an explicit flush (Stream.Flush; PinID sends it too). A
 // stream that is opened but never written stays invisible to the peer.
-func (c *Conn) OpenStream() (*Stream, error) {
+func (c *Conn) TryOpenBi() (*Stream, error) {
 	if !c.ok() {
 		return nil, net.ErrClosed
 	}
@@ -2438,14 +2524,14 @@ func (c *Conn) OpenStream() (*Stream, error) {
 	return newStream(h), nil
 }
 
-// OpenStreamSync opens a bidirectional stream, waiting for credit in FIFO
+// OpenBi opens a bidirectional stream, waiting for credit in FIFO
 // order, and through a transient memory budget shortage until the next
 // release.
 //
 // The peer can accept this stream only after its first frame is sent:
-// data, FIN, or an explicit flush (Stream.Flush; StreamID sends it too). A
+// data, FIN, or an explicit flush (Stream.Flush; PinID sends it too). A
 // stream that is opened but never written stays invisible to the peer.
-func (c *Conn) OpenStreamSync(ctx context.Context) (*Stream, error) {
+func (c *Conn) OpenBi(ctx context.Context) (*Stream, error) {
 	if !c.ok() {
 		return nil, net.ErrClosed
 	}
@@ -2456,8 +2542,8 @@ func (c *Conn) OpenStreamSync(ctx context.Context) (*Stream, error) {
 	return newStream(h), nil
 }
 
-// OpenUniStream opens a unidirectional stream without waiting.
-func (c *Conn) OpenUniStream() (*SendStream, error) {
+// TryOpenUni opens a unidirectional stream without waiting.
+func (c *Conn) TryOpenUni() (*SendStream, error) {
 	if !c.ok() {
 		return nil, net.ErrClosed
 	}
@@ -2468,8 +2554,8 @@ func (c *Conn) OpenUniStream() (*SendStream, error) {
 	return newSendStream(h), nil
 }
 
-// OpenUniStreamSync opens a unidirectional stream, waiting for credit.
-func (c *Conn) OpenUniStreamSync(ctx context.Context) (*SendStream, error) {
+// OpenUni opens a unidirectional stream, waiting for credit.
+func (c *Conn) OpenUni(ctx context.Context) (*SendStream, error) {
 	if !c.ok() {
 		return nil, net.ErrClosed
 	}
@@ -2505,8 +2591,11 @@ func (c *Conn) open(ctx context.Context, bidi, wait bool) (*handle, error) {
 				return
 			}
 			c.s.SetNow(c.clk.now())
-			defer claimFunding(&released).Recycle()
-			st, err = c.s.OpenStream(bidi)
+			if wait && ctx != nil {
+				st, err = c.s.TryOpen(bidi, sig, &released)
+			} else {
+				st, err = c.s.TryOpen(bidi, nil, nil)
+			}
 			if wait && ctx != nil && (errors.Is(err, core.ErrStreamLimit) || errors.Is(err, core.ErrMemoryBudget)) {
 				if sig == nil {
 					sig = core.NewSignal()
@@ -2514,13 +2603,10 @@ func (c *Conn) open(ctx context.Context, bidi, wait bool) (*handle, error) {
 						c.s.CountCreditWait()
 					}
 				}
-				// Memory waiters must also observe GOAWAY and session close.
-				if errors.Is(err, core.ErrMemoryBudget) {
-					released = c.s.WaitOpenMemory()
-					if released == nil {
-						return
-					}
+				if errors.Is(err, core.ErrMemoryBudget) && released == nil {
+					return
 				}
+				sig.Funding = released
 				sig.Drain()
 				c.s.WaitOpen(bidi, sig)
 				err = nil
@@ -2552,8 +2638,8 @@ func (c *Conn) open(ctx context.Context, bidi, wait bool) (*handle, error) {
 	}
 }
 
-// AcceptStream returns the next bidirectional stream the peer opened.
-func (c *Conn) AcceptStream(ctx context.Context) (*Stream, error) {
+// AcceptBi returns the next bidirectional stream the peer opened.
+func (c *Conn) AcceptBi(ctx context.Context) (*Stream, error) {
 	if !c.ok() {
 		return nil, net.ErrClosed
 	}
@@ -2564,9 +2650,9 @@ func (c *Conn) AcceptStream(ctx context.Context) (*Stream, error) {
 	return newStream(h), nil
 }
 
-// AcceptUniStream returns the next unidirectional stream the peer opened.
+// AcceptUni returns the next unidirectional stream the peer opened.
 // The first call grants the staged unidirectional credit.
-func (c *Conn) AcceptUniStream(ctx context.Context) (*ReceiveStream, error) {
+func (c *Conn) AcceptUni(ctx context.Context) (*ReceiveStream, error) {
 	if !c.ok() {
 		return nil, net.ErrClosed
 	}
@@ -2596,7 +2682,7 @@ func (c *Conn) accept(ctx context.Context, bidi bool) (*handle, error) {
 		c.locked(func() {
 			if c.handlers != nil && c.handlers.stream(bidi).limit > 0 {
 				err = ErrHandlerRegistered
-			} else if st, ok := c.s.AcceptStream(bidi); ok {
+			} else if st, ok := c.s.TryAccept(bidi); ok {
 				h = c.newHandle(st)
 			} else if e := c.s.Err(); e != nil {
 				err = sessionErr(e)

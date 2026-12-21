@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/httpx"
@@ -38,9 +39,9 @@ const HeaderPair = httpx.FieldPair
 // carries the up direction and whose response body carries the down
 // direction. Its methods are the operations on it.
 type Streaming struct {
-	// CarrierCredential is presented for the server's admission (nil:
+	// Credential is presented for the server's admission (nil:
 	// none), as the documentation of Pipe says.
-	CarrierCredential zmux.CarrierCredential
+	Credential zmux.CarrierCredential
 	// Client sends the request (nil: http.DefaultClient).
 	Client *http.Client
 	// Header is added to the request.
@@ -49,7 +50,7 @@ type Streaming struct {
 	URL string
 }
 
-// Pipe opens a carrier over an HTTP request: dir zmux.DirectionBidirectional sends
+// Dial opens a carrier over an HTTP request: dir zmux.DirectionBidirectional sends
 // the request body up and reads the response body (HTTP/2, HTTP/3, or an
 // HTTP/1.1 server with full duplex); zmux.DirectionSendOnly is a POST whose body is the
 // uplink; zmux.DirectionReceiveOnly is a GET whose response body is the downlink. ctx bounds the setting
@@ -76,17 +77,17 @@ type Streaming struct {
 // first response that is not a redirect, the uplink is kept (and, past
 // 64 KiB, held back), so that no byte is lost or sent twice.
 //
-// CarrierCredential, when set, is presented for the server's admission: its Prefix
+// Credential, when set, is presented for the server's admission: its Prefix
 // starts the request body, and a GET, which has none, carries its Header
 // form. The connection under Client is not known when the request is
 // built, so a credential bound to TLS (admit.PrefixAuth.BindTLS) is an error.
-func (s Streaming) Pipe(ctx context.Context, dir zmux.Direction) (zmux.PipeIO, error) {
-	return httpPipe(ctx, s.Client, s.URL, nil, s.Header, dir, s.CarrierCredential)
+func (s Streaming) Dial(ctx context.Context, dir zmux.Direction) (zmux.PipeIO, error) {
+	return dialStreaming(ctx, s.Client, s.URL, nil, s.Header, dir, s.Credential)
 }
 
-// httpPipe is Streaming.Pipe; with t, the carrier starts at t's URL and records
+// dialStreaming is Streaming.Dial; with t, the carrier starts at t's URL and records
 // in t the URL redirects led it to.
-func httpPipe(ctx context.Context, client *http.Client, rawURL string, t *Target, h http.Header, dir zmux.Direction, cred zmux.CarrierCredential) (zmux.PipeIO, error) {
+func dialStreaming(ctx context.Context, client *http.Client, rawURL string, t *Target, h http.Header, dir zmux.Direction, cred zmux.CarrierCredential) (zmux.PipeIO, error) {
 	if t != nil {
 		rawURL = t.URL()
 	}
@@ -278,10 +279,10 @@ func (c *httpCall) physicalCarrier() any {
 // protects the request end to end, such as HTTP/3 over QUIC
 // (zmuxh3.HTTPClient), calls SetSecureConnection with
 // that connection before it writes the request's headers: the carrier then
-// declares the Bound contract (zmux.CarrierSecure) with the connection's
+// declares the Bound contract (adapter.CarrierSecure) with the connection's
 // exporter, which identifies the connection, not the request stream.
 type CarrierBody interface {
-	SetSecureConnection(zmux.ConnectionStater)
+	SetSecureConnection(adapter.ConnectionStater)
 }
 
 // end is the error the carrier's halves report once the request ended.
@@ -376,9 +377,9 @@ type httpUpBody struct {
 	// redirect replaced the hop.
 	wrote, gone chan struct{}
 	hop         *httpHop
-	conn        atomic.Pointer[zmux.ConnectionStater] // this hop's secure connection
-	pre         []byte                                // a credential's prefix, read first
-	off         int                                   // of s.carry sent by this body (under s.mu)
+	conn        atomic.Pointer[adapter.ConnectionStater] // this hop's secure connection
+	pre         []byte                                   // a credential's prefix, read first
+	off         int                                      // of s.carry sent by this body (under s.mu)
 	once        sync.Once
 	dead        atomic.Bool
 	wroteOnce   sync.Once
@@ -407,7 +408,7 @@ func (b *httpUpBody) headersWritten() { b.wroteOnce.Do(func() { close(b.wrote) }
 
 // SetSecureConnection implements CarrierBody; a body a redirect
 // replaced declares nothing.
-func (b *httpUpBody) SetSecureConnection(c zmux.ConnectionStater) {
+func (b *httpUpBody) SetSecureConnection(c adapter.ConnectionStater) {
 	if c == nil || b.dead.Load() {
 		return
 	}
@@ -560,17 +561,17 @@ type Split struct {
 	URL string
 	// Header is added to both requests.
 	Header http.Header
-	// CarrierCredential is presented on each of the two requests, as
-	// Streaming.Pipe presents it (nil: none).
-	CarrierCredential zmux.CarrierCredential
+	// Credential is presented on each of the two requests, as
+	// Streaming.Dial presents it (nil: none).
+	Credential zmux.CarrierCredential
 	// PairField is the request field that pairs the uplink POST and the
 	// downlink GET (empty: HeaderPair). The server's Options.PairField
 	// must be the same.
 	PairField string
 }
 
-// Validate checks the fields of s that no request is needed to check; Pipe,
-// Join and the candidate return the same error.
+// Validate checks the fields of s that no request is needed to check.
+// Dial and the candidate return the same error.
 func (s Split) Validate() error { return checkPairField(s.PairField) }
 
 // pairField returns the canonical pairing field of s.
@@ -578,28 +579,18 @@ func (s Split) pairField() string {
 	return (&Options{PairField: s.PairField}).pairField()
 }
 
-// Pipe opens the split bootstrap: a POST uplink and a GET downlink, paired
-// by a random pairing token and each presenting the CarrierCredential as
-// Streaming.Pipe does.
-func (s Split) Pipe(ctx context.Context) (zmux.PipeIO, error) {
+// Dial opens one attachment for Start or AddPipe: a POST uplink and a GET downlink, paired
+// by a random pairing token and each presenting the Credential as
+// Streaming.Dial does.
+func (s Split) Dial(ctx context.Context) (zmux.PipeIO, error) {
 	if err := s.Validate(); err != nil {
 		return zmux.PipeIO{}, err
 	}
-	return httpSplitPipe(ctx, s.Client, s.URL, nil, s.Header, s.CarrierCredential, s.pairField())
+	return dialSplit(ctx, s.Client, s.URL, nil, s.Header, s.Credential, s.pairField())
 }
 
-// Join joins a split carrier to c as one further pipe of the session: one
-// Join across a paired POST and GET, a bidi attachment by default. ctx
-// bounds the join; the requests then live until the pipe ends.
-func (s Split) Join(ctx context.Context, c *zmux.Conn, opts zmux.PipeOptions) (*zmux.Pipe, error) {
-	if err := s.Validate(); err != nil {
-		return nil, err
-	}
-	return httpSplitJoin(ctx, c, s.Client, s.URL, nil, s.Header, s.CarrierCredential, opts, s.pairField())
-}
-
-// httpSplitPipe is Split.Pipe; pair is the canonical pairing field.
-func httpSplitPipe(ctx context.Context, client *http.Client, url string, t *Target, h http.Header, cred zmux.CarrierCredential, pair string) (zmux.PipeIO, error) {
+// dialSplit is Split.Dial; pair is the canonical pairing field.
+func dialSplit(ctx context.Context, client *http.Client, url string, t *Target, h http.Header, cred zmux.CarrierCredential, pair string) (zmux.PipeIO, error) {
 	if t != nil {
 		// Both requests start where the last carrier ended up.
 		url = t.URL()
@@ -613,11 +604,11 @@ func httpSplitPipe(ctx context.Context, client *http.Client, url string, t *Targ
 		hh = http.Header{}
 	}
 	hh.Set(pair, base64.RawURLEncoding.EncodeToString(tok[:]))
-	up, err := httpPipe(ctx, client, url, t, hh, zmux.DirectionSendOnly, cred)
+	up, err := dialStreaming(ctx, client, url, t, hh, zmux.DirectionSendOnly, cred)
 	if err != nil {
 		return zmux.PipeIO{}, err
 	}
-	down, err := httpPipe(ctx, client, url, t, hh, zmux.DirectionReceiveOnly, cred)
+	down, err := dialStreaming(ctx, client, url, t, hh, zmux.DirectionReceiveOnly, cred)
 	if err != nil {
 		up.W.(*httpReqWriter).Abort(err) // cancel the uplink's request: the server must not hold its half
 		return zmux.PipeIO{}, err
@@ -633,14 +624,6 @@ func httpSplitPipe(ctx context.Context, client *http.Client, url string, t *Targ
 		}
 	})
 	return zmux.PipeIO{R: down.R, W: up.W, Carrier: zmux.CarrierSplit}, nil
-}
-
-func httpSplitJoin(ctx context.Context, c *zmux.Conn, client *http.Client, url string, t *Target, h http.Header, cred zmux.CarrierCredential, o zmux.PipeOptions, pair string) (*zmux.Pipe, error) {
-	p, err := httpSplitPipe(ctx, client, url, t, h, cred, pair)
-	if err != nil {
-		return nil, err
-	}
-	return c.AddPipe(ctx, p, o)
 }
 
 // httpReqWriter is the request body: an uplink.
@@ -681,7 +664,7 @@ func (w *httpReqWriter) WriteBuffers(bufs [][]byte) (int, error) {
 func (w *httpReqWriter) CarrierSecure() bool { return w.connection() != nil }
 
 // connection is the current hop's secure connection, if it declared one.
-func (w *httpReqWriter) connection() zmux.ConnectionStater {
+func (w *httpReqWriter) connection() adapter.ConnectionStater {
 	if b := w.call.cur.Load(); b != nil {
 		if c := b.conn.Load(); c != nil {
 			return *c
@@ -952,15 +935,8 @@ func (r *httpRespReader) Close() error {
 
 type carrierConnKey struct{}
 
-// ConnContext records the accepted connection for carrier statistics. Set
-// http.Server.ConnContext to ConnContext, or call it from an existing hook,
-// to expose the physical connection and TCP provider for HTTP/1.1 and HTTP/2 carriers.
-func ConnContext(ctx context.Context, conn net.Conn) context.Context {
-	return context.WithValue(ctx, carrierConnKey{}, conn)
-}
-
 // NewHandler returns a handler that hands HTTP requests to l as
-// carriers, by their class (Classify): a downlink (the response body),
+// carriers, by their class (Options.Classify): a downlink (the response body),
 // an uplink (the request body) or a bidirectional carrier (both, full
 // duplex). Requests of other classes are served by o.Next. Each carrier
 // first passes l's admission (zmux.ListenerConfig.Admission); a request forwarded from
@@ -977,7 +953,7 @@ func ConnContext(ctx context.Context, conn net.Conn) context.Context {
 // when Next is nil. VerdictTakeover hands the accepted request and response
 // halves to ListenerConfig.Fallback.
 // The handler retains a detached carrier until its halves or request end.
-// Use ConnContext with the serving http.Server to expose TCP carrier samples.
+// Use ServeTLS for HTTPS and preserve the original HTTP/1.1 request body.
 // An invalid o is a zmux.ErrInvalidConfig error.
 func NewHandler(l *zmux.Listener, o *Options) (http.Handler, error) {
 	if err := o.Validate(); err != nil {
@@ -996,26 +972,33 @@ type httpHandler struct {
 }
 
 func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	class := h.o.Classify(r)
+	h.serveClass(w, r, h.o.Classify(r), &h.o)
+}
+
+func (h *httpHandler) serveClass(w http.ResponseWriter, r *http.Request, class Class, o *Options) {
 	switch class {
 	case ClassDownlink, ClassUplink, ClassBidirectional:
 	default:
-		h.o.Fallback(w, r)
+		o.Fallback(w, r)
 		return
 	}
-	a, ok := h.l.Adapter().AdmitRequest(w, r, h.o.Trusted, h.o.Next)
+	a, ok := h.l.Adapter().AdmitRequest(w, r, o.Trusted, o.Next)
 	if !ok {
 		return
 	}
-	hint := zmux.PipeHint{Pair: r.Header.Get(h.o.pairField())}
+	hint := zmux.PipeHint{Pair: pairValue(r.Header, o.pairField())}
 	rc := http.NewResponseController(w)
 	// An HTTP/1.1 connection is not reused after a carrier: the server
 	// does not read what is left of a full-duplex request body, so a
 	// client could otherwise send its next request on a connection that
 	// is about to close.
 	life := &httpLife{}
-	conn, _ := r.Context().Value(carrierConnKey{}).(net.Conn)
-	hw := &httpRespWriter{w: w, rc: rc, close: r.ProtoMajor == 1, life: life, conn: conn}
+	hw := &httpRespWriter{w: w, rc: rc, close: r.ProtoMajor == 1, life: life}
+	if r.ProtoMajor == 3 {
+		hw.conn = r.Context().Value(httpx.QUICConnKey{})
+	} else {
+		hw.conn = r.Context().Value(carrierConnKey{})
+	}
 	// A carrier closed after the request ended can no longer use its controller.
 	life.tail = new(carrierio.RequestTail)
 	if outer, ok := w.(interface{ RequestTail() *carrierio.RequestTail }); ok {
@@ -1119,7 +1102,7 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if len(read) > 0 {
 				r.Body = httpx.ReplayBody(read, r.Body, r.Body)
 			}
-			h.o.Fallback(w, r)
+			o.Fallback(w, r)
 			return
 		}
 		// A taken carrier whose response never committed cannot be replayed.
@@ -1150,11 +1133,16 @@ func commitResponse(ctx context.Context, w http.ResponseWriter, write func() err
 	return rc.Flush()
 }
 
+type quicProvider interface {
+	carrierstats.Provider
+	CarrierSampleConn() any
+}
+
 // httpRespWriter is the response body as the sending half of a pipe; every
 // write, and every batch as a whole, is flushed.
 type httpRespWriter struct {
 	w    http.ResponseWriter
-	conn net.Conn
+	conn any // net.Conn or the HTTP/3 connection provider
 	// The request stream's datagram channel: its provider (under mu), and
 	// the channel once the header went out. The receiver's state has a
 	// lock of its own, taken after mu, so that a session registering its
@@ -1164,7 +1152,7 @@ type httpRespWriter struct {
 	rc      *http.ResponseController
 	life    *httpLife
 	onClose func() // tells the handler that the pipe's sending half was closed
-	ch      atomic.Pointer[zmux.DatagramChannel]
+	ch      atomic.Pointer[adapter.DatagramChannel]
 	chReady chan struct{} // the provider answered
 	deliver func([]byte)  // a receiver waiting for the channel (under chMu)
 	chStop  func()        // the receiver's stop (under chMu)
@@ -1176,15 +1164,20 @@ type httpRespWriter struct {
 	close   bool // Connection: close
 }
 
-func (h *httpRespWriter) CarrierSampleConn() any { return h.conn }
+func (h *httpRespWriter) CarrierSampleConn() any {
+	if q, ok := h.conn.(quicProvider); ok {
+		return q.CarrierSampleConn()
+	}
+	return h.conn
+}
 
 // CarrierSocketShared is for internal use by zmux modules: only an
 // HTTP/1.1 connection is the carrier's alone (h.close).
 func (h *httpRespWriter) CarrierSocketShared() bool { return !h.close }
 
 func (h *httpRespWriter) PhysicalCarrier() any {
-	if h.conn != nil {
-		return h.conn
+	if c := h.CarrierSampleConn(); c != nil {
+		return c
 	}
 	if carrier, ok := h.w.(zmux.PhysicalCarrier); ok {
 		if key := carrier.PhysicalCarrier(); key != nil {
@@ -1196,6 +1189,9 @@ func (h *httpRespWriter) PhysicalCarrier() any {
 
 // CarrierSampler is for internal use by zmux modules.
 func (h *httpRespWriter) CarrierSampler() *carrierstats.Sampler {
+	if q, ok := h.conn.(quicProvider); ok {
+		return q.CarrierSampler()
+	}
 	for w := h.w; w != nil; {
 		if provider, ok := w.(carrierstats.Provider); ok {
 			return provider.CarrierSampler()
@@ -1342,6 +1338,16 @@ type httpReqBody struct {
 	ended  bool // the body hit its end: net/http now reads the connection itself
 }
 
+// CarrierInput returns the connection's input only for an HTTP/1 request
+// body, which owns the connection's read side.
+// A multiplexed stream must never reserve another stream's input.
+func (r *httpReqBody) CarrierInput() *carrierio.Input {
+	if h := r.provider; h != nil && h.close {
+		return carrierio.InputOf(h.conn)
+	}
+	return nil
+}
+
 func (r *httpReqBody) CarrierSampler() *carrierstats.Sampler {
 	if r.provider != nil {
 		return r.provider.CarrierSampler()
@@ -1446,7 +1452,7 @@ type DatagramProvider interface {
 	// handler calls it once, after the response header was written, while
 	// no other write to the response runs. A failure terminates the
 	// request without transferring its stream to the carrier.
-	DatagramChannel() (zmux.DatagramChannel, error)
+	DatagramChannel() (adapter.DatagramChannel, error)
 }
 
 func httpChannelOf(w http.ResponseWriter) DatagramProvider {
@@ -1497,7 +1503,7 @@ type httpChanWriter struct{ *httpRespWriter }
 func (h *httpRespWriter) RequestTail() *carrierio.RequestTail { return h.life.tail }
 func (r *httpReqBody) RequestTail() *carrierio.RequestTail    { return r.life.tail }
 
-func (h *httpChanWriter) channel() zmux.DatagramChannel {
+func (h *httpChanWriter) channel() adapter.DatagramChannel {
 	if p := h.ch.Load(); p != nil {
 		return *p
 	}

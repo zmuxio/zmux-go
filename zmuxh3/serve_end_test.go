@@ -58,12 +58,12 @@ func TestServeReportsSessionEnd(t *testing.T) {
 			defer func() { _ = ws.Close() }()
 			tr := &Transport{TLSClientConfig: cliTLS}
 			defer func() { _ = tr.Close() }()
-			sess, err := DialSession(ctx, tr, "https://"+pc.LocalAddr().String()+"/zmux", nil, nil)
+			sess, err := Dial(ctx, tr, "https://"+pc.LocalAddr().String()+"/zmux", nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			// A request on a closed listener: the stream is closed, the call goes on.
-			p, err := SessionPipe(ctx, sess)
+			p, err := OpenPipe(ctx, sess, zmux.OpenRequest{})
 			if err != nil {
 				t.Fatal(err)
 			}

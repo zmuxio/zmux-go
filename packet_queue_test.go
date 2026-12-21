@@ -12,6 +12,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
@@ -38,7 +40,7 @@ func TestPacketStreamTryWriteBounded(t *testing.T) {
 func testPacketTryBounded(t *testing.T, name string) {
 	t.Helper()
 	a, b := net.Pipe()
-	cfg := &Config{EnableDatagrams: name != "no-datagrams"}
+	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: name != "no-datagrams"}
 	client, server := pair(t, a, b, cfg, cfg)
 	ctx := t.Context()
 	cs, ss := openPackets(t, ctx, client, server)
@@ -50,7 +52,7 @@ func testPacketTryBounded(t *testing.T, name string) {
 	r := mustPackets(t, ss, &PacketOptions{MaxPacket: 1000})
 	const n = 1500
 	for i := range n {
-		f, err := w.TryWritePacket(0, seqPacket(i, 1000))
+		f, err := w.TrySendPacket(0, seqPacket(i, 1000), DatagramSendOptions{})
 		if err != nil || f != PacketFormCapsule && f != PacketFormCapsuleQueued {
 			t.Fatalf("packet %d: %v, %v", i, f, err)
 		}
@@ -60,12 +62,12 @@ func testPacketTryBounded(t *testing.T, name string) {
 	if st.DroppedOverflow == 0 || st.PendingCapsuleBytes > DefaultDatagramStreamBytes+1000 {
 		t.Fatalf("zero window: %+v", st)
 	}
-	if u := client.ConnectionStats().SendBuffered; u > uint64(wire.MaxCapsuleLen(1000)) {
+	if u := client.Stats().SendBuffered; u > uint64(wire.MaxCapsuleLen(1000)) {
 		t.Fatalf("%d bytes unsent in the stream", u)
 	}
 	last, got := -1, 0
 	for last != n-1 {
-		pk, err := r.ReadPacket(ctx, nil)
+		pk, err := r.ReceivePacket(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,7 +83,7 @@ func testPacketTryBounded(t *testing.T, name string) {
 	if uint64(got) != st.SentCapsules || uint64(got)+st.DroppedOverflow != n || st.PendingCapsuleBytes != 0 {
 		t.Fatalf("received %d, %+v", got, st)
 	}
-	cst := client.ConnectionStats()
+	cst := client.Stats()
 	if cst.CapsulesSent != uint64(got) || cst.CapsuleBytesSent != uint64(got)*1000 ||
 		cst.CapsulesDroppedSend.QueueOverflow != st.DroppedOverflow || cst.DatagramsDroppedSend != 0 {
 		t.Fatalf("session stats %+v", cst)
@@ -97,7 +99,7 @@ const fillQueue = 1024
 func fillWindow(t *testing.T, w *PacketStream) int {
 	t.Helper()
 	for i := 0; ; i++ {
-		f, err := w.TryWritePacket(0, seqPacket(i, 1000))
+		f, err := w.TrySendPacket(0, seqPacket(i, 1000), DatagramSendOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,7 +132,7 @@ func TestPacketStreamBlockingWriteInQueue(t *testing.T) {
 func testPacketBlocking(t *testing.T, cancel bool) {
 	t.Helper()
 	a, b := net.Pipe()
-	cfg := &Config{EnableDatagrams: true, DatagramSendQueue: fillQueue, DatagramStreamQueue: fillQueue}
+	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true, Datagram: DatagramConfig{SendQueue: fillQueue, StreamQueue: fillQueue}}
 	client, server := pair(t, a, b, cfg, cfg)
 	ctx := t.Context()
 	cs, ss := openPackets(t, ctx, client, server)
@@ -141,7 +143,7 @@ func testPacketBlocking(t *testing.T, cancel bool) {
 	wctx, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan error, 1)
-	go func() { done <- w.WritePacket(wctx, 0, seqPacket(marker, 1000)) }()
+	go func() { done <- w.SendPacket(wctx, 0, seqPacket(marker, 1000), DatagramSendOptions{}) }()
 	synctest.Wait() // queued and waiting
 	select {
 	case err := <-done:
@@ -156,7 +158,7 @@ func testPacketBlocking(t *testing.T, cancel bool) {
 	}
 	const after = 20
 	for i := range after {
-		if _, err := w.TryWritePacket(0, seqPacket(marker+1+i, 1000)); err != nil {
+		if _, err := w.TrySendPacket(0, seqPacket(marker+1+i, 1000), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -165,7 +167,7 @@ func testPacketBlocking(t *testing.T, cancel bool) {
 		if want == marker && cancel {
 			continue
 		}
-		pk, err := r.ReadPacket(ctx, nil)
+		pk, err := r.ReceivePacket(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +184,7 @@ func testPacketBlocking(t *testing.T, cancel bool) {
 		t.Fatalf("stats %+v", st)
 	}
 	_ = w.Close()
-	if _, err := r.ReadPacket(ctx, nil); !errors.Is(err, io.EOF) {
+	if _, err := r.ReceivePacket(ctx, nil); !errors.Is(err, io.EOF) {
 		t.Fatalf("after Close: %v", err)
 	}
 }
@@ -193,7 +195,7 @@ func TestPacketStreamLargeCapsuleSmallBuffer(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		cfg := &Config{EnableDatagrams: true}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true}
 		client, server := pair(t, a, b, cfg, cfg)
 		ctx := t.Context()
 		cs, ss := openPackets(t, ctx, client, server)
@@ -202,12 +204,12 @@ func TestPacketStreamLargeCapsuleSmallBuffer(t *testing.T) {
 		defer runtime.KeepAlive(w) // queued writes still need their owner while the peer reads
 		r := mustPackets(t, ss, nil)
 		for i := range 3 {
-			if _, err := w.TryWritePacket(0, seqPacket(i, DefaultMaxPacket)); err != nil {
+			if _, err := w.TrySendPacket(0, seqPacket(i, DefaultMaxPacket), DatagramSendOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		for i := range 3 {
-			pk, err := r.ReadPacket(ctx, nil)
+			pk, err := r.ReceivePacket(ctx, nil)
 			if err != nil {
 				t.Fatalf("read packet: %v", err)
 			}
@@ -223,18 +225,18 @@ func TestPacketStreamQueuedDeadline(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		cfg := &Config{EnableDatagrams: true, DatagramSendQueue: fillQueue, DatagramStreamQueue: fillQueue}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true, Datagram: DatagramConfig{SendQueue: fillQueue, StreamQueue: fillQueue}}
 		client, server := pair(t, a, b, cfg, cfg)
 		ctx := t.Context()
 		cs, ss := openPackets(t, ctx, client, server)
 		w := mustPackets(t, cs, &PacketOptions{Policy: PacketStreamOnly, MaxPacket: 1000})
 		r := mustPackets(t, ss, &PacketOptions{MaxPacket: 1000})
 		next := fillWindow(t, w)
-		f, err := w.TryWritePacketWith(0, seqPacket(next, 1000), DatagramSendOptions{Deadline: Set(DatagramAfter(time.Millisecond))})
+		f, err := w.TrySendPacket(0, seqPacket(next, 1000), DatagramSendOptions{Deadline: Set(DatagramAfter(time.Millisecond))})
 		if err != nil || f != PacketFormCapsuleQueued {
 			t.Fatalf("%v, %v", f, err)
 		}
-		if _, err := w.TryWritePacket(0, seqPacket(next+1, 1000)); err != nil {
+		if _, err := w.TrySendPacket(0, seqPacket(next+1, 1000), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -243,7 +245,7 @@ func TestPacketStreamQueuedDeadline(t *testing.T) {
 			if want == next {
 				continue
 			}
-			pk, err := r.ReadPacket(ctx, nil)
+			pk, err := r.ReceivePacket(ctx, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -265,7 +267,7 @@ func TestPacketStreamPreferDatagramRecordLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
 		srv, cli := selfSignedTLS(t)
-		cfg := &Config{EnableDatagrams: true}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true}
 		client, server := pair(t, tls.Client(a, cli), tls.Server(b, srv), cfg, cfg)
 		ctx := t.Context()
 		cs, ss := openPackets(t, ctx, client, server)
@@ -274,10 +276,10 @@ func TestPacketStreamPreferDatagramRecordLimit(t *testing.T) {
 		if size > 60000 {
 			t.Fatalf("record bound %d not below the structural limit", size)
 		}
-		if err := w.WritePacket(ctx, 0, make([]byte, size)); err != nil {
+		if err := w.SendPacket(ctx, 0, make([]byte, size), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		pk, err := mustPackets(t, ss, nil).ReadPacket(ctx, nil)
+		pk, err := mustPackets(t, ss, nil).ReceivePacket(ctx, nil)
 		if err != nil || pk.Datagram || len(pk.Data) != size {
 			t.Fatalf("%+v, %v", pk, err)
 		}

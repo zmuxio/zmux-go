@@ -9,7 +9,9 @@ import (
 	"runtime"
 	"sync"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // Streams as pipes: a bidirectional stream
@@ -32,16 +34,16 @@ func (c *Conn) OpenPipeStream(ctx context.Context, o *PipeStreamOptions) (PipeIO
 	if !c.ok() {
 		return PipeIO{}, net.ErrClosed
 	}
-	s, err := c.OpenStreamSync(ctx)
+	s, err := c.OpenBi(ctx)
 	if err != nil {
 		return PipeIO{}, err
 	}
 	fail := func(err error) (PipeIO, error) {
-		s.CancelWrite(0)
-		s.CancelRead(0)
+		s.Reset(0)
+		s.Stop(0)
 		return PipeIO{}, err
 	}
-	if c.ConnectionState().PeerIsZmux {
+	if c.Info().PeerIsZmux {
 		if err := s.SetPipeCarrier(); err != nil && !errors.Is(err, ErrNotNegotiated) {
 			return fail(err)
 		}
@@ -66,7 +68,7 @@ func (c *Conn) OpenPipeStream(ctx context.Context, o *PipeStreamOptions) (PipeIO
 // to be a carrier). A stream opened locally may be wrapped too: set its
 // preamble first (SetPreamble for OPEN_INFO, SetPipeCarrier, AddPreambleTLV),
 // before the nested session writes.
-func StreamPipe(s *Stream) PipeIO { return streamPipe(s, s.h.c) }
+func StreamPipe(s *Stream) PipeIO { return streamPipe(s, streamref.Get(s).c) }
 
 func streamPipe(s *Stream, outer *Conn) PipeIO {
 	pair := new(struct {
@@ -99,14 +101,14 @@ func (w *nestedWriter) Write(p []byte) (int, error) { return w.s.Write(p) }
 // WriteBatch passes nested records to the outer stream without a payload copy.
 func (w *nestedWriter) WriteBatch(b *core.Batch) (int, error) {
 	defer runtime.KeepAlive(w.s)
-	return w.s.h.writeBatch(b)
+	return streamref.Get(w.s).writeBatch(b)
 }
 
 func (w *nestedWriter) finish(abort bool, release func()) error {
 	var err error
 	w.once.Do(func() {
 		if abort {
-			w.s.CancelWrite(StreamCarrierFailed)
+			w.s.Reset(StreamCarrierFailed)
 		} else {
 			err = w.s.Close()
 		}
@@ -125,7 +127,7 @@ func (r *stPipeR) Read(p []byte) (int, error) { return r.s.Read(p) }
 // busy application's outstanding loans cannot stop an inner control read.
 func (r *stPipeR) readSpan(limit int) (core.Span, bool, error) {
 	defer runtime.KeepAlive(r.s)
-	v, err := r.s.h.readLoan(context.Background(), limit)
+	v, err := streamref.Get(r.s).readLoan(context.Background(), limit)
 	if !errors.Is(err, ErrReceiveLoanLimit) {
 		return v, true, err
 	}
@@ -158,7 +160,7 @@ func byteSpanReader(r io.Reader) func(int) (core.Span, bool, error) {
 // Close of the receiving half before its end stops it with
 // ZMUX_CARRIER_FAILED.
 func (r *stPipeR) Close() error {
-	r.once.Do(func() { r.s.CancelRead(StreamCarrierFailed) })
+	r.once.Do(func() { r.s.Stop(StreamCarrierFailed) })
 	return nil
 }
 
@@ -198,7 +200,7 @@ func (w *stPipeW) OpenLane(_ context.Context) (io.WriteCloser, error) {
 		return nil, errNoLane
 	}
 	_ = s.SetPipeCarrier()
-	s.CancelRead(0) // the reverse half of a lane is unused
+	s.Stop(0) // the reverse half of a lane is unused
 	return newLaneStream(s, o), nil
 }
 
@@ -251,7 +253,7 @@ func (c *Conn) openNestedLane() (*Stream, bool) {
 		if !ok || uint64(c.nestedLanes+1) > p.MaxStreamsBidi/2 || c.s.OpenersWaiting(true) {
 			return nil, false
 		}
-		st, err := c.s.OpenStream(true)
+		st, err := c.s.TryOpen(true, nil, nil)
 		if err != nil {
 			return nil, false
 		}
@@ -296,7 +298,7 @@ type outerRef struct{ c *Conn }
 func carrierIdentity(p PipeIO) (carrier any, outer outerRef) {
 	seen := false
 	for _, x := range []any{p.W, p.R} {
-		if cc, ok := x.(CarrierConner); ok {
+		if cc, ok := x.(adapter.CarrierConner); ok {
 			id := cc.CarrierConn()
 			if !seen {
 				carrier, seen = id, true

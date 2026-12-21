@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/seal"
 	"github.com/zmuxio/zmux-go/seal/proto"
 )
@@ -38,7 +39,7 @@ func echo1(t *testing.T, cp, sp zmux.PipeIO) {
 	t.Helper()
 	msg := []byte("record over the carrier")
 	for _, d := range [][2]zmux.PipeIO{{cp, sp}, {sp, cp}} {
-		w, ok1 := d[0].W.(zmux.MessageWriter)
+		w, ok1 := d[0].W.(adapter.MessageWriter)
 		r, ok2 := d[1].R.(zmux.MessageReader)
 		if !ok1 || !ok2 {
 			t.Fatal("not a message carrier")

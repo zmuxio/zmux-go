@@ -40,7 +40,6 @@ func (v *RecordValidations) add(result RecordValidation) {
 // ReceiveTracked also observes its complete records when validation is enabled.
 func (s *Session) ReceiveTracked(pipe, lane uint64, input Input, now Time, validation *RecordValidations) int {
 	s.SetNow(now)
-	s.expireHandshake()
 	s.pickInput()
 	p, il := s.receiveLane(pipe, lane)
 	total := input.Len()
@@ -88,7 +87,7 @@ func (s *Session) ReceiveTracked(pipe, lane uint64, input Input, now Time, valid
 		rec := rest.Slice(n, end)
 		consumed += end
 		if mode == inputScan {
-			if recordHasClose(rec.Bytes(), s.syntax()) {
+			if s.scanClose(rec.Bytes()) {
 				s.peerCloseRead(p)
 				return total
 			}
@@ -141,7 +140,6 @@ const (
 // the message is one record's Frames field.
 func (s *Session) ReceiveMessage(pipe, lane uint64, input Span, now Time) RecordValidation {
 	s.SetNow(now)
-	s.expireHandshake()
 	s.pickInput()
 	p, il := s.receiveLane(pipe, lane)
 	mode := s.inputMode()
@@ -150,7 +148,7 @@ func (s *Session) ReceiveMessage(pipe, lane uint64, input Span, now Time) Record
 	}
 	msg := input.Bytes()
 	if mode == inputScan {
-		if lane == 0 && !p.in.ccRead && !il.noScan && recordHasClose(wire.Parts{Head: msg}, s.syntax()) {
+		if lane == 0 && !p.in.ccRead && !il.noScan && uint64(len(msg)) <= s.cfg.Local.MaxRecordSize && s.scanClose(wire.Parts{Head: msg}) {
 			s.peerCloseRead(p)
 		}
 		return RecordUnclassified
@@ -308,6 +306,7 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 				_ = s.ack.onPipeAck(&f, s.now, p)
 			}
 			if f.Kind == wire.KindClose {
+				s.observeClosingPeer(&f)
 				s.endLaneWait()
 				if il.lane == 0 {
 					s.peerCloseRead(p)
@@ -463,12 +462,9 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 		if f.Value > s.conn.adv {
 			return wire.NewError(wire.ProtocolViolation, "DATA_BLOCKED above the advertised limit", "value", f.Value)
 		}
-		if f.Value <= s.conn.blockSeen && s.conn.blockSeen > 0 {
-			if !s.feat.Multipath {
-				s.charge()
-			}
+		if s.conn.blockSeen.repeated(f.Value) && !s.feat.Multipath {
+			s.charge()
 		}
-		s.conn.blockSeen = max64(s.conn.blockSeen, f.Value)
 		if f.Value == s.conn.adv {
 			s.conn.peerBlock = true
 			s.connCreditChanged()
@@ -488,11 +484,10 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 			return wire.NewError(wire.ProtocolViolation, "STREAM_DATA_BLOCKED above the advertised limit",
 				"stream", st.id, "value", f.Value)
 		}
-		if f.Value <= st.rcv.blockSeen && st.rcv.blockSeen > 0 && !s.feat.Multipath &&
+		if st.rcv.blockSeen.repeated(f.Value) && !s.feat.Multipath &&
 			st.rcv.state == recvRecv {
 			s.charge()
 		}
-		st.rcv.blockSeen = max64(st.rcv.blockSeen, f.Value)
 		s.streamCreditChanged(st)
 	case wire.KindStreamsBlocked:
 		t := typeIndex(f.Bidi)
@@ -533,6 +528,32 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 
 // onClose processes a received CONNECTION_CLOSE.
 func (s *Session) onClose(f *wire.Frame) {
+	if s.state >= StateClosing {
+		s.observeClosingPeer(f)
+		return
+	}
+	s.drain.on = true
+	s.closeWith(peerCloseError(f), &closeFrame{code: wire.NoError})
+	if s.rxPipe != nil && s.state == StateClosing {
+		s.peerCloseRead(s.rxPipe)
+	}
+}
+
+// CleanClose reports a normal terminal cause independently of local drain.
+func (s *Session) CleanClose() bool {
+	e := s.err
+	return e != nil && (e.Kind == CloseApplication && (!e.Remote || e.Code == 0) || e.Kind == CloseTransport && e.Remote && e.Code == 0)
+}
+
+// A peer failure can still arrive during local close. Preserve the first
+// failure and freeze the cause when the session reaches CLOSED.
+func (s *Session) observeClosingPeer(f *wire.Frame) {
+	if s.state == StateClosing && f.Code != 0 && s.CleanClose() {
+		s.err = peerCloseError(f)
+	}
+}
+
+func peerCloseError(f *wire.Frame) *SessionError {
 	e := &SessionError{Remote: true, Code: f.Code, FrameType: f.ErrFrame}
 	reason := string(f.Data)
 	switch {
@@ -545,20 +566,12 @@ func (s *Session) onClose(f *wire.Frame) {
 		e.Kind = CloseTransport
 		e.Reason, e.Details = splitDetails(reason)
 	}
-	if s.state < StateClosing {
-		s.drain.on = true // only a processed CONNECTION_CLOSE drains reads
-	}
-	s.closeWith(e, &closeFrame{code: wire.NoError})
-	if s.rxPipe != nil && s.state == StateClosing {
-		s.peerCloseRead(s.rxPipe)
-	}
+	return e
 }
 
-// lingerScan discards the bytes read from an inbound lane while the session
-// is closing, and returns how many it consumed: whole records of lane 0
-// are looked through for the peer's CONNECTION_CLOSE, the rest of a partial record is kept for the next call.
-// recordHasClose reports whether a complete record decodes to a close.
-func recordHasClose(rec wire.Parts, syn wire.Syntax) bool {
+// scanClose reads only a complete record on the closing lane.
+func (s *Session) scanClose(rec wire.Parts) bool {
+	syn := s.syntax()
 	var f wire.Frame
 	for rec.Len() > 0 {
 		n, e := wire.DecodeFrameWith(rec, &f, syn)
@@ -566,6 +579,7 @@ func recordHasClose(rec wire.Parts, syn wire.Syntax) bool {
 			return false
 		}
 		if f.Kind == wire.KindClose {
+			s.observeClosingPeer(&f)
 			return true
 		}
 		rec = rec.Slice(n, rec.Len())

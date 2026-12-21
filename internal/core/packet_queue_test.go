@@ -16,7 +16,7 @@ func packetSession(t *testing.T, budget uint64) (*Session, *Stream) {
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
 	s.cfg.DgramStreamSize = budget
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func packetSession(t *testing.T, budget uint64) (*Session, *Stream) {
 
 func tryPacket(t *testing.T, s *Session, st *Stream, rep DatagramRepresentation, n int) PacketForm {
 	t.Helper()
-	f, w, err := s.WritePacket(DatagramRequest{Stream: st, Payload: make([]byte, n), At: s.now, Representation: rep}, false)
+	f, w, err := s.SendPacket(DatagramRequest{Stream: st, Payload: make([]byte, n), At: s.now, Representation: rep}, false)
 	if err != nil || w != nil {
 		t.Fatalf("try write: %v, %v", err, w)
 	}
@@ -82,11 +82,11 @@ func TestPacketQueueBoundedWithoutWaiting(t *testing.T) {
 func TestPacketQueueSharesBudgetWithDatagrams(t *testing.T) {
 	s, st := packetSession(t, 3000)
 	tryPacket(t, s, st, CapsuleOnly, 1000) // committed, unsent: charged, never evicted
-	f, w, err := s.WritePacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly}, true)
+	f, w, err := s.SendPacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly}, true)
 	if err != nil || f != PacketCapsuleQueued || w == nil {
 		t.Fatalf("blocking: %d, %v, %v", f, w, err)
 	}
-	if err := s.SendDatagram(st, 0, make([]byte, 500)); err != nil { // admission 3
+	if err := s.TrySendDatagram(st, 0, make([]byte, 500), DatagramOptions{}, s.Now()); err != nil { // admission 3
 		t.Fatal(err)
 	}
 	tryPacket(t, s, st, CapsuleOnly, 500) // admission 4: charge 3000
@@ -120,13 +120,13 @@ func TestPacketQueueDeadlineAndClose(t *testing.T) {
 	before := s.sendMemory.charged()
 	tryPacket(t, s, st, CapsuleOnly, 1000)
 	ttl := DatagramOptions{DeadlineMode: DatagramDeadlineAfter, TTL: Millisecond}
-	if f, _, err := s.WritePacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly, Options: ttl}, false); err != nil || f != PacketCapsuleQueued {
+	if f, _, err := s.SendPacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly, Options: ttl}, false); err != nil || f != PacketCapsuleQueued {
 		t.Fatalf("ttl: %d, %v", f, err)
 	}
 	for range 3 {
 		tryPacket(t, s, st, CapsuleOnly, 1000)
 	}
-	_, w, _ := s.WritePacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly}, true)
+	_, w, _ := s.SendPacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly}, true)
 	s.SetNow(s.now.Add(2 * Millisecond))
 	st.snd.sent = st.snd.q.end // the committed capsule was written
 	s.syncUnsent(st)
@@ -144,11 +144,10 @@ func TestPacketQueueDeadlineAndClose(t *testing.T) {
 	if ps.PendingCapsuleBytes != 0 || len(st.optional().pkt.q) != 0 || s.stats.DatagramsDroppedSend != 0 {
 		t.Fatalf("left: %+v", ps)
 	}
-	s.ReleaseSend(st)
 	if u := s.sendMemory.charged(); u > before {
 		t.Fatalf("send memory %d -> %d", before, u)
 	}
-	if _, _, err := s.WritePacket(DatagramRequest{Stream: st, Payload: []byte{1}, At: s.now, Representation: CapsuleOnly}, false); err == nil ||
+	if _, _, err := s.SendPacket(DatagramRequest{Stream: st, Payload: []byte{1}, At: s.now, Representation: CapsuleOnly}, false); err == nil ||
 		errors.Is(err, ErrInvalid) {
 		t.Fatalf("after reset: %v", err)
 	}
@@ -163,7 +162,7 @@ func TestPacketQueueSessionClose(t *testing.T) {
 	for range 3 {
 		tryPacket(t, s, st, CapsuleOnly, 1000)
 	}
-	_, w, _ := s.WritePacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly}, true)
+	_, w, _ := s.SendPacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly}, true)
 	s.releaseAll()
 	s.DispatchCapsules()
 	s.releaseAll()
@@ -220,7 +219,7 @@ func TestSpliceCapsulesWaitForWholeGroup(t *testing.T) {
 	s.loc[0].limit = 2
 	s.peer.MaxStreamDataBidiRem = 1 << 20
 	s.conn.sendMax = 1 << 20
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

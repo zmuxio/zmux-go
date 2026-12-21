@@ -12,16 +12,16 @@ import (
 // Probation turns probation off, for the session's setting and a pipe's.
 func TestProbationSettings(t *testing.T) {
 	for _, x := range []struct {
-		p    SchedulerParams
+		p    Scheduling
 		want core.Duration // -1: the default
 		bad  bool
 	}{
-		{SchedulerParams{}, -1, false},
-		{SchedulerParams{Probation: -1}, 0, false},
-		{SchedulerParams{Probation: 2 * time.Second}, core.Duration(2 * time.Second), false},
-		{SchedulerParams{Probation: -time.Hour}, 0, false},
+		{Scheduling{}, -1, false},
+		{Scheduling{Probation: -1}, 0, false},
+		{Scheduling{Probation: 2 * time.Second}, core.Duration(2 * time.Second), false},
+		{Scheduling{Probation: -time.Hour}, 0, false},
 	} {
-		cc, err := (&Config{SchedulerParams: x.p}).coreConfig(core.RoleInitiator, core.RoleInitiator)
+		cc, err := (&Config{Scheduling: x.p}).coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if x.bad {
 			if !errors.Is(err, ErrInvalidConfig) {
 				t.Fatalf("%+v: %v", x.p, err)

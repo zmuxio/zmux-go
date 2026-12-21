@@ -21,7 +21,7 @@ import (
 	"github.com/zmuxio/zmux-go/internal/labels"
 )
 
-// Pipe opens the exchange carrier to the ExchangeHandler at e.URL and
+// Dial opens the exchange carrier to the ExchangeHandler at e.URL and
 // returns it as a bidirectional pipe for zmux.Start or zmux.Conn.AddPipe. It
 // sends nothing before zmux writes; the carrier is ready at once. ctx
 // bounds the setting up: ending it before the first verified response fails
@@ -29,16 +29,16 @@ import (
 // configuration (no PSK and no AllowInsecure, a negative field, a URL that
 // does not parse) is a zmux.ErrInvalidConfig error.
 //
-// Every request follows redirects as Streaming.Pipe does; a pure scheme
+// Every request follows redirects as Streaming.Dial does; a pure scheme
 // upgrade (CheckRedirect) is remembered, and the carrier's later requests
 // go to the new origin at once.
-func (e Exchange) Pipe(ctx context.Context) (zmux.PipeIO, error) {
-	return e.pipe(ctx, nil)
+func (e Exchange) Dial(ctx context.Context) (zmux.PipeIO, error) {
+	return e.dial(ctx, nil)
 }
 
-// pipe is Pipe; with t, the carrier starts at t's URL and records in t the
+// dial implements Dial; with t, the carrier starts at t's URL and records in t the
 // URL redirects led it to.
-func (e Exchange) pipe(ctx context.Context, t *Target) (zmux.PipeIO, error) {
+func (e Exchange) dial(ctx context.Context, t *Target) (zmux.PipeIO, error) {
 	p, err := e.Config.resolve(&e, nil)
 	if err != nil {
 		return zmux.PipeIO{}, err

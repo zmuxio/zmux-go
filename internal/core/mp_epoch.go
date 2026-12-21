@@ -158,7 +158,7 @@ func (s *Session) newLocator(n uint64) []byte {
 	if len(s.cfg.Local.Locator) == 0 {
 		return nil // this end is not joined: it keeps having none
 	}
-	if p := s.cfg.Test.EpochLocatorPrefix; p != nil {
+	if p := s.cfg.traceEpochLocatorPrefix(); p != nil {
 		return strconv.AppendUint(bytes.Clone(p), n, 10)
 	}
 	pre := s.cfg.LocatorPrefix

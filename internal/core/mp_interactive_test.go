@@ -27,9 +27,9 @@ func TestSpreadETAInteractive(t *testing.T) {
 		cfg[i].Policy = PolicySpreadETA
 		cfg[i].TraceStreams = true
 		cfg[i].Probation = -1
-		cfg[i].Test.Seed = uint64(i + 1)
 	}
 	m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords}, Millisecond)
+	m.seed([2]uint64{1, 2})
 	m.established()
 	fast, peer := m.end[0], m.end[1]
 	var ids []uint64
@@ -108,7 +108,7 @@ func TestSpreadETAInteractive(t *testing.T) {
 		return n
 	}
 
-	st, err := fast.OpenStream(true)
+	st, err := fast.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,11 +117,11 @@ func TestSpreadETAInteractive(t *testing.T) {
 	for len(arrivals) != 0 {
 		deliver()
 	}
-	remote, ok := peer.AcceptStream(true)
+	remote, ok := peer.TryAccept(true)
 	if !ok || read(peer, remote, make([]byte, 1)) != 1 {
 		t.Fatal("stream did not open")
 	}
-	id, _ := st.StreamID()
+	id, _ := st.ID()
 	drain(fast, 0, 0, 0)
 	drain(peer, 0, 0, 0)
 

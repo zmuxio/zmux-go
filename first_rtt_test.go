@@ -31,7 +31,7 @@ func newFirstRTTHostWith(t *testing.T, cfg, server *Config, peerEdit func(*wire.
 	}
 	sc.Local.Locator = []byte("fixture-locator")
 	cc.Local.SessionNonce[0], sc.Local.SessionNonce[0] = 1, 2
-	c := newConn(cfg, cc, newClock(cfg.ClockDomain))
+	c := newConn(cfg, cc, newClock(cfg.Runtime.ClockDomain))
 	pd := c.newPipeDrv(0, PipeIO{})
 	c.pipes.set(0, pd)
 	scope := carrierstats.NewCarrierID()
@@ -40,7 +40,7 @@ func newFirstRTTHostWith(t *testing.T, cfg, server *Config, peerEdit func(*wire.
 	peer := core.New(sc, 0)
 	peer.AttachBootstrap(info, info, nil)
 	t.Cleanup(func() { peer.EndInternal("fixture complete") })
-	h := firstRTTHost{conn: c, peer: peer, scope: scope}
+	h := firstRTTHost{conn: c, peer: peer, scope: CarrierID(scope)}
 	var b core.Batch
 	c.locked(func() {
 		if !c.s.PollTransmit(0, 0, &b, core.DefaultBatch, 0) {
@@ -85,7 +85,7 @@ func (h firstRTTHost) receive(t *testing.T, id PipeID, msg []byte) {
 // A session without PIPE_ACK never has a protocol RTT sample.
 func TestWaitFirstRTTNotNegotiatedWithoutPipeAck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		_, cfg, server := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		_, cfg, server := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 		host := newFirstRTTHostWith(t, cfg, server, func(p *wire.Params) { p.Has &^= wire.HasAnyZmux })
 		defer host.conn.locked(func() { host.conn.s.EndInternal("fixture complete") })
 		p, ok := host.conn.Pipe(0)
@@ -137,7 +137,7 @@ func (h firstRTTHost) join(t *testing.T) *Pipe {
 func (h firstRTTHost) joinWithOptions(t *testing.T, opts PipeOptions, complete bool) *Pipe {
 	t.Helper()
 	c := h.conn
-	info := core.CarrierInfo{Framing: core.FramingRecords, LowWater: true, ReceiveCarrier: h.scope}
+	info := core.CarrierInfo{Framing: core.FramingRecords, LowWater: true, ReceiveCarrier: carrierstats.CarrierID(h.scope)}
 	options, err := opts.join(opts.Direction)
 	if err != nil {
 		t.Fatal(err)

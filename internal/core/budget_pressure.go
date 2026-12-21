@@ -6,7 +6,7 @@ func (b *Budget) SetGrowthLimit(n int64) {
 	b.mu.Lock()
 	if b.receiveGrowthLimit != n {
 		b.receiveGrowthLimit = n
-		b.waiters.refresh()
+		b.observers.refresh()
 		b.signalRelease()
 	}
 	b.unlock()
@@ -162,7 +162,7 @@ func (b *Budget) updatePressure() {
 		return
 	}
 	b.over.Store(short)
-	b.waiters.refresh()
+	b.observers.refresh()
 	b.purge = short
 	seq := b.sequence.Add(1)
 	p := b.notifications
@@ -193,19 +193,26 @@ func (b *Budget) queuePressure(s *pressureSink, ev PressureEvent) {
 	}
 }
 func (b *Budget) deliverPressure(s *pressureSink) {
-	b.mu.Lock()
-	for s.pending {
+	for {
+		// A release can be nested inside a drive. Detach each event
+		// at the same publication boundary as a host snapshot.
+		b.cut.Lock()
+		b.mu.Lock()
+		if !s.pending {
+			s.running = false
+			if s != &b.notifications.hook && s.fn == nil {
+				b.refundSubscription()
+			}
+			b.unlock()
+			b.cut.Unlock()
+			return
+		}
 		fn, ev := s.fn, s.next
 		s.pending = false
 		b.mu.Unlock()
+		b.cut.Unlock()
 		func() { defer func() { _ = recover() }(); fn(ev) }()
-		b.mu.Lock()
 	}
-	s.running = false
-	if s != &b.notifications.hook && s.fn == nil {
-		b.refundSubscription()
-	}
-	b.unlock()
 }
 
 // Suspension identifies one suspension generation. Both operations take

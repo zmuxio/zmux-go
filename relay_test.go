@@ -30,9 +30,7 @@ import (
 // limits. Each runs in parallel with the others and in a few seconds.
 
 func relayConfig(resume time.Duration) *zmux.Config {
-	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32), EndToEnd: true},
-		ResumeTimeout:   resume,
-		SchedulerParams: zmux.SchedulerParams{Probation: -1}}
+	return &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32), EndToEnd: true}, ResumeTimeout: resume}, Scheduling: zmux.Scheduling{Probation: -1}}
 }
 
 // relayEnv is a listener of a server, a relay in front of it and a
@@ -69,12 +67,12 @@ func newRelayEnv(t *testing.T, ccfg, scfg *zmux.Config, ro zmuxtest.RelayOptions
 }
 
 // newMemRelayEnv is newRelayEnv over in-memory pipes; both configurations
-// take the host clock as Config.ClockDomain, which the bubble's fake clock
+// take the host clock as Config.Runtime.ClockDomain, which the bubble's fake clock
 // drives on every platform (the session's own monotonic source on Windows
 // is outside it).
 func newMemRelayEnv(t *testing.T, ccfg, scfg *zmux.Config, viaRelay bool) *relayEnv {
 	t.Helper()
-	ccfg.ClockDomain, scfg.ClockDomain = zmux.NewClockDomain(timeshim.Real), zmux.NewClockDomain(timeshim.Real)
+	ccfg.Runtime.ClockDomain, scfg.Runtime.ClockDomain = zmux.NewClockDomain(timeshim.Real), zmux.NewClockDomain(timeshim.Real)
 	sln, rln := netx.NewChanListener(nil, 0), netx.NewChanListener(nil, 0)
 	dialServer := func(ctx context.Context) (net.Conn, error) { return sln.Dial(ctx, nil) }
 	return startRelayEnv(t, ccfg, scfg, viaRelay, &relayEnv{ln: sln, relay: zmuxtest.NewRelayOn(rln, dialServer, zmuxtest.RelayOptions{}),
@@ -129,7 +127,7 @@ func startRelayEnv(t *testing.T, ccfg, scfg *zmux.Config, viaRelay bool, e *rela
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.client, err = zmux.Client(dctx, nc, ccfg); err != nil {
+	if e.client, err = zmux.Start(dctx, zmux.NetPipe(nc), zmux.RoleClient, ccfg); err != nil {
 		t.Fatal(err)
 	}
 	if e.server, err = lst.Accept(dctx); err != nil {
@@ -153,7 +151,7 @@ func startRelayEnv(t *testing.T, ccfg, scfg *zmux.Config, viaRelay bool, e *rela
 // activePool returns the IDs of the client's active pipes other than 0.
 func attachedPool(c *zmux.Conn) []uint64 {
 	var ids []uint64
-	for _, st := range c.PipeStats() {
+	for _, st := range c.Observation().PipeStats() {
 		if st.PipeID != 0 && st.Outbound == zmux.OutboundActive && st.PeerAttached {
 			ids = append(ids, uint64(st.PipeID))
 		}
@@ -178,7 +176,7 @@ func waitAttachedAfter(t *testing.T, ctx context.Context, c *zmux.Conn, after zm
 // echoAll copies every stream of s back.
 func echoAll(ctx context.Context, s *zmux.Conn) {
 	for {
-		st, err := s.AcceptStream(ctx)
+		st, err := s.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
@@ -209,7 +207,7 @@ type httpRelayEnv struct {
 // so that synctest can drive liveness and the HTTP carrier's own timers.
 func newHTTPRelayEnv(t *testing.T, ccfg, scfg *zmux.Config, split bool) *httpRelayEnv {
 	t.Helper()
-	ccfg.ClockDomain, scfg.ClockDomain = zmux.NewClockDomain(timeshim.Real), zmux.NewClockDomain(timeshim.Real)
+	ccfg.Runtime.ClockDomain, scfg.Runtime.ClockDomain = zmux.NewClockDomain(timeshim.Real), zmux.NewClockDomain(timeshim.Real)
 	lst := mustNewListener(&zmux.ListenerConfig{Config: scfg, InstanceID: []byte("instance")})
 	hh, err := zmuxhttp.NewHandler(lst, nil)
 	if err != nil {
@@ -253,15 +251,15 @@ func newHTTPRelayEnv(t *testing.T, ccfg, scfg *zmux.Config, split bool) *httpRel
 		connections.Wait()
 		_ = lst.Close()
 	})
-	e := &httpRelayEnv{domain: ccfg.ClockDomain, ctx: life, relay: rl, hc: &http.Client{Transport: tr}, url: "http://" + ln.Addr().String(),
+	e := &httpRelayEnv{domain: ccfg.Runtime.ClockDomain, ctx: life, relay: rl, hc: &http.Client{Transport: tr}, url: "http://" + ln.Addr().String(),
 		relay2: rl2, hc2: &http.Client{Transport: tr2}, waitConnections: connections.Wait}
 	ctx, cancel := context.WithTimeout(life, time.Minute)
 	defer cancel()
 	var p zmux.PipeIO
 	if split {
-		p, err = zmuxhttp.Split{Client: e.hc, URL: e.url}.Pipe(life)
+		p, err = zmuxhttp.Split{Client: e.hc, URL: e.url}.Dial(life)
 	} else {
-		p, err = zmuxhttp.Streaming{Client: e.hc, URL: e.url}.Pipe(life, zmux.DirectionBidirectional)
+		p, err = zmuxhttp.Streaming{Client: e.hc, URL: e.url}.Dial(life, zmux.DirectionBidirectional)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -289,17 +287,17 @@ func waitRelaySignal(t *testing.T, ctx context.Context, signal <-chan struct{}, 
 
 func silencedRelayConfig() *zmux.Config {
 	c := relayConfig(30 * time.Second)
-	c.Liveness.ProbeInterval = time.Second
-	c.Liveness.ProbeJitter = -1
+	c.Scheduling.Liveness.ProbeInterval = time.Second
+	c.Scheduling.Liveness.ProbeJitter = -1
 	return c
 }
 
 func TestHTTPDuplexUsesOnePhysicalCarrier(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{LocalCarriers: 1}}}
+		cfg := &zmux.Config{Multipath: zmux.MultipathConfig{LocalCarriers: 1}}
 		e := newHTTPRelayEnv(t, cfg, cfg.Clone(), false)
 		for _, c := range []*zmux.Conn{e.client, e.server} {
-			v, err := c.Capacity()
+			v, err := c.Membership().Capacity()
 			if err != nil || v.LocalCarriers != 1 {
 				t.Fatalf("one duplex request: %+v, %v", v, err)
 			}
@@ -335,7 +333,7 @@ func TestRelaySplitDownlinkSilenced(t *testing.T) {
 			e := newHTTPRelayEnv(t, relayConfig(0), relayConfig(0), true)
 			ctx, cancel := context.WithTimeout(e.ctx, time.Minute)
 			defer cancel()
-			p, err := zmuxhttp.Split{Client: e.hc, URL: e.url}.Pipe(ctx)
+			p, err := zmuxhttp.Split{Client: e.hc, URL: e.url}.Dial(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -352,7 +350,11 @@ func TestRelaySplitDownlinkSilenced(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			// Only the new downlink goes silent.
-			p, err := zmuxhttp.Split{Client: e.hc2, URL: e.url}.Join(ctx, e.client, zmux.PipeOptions{Direction: zmux.DirectionReceiveOnly})
+			openedPipe, err := zmuxhttp.Split{Client: e.hc2, URL: e.url}.Dial(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := e.client.AddPipe(ctx, openedPipe, zmux.PipeOptions{Direction: zmux.DirectionReceiveOnly})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -373,8 +375,8 @@ func TestRelayDeadTimeoutAtSuspicion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := func() *zmux.Config {
 			c := relayConfig(0)
-			c.Liveness.ProbeInterval = time.Second
-			c.Liveness.DeadTimeout = time.Second
+			c.Scheduling.Liveness.ProbeInterval = time.Second
+			c.Scheduling.Liveness.DeadTimeout = time.Second
 			return c
 		}
 		e := newMemRelayEnv(t, cfg(), relayConfig(0), true)
@@ -418,7 +420,7 @@ func TestRelaySplitDownlinkSilencedClose(t *testing.T) {
 		e.relay.Blackhole(false, false)
 		queried := make(chan struct{})
 		go func() {
-			_ = e.client.PipeStats()
+			_ = e.client.Observation().PipeStats()
 			close(queried)
 		}()
 		_ = e.client.Close()
@@ -452,7 +454,7 @@ func (e *httpRelayEnv) maintainSplit(t *testing.T) *zmux.SessionController {
 		ID: "relay", Quotas: []zmux.MemberQuota{{
 			ID: "relay", Count: 1, Directions: zmux.Both, Candidates: []zmux.TargetCandidate{{ID: candidate.ID}},
 		}},
-	}}})
+	}}}, zmux.ManageOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

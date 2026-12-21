@@ -48,7 +48,7 @@ func TestReplyDatagramReadiness(t *testing.T) {
 				defer cancel()
 				f := newFixture(t)
 				f.client.RecordMode, f.server.AllowRecordMode = mode, anyMode
-				cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(timeshim.Real), SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, EnableDatagrams: true}
+				cfg := &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(timeshim.Real)}, Multipath: zmux.MultipathConfig{SteadyAttachments: 4}, EnableDatagrams: true}
 				l, err := zmux.NewListener(&zmux.ListenerConfig{Config: cfg, WrapPipe: &f.server})
 				if err != nil {
 					t.Fatal(err)
@@ -100,7 +100,7 @@ func TestReplyDatagramRegistrationFailure(t *testing.T) {
 		f := newFixture(t)
 		f.client.RecordMode, f.server.AllowRecordMode = zmux.RecordTrusted, anyMode
 		budget := new(zmux.MemoryBudget)
-		cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(timeshim.Real), SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, EnableDatagrams: true}
+		cfg := &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(timeshim.Real)}, Multipath: zmux.MultipathConfig{SteadyAttachments: 4}, EnableDatagrams: true}
 		l, err := zmux.NewListener(&zmux.ListenerConfig{Config: cfg, WrapPipe: &f.server, MemoryBudget: budget})
 		if err != nil {
 			t.Fatal(err)

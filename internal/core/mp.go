@@ -324,8 +324,8 @@ func (s *Session) prepareMultipath() {
 	envelope := s.envelope
 	m.cap = envelope
 	m.ownCap = m.cap
-	if s.cfg.Test.PipeCap > 0 {
-		m.cap = s.cfg.Test.PipeCap
+	if s.cfg.tracePipeCap() > 0 {
+		m.cap = s.cfg.tracePipeCap()
 	}
 	m.replayW = uint64(max(64, 2*envelope))
 	if s.role == RoleResponder {
@@ -554,13 +554,13 @@ func (s *Session) UnwaitJoinKeys(sig *Signal) {
 	}
 }
 
-// initialRTT is the RFC 9002 initial estimate, or the test hook's.
+// initialRTT starts with the RFC 9002 initial estimate.
 func (s *Session) initialRTT(pipe uint64) rttEst {
 	d := 333 * Millisecond
-	if s.cfg.Test.RTT > 0 {
-		d = s.cfg.Test.RTT
+	if s.cfg.traceRTT() > 0 {
+		d = s.cfg.traceRTT()
 	}
-	if v, ok := s.cfg.Test.PipeRTT[pipe]; ok {
+	if v, ok := s.cfg.tracePipeRTT(pipe); ok {
 		d = v
 	}
 	return rttEst{smoothed: d, rttvar: d / 2}

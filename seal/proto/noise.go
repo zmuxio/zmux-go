@@ -40,7 +40,7 @@ func (s *symmetricState) mixHash(data []byte) {
 	s.h = d.Sum(s.h[:0])
 }
 
-// hkdf3 is HKDF of Noise Section 4.3 with three outputs.
+// hkdf3 is HKDF of Noise with three outputs.
 func (s *symmetricState) hkdf3(ikm []byte) (a, b, c []byte) {
 	mac := hmac.New(s.suite.hash.New, s.ck)
 	mac.Write(ikm)

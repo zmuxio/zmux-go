@@ -59,7 +59,7 @@ func TestMemberRotationCountsCompletedRecordPrefix(t *testing.T) {
 	s.peerMaxRecord = 256
 	s.SetMemberRotation(p.member.ID, 1, 0)
 	for range 2 {
-		if err := s.SendDatagram(nil, 0, make([]byte, 192)); err != nil {
+		if err := s.TrySendDatagram(nil, 0, make([]byte, 192), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}

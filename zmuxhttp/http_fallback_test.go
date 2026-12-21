@@ -31,7 +31,7 @@ type refusedEnv struct {
 
 func newRefusedEnv(t *testing.T, adm *zmux.Admission) *refusedEnv {
 	t.Helper()
-	e := &refusedEnv{lst: mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), FirstRecordTimeout: time.Second, Admission: adm})}
+	e := &refusedEnv{lst: mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), Limits: zmux.ListenerLimits{FirstRecordTimeout: time.Second}, Admission: adm})}
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -105,7 +105,7 @@ func TestHTTPRefusedCarrierFallback(t *testing.T) {
 	defer osrv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p, err := Streaming{Client: osrv.Client(), URL: osrv.URL}.Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := Streaming{Client: osrv.Client(), URL: osrv.URL}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestHTTP2RefusalWhileUplinkIdle(t *testing.T) {
 	defer client.CloseIdleConnections()
 	for _, path := range []string{"/zmux", "/moved"} {
 		t.Run(path, func(t *testing.T) {
-			pipe, err := Streaming{Client: client, URL: srv.URL + path}.Pipe(t.Context(), zmux.DirectionBidirectional)
+			pipe, err := Streaming{Client: client, URL: srv.URL + path}.Dial(t.Context(), zmux.DirectionBidirectional)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -312,7 +312,7 @@ func TestRequestFallbackPrefersNext(t *testing.T) {
 			const prefix, tail = "junk", "-unread-upload"
 			entered := make(chan struct{})
 			l := mustNewListener(&zmux.ListenerConfig{
-				MaxPending: 1,
+				Limits: zmux.ListenerLimits{MaxPending: 1},
 				Admission: &zmux.Admission{Peek: len(prefix), Decide: func(_ context.Context, info zmux.CarrierInfo, b []byte) zmux.Decision {
 					if string(b) != prefix || info.Stage != zmux.StageCarrier {
 						t.Errorf("admission %q stage %v", b, info.Stage)
@@ -407,7 +407,7 @@ func TestRequestFallbackCancellation(t *testing.T) {
 			defer cancel()
 			entered := make(chan struct{})
 			ended := make(chan error, 1)
-			l := mustNewListener(&zmux.ListenerConfig{MaxPending: 1, Admission: &zmux.Admission{Peek: 1, Decide: func(context.Context, zmux.CarrierInfo, []byte) zmux.Decision {
+			l := mustNewListener(&zmux.ListenerConfig{Limits: zmux.ListenerLimits{MaxPending: 1}, Admission: &zmux.Admission{Peek: 1, Decide: func(context.Context, zmux.CarrierInfo, []byte) zmux.Decision {
 				return zmux.Decision{Verdict: zmux.VerdictFallback}
 			}}})
 			defer func() { _ = l.Close() }()

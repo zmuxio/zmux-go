@@ -18,8 +18,8 @@ import (
 func recoveryTestCandidate(id CandidateID, key string, dir Directions) Candidate {
 	return Candidate{
 		ID: id, CacheKey: key, Kind: CarrierRaw,
-		Attachments: []AttachmentSpec{{Directions: dir}},
-		Open:        func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, ErrInvalidConfig },
+		Layout: []AttachmentSpec{{Directions: dir}},
+		Opener: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, ErrInvalidConfig },
 	}
 }
 
@@ -36,8 +36,8 @@ func newRecoveryTestController(t *testing.T, opts ControllerOptions) *SessionCon
 func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Minute
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Minute
 		})
 		env := newMemMPEnv(t, cc, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -47,14 +47,14 @@ func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 		draws <- 0.5
 		draws <- 0.25
 		draws <- 1
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain, RecoverySamples: draws})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, RecoverySamples: draws})
 		out, in := recoveryTestCandidate("out", "shared", Send), recoveryTestCandidate("in", "shared", Receive)
 		makeController := func(name string, list []Candidate) *SessionController {
 			later := clk.Now().Add(time.Hour)
-			return newRecoveryTestController(t, ControllerOptions{Domain: name, ClockDomain: cc.ClockDomain, Cache: cache, Candidates: list, DialAfter: map[CandidateID]time.Time{out.ID: later, in.ID: later}})
+			return newRecoveryTestController(t, ControllerOptions{Domain: name, ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: list, DialAfter: map[CandidateID]time.Time{out.ID: later, in.ID: later}})
 		}
 		key := candKey(out.CacheKey, out)
-		old, err := makeController("old", []Candidate{out, in}).Manage(env.client, SessionTarget{})
+		old, err := makeController("old", []Candidate{out, in}).Manage(env.client, SessionTarget{}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,7 +65,7 @@ func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 		if initial.Advances != 1 || initial.Sampled != time.Second/2 {
 			t.Fatalf("send demand after receive registration: %+v", initial)
 		}
-		next, err := makeController("new", []Candidate{in, out}).TakeOver(old, SessionTarget{})
+		next, err := makeController("new", []Candidate{in, out}).TakeOver(old, SessionTarget{}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,18 +101,18 @@ func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 func TestFeedbackTransferKeepsMemberKey(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Minute
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Minute
 		})
 		env := newMemMPEnv(t, cc, server)
 		cleanupFakeMPEnv(t, env, clk)
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain})
 		old := installTestController(t, "source", env, cache)
-		id, err := env.client.MemberOf(0)
+		id, err := env.client.Membership().MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dst := newRecoveryTestController(t, ControllerOptions{Domain: "destination", ClockDomain: cc.ClockDomain, Cache: cache, Candidates: []Candidate{recoveryTestCandidate("repair", "destination", Both)}})
+		dst := newRecoveryTestController(t, ControllerOptions{Domain: "destination", ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{recoveryTestCandidate("repair", "destination", Both)}})
 		next := &SessionControl{ctl: dst, c: env.client}
 		start := clk.Now().Add(-2 * time.Second)
 		env.client.locked(func() {
@@ -161,8 +161,8 @@ func TestRecoveryOrderScoresAndRegistrationTies(t *testing.T) {
 func TestUnattributedRecoveryFailureSchedulesRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Hour
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Hour
 		})
 		env := newMemMPEnv(t, cc, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -172,15 +172,15 @@ func TestUnattributedRecoveryFailureSchedulesRetry(t *testing.T) {
 		for range 8 {
 			draws <- 1
 		}
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain, RecoverySamples: draws})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, RecoverySamples: draws})
 		c := recoveryTestCandidate("one", "k", Send)
 		var starts atomic.Int32
-		c.Open = func(context.Context, OpenRequest) ([]PipeIO, error) {
+		c.Opener = func(context.Context, OpenRequest) ([]PipeIO, error) {
 			starts.Add(1)
 			return nil, ErrInvalidConfig
 		}
-		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: cc.ClockDomain, Cache: cache, Candidates: []Candidate{c}})
-		sc, err := ctl.Manage(env.client, SessionTarget{})
+		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{c}})
+		sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,8 +206,8 @@ func TestUnattributedRecoveryFailureSchedulesRetry(t *testing.T) {
 func TestZeroDrawRecoveryRetriesAtOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Hour
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Hour
 		})
 		env := newMemMPEnv(t, cc, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -218,15 +218,15 @@ func TestZeroDrawRecoveryRetriesAtOnce(t *testing.T) {
 		for range 3 {
 			draws <- 1
 		}
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain, RecoverySamples: draws})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, RecoverySamples: draws})
 		c := recoveryTestCandidate("one", "k", Send)
 		var starts atomic.Int32
-		c.Open = func(context.Context, OpenRequest) ([]PipeIO, error) {
+		c.Opener = func(context.Context, OpenRequest) ([]PipeIO, error) {
 			starts.Add(1)
 			return nil, ErrInvalidConfig
 		}
-		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: cc.ClockDomain, Cache: cache, Candidates: []Candidate{c}})
-		if _, err := ctl.Manage(env.client, SessionTarget{}); err != nil {
+		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{c}})
+		if _, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -284,19 +284,19 @@ func TestSuppressionReasonUsesBlockReasons(t *testing.T) {
 func TestLossReferenceExpiresOnSessionClock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 		})
 		env := newMemMPEnv(t, cc, server)
 		cleanupFakeMPEnv(t, env, clk)
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain, PerformanceWindow: time.Second})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, PerformanceWindow: time.Second})
 		sc := installTestController(t, "loss", env, cache)
-		id, err := env.client.MemberOf(0)
+		id, err := env.client.Membership().MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		counts := &carrierstats.Readout{Sent: 10, Known: true}
-		sampler := carrierstats.For(counts, CarrierSourceQUICGo, func(r *carrierstats.Readout) carrierstats.Readout { return *r })
+		sampler := carrierstats.For(counts, carrierstats.Source(CarrierSourceQUICGo), func(r *carrierstats.Readout) carrierstats.Readout { return *r })
 		carrierstats.Prime(sampler)
 		time.Sleep(time.Second)
 		counts.Sent++
@@ -326,22 +326,22 @@ func TestRecoveryWaitsAtStrictGraceDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const grace = time.Second
 		clock, client, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.ResumeTimeout = grace
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.ResumeTimeout = grace
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clock)
 		dropBootstrapSend(t, env)
-		if !env.client.ConnectionState().Suspended {
+		if !env.client.Info().Suspended {
 			t.Fatal("session did not suspend")
 		}
 		candidate := recoveryTestCandidate("repair", "repair", Send)
 		fence := clock.Now().Add(grace - time.Nanosecond)
 		ctl := newRecoveryTestController(t, ControllerOptions{
-			Domain: t.Name(), ClockDomain: client.ClockDomain, Candidates: []Candidate{candidate},
+			Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain, Candidates: []Candidate{candidate},
 			DialAfter: map[CandidateID]time.Time{candidate.ID: fence},
 		})
-		if _, err := ctl.Manage(env.client, SessionTarget{}); err != nil {
+		if _, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		advanceClock(clock, grace)
@@ -356,33 +356,33 @@ func TestRecoveryWaitsAtStrictGraceDeadline(t *testing.T) {
 func TestRecoveryWaitsForAttachmentCapacity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clock, client, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.ResumeTimeout = time.Minute
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.ResumeTimeout = time.Minute
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clock)
 		dropBootstrapSend(t, env)
 		synctest.Wait()
 
-		policy := client.SessionPolicy
+		policy := client.Multipath.policy()
 		policy.Revision++
 		policy.Limits.SteadyAttachments = 2
 		policy.Limits.JoinHeadroom = new(int)
-		if err := env.client.SetSessionPolicy(policy); err != nil {
+		if err := env.client.Membership().SetSessionPolicy(policy); err != nil {
 			t.Fatal(err)
 		}
 		candidate := recoveryTestCandidate("repair", "repair", Send)
-		candidate.Attachments = []AttachmentSpec{{Directions: Send}, {Directions: Receive}, {Directions: Send}}
+		candidate.Layout = []AttachmentSpec{{Directions: Send}, {Directions: Receive}, {Directions: Send}}
 		opened := make(chan struct{}, 1)
-		candidate.Open = func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+		candidate.Opener = func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 			opened <- struct{}{}
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
 		ctl := newRecoveryTestController(t, ControllerOptions{
-			Domain: t.Name(), ClockDomain: client.ClockDomain, Candidates: []Candidate{candidate},
+			Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain, Candidates: []Candidate{candidate},
 		})
-		sc, err := ctl.Manage(env.client, SessionTarget{})
+		sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -401,8 +401,8 @@ func TestRecoveryWaitsForAttachmentCapacity(t *testing.T) {
 		}
 
 		policy.Revision++
-		policy.Limits = client.SessionPolicy.Limits
-		if err := env.client.SetSessionPolicy(policy); err != nil {
+		policy.Limits = client.Multipath.policy().Limits
+		if err := env.client.Membership().SetSessionPolicy(policy); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -418,24 +418,24 @@ func TestRecoveryWaitsForAttachmentCapacity(t *testing.T) {
 func TestFailedRecoveryCandidateLeavesNoMember(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Hour
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Hour
 		})
 		env := newMemMPEnv(t, cc, server)
 		cleanupFakeMPEnv(t, env, clk)
 		dropBootstrapSend(t, env)
 		synctest.Wait()
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain})
 		c := recoveryTestCandidate("fail", "fail", Send)
 		var starts atomic.Int32
-		c.Open = func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+		c.Opener = func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 			starts.Add(1)
 			// One carrier opened before the host reports a failure.
 			pipes, _ := testMemberOpener(env)(ctx, req)
 			return pipes, ErrInvalidConfig
 		}
-		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: cc.ClockDomain, Cache: cache, Candidates: []Candidate{c}})
-		sc, err := ctl.Manage(env.client, SessionTarget{})
+		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{c}})
+		sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}

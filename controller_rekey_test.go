@@ -71,22 +71,22 @@ func TestRekeyCandidatesIsAtomic(t *testing.T) {
 // is not retired; the next attempt is admitted under the new key.
 func TestRekeyKeepsMemberAndAttemptKeys(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, client, server := fakeConfigs(func(cfg *Config) { cfg.MaxIdleTimeout = -1 })
+		clk, client, server := fakeConfigs(func(cfg *Config) { cfg.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: client.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: client.Runtime.ClockDomain})
 		entered, release := make(chan struct{}), make(chan struct{})
 		var once sync.Once
 		dial := testMemberOpener(env)
-		x := Candidate{ID: "x", CacheKey: "old", Kind: CarrierRaw, Attachments: testMemberSpec("x", Both).Attachments,
-			Open: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+		x := Candidate{ID: "x", CacheKey: "old", Kind: CarrierRaw, Layout: testMemberSpec("x", Both).Attachments,
+			Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 				once.Do(func() { close(entered) })
 				<-release
 				return dial(ctx, req)
 			}}
-		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: client.ClockDomain, Cache: cache, Candidates: []Candidate{x}})
+		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{x}})
 		sc, err := ctl.Manage(env.client, SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g",
-			Quotas: []MemberQuota{{ID: "q", Count: 1, Directions: Both, Candidates: []TargetCandidate{{ID: "x"}}}}}}})
+			Quotas: []MemberQuota{{ID: "q", Count: 1, Directions: Both, Candidates: []TargetCandidate{{ID: "x"}}}}}}}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +120,7 @@ func TestRekeyKeepsMemberAndAttemptKeys(t *testing.T) {
 			t.Fatalf("no member confirmed: block %v", view.Block)
 		}
 		env.client.peek(func() {
-			if key, _ := attributionKey(env.client.s.CandidateIdentity(member)); key != rawKey("old") {
+			if key, _ := attributionKey(env.client.s.CandidateIdentity(core.MemberID(member))); key != rawKey("old") {
 				t.Errorf("member attribution %+v", key)
 			}
 			if f := sc.feedback[member]; f == nil || f.key != rawKey("old") {
@@ -136,7 +136,7 @@ func TestRekeyKeepsMemberAndAttemptKeys(t *testing.T) {
 
 		// The member's drop is charged to its own key.
 		env.client.locked(func() {
-			sc.observeMembersLocked([]core.MemberHealthChange{{ID: member, At: env.client.clk.now(), Failed: true}})
+			sc.observeMembersLocked([]core.MemberHealthChange{{ID: core.MemberID(member), At: env.client.clk.now(), Failed: true}})
 		})
 		if cache.Score("old", CarrierRaw, "").ShortDropWeight == 0 || cache.Score("new", CarrierRaw, "").ShortDropWeight != 0 {
 			t.Fatal("the drop was not charged to the member's key")
@@ -162,7 +162,7 @@ func TestRekeyKeepsMemberAndAttemptKeys(t *testing.T) {
 			t.Fatalf("no second member: block %v", view.Block)
 		}
 		env.client.peek(func() {
-			if key, _ := attributionKey(env.client.s.CandidateIdentity(next)); key != rawKey("new") {
+			if key, _ := attributionKey(env.client.s.CandidateIdentity(core.MemberID(next))); key != rawKey("new") {
 				t.Errorf("second member attribution %+v", key)
 			}
 		})
@@ -177,18 +177,18 @@ func TestRekeyKeepsMemberAndAttemptKeys(t *testing.T) {
 func TestRekeyMovesRecoveryDemand(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Minute
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Minute
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		dropBootstrapSend(t, env)
 		synctest.Wait()
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: client.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: client.Runtime.ClockDomain})
 		out := recoveryTestCandidate("out", "k1", Send)
-		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: client.ClockDomain, Cache: cache,
+		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain, Cache: cache,
 			Candidates: []Candidate{out}, DialAfter: map[CandidateID]time.Time{out.ID: clk.Now().Add(time.Hour)}})
-		if _, err := ctl.Manage(env.client, SessionTarget{}); err != nil {
+		if _, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -212,24 +212,24 @@ func TestRekeyMovesRecoveryDemand(t *testing.T) {
 // binds; the member keeps its key and feedback.
 func TestTakeOverAcrossCacheKeys(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, client, server := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		clk, client, server := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		old := installTestController(t, "current", env, nil)
 		synctest.Wait()
 		candidate := old.ctl.candidates().list[0]
 		candidate.CacheKey = "different"
-		ctl := newRecoveryTestController(t, ControllerOptions{Domain: "successor", ClockDomain: client.ClockDomain, Cache: old.ctl.cache, Candidates: []Candidate{candidate}})
-		next, err := ctl.TakeOver(old, SessionTarget{Revision: 1})
+		ctl := newRecoveryTestController(t, ControllerOptions{Domain: "successor", ClockDomain: client.Runtime.ClockDomain, Cache: old.ctl.cache, Candidates: []Candidate{candidate}})
+		next, err := ctl.TakeOver(old, SessionTarget{Revision: 1}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		id, err := env.client.MemberOf(0)
+		id, err := env.client.Membership().MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		env.client.peek(func() {
-			if key, _ := attributionKey(env.client.s.CandidateIdentity(id)); key != rawKey("repair") {
+			if key, _ := attributionKey(env.client.s.CandidateIdentity(core.MemberID(id))); key != rawKey("repair") {
 				t.Errorf("attribution %+v", key)
 			}
 			if f := next.feedback[id]; f == nil || f.key != rawKey("repair") {
@@ -242,12 +242,12 @@ func TestTakeOverAcrossCacheKeys(t *testing.T) {
 // Concurrent rekeys and planning read one table per decision; run with -race.
 func TestRekeyConcurrentWithPlanning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, client, server := fakeConfigs(func(cfg *Config) { cfg.MaxIdleTimeout = -1 })
+		clk, client, server := fakeConfigs(func(cfg *Config) { cfg.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		ctl := newTestController(t, "rekey-race", env, nil)
 		sc, err := ctl.Manage(env.client, SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g",
-			Quotas: []MemberQuota{{ID: "q", Count: 3, Directions: Both, Candidates: []TargetCandidate{{ID: "repair"}}}}}}})
+			Quotas: []MemberQuota{{ID: "q", Count: 3, Directions: Both, Candidates: []TargetCandidate{{ID: "repair"}}}}}}}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -274,7 +274,7 @@ func TestRekeyConcurrentWithPlanning(t *testing.T) {
 					continue
 				}
 				members++
-				if key, ok := attributionKey(env.client.s.CandidateIdentity(m.ID)); !ok || key.Key != "a" && key.Key != "b" && key.Key != "repair" {
+				if key, ok := attributionKey(env.client.s.CandidateIdentity(core.MemberID(m.ID))); !ok || key.Key != "a" && key.Key != "b" && key.Key != "repair" {
 					t.Errorf("member %d attribution %+v", m.ID, key)
 				}
 			}

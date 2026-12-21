@@ -112,22 +112,13 @@ type MemorySnapshot struct {
 	Limit                                  int64
 	Pressure                               bool
 	Sequence, PressureCoalesced, IdleCache uint64
+	// Unmet registrations exclude outstanding offers. Only offers
+	// contribute to committed memory. Protection limits new spending.
+	WaitingConsumers, WaitingObservers, OfferedBytes, ProtectedBytes uint64
 }
 
 // Snapshot returns detached totals without traversing sessions.
 func (m *MemoryBudget) Snapshot() MemorySnapshot {
 	v := m.ledger().Snapshot()
-	return MemorySnapshot{SessionMemory(v.SessionMemory), v.Limit, v.Pressure, v.Sequence, v.PressureCoalesced, v.IdleCache}
-}
-
-// Claim exactly for this attempt while holding the destination session.
-// The same slot can receive a fresh ticket if the attempt must wait again.
-func claimFunding(slot **core.BudgetWait) *core.BudgetWait {
-	if slot == nil {
-		return nil
-	}
-	ticket := *slot
-	*slot = nil
-	ticket.Claim()
-	return ticket
+	return MemorySnapshot{SessionMemory(v.SessionMemory), v.Limit, v.Pressure, v.Sequence, v.PressureCoalesced, v.IdleCache, v.WaitingConsumers, v.WaitingObservers, v.OfferedBytes, v.ProtectedBytes}
 }

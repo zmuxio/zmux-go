@@ -14,7 +14,7 @@ func TestConfigDatagramSendBytes(t *testing.T) {
 		set, want int64
 		bad       bool
 	}{{0, 1 << 20, false}, {4096, 4096, false}, {-1, 0, true}} {
-		cc, err := (&Config{DatagramSendBytes: c.set}).coreConfig(core.RoleInitiator, core.RoleInitiator)
+		cc, err := (&Config{Datagram: DatagramConfig{SendBytes: c.set}}).coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if c.bad {
 			if !errors.Is(err, ErrInvalidConfig) {
 				t.Errorf("DatagramSendBytes %d: %v, want ErrInvalidConfig", c.set, err)

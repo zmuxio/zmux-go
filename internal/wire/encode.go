@@ -262,12 +262,16 @@ func AppendFrame(b []byte, f *Frame) []byte {
 		}
 		return b
 	case KindPipeQuality:
-		b = AppendPipeQualityHeader(b, f.Seq, f.Count)
+		var entries, losses []byte
+		var count, lossCount int
 		it := f.QualityEntries()
-		for entry, ok := it.Next(); ok; entry, ok = it.Next() {
-			b = AppendQualityEntry(b, entry)
+		for e, ok := it.Next(); ok; e, ok = it.Next() {
+			entries, count = AppendQualityEntry(entries, e), count+1
 		}
-		return b
+		for l, ok := it.NextLoss(); ok; l, ok = it.NextLoss() {
+			losses, lossCount = AppendQualityLoss(losses, l), lossCount+1
+		}
+		return AppendPipeQuality(b, f.Seq, count, entries, lossCount, losses)
 	case KindPipeLane:
 		return AppendPipeLane(b, f.LaneKey, f.PipeID, f.Lane)
 	case KindPipePing:

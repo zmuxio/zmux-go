@@ -16,7 +16,8 @@ type BudgetWait struct {
 	left, right                          *BudgetWait
 	need, price, cheapest, age, priority uint64
 	delivering, recyclable, windows      bool
-	linked, cancelled                    bool
+	linked, cancelled, observe, bypassed bool
+	minimum                              uint64
 }
 
 func (w *BudgetWait) Ready() bool {
@@ -67,7 +68,7 @@ func (w *BudgetWait) Done() <-chan struct{} {
 // session lock. It must be paired with Cancel before releasing that lock.
 // A terminal, stale or losing attempt returns every unused byte there.
 func (w *BudgetWait) Claim() bool {
-	if w == nil || w.send == nil {
+	if w == nil || w.send == nil || w.observe {
 		return false
 	}
 	b := w.b
@@ -78,16 +79,6 @@ func (w *BudgetWait) Claim() bool {
 	}
 	w.send.claim = w
 	return true
-}
-
-// Unclaim ends a read-only quote without releasing its offered backing.
-// The caller holds the same session lock as Claim.
-func (w *BudgetWait) Unclaim() {
-	w.b.mu.Lock()
-	defer w.b.mu.Unlock()
-	if w.send.claim == w {
-		w.send.claim = nil
-	}
 }
 
 func (w *BudgetWait) Cancel() {
@@ -107,11 +98,7 @@ func (w *BudgetWait) Cancel() {
 	}
 	w.cancelled = true
 	if w.linked {
-		keep := b.writerReserve()
 		w.remove()
-		if b.writerReserve() < keep {
-			b.waiters.refreshWindows()
-		}
 	}
 	if a != nil {
 		if a.claim == w {
@@ -141,6 +128,12 @@ func (w *BudgetWait) spend(n uint64) {
 func (a *budgetAllowance) availableTo(n int64, w *BudgetWait) uint64 {
 	free := uint64(max(n, 0))
 	free -= min(free, a.heldBytes())
+	if free != 0 && a.b.waiters != nil {
+		head := a.b.waiters.oldestWriter
+		if head.send == a && head != w && a.b.protected() != 0 {
+			free = 0
+		}
+	}
 	if w != nil {
 		free += w.private
 	}
@@ -162,11 +155,19 @@ func (a *budgetAllowance) spendGrant(avail, n int64) (shared int64, private uint
 		return 0, 0, false
 	}
 	delta := debt(avail-n-held+int64(private)) - debt(avail-held)
+	// Private space may have returned since selection. Settle the full
+	// offered portion and refund any overlap in replaceGrant.
 	if w != nil {
-		shared = min(delta, int64(w.offer))
+		shared = min(n-int64(private), int64(w.offer))
 	}
-	if uint64(delta-shared) > a.b.room() {
+	if delta > shared && uint64(delta-shared) > a.b.room() {
 		return 0, 0, false
+	}
+	if a.b.waiters != nil && a.b.waiters.oldestWriter.send == a && uint64(n) > private+uint64(shared) {
+		if a.b.protected() != 0 {
+			return 0, 0, false
+		}
+		a.b.bypass()
 	}
 	if w != nil {
 		w.private -= private
@@ -177,14 +178,9 @@ func (a *budgetAllowance) spendGrant(avail, n int64) (shared int64, private uint
 
 func (w *BudgetWait) update() {
 	w.windows = w.growth != nil || w.left != nil && w.left.windows || w.right != nil && w.right.windows
-	w.oldestWriter = nil
-	switch {
-	case w.left != nil && w.left.oldestWriter != nil:
+	w.oldestWriter = w
+	if w.left != nil {
 		w.oldestWriter = w.left.oldestWriter
-	case w.send != nil:
-		w.oldestWriter = w
-	case w.right != nil:
-		w.oldestWriter = w.right.oldestWriter
 	}
 	w.cheapest = w.price
 	if w.left != nil {
@@ -225,12 +221,31 @@ func changeWait(root, w *BudgetWait, remove bool) *BudgetWait {
 	return root
 }
 
+func (w *BudgetWait) index() **BudgetWait {
+	if w.observe {
+		return &w.b.observers
+	}
+	return &w.b.waiters
+}
+
 func (w *BudgetWait) remove() {
 	b := w.b
-	b.waiters = changeWait(b.waiters, w, true)
+	root := w.index()
+	*root = changeWait(*root, w, true)
+	if w.observe {
+		b.watching--
+	} else {
+		b.consumers--
+		if b.waiters == nil {
+			b.observers.refreshWindows()
+		}
+	}
 	w.left, w.right, w.oldestWriter, w.linked = nil, nil, nil, false
 	if a := w.send; a != nil {
 		delete(a.local, w)
+		if w.bypassed {
+			a.repriceLocked()
+		}
 	} else if g := w.growth; g != nil {
 		delete(g.rx.memory.local, w)
 		if g.dispatch != nil {
@@ -243,14 +258,10 @@ func (w *BudgetWait) quote() uint64 {
 	b := w.b
 	if a := w.send; a != nil {
 		// Retry immediately to report an impossible unit after a shrink.
-		if impossible(w.need, w.fixed, b.Limit()) {
+		if impossible(w.minimum, w.fixed, b.Limit()) {
 			return 0
 		}
-		left := w.need - min(w.need, a.availableTo(a.available.Load(), nil))
-		if left == 0 || b.Limit() == UnlimitedBudget {
-			return 0
-		}
-		return left
+		return w.need - min(w.need, a.availableTo(a.available.Load(), w))
 	}
 	if g := w.growth; g != nil {
 		return g.price()
@@ -283,7 +294,16 @@ func (b *Budget) subscribeLocked(w *BudgetWait) *BudgetWait {
 	}
 	w.price = w.quote()
 	w.update()
-	b.waiters = joinWait(b.waiters, w)
+	if w.send == nil {
+		w.observe = true
+	}
+	if w.observe {
+		b.watching++
+	} else {
+		b.consumers++
+	}
+	root := w.index()
+	*root = joinWait(*root, w)
 	return w
 }
 
@@ -306,43 +326,63 @@ func (w *BudgetWait) refresh() {
 	w.update()
 }
 
-func (b *Budget) writerReserve() uint64 {
-	var n uint64
-	if b.waiters != nil && b.waiters.oldestWriter != nil {
-		n += b.waiters.oldestWriter.price
+// A head dependent on another session closing must not freeze the pool.
+func (b *Budget) protected() uint64 {
+	if b.waiters == nil {
+		return 0
 	}
-	return n
+	w := b.waiters.oldestWriter
+	fixed := satAdd(b.bootstrap, b.reserves.slotBytes)
+	fixed -= min(uint64(w.send.floor), b.bootstrap)
+	if !w.bypassed || impossible(w.need, fixed, b.Limit()) {
+		return 0
+	}
+	return w.price
+}
+
+func (b *Budget) bypass() {
+	if b.waiters != nil && !b.waiters.oldestWriter.bypassed {
+		head := b.waiters.oldestWriter
+		head.bypassed = true
+		head.send.repriceLocked()
+	}
+}
+
+// firstFit uses the cached subtree bound, including zero-cost local changes.
+func firstFit(root *BudgetWait, room uint64) *BudgetWait {
+	for root != nil && root.cheapest <= room {
+		switch {
+		case root.left != nil && root.left.cheapest <= room:
+			root = root.left
+		case root.price <= room:
+			return root
+		default:
+			root = root.right
+		}
+	}
+	return nil
+}
+
+func (w *BudgetWait) notify() {
+	w.nextWake, w.b.dispatch, w.delivering = w.b.dispatch, w, true
 }
 
 func (b *Budget) signalRelease() {
-	room := b.room()
-	for b.waiters != nil && b.waiters.cheapest <= room {
-		w := b.waiters
-		for {
-			if w.left != nil && w.left.cheapest <= room {
-				w = w.left
-				continue
-			}
-			if w.price <= room {
+	for b.waiters != nil {
+		head := b.waiters.oldestWriter
+		w := head
+		if head.price > b.free() {
+			w = firstFit(b.waiters, b.room())
+			if w == nil {
 				break
 			}
-			w = w.right
 		}
-		if price := w.quote(); price != w.price {
-			w.price = price
-			changeWait(b.waiters, w, false)
-			continue
-		}
-		// Headroom is a condition, not a grant. It remains spendable
-		// by mandatory work, including the next turnover itself.
-		if w.growth == nil {
-			room -= w.price
-		} else {
-			room -= min(w.price, receiveCreditCost)
-		}
-		keep := b.writerReserve()
 		w.remove()
-		if a := w.send; a != nil && b.Limit() != UnlimitedBudget && !impossible(w.need, w.fixed, b.Limit()) {
+		if !impossible(w.minimum, w.fixed, b.Limit()) {
+			if head != w && (w.price > 0 || head.send == w.send) {
+				b.bypass()
+			}
+			a := w.send
 			w.offer, w.private = w.price, w.need-w.price
 			a.held += w.private
 			a.granted += w.offer
@@ -352,30 +392,34 @@ func (b *Budget) signalRelease() {
 				a.repriceLocked()
 			}
 			if w.offer != 0 {
-				b.chargeLocked(w.offer)
+				b.account(0, w.offer, false)
 			}
 		}
-		if b.writerReserve() < keep {
-			b.waiters.refreshWindows()
+		w.notify()
+	}
+	for b.observers != nil {
+		w := firstFit(b.observers, b.room())
+		if w == nil {
+			break
 		}
-		w.nextWake, b.dispatch, w.delivering = b.dispatch, w, true
+		if price := w.quote(); price != w.price {
+			w.price = price
+			changeWait(b.observers, w, false)
+			continue
+		}
+		w.remove()
+		w.notify()
 	}
 }
 
 func (a *budgetAllowance) repriceLocked() {
-	b := a.b
-	keep := b.writerReserve()
 	for w := range a.local {
 		w.price = w.quote()
-		changeWait(b.waiters, w, false)
-	}
-	if b.writerReserve() < keep {
-		b.waiters.refreshWindows()
+		changeWait(*w.index(), w, false)
 	}
 }
 
-func (a *budgetAllowance) waitFor(need uint64) *BudgetWait { return a.subscribe(need, 0) }
-func (a *budgetAllowance) subscribe(need, fixed uint64) *BudgetWait {
+func (a *budgetAllowance) register(need, minimum, fixed uint64, observe bool) *BudgetWait {
 	b := a.b
 	b.mu.Lock()
 	defer b.unlock()
@@ -385,7 +429,7 @@ func (a *budgetAllowance) subscribe(need, fixed uint64) *BudgetWait {
 	} else {
 		b.spare = nil
 	}
-	w.send, w.need, w.fixed = a, need, fixed
+	w.send, w.need, w.minimum, w.fixed, w.observe = a, need, minimum, fixed, observe
 	b.subscribeLocked(w)
 	b.signalRelease()
 	return w
@@ -405,4 +449,23 @@ func (a *budgetAllowance) roomLocked(available int64) uint64 {
 		n += claimed.offer
 	}
 	return n
+}
+
+// A local price change does not end a consumer's turn.
+func (w *BudgetWait) reprice(next *WriteWait) bool {
+	b := w.b
+	b.mu.Lock()
+	defer b.unlock()
+	if !w.linked {
+		// The local signal won select, then the offer arrived after
+		// Claim. Its delivery still belongs to this operation.
+		return !w.observe && !w.cancelled && w.send.claim != w
+	}
+	if w.need == next.need && w.minimum == next.minimum && w.fixed == next.fixed {
+		return true
+	}
+	w.need, w.minimum, w.fixed = next.need, next.minimum, next.fixed
+	w.send.repriceLocked()
+	b.signalRelease()
+	return true
 }

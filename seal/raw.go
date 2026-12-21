@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/carrier"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
@@ -24,9 +25,10 @@ func rawCarrier(base, lower zmux.PipeIO, mode zmux.RecordMode, exp *resultExport
 	q := lower
 	if lower.R != nil {
 		r := &rawReader{ReadCloser: lower.R, rawCommon: common, same: carrierio.SameHalf(base.R, base.W)}
+		r.input.TCP, _ = base.R.(*net.TCPConn)
 		q.R = r
 		for _, x := range []any{base.W, base.R} {
-			if ch, ok := x.(zmux.DatagramChannel); ok {
+			if ch, ok := x.(adapter.DatagramChannel); ok {
 				q.R = &channelReader{rawReader: r, DatagramChannel: ch}
 				break
 			}
@@ -83,9 +85,21 @@ func (c *rawCommon) LocalAddr() net.Addr {
 }
 
 type rawReader struct {
+	input carrierio.Input
 	io.ReadCloser
 	rawCommon
 	same bool // one object with the writing half, which closes it
+}
+
+func (r *rawReader) Read(b []byte) (int, error) {
+	return r.input.Read(r.ReadCloser, b)
+}
+
+func (r *rawReader) CarrierInput() *carrierio.Input {
+	if r.input.TCP != nil {
+		return &r.input
+	}
+	return carrierio.InputOf(r.base.R)
 }
 
 func (r *rawReader) Close() error {
@@ -117,7 +131,7 @@ func (r *rawReader) ReadMessage(limit int) (zmux.ReceivedMessage, error) {
 // CarrierConn names the carrier's connection, nil without one.
 func (r *rawReader) CarrierConn() any {
 	for _, x := range []any{r.base.R, r.base.W} {
-		if c, ok := x.(zmux.CarrierConner); ok {
+		if c, ok := x.(adapter.CarrierConner); ok {
 			return c.CarrierConn()
 		}
 	}
@@ -125,16 +139,16 @@ func (r *rawReader) CarrierConn() any {
 }
 
 // ReportsFailure is the receiving half of the carrier's: sealing adds no
-// failure of its own (zmux.FailureReporter).
+// failure of its own (adapter.FailureReporter).
 func (r *rawReader) ReportsFailure() bool {
-	f, ok := r.base.R.(zmux.FailureReporter)
+	f, ok := r.base.R.(adapter.FailureReporter)
 	return ok && f.ReportsFailure()
 }
 
 // channelReader adds the carrier's datagram channel.
 type channelReader struct {
 	*rawReader
-	zmux.DatagramChannel
+	adapter.DatagramChannel
 }
 
 func (r *channelReader) ChannelCapacityChanged() <-chan struct{} {
@@ -156,8 +170,8 @@ type rawWriter struct {
 
 func newRawWriter(w io.WriteCloser, c rawCommon) io.WriteCloser {
 	base := &rawWriter{WriteCloser: w, rawCommon: c}
-	_, lanes := w.(zmux.LaneOpener)
-	_, unsent := w.(zmux.UnsentReporter)
+	_, lanes := w.(adapter.LaneOpener)
+	_, unsent := w.(adapter.UnsentReporter)
 	switch {
 	case lanes:
 		return &laneWriter{reportingWriter{base}}
@@ -175,9 +189,9 @@ func (w *rawWriter) CarrierSampler() *carrierstats.Sampler {
 	return carrierstats.SocketSampler(w.base.W)
 }
 
-// ReportsFailure is the sending half of the carrier's (zmux.FailureReporter).
+// ReportsFailure is the sending half of the carrier's (adapter.FailureReporter).
 func (w *rawWriter) ReportsFailure() bool {
-	f, ok := w.base.W.(zmux.FailureReporter)
+	f, ok := w.base.W.(adapter.FailureReporter)
 	return ok && f.ReportsFailure()
 }
 
@@ -185,7 +199,7 @@ func (w *rawWriter) ReportsFailure() bool {
 // carrier names its connection this way, not by NetConn).
 func (w *rawWriter) CarrierConn() any {
 	for _, x := range []any{w.WriteCloser, w.base.W, w.base.R} {
-		if c, ok := x.(zmux.CarrierConner); ok {
+		if c, ok := x.(adapter.CarrierConner); ok {
 			return c.CarrierConn()
 		}
 	}
@@ -195,7 +209,7 @@ func (w *rawWriter) CarrierConn() any {
 // NetConn is the connection below a TLS or TCP carrier, for the socket's statistics.
 func (w *rawWriter) NetConn() net.Conn {
 	switch c := w.WriteCloser.(type) {
-	case zmux.NetConner:
+	case adapter.NetConner:
 		return c.NetConn()
 	case net.Conn:
 		return c
@@ -224,7 +238,7 @@ func (w *rawWriter) TLSRecords() bool {
 
 // WriteMessage writes a message of a message carrier.
 func (w *rawWriter) WriteMessage(m []byte) error {
-	mw, ok := w.WriteCloser.(zmux.MessageWriter)
+	mw, ok := w.WriteCloser.(adapter.MessageWriter)
 	if !ok {
 		return errNotMessages
 	}
@@ -233,7 +247,7 @@ func (w *rawWriter) WriteMessage(m []byte) error {
 
 // WriteMessages writes a batch as the carrier does.
 func (w *rawWriter) WriteMessages(ms [][]byte) error {
-	if bw, ok := w.WriteCloser.(zmux.MessageBatchWriter); ok {
+	if bw, ok := w.WriteCloser.(adapter.MessageBatchWriter); ok {
 		return bw.WriteMessages(ms)
 	}
 	for _, m := range ms {
@@ -247,7 +261,7 @@ func (w *rawWriter) WriteMessages(ms [][]byte) error {
 // WriteBuffers writes a batch in one write of the carrier.
 func (w *rawWriter) WriteBuffers(bufs [][]byte) (int, error) {
 	switch c := w.WriteCloser.(type) {
-	case zmux.BuffersWriter:
+	case adapter.BuffersWriter:
 		return c.WriteBuffers(bufs)
 	case *tls.Conn:
 	case net.Conn:
@@ -266,7 +280,7 @@ func (w *rawWriter) Close() error {
 
 // CloseWrite ends the sending direction where the carrier can.
 func (w *rawWriter) CloseWrite() error {
-	if cw, ok := w.WriteCloser.(zmux.CloseWriter); ok {
+	if cw, ok := w.WriteCloser.(adapter.CloseWriter); ok {
 		return cw.CloseWrite()
 	}
 	if carrierio.SameHalf(w.base.R, w.base.W) {
@@ -278,7 +292,7 @@ func (w *rawWriter) CloseWrite() error {
 // Abort fails the carrier abruptly where it can.
 func (w *rawWriter) Abort(cause error) {
 	switch c := w.WriteCloser.(type) {
-	case zmux.Aborter:
+	case adapter.Aborter:
 		c.Abort(cause)
 	case *tls.Conn:
 		_ = c.NetConn().Close()
@@ -289,7 +303,7 @@ func (w *rawWriter) Abort(cause error) {
 type reportingWriter struct{ *rawWriter }
 
 func (w *reportingWriter) Unsent() (uint64, bool) {
-	if u, ok := w.WriteCloser.(zmux.UnsentReporter); ok {
+	if u, ok := w.WriteCloser.(adapter.UnsentReporter); ok {
 		return u.Unsent()
 	}
 	return 0, false
@@ -299,7 +313,7 @@ func (w *reportingWriter) Unsent() (uint64, bool) {
 type laneWriter struct{ reportingWriter }
 
 func (w *laneWriter) OpenLane(ctx context.Context) (io.WriteCloser, error) {
-	return w.WriteCloser.(zmux.LaneOpener).OpenLane(ctx)
+	return w.WriteCloser.(adapter.LaneOpener).OpenLane(ctx)
 }
 
 var errNotMessages = errors.New("seal: not a message carrier")

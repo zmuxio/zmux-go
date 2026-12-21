@@ -209,6 +209,9 @@ linters:
       # They also report on stdout, which the driving suite parses.
       - path: ^interop/
         linters: [gosec, noctx, forbidigo]
+      # Runnable examples print their result.
+      - path: (^|/)examples/
+        linters: [forbidigo]
       # Platform shims pass raw pointers to syscalls (getsockopt, ioctl,
       # the Windows timer API).
       - path: ^(carrier|clock)_[a-z0-9_]+\.go$

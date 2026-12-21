@@ -12,7 +12,7 @@ func TestStreamQueueCountsDatagramsAndCapsules(t *testing.T) {
 	s.cfg.DgramStreamQ = 4
 	tryPacket(t, s, st, CapsuleOnly, 10) // committed, unsent: one entry
 	for range 4 {
-		if err := s.SendDatagram(st, 0, make([]byte, 10)); err != nil {
+		if err := s.TrySendDatagram(st, 0, make([]byte, 10), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -27,11 +27,11 @@ func TestStreamQueueKeepsNewDatagram(t *testing.T) {
 	s, st := packetSession(t, 1<<20)
 	s.cfg.DgramStreamQ = 1
 	tryPacket(t, s, st, CapsuleOnly, 1000) // committed: not evictable
-	f, w, err := s.WritePacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly}, true)
+	f, w, err := s.SendPacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly}, true)
 	if err != nil || f != PacketCapsuleQueued || w == nil {
 		t.Fatalf("blocking: %d, %v, %v", f, w, err)
 	}
-	if err := s.SendDatagram(st, 0, make([]byte, 10)); err != nil {
+	if err := s.TrySendDatagram(st, 0, make([]byte, 10), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if q := s.dg.flows[st]; q == nil || len(q.queue) != 1 || s.stats.DatagramsDroppedSend != 0 {
@@ -45,7 +45,7 @@ func TestDatagramCoDelExcludesShapingHold(t *testing.T) {
 	s, _ := channelSession(t, nil, false)
 	s.cfg.DgramTarget = 20 * Millisecond
 	for range 3 {
-		if err := s.SendDatagram(nil, 0, []byte("x")); err != nil {
+		if err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -82,7 +82,7 @@ func TestStreamQueueNegativeUnbounded(t *testing.T) {
 	s, st := packetSession(t, 1<<20)
 	s.cfg.DgramStreamQ = -1
 	for range 40 {
-		if err := s.SendDatagram(st, 0, make([]byte, 10)); err != nil {
+		if err := s.TrySendDatagram(st, 0, make([]byte, 10), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}

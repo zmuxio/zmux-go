@@ -22,7 +22,7 @@ type connSetup struct {
 	wake chan struct{}
 }
 
-// bootActive holds a responder's bootstrap pipe for Config.BeforeActive.
+// bootActive holds a responder's bootstrap pipe for Config.Hooks.BeforeActive.
 type bootActive struct {
 	release           chan struct{}
 	started, released bool

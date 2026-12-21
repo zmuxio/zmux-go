@@ -40,7 +40,7 @@ func closeDelivery(t *testing.T, via string, code zmux.ApplicationErrorCode, rea
 	var err error
 	switch via {
 	case "dial":
-		client, err = Dial(ctx, e.ln.Addr().String(), e.cli, nil, nil)
+		client, err = Connect(ctx, e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, nil)
 	default:
 		p := NewConnPool(e.ln.Addr().String(), e.cli, nil, nil, carrier.PoolLimits{MaxPipesPerConnectionLifetime: 1})
 		var pio zmux.PipeIO
@@ -64,7 +64,7 @@ func closeDelivery(t *testing.T, via string, code zmux.ApplicationErrorCode, rea
 	read := make(chan error, 1)
 	accepted := make(chan error, 1)
 	go func() {
-		in, err := server.AcceptStream(ctx)
+		in, err := server.AcceptBi(ctx)
 		got := make([]byte, prefix)
 		if err == nil {
 			_, err = io.ReadFull(in, got)
@@ -82,7 +82,7 @@ func closeDelivery(t *testing.T, via string, code zmux.ApplicationErrorCode, rea
 		}
 		read <- err
 	}()
-	st, err := client.OpenStreamSync(ctx)
+	st, err := client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func closeDelivery(t *testing.T, via string, code zmux.ApplicationErrorCode, rea
 		t.Fatal(err)
 	}
 	_ = st.Close()
-	open, err := client.OpenStreamSync(ctx)
+	open, err := client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -32,7 +32,7 @@ func (g *goawayState) exchange() *goawayState {
 // Shutdown starts a graceful close: two-phase GOAWAY when it is in use,
 // then CONNECTION_CLOSE with code and reason once no stream remains.
 func (s *Session) Shutdown(code uint64, reason []byte) {
-	if s.isClosing() {
+	if s.isClosing() || s.ga.closeWhenDone {
 		return
 	}
 	g := s.ga.exchange()
@@ -104,7 +104,7 @@ func (s *Session) Settle() {
 
 // checkShutdownDone closes once no stream remains after Shutdown.
 func (s *Session) checkShutdownDone() {
-	if !s.ga.closeWhenDone || s.isClosing() || len(s.streams) > 0 || len(s.provisionalStreams()) > 0 || s.ga.phase == 1 {
+	if !s.ga.closeWhenDone || s.isClosing() || len(s.streams) > 0 || len(s.provisionalStreams()) > 0 || s.ga.phase == 1 || s.hasFrozenWrites() {
 		return
 	}
 	s.Close(s.ga.code, s.ga.reason)

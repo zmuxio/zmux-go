@@ -37,7 +37,7 @@ func (l outputLines) expect(t *testing.T, ctx context.Context, prefix string) {
 func TestServeEchoReportsLateJoin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cfg := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 2}}, PipeAuth: zmux.PipeAuth{PSK: []byte("an example pre-shared key, 32 B"), EndToEnd: true}}
+	cfg := &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 2, PipeAuth: zmux.PipeAuth{PSK: []byte("an example pre-shared key, 32 B"), EndToEnd: true}}}
 	l, err := zmux.NewListener(&zmux.ListenerConfig{Config: cfg})
 	if err != nil {
 		t.Fatal(err)
@@ -52,12 +52,12 @@ func TestServeEchoReportsLateJoin(t *testing.T) {
 	a1, b1 := net.Pipe()
 	go func() { _ = l.HandlePipe(ctx, zmux.NetPipe(b0), zmux.PipeHint{}) }()
 	go func() { _ = l.HandlePipe(ctx, zmux.NetPipe(b1), zmux.PipeHint{}) }()
-	c, err := zmux.Client(ctx, a0, cfg)
+	c, err := zmux.Start(ctx, zmux.NetPipe(a0), zmux.RoleClient, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}

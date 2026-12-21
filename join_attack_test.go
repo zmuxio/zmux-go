@@ -118,9 +118,7 @@ func atkRelay(t *testing.T, h func(net.Conn)) string {
 }
 
 func atkConfig() *Config {
-	return &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{PSK: atkPSK, EndToEnd: true}, ResumeTimeout: 60 * time.Second,
-		SchedulerParams: SchedulerParams{Probation: -1},
-		AllowRecordMode: func(RecordPolicyInput, RecordMode, any) bool { return true }}
+	return &Config{Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{PSK: atkPSK, EndToEnd: true}, ResumeTimeout: 60 * time.Second}, Scheduling: Scheduling{Probation: -1}, Security: SecurityConfig{AllowRecordMode: func(RecordPolicyInput, RecordMode, any) bool { return true }}}
 }
 
 type atkEnv struct {
@@ -145,7 +143,7 @@ func newAtkEnv(t *testing.T, o atkOpts) *atkEnv {
 	t.Cleanup(cancel)
 	// Real sockets: allow both ends a generous handshake.
 	ccfg, scfg := atkConfig(), atkConfig()
-	ccfg.HandshakeTimeout, scfg.HandshakeTimeout = 30*time.Second, 30*time.Second
+	ccfg.Timeouts.HandshakeTimeout, scfg.Timeouts.HandshakeTimeout = 30*time.Second, 30*time.Second
 	if o.client != nil {
 		o.client(ccfg)
 	}
@@ -171,7 +169,7 @@ func newAtkEnv(t *testing.T, o atkOpts) *atkEnv {
 	if e.c, err = Start(ctx, NetPipe(nc), RoleClient, ccfg); err != nil {
 		t.Fatal(err)
 	}
-	st, err := e.c.OpenStreamSync(ctx)
+	st, err := e.c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +180,7 @@ func newAtkEnv(t *testing.T, o atkOpts) *atkEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = e.c.Close(); _ = e.s.Close() })
-	ss, err := e.s.AcceptStream(ctx)
+	ss, err := e.s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +222,7 @@ func (e *atkEnv) suspend() {
 	e.t.Helper()
 	_ = e.first.Close()
 	for _, c := range []*Conn{e.c, e.s} {
-		if c.ConnectionStats().PipesActive != 0 {
+		if c.Stats().PipesActive != 0 {
 			waitTestEvent(e.t, e.ctx, c, "suspension", func(ev Event) bool {
 				return ev.Kind == EventSessionSuspended
 			})
@@ -428,7 +426,7 @@ func (e *atkEnv) rejoinDelivers(mode RecordMode, msg []byte) {
 	if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dialTLS(e.tlsTo)), PipeOptions{RecordMode: Set(mode)}); err != nil {
 		e.t.Fatalf("join to the origin: %v", err)
 	}
-	ss, err := e.s.AcceptStream(e.ctx)
+	ss, err := e.s.AcceptBi(e.ctx)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -483,7 +481,7 @@ func TestJoinThirdParty(t *testing.T) {
 			t.Run(mode.String()+"/"+at.name, func(t *testing.T) {
 				t.Parallel()
 				e := newAtkEnv(t, atkOpts{})
-				st, err := e.c.OpenStreamSync(e.ctx)
+				st, err := e.c.OpenBi(e.ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -494,7 +492,7 @@ func TestJoinThirdParty(t *testing.T) {
 				}
 				var answer []byte
 				if at.answer != nil {
-					answer = at.answer(uint64(testStreamID(t, st)))
+					answer = at.answer(uint64(testPinID(t, st)))
 				}
 				addr, a, hello := e.rogue(answer)
 				ctx, cancel := context.WithCancel(e.ctx)
@@ -521,7 +519,7 @@ func TestJoinThirdParty(t *testing.T) {
 					t.Fatal("plaintext in the Hello")
 				}
 				e.alive(e.c)
-				if at.answer != nil && !errors.Is(err, context.Canceled) && e.c.ConnectionStats().JoinFailures == 0 {
+				if at.answer != nil && !errors.Is(err, context.Canceled) && e.c.Stats().JoinFailures == 0 {
 					t.Fatalf("join failed with %v and no JoinFailures", err)
 				}
 				if n, _ := st.TryRead(make([]byte, 16)); n != 0 {
@@ -569,9 +567,9 @@ func (e *atkEnv) tlsRelay(a *tap) string {
 func TestJoinBoundRelayRefused(t *testing.T) {
 	t.Parallel()
 	clock := NewClockDomain(timeshim.NewFake(time.Unix(1, 0)))
-	setClock := func(c *Config) { c.ClockDomain = clock }
+	setClock := func(c *Config) { c.Runtime.ClockDomain = clock }
 	e := newAtkEnv(t, atkOpts{client: setClock, server: setClock})
-	st, err := e.c.OpenStreamSync(e.ctx)
+	st, err := e.c.OpenBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -601,13 +599,13 @@ func TestJoinBoundRelayRefused(t *testing.T) {
 	if err := e.ctx.Err(); err != nil {
 		t.Fatalf("waiting for the refused carrier to close: %v", err)
 	}
-	if got := e.s.ConnectionStats().JoinAuthFailures; got != 1 {
+	if got := e.s.Stats().JoinAuthFailures; got != 1 {
 		t.Fatalf("origin recorded %d join authentication failures, want 1", got)
 	}
 	if _, _, err := join.ParseHelloExact(a.bytes(), join.Stream); err != nil {
 		t.Fatalf("the third party read more than one Hello: %v", err)
 	}
-	if st := e.s.ConnectionStats(); st.PipesActive != 0 {
+	if st := e.s.Stats(); st.PipesActive != 0 {
 		t.Fatalf("origin active pipes %d", st.PipesActive)
 	}
 	e.rejoinDelivers(RecordBound, secret)
@@ -652,14 +650,14 @@ func TestJoinSealedRelay(t *testing.T) {
 	sp := waitTestAttachment(t, e.ctx, p, e.s)
 	first, _ := e.c.Pipe(0)
 	_ = first.Abort()
-	st, err := e.c.OpenStreamSync(e.ctx)
+	st, err := e.c.OpenBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Write(secret); err != nil {
 		t.Fatal(err)
 	}
-	ss, err := e.s.AcceptStream(e.ctx)
+	ss, err := e.s.AcceptBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,7 +760,7 @@ func (c *tamperKM) ExportKeyingMaterial(l string, ctx []byte, n int) ([]byte, er
 func TestSecretFlagsDowngradeCloses(t *testing.T) {
 	cfg := func() *Config {
 		c := exporterConfig()
-		c.PipeAuth.PSK = atkPSK
+		c.Multipath.PipeAuth.PSK = atkPSK
 		return c
 	}
 	var cleared atomic.Bool
@@ -786,14 +784,14 @@ func TestSecretFlagsDowngradeCloses(t *testing.T) {
 func TestSecretFlagsClearedDisableMultipath(t *testing.T) {
 	cfg := func() *Config {
 		c := mpConfig()
-		c.HandshakeTimeout = 2 * time.Second
+		c.Timeouts.HandshakeTimeout = 2 * time.Second
 		return c
 	}
 	lst, c, s, err := startTampered(t, cfg, func(p *wire.Params) { p.SecretFlags = 0 })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.ConnectionState().Multipath {
+	if s.Info().Multipath {
 		t.Fatal("multipath without secret flags")
 	}
 	a, b := net.Pipe()
@@ -836,7 +834,7 @@ func TestSessionCryptoTamperFailsJoins(t *testing.T) {
 	// The joiner hears nothing from an acceptor that failed the Hello: it
 	// is given up once the failure is counted.
 	waitTestEvent(t, ctx, s, "join authentication failure", func(ev Event) bool { return ev.Kind == EventJoinAuthFailed })
-	if n := s.ConnectionStats().JoinAuthFailures; n != 1 {
+	if n := s.Stats().JoinAuthFailures; n != 1 {
 		t.Fatalf("%d authentication failures, want 1", n)
 	}
 	cancel()
@@ -859,13 +857,13 @@ func TestReplayMovesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitTestAttachment(t, e.ctx, p, e.s)
-			before := e.s.PipeStats()
-			added := e.s.ConnectionStats().PipesAdded
+			before := e.s.Observation().PipeStats()
+			added := e.s.Stats().PipesAdded
 			// A joiner that gave up abandons its ID over the live pipe: its Hello is dropped.
 			hello, attempted := e.capture(mode)
 			waitTestSignal(t, attempted.Done(), "abandoned pipe retirement")
-			if _, replied := e.offer(hello); replied || e.s.ConnectionStats().JoinReplays != 1 {
-				t.Fatalf("abandoned Hello: replied=%v, replays=%d", replied, e.s.ConnectionStats().JoinReplays)
+			if _, replied := e.offer(hello); replied || e.s.Stats().JoinReplays != 1 {
+				t.Fatalf("abandoned Hello: replied=%v, replays=%d", replied, e.s.Stats().JoinReplays)
 			}
 			// A Hello not seen yet gets a Reply, with no attachment state.
 			fresh, _ := e.forge(20, join.Mode(mode), nil, nil)
@@ -879,8 +877,8 @@ func TestReplayMovesNothing(t *testing.T) {
 			if _, err := io.Copy(io.Discard, nc); err != nil {
 				t.Fatal(err)
 			}
-			after := e.s.PipeStats()
-			if len(after) != len(before) || e.s.ConnectionStats().PipesAdded != added {
+			after := e.s.Observation().PipeStats()
+			if len(after) != len(before) || e.s.Stats().PipesAdded != added {
 				t.Fatalf("pipes %d -> %d", len(before), len(after))
 			}
 			for i := range after {
@@ -895,7 +893,7 @@ func TestReplayMovesNothing(t *testing.T) {
 		t.Run(mode.String()+"/suspended", func(t *testing.T) {
 			t.Parallel()
 			e := newAtkEnv(t, atkOpts{})
-			st, err := e.c.OpenStreamSync(e.ctx)
+			st, err := e.c.OpenBi(e.ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -903,12 +901,12 @@ func TestReplayMovesNothing(t *testing.T) {
 			if _, err := st.Write(make([]byte, 512)); err != nil {
 				t.Fatal(err)
 			}
-			added := e.s.ConnectionStats().PipesAdded
+			added := e.s.Stats().PipesAdded
 			hello, _ := e.capture(mode)
 			if _, replied := e.offer(hello); !replied {
 				t.Fatal("no Reply")
 			}
-			if s := e.s.ConnectionStats(); s.PipesActive != 0 || s.PipesAdded != added {
+			if s := e.s.Stats(); s.PipesActive != 0 || s.PipesAdded != added {
 				t.Fatalf("a replay ended the suspension: %+v", s)
 			}
 			p, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{RecordMode: Set(mode)})
@@ -916,7 +914,7 @@ func TestReplayMovesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitTestAttachment(t, e.ctx, p, e.s)
-			if n := e.s.ConnectionStats().PipesActive; n != 1 {
+			if n := e.s.Stats().PipesActive; n != 1 {
 				t.Fatalf("%d active pipes after resumption, want 1", n)
 			}
 			runtime.KeepAlive(st)
@@ -943,7 +941,7 @@ func TestReplayBoundOtherCarrierFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitTestEvent(t, e.ctx, e.s, "join authentication failure", func(ev Event) bool { return ev.Kind == EventJoinAuthFailed })
-	if n := e.s.ConnectionStats().JoinAuthFailures; n != 1 {
+	if n := e.s.Stats().JoinAuthFailures; n != 1 {
 		t.Fatalf("%d authentication failures, want 1", n)
 	}
 	// Only the listener's parameters (SPEC.md Section 13.2 rule 7), then the end.
@@ -991,7 +989,7 @@ func TestReplayTakesPipeID(t *testing.T) {
 	if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(addr)), PipeOptions{}); err == nil {
 		t.Fatal("the original joined after its copy")
 	}
-	if n := e.s.ConnectionStats().JoinReplays; n != 1 {
+	if n := e.s.Stats().JoinReplays; n != 1 {
 		t.Fatalf("JoinReplays %d", n)
 	}
 	e.alive(e.c)
@@ -1005,8 +1003,8 @@ func TestReplayTakesPipeID(t *testing.T) {
 func TestReplayFirstBatchDeduplicated(t *testing.T) {
 	t.Parallel()
 	e := newAtkEnv(t, atkOpts{})
-	before := e.s.ConnectionStats().StreamsOpenedRemote
-	st, err := e.c.OpenStreamSync(e.ctx)
+	before := e.s.Stats().StreamsOpenedRemote
+	st, err := e.c.OpenBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1025,7 +1023,7 @@ func TestReplayFirstBatchDeduplicated(t *testing.T) {
 		// Only the first copy of an ID gets as far as the batch; the bit stops the rest.
 		_, _ = e.offer(hello)
 	}
-	if ss, err = e.s.AcceptStream(e.ctx); err != nil {
+	if ss, err = e.s.AcceptBi(e.ctx); err != nil {
 		t.Fatal(err)
 	}
 	got := make([]byte, len(msg))
@@ -1042,7 +1040,7 @@ func TestReplayFirstBatchDeduplicated(t *testing.T) {
 	if _, err := io.ReadFull(ss, tail); err != nil || string(tail) != "TAIL" {
 		t.Fatalf("after the batch: %q, %v", tail, err)
 	}
-	if opened := e.s.ConnectionStats().StreamsOpenedRemote - before; opened != 1 {
+	if opened := e.s.Stats().StreamsOpenedRemote - before; opened != 1 {
 		t.Fatalf("first batch opened %d streams, want 1", opened)
 	}
 	runtime.KeepAlive(st)
@@ -1057,7 +1055,7 @@ func TestJoiningHasNoLiveness(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newMemMPEnv(t, mpConfig(), mpConfig())
 		live := PipeOptions{Liveness: Set(PipeLiveness{SuspectFloor: 50 * time.Millisecond, DeadTimeout: time.Second})}
-		st, err := e.client.OpenStreamSync(t.Context())
+		st, err := e.client.OpenBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1078,7 +1076,7 @@ func TestJoiningHasNoLiveness(t *testing.T) {
 		synctest.Wait() // Hello cannot be handed off until the peer reads.
 		synctest.Sleep(1500 * time.Millisecond)
 		synctest.Wait()
-		for _, ps := range e.client.PipeStats() {
+		for _, ps := range e.client.Observation().PipeStats() {
 			if ps.PipeID != 0 && (ps.SuspectCount != 0 || ps.FailureCount != 0 || ps.Outbound == OutboundSuspect) {
 				t.Fatalf("a JOINING pipe has liveness: %+v", ps)
 			}
@@ -1117,8 +1115,8 @@ func TestFirstBatchSize(t *testing.T) {
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			t.Parallel()
-			e := newAtkEnv(t, atkOpts{client: func(c *Config) { c.JoinEarlyHello = x.cfg }})
-			st, err := e.c.OpenStreamSync(e.ctx)
+			e := newAtkEnv(t, atkOpts{client: func(c *Config) { c.Multipath.JoinEarlyHello = x.cfg }})
+			st, err := e.c.OpenBi(e.ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1145,7 +1143,7 @@ func TestFirstBatchSize(t *testing.T) {
 func TestFirstBatchNoFIN(t *testing.T) {
 	t.Parallel()
 	e := newAtkEnv(t, atkOpts{})
-	st, err := e.c.OpenStreamSync(e.ctx)
+	st, err := e.c.OpenBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1175,7 +1173,7 @@ func TestFirstBatchNoFIN(t *testing.T) {
 	if _, replied := e.offer(hello); !replied {
 		t.Fatal("no Reply")
 	}
-	ss, err := e.s.AcceptStream(e.ctx)
+	ss, err := e.s.AcceptBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1205,12 +1203,12 @@ func TestFirstBatchDroppedFrameCounted(t *testing.T) {
 		append(wire.AppendStreamHeader(nil, 8, 1<<60, 1, false, true), 'x'), // beyond flow control
 		{0xff}, // undecodable
 	} {
-		before := e.s.ConnectionStats().JoinBatchDropped
+		before := e.s.Stats().JoinBatchDropped
 		hello, _ := e.forge(uint64(20+2*i), join.Sealed, nil, batch)
 		if _, replied := e.offer(hello); !replied {
 			t.Fatalf("batch %d: no Reply", i)
 		}
-		if n := e.s.ConnectionStats().JoinBatchDropped; n == before {
+		if n := e.s.Stats().JoinBatchDropped; n == before {
 			t.Fatalf("batch %d: not counted", i)
 		}
 		e.alive(e.s)
@@ -1222,7 +1220,7 @@ func TestFirstBatchDroppedFrameCounted(t *testing.T) {
 func TestFirstBatchResetFinalSize(t *testing.T) {
 	t.Parallel()
 	e := newAtkEnv(t, atkOpts{})
-	st, err := e.c.OpenStreamSync(e.ctx)
+	st, err := e.c.OpenBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1234,14 +1232,14 @@ func TestFirstBatchResetFinalSize(t *testing.T) {
 	if _, replied := e.offer(hello); !replied {
 		t.Fatal("no Reply")
 	}
-	ss, err := e.s.AcceptStream(e.ctx)
+	ss, err := e.s.AcceptBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.ReadFull(ss, make([]byte, 2048)); err != nil {
 		t.Fatal(err)
 	}
-	st.CancelWrite(9)
+	st.Reset(9)
 	if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1255,7 +1253,7 @@ func TestFirstBatchResetFinalSize(t *testing.T) {
 // ---- Unconfirmed carriers and the cap ----
 
 // A new authenticated Hello evicts the oldest Unconfirmed carrier and is never refused
-// for lack of room; a real join still passes. Config.SessionPolicy.Limits.PendingPeerJoins sets the cap (zero: 4).
+// for lack of room; a real join still passes. Config.Multipath.PendingPeerJoins sets the cap (zero: 4).
 func TestUnconfirmedEviction(t *testing.T) {
 	for _, limit := range []int{0, 2} {
 		t.Run(strconv.Itoa(limit), func(t *testing.T) {
@@ -1269,7 +1267,7 @@ func TestUnconfirmedEviction(t *testing.T) {
 func testUnconfirmedEviction(t *testing.T, limit int) {
 	t.Helper()
 	ccfg, scfg := atkConfig(), atkConfig()
-	scfg.SessionPolicy.Limits.PendingPeerJoins = limit
+	scfg.Multipath.PendingPeerJoins = limit
 	e := newMemMPEnv(t, ccfg, scfg)
 	peer := &atkEnv{t: t, c: e.client}
 	want := limit
@@ -1322,7 +1320,7 @@ func testUnconfirmedEviction(t *testing.T, limit int) {
 			}
 		}
 	}
-	view, err := e.server.Capacity()
+	view, err := e.server.Membership().Capacity()
 	if err != nil || view.PendingPeerJoins != want {
 		t.Fatalf("pending Joins: %+v, %v", view, err)
 	}
@@ -1343,7 +1341,7 @@ func testUnconfirmedEviction(t *testing.T, limit int) {
 func TestCapCheckedAtConfirmed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		scfg := mpConfig()
-		scfg.SessionPolicy.Limits = CapacityLimits{SteadyAttachments: 2, JoinHeadroom: new(1)}
+		scfg.Multipath.SteadyAttachments, scfg.Multipath.JoinHeadroom = 2, new(1)
 		e := newMemMPEnv(t, mpConfig(), scfg)
 		p, err := e.pipeDialer()(t.Context())
 		if err != nil {
@@ -1363,7 +1361,7 @@ func TestCapCheckedAtConfirmed(t *testing.T) {
 				t.Fatalf("a prediction refused: %v", err)
 			}
 		}
-		before, err := e.server.Capacity()
+		before, err := e.server.Membership().Capacity()
 		if err != nil || before.PeerAttachments != 2 || before.PendingPeerJoins != 2 {
 			t.Fatalf("before confirmation: %+v, %v", before, err)
 		}
@@ -1374,7 +1372,7 @@ func TestCapCheckedAtConfirmed(t *testing.T) {
 				confirmed++
 			}
 		}
-		after, err := e.server.Capacity()
+		after, err := e.server.Membership().Capacity()
 		if err != nil || confirmed != 1 || after.PeerAttachments != 3 || after.PendingPeerJoins != 0 {
 			t.Fatalf("after confirmation, confirmed %d: %+v, %v", confirmed, after, err)
 		}
@@ -1386,29 +1384,29 @@ func TestCapCheckedAtConfirmed(t *testing.T) {
 // An Unmanaged first pipe has no join keys until its host declares it end to end.
 func TestDeclareEndToEndGates(t *testing.T) {
 	t.Parallel()
-	noDecl := func(c *Config) { c.PipeAuth.EndToEnd = false; c.HandshakeTimeout = 2 * time.Second }
+	noDecl := func(c *Config) { c.Multipath.PipeAuth.EndToEnd = false; c.Timeouts.HandshakeTimeout = 2 * time.Second }
 	e := newAtkEnv(t, atkOpts{client: noDecl, server: noDecl})
-	if !e.c.ConnectionState().JoinPending || !e.s.ConnectionState().JoinPending {
+	if !e.c.Info().JoinPending || !e.s.Info().JoinPending {
 		t.Fatal("join keys without a declaration")
 	}
 	if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{}); !errors.Is(err, ErrJoinPending) {
 		t.Fatalf("join before the declaration: %v", err)
 	}
 	// A join at an end that has not declared is held silently, then closed.
-	e.c.DeclareEndToEnd()
-	if e.c.ConnectionState().JoinPending {
+	e.c.Security().DeclareEndToEnd()
+	if e.c.Info().JoinPending {
 		t.Fatal("pending after the declaration")
 	}
 	if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{}); err == nil {
 		t.Fatal("the peer has not declared: a join passed")
 	}
-	if e.s.ConnectionStats().JoinPending == 0 {
+	if e.s.Stats().JoinPending == 0 {
 		t.Fatal("the held join is not counted")
 	}
-	if n := e.s.ConnectionStats().JoinAuthFailures; n != 0 {
+	if n := e.s.Stats().JoinAuthFailures; n != 0 {
 		t.Fatalf("a held join counted as %d auth failures", n)
 	}
-	e.s.DeclareEndToEnd()
+	e.s.Security().DeclareEndToEnd()
 	if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{}); err != nil {
 		t.Fatalf("join after both declared: %v", err)
 	}
@@ -1418,7 +1416,7 @@ func TestDeclareEndToEndGates(t *testing.T) {
 func TestWeakestRecordModeUnmanaged(t *testing.T) {
 	t.Parallel()
 	e := newAtkEnv(t, atkOpts{})
-	if m := e.c.WeakestRecordMode(); m != RecordUnmanaged {
+	if m := e.c.Info().WeakestRecordMode; m != RecordUnmanaged {
 		t.Fatalf("first pipe: %v", m)
 	}
 	p, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{})
@@ -1431,7 +1429,7 @@ func TestWeakestRecordModeUnmanaged(t *testing.T) {
 	waitTestAttachment(t, e.ctx, p, e.s)
 	first, _ := e.c.Pipe(0)
 	_ = first.Abort()
-	if m := e.c.WeakestRecordMode(); m != RecordUnmanaged {
+	if m := e.c.Info().WeakestRecordMode; m != RecordUnmanaged {
 		t.Fatalf("after the first pipe: %v", m)
 	}
 }
@@ -1447,8 +1445,7 @@ func TestWeakestRecordModeSecure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cfg := func() *Config {
-		return &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, SchedulerParams: SchedulerParams{Probation: -1},
-			AllowRecordMode: func(RecordPolicyInput, RecordMode, any) bool { return true }}
+		return &Config{Multipath: MultipathConfig{SteadyAttachments: 4}, Scheduling: Scheduling{Probation: -1}, Security: SecurityConfig{AllowRecordMode: func(RecordPolicyInput, RecordMode, any) bool { return true }}}
 	}
 	lst := mustNewListener(listenerFor(cfg()))
 	defer func() { _ = lst.Close() }()
@@ -1466,7 +1463,7 @@ func TestWeakestRecordModeSecure(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	echoOnce(t, ctx, c, s)
-	if m := c.WeakestRecordMode(); m != RecordSealed {
+	if m := c.Info().WeakestRecordMode; m != RecordSealed {
 		t.Fatalf("first pipe: %v", m)
 	}
 	a, b := tcpPair(t)
@@ -1475,18 +1472,18 @@ func TestWeakestRecordModeSecure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := c.WeakestRecordMode(); m != RecordTrusted {
+	if m := c.Info().WeakestRecordMode; m != RecordTrusted {
 		t.Fatalf("with a Trusted pipe: %v", m)
 	}
 	waitTestAttachment(t, ctx, p, s)
-	if m := s.WeakestRecordMode(); m != RecordTrusted {
+	if m := s.Info().WeakestRecordMode; m != RecordTrusted {
 		t.Fatalf("acceptor with a Trusted pipe: %v", m)
 	}
 	if err := p.Abort(); err != nil {
 		t.Fatal(err)
 	}
 	waitTestSignal(t, p.Done(), "Trusted retirement")
-	if m := c.WeakestRecordMode(); m != RecordSealed {
+	if m := c.Info().WeakestRecordMode; m != RecordSealed {
 		t.Fatalf("after Trusted retirement: %v", m)
 	}
 }
@@ -1495,7 +1492,7 @@ func TestWeakestRecordModeSecure(t *testing.T) {
 // session alone.
 func TestAcceptorDefaultSealedOnly(t *testing.T) {
 	t.Parallel()
-	e := newAtkEnv(t, atkOpts{server: func(c *Config) { c.AllowRecordMode = nil }})
+	e := newAtkEnv(t, atkOpts{server: func(c *Config) { c.Security.AllowRecordMode = nil }})
 	if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{RecordMode: Set(RecordTrusted)}); err == nil {
 		t.Fatal("Trusted at a default acceptor")
 	}
@@ -1526,8 +1523,8 @@ func TestOnReject(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				got := make(chan RejectInfo, 1)
 				cfg := atkConfig()
-				cfg.ClockDomain = NewClockDomain(timeshim.Real)
-				cfg.JoinTimeout = x.stall
+				cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+				cfg.Timeouts.JoinTimeout = x.stall
 				l := mustNewListener(&ListenerConfig{Config: cfg, OnReject: func(i RejectInfo) RejectAction {
 					got <- i
 					return x.act
@@ -1542,21 +1539,26 @@ func TestOnReject(t *testing.T) {
 	}
 }
 
-// A stalled join that names a session uses the listener's join deadline.
+// A stalled join that names a session uses the listener's join deadline,
+// counted from the rejection whatever time OnReject takes.
 func TestJoinStallListenerTimeout(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const stall = 300 * time.Millisecond
 		got := make(chan string, 1)
 		server := atkConfig()
-		server.JoinTimeout = stall
+		server.Timeouts.JoinTimeout = stall
 		env := newMemMPEnvOn(t, atkConfig(), &ListenerConfig{Config: server,
 			SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 				c := server.Clone()
-				c.JoinTimeout = time.Minute
+				c.Timeouts.JoinTimeout = time.Minute
 				return c, nil
 			},
-			OnReject: func(i RejectInfo) RejectAction { got <- i.Reason; return RejectStall },
+			OnReject: func(i RejectInfo) RejectAction {
+				synctest.Sleep(stall / 3)
+				got <- i.Reason
+				return RejectStall
+			},
 		})
 		e := &atkEnv{t: t, c: env.client}
 		hello, _ := e.forge(40, join.Sealed, nil, nil)
@@ -1623,7 +1625,7 @@ func TestJoinMemoryPressureRejects(t *testing.T) {
 	// Let the setup stream finish before measuring room. A late FIN
 	// or its ACK otherwise changes the paid sample and activity queues
 	// between the snapshot and the listener's admission decision.
-	if _, err := e.s.Ping(e.ctx); err != nil {
+	if _, err := e.s.Observation().Ping(e.ctx); err != nil {
 		t.Fatal(err)
 	}
 	// Occupy the session's prepaid join flight. Leave the listener room
@@ -1683,7 +1685,7 @@ func (c laneConn) OpenLane(_ context.Context) (io.WriteCloser, error) {
 func TestSealedRefusesLanes(t *testing.T) {
 	t.Parallel()
 	var opens atomic.Int64
-	e := newAtkEnv(t, atkOpts{client: func(c *Config) { c.MaxLanes = 4 }, server: func(c *Config) { c.MaxLanes = 4 }})
+	e := newAtkEnv(t, atkOpts{client: func(c *Config) { c.Multipath.MaxLanes = 4 }, server: func(c *Config) { c.Multipath.MaxLanes = 4 }})
 	carrier := laneConn{Conn: e.dial(e.addr), id: new(int), opens: &opens}
 	p, err := e.c.AddPipe(e.ctx, PipeIO{R: carrier, W: carrier, Carrier: CarrierQUIC}, PipeOptions{})
 	if err != nil {
@@ -1792,8 +1794,10 @@ func TestSealedEndAtRecordBoundaryIsAFailure(t *testing.T) {
 	// Data must take the relayed pipe: a built-in policy may keep a new or
 	// slower pipe out of the data (it then fails with nothing owed, and
 	// nothing is reinjected). Once it is gone, the direct pipe takes all.
-	e.c.SetScheduler(SchedulerCustom(preferPipe(p.ID())))
-	st, err := e.c.OpenStreamSync(e.ctx)
+	if err := e.c.Tuning().SetScheduler(DirectionSendOnly, SchedulerCustom(preferPipe(p.ID()))); err != nil {
+		t.Fatal(err)
+	}
+	st, err := e.c.OpenBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1803,7 +1807,7 @@ func TestSealedEndAtRecordBoundaryIsAFailure(t *testing.T) {
 	if _, err := st.Write([]byte{0}); err != nil {
 		t.Fatal(err)
 	}
-	ss, err := e.s.AcceptStream(e.ctx)
+	ss, err := e.s.AcceptBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1847,7 +1851,7 @@ func TestSealedEndAtRecordBoundaryIsAFailure(t *testing.T) {
 	case <-e.ctx.Done():
 		t.Fatal("the stream's data did not all arrive")
 	}
-	if n := e.c.ConnectionStats().BytesReinjected; n == 0 {
+	if n := e.c.Stats().BytesReinjected; n == 0 {
 		t.Fatal("no data reinjected after the pipe failed")
 	}
 	e.alive(e.s)
@@ -1876,7 +1880,7 @@ func TestBoundHelloWithoutBinding(t *testing.T) {
 	case <-e.ctx.Done():
 		t.Fatal(e.ctx.Err())
 	}
-	if n := e.s.ConnectionStats().JoinAuthFailures; n != 1 {
+	if n := e.s.Stats().JoinAuthFailures; n != 1 {
 		t.Fatalf("join authentication failures: %d", n)
 	}
 	e.alive(e.s)
@@ -1926,7 +1930,7 @@ func TestJoinUnknownSuiteRejects(t *testing.T) {
 			case <-e.ctx.Done():
 				t.Fatal("no OnReject")
 			}
-			if n := e.s.ConnectionStats().JoinAuthFailures; n != 0 {
+			if n := e.s.Stats().JoinAuthFailures; n != 0 {
 				t.Fatalf("join authentication failures: %d", n)
 			}
 			e.alive(e.s)
@@ -1948,8 +1952,8 @@ func TestPendingLimitRejects(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				got := make(chan RejectInfo, 4)
 				cfg := atkConfig()
-				cfg.ClockDomain = NewClockDomain(timeshim.Real)
-				lst := mustNewListener(&ListenerConfig{Config: cfg, MaxPendingPerSource: 2, FirstRecordTimeout: 30 * time.Second,
+				cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+				lst := mustNewListener(&ListenerConfig{Config: cfg, Limits: ListenerLimits{MaxPendingPerSource: 2, FirstRecordTimeout: 30 * time.Second},
 					OnReject: func(i RejectInfo) RejectAction { got <- i; return x.act }})
 				defer func() { _ = lst.Close() }()
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

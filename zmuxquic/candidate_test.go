@@ -7,7 +7,7 @@ import (
 )
 
 func TestCandidateKind(t *testing.T) {
-	if c := Candidate("127.0.0.1:1", nil, nil); c.Kind != zmux.CarrierQUIC || !c.CanStart || c.Open == nil {
+	if c := Candidate("127.0.0.1:1", nil, nil); c.Kind != zmux.CarrierQUIC || !c.CanStart || c.Opener == nil {
 		t.Fatalf("candidate %+v", c)
 	}
 }

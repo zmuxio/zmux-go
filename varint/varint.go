@@ -1,5 +1,5 @@
 // Package varint encodes and decodes QUIC variable-length integers
-// (RFC 9000 Section 16): 1, 2, 4 or 8 bytes, the two high bits of the first
+// (RFC 9000): 1, 2, 4 or 8 bytes, the two high bits of the first
 // byte giving the length, holding values up to 2^62-1.
 //
 // The package depends on the standard library only.

@@ -47,9 +47,6 @@ func (s *Session) SetPacketEgressPolicy(st *Stream, policy *PacketEgressPolicy) 
 	if s.err != nil {
 		return s.err
 	}
-	if st.appReleased() {
-		return &StreamError{Kind: StreamClosedLocally, StreamID: st.id}
-	}
 	st.x().packetEgress = policy
 	if s.dg != nil {
 		if f := s.dg.flows[st]; f != nil {

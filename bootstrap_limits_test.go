@@ -26,10 +26,10 @@ func (w *bootstrapCapture) pipe(input []byte) PipeIO {
 
 func TestSharedWriteDeadlineDuringSelection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real), Shaping: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
 			return &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, p *shaping.RecordPlan) { p.Delay = 2 * time.Millisecond }}
-		}}}
-		l := mustNewListener(&ListenerConfig{HandshakeTimeout: time.Millisecond, Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
+		}}}}
+		l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Millisecond}, Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 			<-time.After(3 * time.Millisecond)
 			return cfg, nil
 		}})
@@ -53,7 +53,7 @@ func TestBootstrapClassificationRefusals(t *testing.T) {
 					l = delayedBootstrapListener()
 					input, code, want = []byte{0}, wire.ProtocolViolation, errFirstProtocol
 				} else {
-					l = mustNewListener(&ListenerConfig{MemoryBudget: NewMemoryBudget(256 << 10), Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}})
+					l = mustNewListener(&ListenerConfig{MemoryBudget: NewMemoryBudget(256 << 10), Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}})
 				}
 				defer func() { _ = l.Close() }()
 				var w bootstrapCapture
@@ -75,13 +75,13 @@ func TestSharedWriteChecksCarrier(t *testing.T) {
 	for _, records := range []bool{false, true} {
 		t.Run(map[bool]string{false: "accounting", true: "records"}[records], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+				cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 				var w bootstrapCapture
 				p := w.pipe(peerParameters(t))
 				if records {
 					p.Framing = FramingRecords
 				} else {
-					cfg.Accounting = AccountingPolicy{Enabled: true, Strict: true}
+					cfg.Runtime.Accounting = AccountingPolicy{Enabled: true, Strict: true}
 				}
 				l := mustNewListener(&ListenerConfig{Config: cfg})
 				defer func() { _ = l.Close() }()
@@ -100,7 +100,7 @@ func TestEarlyReturnSetupContext(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		raw := newCountingCarrier()
-		c, err := Start(ctx, raw.pipe(), RoleClient, &Config{ClockDomain: NewClockDomain(timeshim.Real), ReturnBeforeEstablished: true, HandshakeTimeout: -1})
+		c, err := Start(ctx, raw.pipe(), RoleClient, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Security: SecurityConfig{EarlyData: EarlyData{ReturnBeforeEstablished: true}}, Timeouts: Timeouts{HandshakeTimeout: -1}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,12 +120,12 @@ func TestEarlyReturnSetupContext(t *testing.T) {
 
 func TestListenerDatagramDeadlineRange(t *testing.T) {
 	cfg := new(Config)
-	cfg.DatagramDefaults.Deadline = Set(DatagramAfter(time.Duration(math.MaxInt64)))
+	cfg.Datagram.Defaults.Deadline = Set(DatagramAfter(time.Duration(math.MaxInt64)))
 	l, err := NewListener(&ListenerConfig{Config: cfg})
 	if l != nil {
 		_ = l.Close()
 	}
-	if !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("unrepresentable deadline: %v", err)
+	if err != nil {
+		t.Fatalf("saturating deadline: %v", err)
 	}
 }

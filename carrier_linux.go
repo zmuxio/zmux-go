@@ -43,3 +43,13 @@ func tcpUnsent(fd uintptr) (uint64, bool) {
 	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, fd, siocOutqNSD, uintptr(unsafe.Pointer(&n)))
 	return uint64(max(n, 0)), e == 0
 }
+
+// FIONREAD reports the readable TCP prefix without consuming it.
+func tcpUnread(fd uintptr) int {
+	var n int32
+	_, _, err := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TIOCINQ, uintptr(unsafe.Pointer(&n)))
+	if err != 0 {
+		return 0
+	}
+	return int(max(n, 0))
+}

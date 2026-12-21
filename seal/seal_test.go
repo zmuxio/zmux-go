@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/admit"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/seal"
@@ -140,7 +141,7 @@ func dial(t *testing.T, addr string) net.Conn {
 func echo(t *testing.T, ctx context.Context, c, s *zmux.Conn) {
 	t.Helper()
 	msg := bytes.Repeat([]byte("zmux"), 32<<10)
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +153,7 @@ func echo(t *testing.T, ctx context.Context, c, s *zmux.Conn) {
 		}
 		errc <- err
 	}()
-	in, err := s.AcceptStream(ctx)
+	in, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,11 +182,10 @@ func TestModesAndJoin(t *testing.T) {
 				return f.server.WrapPipe(ctx, p, h)
 			}
 			var calls, draws atomic.Int32
-			cfg := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, AllowRecordMode: anyMode,
-				Shaping: &zmux.ShapingPolicy{DirectionBudget: func(zmux.Role) func() shaping.Budget {
-					draws.Add(1)
-					return testHandshakeBudget
-				}}}
+			cfg := &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4}, Security: zmux.SecurityConfig{AllowRecordMode: anyMode}, Shaping: zmux.ShapingConfig{Shaper: &zmux.ShapingPolicy{DirectionBudget: func(zmux.Role) func() shaping.Budget {
+				draws.Add(1)
+				return testHandshakeBudget
+			}}}}
 			l, addr := listen(t, ctx, &zmux.ListenerConfig{
 				Config: cfg, WrapPipe: zmux.WrapPipeFunc(wrap),
 				SessionConfig: func(_ context.Context, r *zmux.SessionRequest) (*zmux.Config, error) {
@@ -218,7 +218,7 @@ func TestModesAndJoin(t *testing.T) {
 			if mode == zmux.RecordTrusted && carrierstats.ProviderOf(p.W) == nil {
 				t.Fatal("raw writer did not forward the TCP sampler")
 			}
-			c, err := zmux.Start(ctx, p, zmux.RoleClient, &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, RecordPolicy: func(zmux.RecordPolicyInput) zmux.RecordMode { return zmux.RecordTrusted }})
+			c, err := zmux.Start(ctx, p, zmux.RoleClient, &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4}, Security: zmux.SecurityConfig{RecordPolicy: func(zmux.RecordPolicyInput) zmux.RecordMode { return zmux.RecordTrusted }}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -230,8 +230,8 @@ func TestModesAndJoin(t *testing.T) {
 			defer func() { _ = s.Close() }()
 			if mode == zmux.RecordTrusted {
 				for _, endpoint := range []*zmux.Conn{c, s} {
-					stats := endpoint.PipeStats()
-					if len(stats) != 1 || stats[0].CarrierSample == nil || stats[0].CarrierSample.Source != carrierstats.TCPSource {
+					stats := endpoint.Observation().PipeStats()
+					if len(stats) != 1 || stats[0].CarrierSample == nil || stats[0].CarrierSample.Source != zmux.CarrierSource(carrierstats.TCPSource) {
 						t.Fatalf("raw seal carrier stats = %+v", stats)
 					}
 				}
@@ -250,7 +250,7 @@ func TestModesAndJoin(t *testing.T) {
 			if calls.Load() != 1 || draws.Load() != 1 {
 				t.Errorf("after Join: %d config calls and %d draws", calls.Load(), draws.Load())
 			}
-			if n := len(c.PipeStats()); n != 2 {
+			if n := len(c.Observation().PipeStats()); n != 2 {
 				t.Fatalf("%d pipes", n)
 			}
 		})
@@ -297,16 +297,16 @@ func TestHiddenCapabilities(t *testing.T) {
 	}
 	defer func() { _ = cp.W.Close(); _ = sp.W.Close() }()
 	for _, x := range []any{cp.R, cp.W} {
-		if _, ok := x.(zmux.LaneOpener); ok {
+		if _, ok := x.(adapter.LaneOpener); ok {
 			t.Error("LaneOpener visible")
 		}
-		if _, ok := x.(zmux.DatagramChannel); ok {
+		if _, ok := x.(adapter.DatagramChannel); ok {
 			t.Error("DatagramChannel visible")
 		}
-		if _, ok := x.(zmux.CarrierSecure); ok {
+		if _, ok := x.(adapter.CarrierSecure); ok {
 			t.Error("CarrierSecure visible")
 		}
-		if _, ok := x.(zmux.ConnectionStater); ok {
+		if _, ok := x.(adapter.ConnectionStater); ok {
 			t.Error("ConnectionStater visible")
 		}
 	}
@@ -447,7 +447,7 @@ func TestLaneThroughWrapPipe(t *testing.T) {
 	f := newFixture(t)
 	f.server.AllowRecordMode = anyMode
 	l, err := zmux.NewListener(&zmux.ListenerConfig{
-		Config:   &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, AllowRecordMode: anyMode},
+		Config:   &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4}, Security: zmux.SecurityConfig{AllowRecordMode: anyMode}},
 		WrapPipe: &f.server,
 	})
 	if err != nil {
@@ -485,7 +485,7 @@ func TestLaneThroughWrapPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := zmux.Start(ctx, p, zmux.RoleClient, &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}})
+	c, err := zmux.Start(ctx, p, zmux.RoleClient, &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -496,10 +496,10 @@ func TestLaneThroughWrapPipe(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	got := func() (out, in uint64) {
-		for _, ps := range c.PipeStats() {
+		for _, ps := range c.Observation().PipeStats() {
 			out = max(out, ps.LanesOut)
 		}
-		for _, ps := range s.PipeStats() {
+		for _, ps := range s.Observation().PipeStats() {
 			in = max(in, ps.LanesIn)
 		}
 		return out, in
@@ -514,7 +514,7 @@ func TestLaneThroughWrapPipe(t *testing.T) {
 			t.Fatalf("lanes out %d, in %d, opened %d", out, in, lanes.Load())
 		}
 	}
-	if m := s.WeakestRecordMode(); m != zmux.RecordBound {
+	if m := s.Info().WeakestRecordMode; m != zmux.RecordBound {
 		t.Fatalf("mode %v", m)
 	}
 }
@@ -598,10 +598,24 @@ func TestSecureTLSBound(t *testing.T) {
 	cc := f.client
 	cc.RecordMode = zmux.RecordBound
 	cert := testCert(t)
-	cl, sv := net.Pipe()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	cl, err := (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cl.Close() }()
+	sv, err := tls.NewListener(zmux.UnderTLS(ln), &tls.Config{Certificates: []tls.Certificate{cert}}).Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sv.Close() }()
 	cp, sp, cerr, serr := establishPair(t, ctx, &cc, &f.server,
 		zmux.SecureTLS(tls.Client(cl, &tls.Config{InsecureSkipVerify: true})),
-		zmux.SecureTLS(tls.Server(sv, &tls.Config{Certificates: []tls.Certificate{cert}})))
+		zmux.SecureTLS(sv.(*tls.Conn)))
 	if cerr != nil || serr != nil {
 		t.Fatal(cerr, serr)
 	}

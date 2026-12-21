@@ -10,7 +10,7 @@ func TestCloseWaitEndsWithTheLastInboundLane(t *testing.T) {
 	m.established()
 	s := m.end[0]
 	for round := range 2 {
-		st, err := s.OpenStream(true)
+		st, err := s.TryOpen(true, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -20,7 +20,7 @@ func TestCloseWaitEndsWithTheLastInboundLane(t *testing.T) {
 		}
 		m.run(200*Millisecond, func() bool { return false })
 	}
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

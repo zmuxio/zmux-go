@@ -18,13 +18,13 @@ const defaultHandshake = time.Duration(core.DefaultHandshakeTimeout)
 // Config that sets HandshakeTimeout is refused where an inbound session
 // would take it.
 func TestInboundHandshakeTimeoutIsListeners(t *testing.T) {
-	if _, err := NewListener(&ListenerConfig{Config: &Config{HandshakeTimeout: time.Second}}); !errors.Is(err, ErrInvalidConfig) {
+	if _, err := NewListener(&ListenerConfig{Config: &Config{Timeouts: Timeouts{HandshakeTimeout: time.Second}}}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("listener Config with HandshakeTimeout: %v", err)
 	}
 	synctest.Test(t, func(t *testing.T) {
-		l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)},
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}},
 			SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
-				return &Config{HandshakeTimeout: time.Minute}, nil
+				return &Config{Timeouts: Timeouts{HandshakeTimeout: time.Minute}}, nil
 			}})
 		defer func() { _ = l.Close() }()
 		a, b := net.Pipe()
@@ -47,7 +47,7 @@ func TestInboundHandshakeTimeoutIsListeners(t *testing.T) {
 // limits it arrived under.
 func TestSetLimitsTimesNewCarriers(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
-	l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(clk)}})
+	l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}})
 	defer func() { _ = l.Close() }()
 	if got := l.Limits(); got.HandshakeTimeout != defaultHandshake || got.FirstRecordTimeout != DefaultFirstRecordTimeout || got.PendingJoinTimeout != DefaultJoinTimeout {
 		t.Fatalf("defaults %+v", got)

@@ -20,6 +20,12 @@ import (
 	"github.com/zmuxio/zmux-go/internal/testscale"
 )
 
+// bubbleConfig keeps protocol deadlines and Go timers on the same clock.
+// The default Windows counter runs independently of synctest time.
+func bubbleConfig() *Config {
+	return &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
+}
+
 // pair returns a client and a server session over a carrier pair.
 func pair(t testing.TB, a, b net.Conn, ccfg, scfg *Config) (*Conn, *Conn) {
 	t.Helper()
@@ -43,10 +49,10 @@ func startTestPair(t testing.TB, a, b net.Conn, ccfg, scfg *Config) (*Conn, *Con
 	}
 	ch := make(chan res, 1)
 	go func() {
-		s, err := Server(ctx, b, scfg)
+		s, err := Start(ctx, NetPipe(b), RoleServer, scfg)
 		ch <- res{s, err}
 	}()
-	c, err := Client(ctx, a, ccfg)
+	c, err := Start(ctx, NetPipe(a), RoleClient, ccfg)
 	if err != nil {
 		_ = a.Close()
 		_ = b.Close()
@@ -109,14 +115,14 @@ func TestEcho(t *testing.T) {
 			a, b := mk(t)
 			c, s := pair(t, a, b, nil, nil)
 			go func() {
-				st, err := s.AcceptStream(context.Background())
+				st, err := s.AcceptBi(context.Background())
 				if err != nil {
 					return
 				}
 				_, _ = io.Copy(st, st)
 				_ = st.Close()
 			}()
-			st, err := c.OpenStreamSync(context.Background())
+			st, err := c.OpenBi(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -143,7 +149,7 @@ func TestManyStreams(t *testing.T) {
 	c, s := pair(t, a, b, nil, nil)
 	go func() {
 		for {
-			st, err := s.AcceptStream(context.Background())
+			st, err := s.AcceptBi(context.Background())
 			if err != nil {
 				return
 			}
@@ -156,7 +162,7 @@ func TestManyStreams(t *testing.T) {
 	errs := make(chan error, 50)
 	for i := range 50 {
 		go func() {
-			st, err := c.OpenStreamSync(context.Background())
+			st, err := c.OpenBi(context.Background())
 			if err != nil {
 				errs <- err
 				return
@@ -181,10 +187,10 @@ func TestCloseWakesReaders(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		c, s := pair(t, a, b, &Config{ClockDomain: NewClockDomain(timeshim.Real)}, &Config{ClockDomain: NewClockDomain(timeshim.Real)})
-		st, _ := c.OpenStreamSync(context.Background())
+		c, s := pair(t, a, b, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}})
+		st, _ := c.OpenBi(context.Background())
 		_, _ = st.Write([]byte("x"))
-		ss, err := s.AcceptStream(context.Background())
+		ss, err := s.AcceptBi(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -217,10 +223,10 @@ func TestDeadlines(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		c, s := pair(t, a, b, &Config{ClockDomain: NewClockDomain(timeshim.Real), SendBuffer: 64 << 10}, &Config{ClockDomain: NewClockDomain(timeshim.Real), InitialStreamReceiveWindow: 4096, MaxStreamReceiveWindow: 4096})
-		st, _ := c.OpenStreamSync(context.Background())
+		c, s := pair(t, a, b, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Windows: Windows{SendBuffer: 64 << 10}}, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Windows: Windows{InitialStreamReceiveWindow: 4096, MaxStreamReceiveWindow: 4096}})
+		st, _ := c.OpenBi(context.Background())
 		_, _ = st.Write([]byte("x"))
-		ss, err := s.AcceptStream(context.Background())
+		ss, err := s.AcceptBi(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,5 +289,5 @@ func TestPanicClosesWithInternalError(t *testing.T) {
 // echoOnce echoes one message over a new stream of c served by s.
 func echoOnce(t *testing.T, ctx context.Context, c, s *Conn) {
 	t.Helper()
-	teststream.Echo(t, ctx, c.OpenStreamSync, s.AcceptStream, bytes.Repeat([]byte("zmux"), 4096))
+	teststream.Echo(t, ctx, c.OpenBi, s.AcceptBi, bytes.Repeat([]byte("zmux"), 4096))
 }

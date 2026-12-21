@@ -13,6 +13,7 @@ import (
 	"github.com/djylb/timeshim"
 
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // streamPairT opens a stream from a client to its server and returns both
@@ -27,7 +28,7 @@ func streamPairT(t *testing.T) (cs, ss *Stream) {
 func memStreamPairT(t *testing.T) (*Stream, *Stream) {
 	t.Helper()
 	a, b := net.Pipe()
-	cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 	c, s := pair(t, a, b, cfg, cfg)
 	return openTestStream(t, c, s)
 }
@@ -36,14 +37,14 @@ func openTestStream(t *testing.T, c, s *Conn) (cs, ss *Stream) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cs, err := c.OpenStreamSync(ctx)
+	cs, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cs.Write([]byte("a")); err != nil {
 		t.Fatal(err)
 	}
-	if ss, err = s.AcceptStream(ctx); err != nil {
+	if ss, err = s.AcceptBi(ctx); err != nil {
 		t.Fatal(err)
 	}
 	return cs, ss
@@ -108,7 +109,7 @@ func TestWaitReadableReset(t *testing.T) {
 	cs, ss := streamPairT(t)
 	b := make([]byte, 8)
 	_, _ = ss.Read(b)
-	cs.CancelWrite(7)
+	cs.Reset(7)
 	if err := ss.WaitReadable(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -122,9 +123,9 @@ func BenchmarkWaitReadableReady(b *testing.B) {
 	a, c := tcpPair(b)
 	cl, sv := pair(b, a, c, nil, nil)
 	ctx := context.Background()
-	cs, _ := cl.OpenStreamSync(ctx)
+	cs, _ := cl.OpenBi(ctx)
 	_, _ = cs.Write([]byte("a"))
-	ss, _ := sv.AcceptStream(ctx)
+	ss, _ := sv.AcceptBi(ctx)
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = ss.WaitReadable(ctx)
@@ -140,19 +141,20 @@ func TestWaitReadableEnds(t *testing.T) {
 	b := make([]byte, 8)
 	cs, ss := streamPairT(t)
 	_, _ = ss.Read(b)
-	ss.CancelRead(9)
+	ss.Stop(9)
 	if err := ss.WaitReadable(ctx); err != nil {
-		t.Fatalf("after CancelRead: %v", err)
+		t.Fatalf("after Stop: %v", err)
 	}
 	if _, err := ss.Read(b); err == nil {
-		t.Fatal("Read after CancelRead succeeded")
+		t.Fatal("Read after Stop succeeded")
 	}
 	cs2, ss2 := streamPairT(t)
 	_, _ = ss2.Read(b)
 	waited := make(chan error, 2)
 	go func() { waited <- ss2.WaitReadable(ctx) }()
-	go func() { waited <- ss2.WaitReadable(ctx) }() // several waiters
-	ss2.h.c.Abort(3, "bye")
+	go func() { waited <- ss2.WaitReadable(ctx) }()
+	streamref.Get( // several waiters
+		ss2).c.Abort(3, "bye")
 	for range 2 {
 		if err := <-waited; err != nil {
 			t.Fatalf("at the session's end: %v", err)
@@ -165,12 +167,12 @@ func TestWaitReadableEnds(t *testing.T) {
 	// The receiving part alone.
 	a, bb := tcpPair(t)
 	c, s := pair(t, a, bb, nil, nil)
-	us, err := c.OpenUniStream()
+	us, err := c.TryOpenUni()
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = us.Write([]byte("x"))
-	rs, err := s.AcceptUniStream(ctx)
+	rs, err := s.AcceptUni(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +234,7 @@ func TestWaitReadableManyWaiters(t *testing.T) {
 
 // A stream datagram of a stream the application released is refused, not
 // queued.
-func TestSendDatagramAfterRelease(t *testing.T) {
+func TestTrySendDatagramAfterRelease(t *testing.T) {
 	leakcheck.Check(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -240,14 +242,14 @@ func TestSendDatagramAfterRelease(t *testing.T) {
 	cfg := &Config{EnableDatagrams: true}
 	client, server := pair(t, a, b, cfg, cfg)
 	cs, _ := openPackets(t, ctx, client, server)
-	if err := cs.SendDatagram(0, []byte("x")); err != nil {
+	if err := cs.TrySendDatagram(0, []byte("x"), DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := cs.Close(); err != nil {
 		t.Fatal(err)
 	}
-	cs.CancelRead(0)
-	if err := cs.SendDatagram(0, []byte("x")); !errors.Is(err, ErrStreamClosed) {
-		t.Fatalf("SendDatagram after release: %v", err)
+	cs.Stop(0)
+	if err := cs.TrySendDatagram(0, []byte("x"), DatagramSendOptions{}); !errors.Is(err, ErrStreamClosed) {
+		t.Fatalf("TrySendDatagram after release: %v", err)
 	}
 }

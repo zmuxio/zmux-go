@@ -59,7 +59,7 @@ func TestPeekMessageLateTimer(t *testing.T) {
 		defer unhold()
 		clk := &lateClock{stopping: stopping, resume: resume}
 		cfg := mpConfig()
-		cfg.ClockDomain = NewClockDomain(clk)
+		cfg.Runtime.ClockDomain = NewClockDomain(clk)
 		lst := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = lst.Close() }()
 		a, err := lst.Adapter().Arrive(loop, loop)
@@ -82,13 +82,13 @@ func TestPeekMessageLateTimer(t *testing.T) {
 		synctest.Wait()
 		select {
 		case <-done:
-			t.Fatal("peek returned before the timer interrupted the carrier")
+			t.Fatal("peek returned before timer cleanup")
 		default:
 		}
 		unhold()
 		got := <-done
 		defer got.msg.Release()
-		if !got.fired || got.msg.span.Buf != nil || h.closed.Load() != 1 {
+		if got.fired || string(got.msg.Bytes()) != "m" || h.closed.Load() != 0 {
 			t.Fatalf("message %q, fired %v, closed %d times", got.msg.Bytes(), got.fired, h.closed.Load())
 		}
 	})
@@ -99,7 +99,7 @@ func TestPeekMessageLateTimer(t *testing.T) {
 // through the reject policy, as pending_limit.
 func TestTakePendingLimitRejects(t *testing.T) {
 	got := make(chan RejectInfo, 1)
-	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), MaxPendingPerSource: 2,
+	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Limits: ListenerLimits{MaxPendingPerSource: 2},
 		OnReject: func(i RejectInfo) RejectAction { got <- i; return RejectClose }})
 	defer func() { _ = lst.Close() }()
 	src := netip.MustParseAddrPort("192.0.2.1:1")

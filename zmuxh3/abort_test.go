@@ -10,6 +10,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/zmuxio/zmux-go"
 )
 
 // A STOP_SENDING for a gone session must wake the stream writer while
@@ -49,12 +50,12 @@ func TestWebTransportStopSendingInterruptsWrite(t *testing.T) {
 	defer cancel()
 	tr := &Transport{TLSClientConfig: cliTLS}
 	defer func() { _ = tr.Close() }()
-	sess, err := DialSession(ctx, tr, "https://"+pc.LocalAddr().String()+"/", nil, nil)
+	sess, err := Dial(ctx, tr, "https://"+pc.LocalAddr().String()+"/", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = sess.CloseWithError(0, "") }()
-	pio, err := SessionPipe(ctx, sess)
+	pio, err := OpenPipe(ctx, sess, zmux.OpenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

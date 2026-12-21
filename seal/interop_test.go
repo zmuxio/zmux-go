@@ -57,7 +57,7 @@ func startInteropPeer(t *testing.T, args ...string) *testpeer.Process {
 // the session with an application error.
 func interopScript(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.Process) {
 	t.Helper()
-	got, err := c.ExportKeyingMaterial("EXPORTER-interop-app", nil, 16)
+	got, err := c.Security().ExportKeyingMaterial("EXPORTER-interop-app", nil, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func interopScript(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.
 	}
 	msg := make([]byte, 1<<20)
 	_, _ = rand.Read(msg)
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func interopScript(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.
 	if err != nil || !bytes.Equal(back, msg) {
 		t.Fatalf("echo: %v, %d bytes", err, len(back))
 	}
-	if st, err = c.OpenStreamSync(ctx); err != nil {
+	if st, err = c.OpenBi(ctx); err != nil {
 		t.Fatal(err)
 	}
 	_ = st.SetPreamble([]byte("close:7:bye"))

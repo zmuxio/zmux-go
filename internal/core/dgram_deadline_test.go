@@ -51,7 +51,7 @@ func TestDatagramReroutesAfterTopologyChange(t *testing.T) {
 	s.peerMaxDgram = 65535
 	s.gates.MaxDatagram = 65535
 	s.SetTopologyExclusion(second.id, true, false)
-	if err := s.SendDatagram(nil, 0, []byte("payload")); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("payload"), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if first.datagramRecords != 1 {
@@ -75,7 +75,7 @@ func TestDatagramCopyWaitsForInFlightWrite(t *testing.T) {
 	lane := second.out.lanes[0]
 	lane.writing = true
 	options := DatagramOptions{Copy: DatagramDuplicate, Copies: 2}
-	if err := s.SendDatagramWith(nil, 0, []byte("payload"), options, s.now); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("payload"), options, s.now); err != nil {
 		t.Fatal(err)
 	}
 	if frames := drainRequested(t, s, first); !slices.Contains(frames, wire.KindDatagram) {

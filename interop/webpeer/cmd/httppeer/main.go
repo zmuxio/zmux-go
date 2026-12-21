@@ -66,11 +66,12 @@ func main() {
 			tlsConfig, err := peer.SelfSignedTLS()
 			check(err)
 			srv.TLSConfig = tlsConfig
-			check(srv.ServeTLS(ln, "", ""))
+			check(zmuxhttp.ServeTLS(srv, ln, "", ""))
 		} else {
 			if h2 {
 				p.SetHTTP1(true) // h2c with prior knowledge still shares the listener
 			}
+			srv.ConnContext = zmuxhttp.ConnContext
 			check(srv.Serve(ln))
 		}
 	case "client", "bad":
@@ -93,7 +94,7 @@ func main() {
 		}
 		auth, err := peer.Auth(key)
 		check(err)
-		pipes, err := cand.Open(ctx, zmux.OpenRequest{Credential: auth, Stage: zmux.OpenBootstrap, Need: zmux.Both, Lifetime: ctx})
+		pipes, err := cand.Opener(ctx, zmux.OpenRequest{Credential: auth, Stage: zmux.OpenBootstrap, Need: zmux.Both, Lifetime: ctx})
 		var c *zmux.Conn
 		if err == nil {
 			c, err = zmux.Start(ctx, pipes[0], zmux.RoleClient, &zmux.Config{})
@@ -123,19 +124,17 @@ func mp(mode, kind, addr string) {
 		check(err)
 		wh, err := zmuxws.NewHandler(l, nil)
 		check(err)
+		mux, err := zmuxhttp.NewMux(nil, zmuxhttp.Routes{Stream: hh, WebSocket: wh})
+		check(err)
 		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if log != nil {
 				started := time.Now()
-				log.DebugContext(r.Context(), "HTTP carrier request", "class", zmuxhttp.Classify(r), "method", r.Method, "major", r.ProtoMajor)
+				log.DebugContext(r.Context(), "HTTP carrier request", "method", r.Method, "major", r.ProtoMajor)
 				defer func() {
 					log.DebugContext(r.Context(), "HTTP carrier request ended", "elapsed", time.Since(started))
 				}()
 			}
-			if r.Method == http.MethodConnect || strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-				wh.ServeHTTP(w, r)
-				return
-			}
-			hh.ServeHTTP(w, r)
+			mux.ServeHTTP(w, r)
 		})
 		ln, err := net.Listen("tcp", addr)
 		check(err)
@@ -147,12 +146,13 @@ func mp(mode, kind, addr string) {
 			p.SetUnencryptedHTTP2(true)
 			srv.Protocols = &p
 			peer.Ready(os.Stdout, ln)
+			srv.ConnContext = zmuxhttp.ConnContext
 			check(srv.Serve(ln))
 		}
 		srv.TLSConfig, err = peer.SelfSignedTLS()
 		check(err)
 		peer.Ready(os.Stdout, ln)
-		check(srv.ServeTLS(ln, "", ""))
+		check(zmuxhttp.ServeTLS(srv, ln, "", ""))
 	case "client":
 		var p http.Protocols
 		p.SetHTTP1(kind == "tls1")
@@ -160,7 +160,7 @@ func mp(mode, kind, addr string) {
 		client := &http.Client{Transport: &http.Transport{Protocols: &p,
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13}}}
 		s := zmuxhttp.Streaming{Client: client, URL: "https://" + addr + "/zmux"}
-		dial := func() (zmux.PipeIO, error) { return s.Pipe(ctx, zmux.DirectionBidirectional) }
+		dial := func() (zmux.PipeIO, error) { return s.Dial(ctx, zmux.DirectionBidirectional) }
 		pipe, err := dial()
 		check(err)
 		c, err := zmux.Start(ctx, pipe, zmux.RoleClient, peer.MPConfig())

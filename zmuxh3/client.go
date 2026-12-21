@@ -258,8 +258,8 @@ func dialQUIC(ctx context.Context, target string, tlsCfg *tls.Config, conf *quic
 	if tlsCfg.ServerName == "" {
 		tlsCfg.ServerName, _, _ = net.SplitHostPort(target)
 	}
-	qc, _, err := carrierio.DialPacket(ctx, target, func(pc net.PacketConn, addr net.Addr) (*quic.Conn, error) {
-		return quic.Dial(ctx, pc, addr, tlsCfg, conf)
+	qc, _, err := carrierio.DialPacket(ctx, target, func(attempt context.Context, pc net.PacketConn, addr net.Addr) (*quic.Conn, error) {
+		return quic.Dial(attempt, pc, addr, tlsCfg, conf)
 	})
 	return qc, err
 }

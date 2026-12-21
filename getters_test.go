@@ -24,44 +24,46 @@ func TestSessionSettingGetters(t *testing.T) {
 	leakcheck.Check(t)
 	e := newMPEnv(t, mpConfig(), mpConfig())
 	client := e.client
-	if !isScheduler(client.Scheduler(), SchedulerAffinity()) {
-		t.Fatalf("default scheduler %T", client.Scheduler())
+	if !isScheduler(checkedScheduler(t, client), SchedulerAffinity()) {
+		t.Fatalf("default scheduler %T", checkedScheduler(t, client))
 	}
-	client.SetScheduler(SchedulerSpreadETA())
+	if err := client.Tuning().SetScheduler(DirectionSendOnly, SchedulerSpreadETA()); err != nil {
+		t.Fatal(err)
+	}
 	band := QualityBand{RTT: 40 * time.Millisecond, RateRatio: 2, MinInterval: time.Second}
 	floor := CapacityFloor{Rate: 1 << 20, RecoveryRatio: 3}
 	limits := shaping.Limits{NoPause: true}
 	live := Liveness{KeepAlivePeriod: 20 * time.Second}
-	if err := client.SetQualityBand(band); err != nil {
+	if err := client.Observation().SetQualityBand(band); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.SetCapacityFloor(floor); err != nil {
+	if err := client.Observation().SetCapacityFloor(floor); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.SetShapingLimits(limits); err != nil {
+	if err := client.Shaping().SetLimits(limits); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.SetLiveness(live); err != nil {
+	if err := client.Tuning().SetLiveness(live); err != nil {
 		t.Fatal(err)
 	}
 	check := func(when string) {
 		t.Helper()
-		if !isScheduler(client.Scheduler(), SchedulerSpreadETA()) || client.QualityBand() != band ||
-			client.CapacityFloor() != floor || !reflect.DeepEqual(client.ShapingLimits(), limits) ||
-			client.Liveness().KeepAlivePeriod != live.KeepAlivePeriod {
+		if !isScheduler(checkedScheduler(t, client), SchedulerSpreadETA()) || client.Observation().QualityBand() != band ||
+			client.Observation().CapacityFloor() != floor || !reflect.DeepEqual(client.Shaping().Limits(), limits) ||
+			client.Tuning().Liveness().KeepAlivePeriod != live.KeepAlivePeriod {
 			t.Fatalf("%s: scheduler %T band %+v floor %+v limits %+v liveness %+v",
-				when, client.Scheduler(), client.QualityBand(), client.CapacityFloor(), client.ShapingLimits(), client.Liveness())
+				when, checkedScheduler(t, client), client.Observation().QualityBand(), client.Observation().CapacityFloor(), client.Shaping().Limits(), client.Tuning().Liveness())
 		}
 	}
 	check("open")
 	// Unset readings: the zero value of a band or floor that was cleared.
-	if err := client.SetQualityBand(QualityBand{}); err != nil {
+	if err := client.Observation().SetQualityBand(QualityBand{}); err != nil {
 		t.Fatal(err)
 	}
-	if client.QualityBand() != (QualityBand{}) {
-		t.Fatalf("cleared band reads %+v", client.QualityBand())
+	if client.Observation().QualityBand() != (QualityBand{}) {
+		t.Fatalf("cleared band reads %+v", client.Observation().QualityBand())
 	}
-	if err := client.SetQualityBand(band); err != nil {
+	if err := client.Observation().SetQualityBand(band); err != nil {
 		t.Fatal(err)
 	}
 	_ = client.Close()
@@ -79,14 +81,18 @@ func TestSchedulerGetterCustom(t *testing.T) {
 	leakcheck.Check(t)
 	e := newMPEnv(t, mpConfig(), mpConfig())
 	client := e.client
-	client.SetScheduler(SchedulerCustom(noPick{}))
-	s := client.Scheduler()
+	if err := client.Tuning().SetScheduler(DirectionSendOnly, SchedulerCustom(noPick{})); err != nil {
+		t.Fatal(err)
+	}
+	s := checkedScheduler(t, client)
 	if _, ok := s.(customPolicy); !ok {
 		t.Fatalf("custom policy reads as %T", s)
 	}
-	client.SetScheduler(nil) // the session has no unset: the default policy
-	if !isScheduler(client.Scheduler(), SchedulerAffinity()) {
-		t.Fatalf("nil scheduler reads as %T", client.Scheduler())
+	if err := client.Tuning().SetScheduler(DirectionSendOnly, nil); err != nil {
+		t.Fatal(err)
+	} // the session has no unset: the default policy
+	if !isScheduler(checkedScheduler(t, client), SchedulerAffinity()) {
+		t.Fatalf("nil scheduler reads as %T", checkedScheduler(t, client))
 	}
 }
 
@@ -98,10 +104,10 @@ func TestStreamSettingGettersAll(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cfg := mpConfig()
-	cfg.SendBuffer = 256 << 10
+	cfg.Windows.SendBuffer = 256 << 10
 	e := newMPEnv(t, cfg, mpConfig())
 	client, server := e.client, e.server
-	st, err := client.OpenStreamSync(ctx)
+	st, err := client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +163,7 @@ func TestStreamSettingGettersAll(t *testing.T) {
 	check("after the opening frame", st)
 
 	// The same settings read through each part.
-	rs, err := server.AcceptStream(ctx)
+	rs, err := server.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,8 +192,8 @@ func TestStreamSettingGettersAll(t *testing.T) {
 	}
 	// A stream that ended keeps its last values.
 	st.SetScheduler(SchedulerSpreadETA())
-	st.CancelWrite(1)
-	st.CancelRead(1)
+	st.Reset(1)
+	st.Stop(1)
 	if !isScheduler(st.Scheduler(), SchedulerSpreadETA()) || st.SendBuffer() != 100<<10 {
 		t.Fatalf("after the end: %T %d", st.Scheduler(), st.SendBuffer())
 	}
@@ -206,7 +212,7 @@ func TestPartSettingGetters(t *testing.T) {
 	defer cancel()
 	e := newMPEnv(t, mpConfig(), mpConfig())
 	client, server := e.client, e.server
-	us, err := client.OpenUniStream()
+	us, err := client.TryOpenUni()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +236,7 @@ func TestPartSettingGetters(t *testing.T) {
 	if err := us.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	rs, err := server.AcceptUniStream(ctx)
+	rs, err := server.AcceptUni(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,4 +252,12 @@ func TestPartSettingGetters(t *testing.T) {
 	if u, inc, ok := rs.PeerPriority(); !ok || u != 4 || !inc {
 		t.Fatalf("peer priority %d %v %v", u, inc, ok)
 	}
+}
+func checkedScheduler(t *testing.T, c *Conn) Scheduler {
+	t.Helper()
+	s, err := c.Tuning().Scheduler(DirectionSendOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }

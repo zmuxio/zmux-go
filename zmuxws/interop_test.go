@@ -32,17 +32,15 @@ func startWSSPeer(t *testing.T, args ...string) *testpeer.Process {
 }
 
 func wssConfig() *zmux.Config {
-	return &zmux.Config{EnableDatagrams: true, SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}},
-		PipeAuth:        zmux.PipeAuth{Exporter: true, EndToEnd: true},
-		AllowRecordMode: func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return true },
-		// A join on a carrier declared secure (a WebSocket on a TLS
-		// connection of its own) is Bound.
-		RecordPolicy: func(c zmux.RecordPolicyInput) zmux.RecordMode {
-			if c.Secure {
-				return zmux.RecordBound
-			}
-			return zmux.RecordSealed
-		}}
+	return &zmux.Config{EnableDatagrams: true, Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{Exporter: true, EndToEnd: true}}, Security: zmux.SecurityConfig{AllowRecordMode: func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return true }, RecordPolicy:
+	// A join on a carrier declared secure (a WebSocket on a TLS
+	// connection of its own) is Bound.
+	func(c zmux.RecordPolicyInput) zmux.RecordMode {
+		if c.Secure {
+			return zmux.RecordBound
+		}
+		return zmux.RecordSealed
+	}}}
 }
 
 func wssCert(t *testing.T) *tls.Config {
@@ -55,7 +53,7 @@ func wssCert(t *testing.T) *tls.Config {
 // closes the session.
 func wssCheck(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.Process) {
 	t.Helper()
-	got, err := c.ExportKeyingMaterial(wssAppLabel, nil, 16)
+	got, err := c.Security().ExportKeyingMaterial(wssAppLabel, nil, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,12 +61,12 @@ func wssCheck(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.Proce
 		t.Fatalf("exporter values differ: peer %s, here %x", peer, got)
 	}
 	p.Expect(t, "ESTABLISHED")
-	for len(c.PipeStats()) < 2 {
+	for len(c.Observation().PipeStats()) < 2 {
 		if _, err := c.NextEvent(ctx); err != nil {
 			t.Fatalf("the peer's joined pipe did not arrive: %v", err)
 		}
 	}
-	ps := c.PipeStats()
+	ps := c.Observation().PipeStats()
 	if len(ps) < 2 {
 		t.Fatalf("%d pipes, want the joined one too", len(ps))
 	}
@@ -79,7 +77,7 @@ func wssCheck(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.Proce
 	}
 	msg := make([]byte, 1<<20)
 	_, _ = rand.Read(msg)
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,11 +98,15 @@ func TestInteropWSSClient(t *testing.T) {
 	defer cancel()
 	o := &zmuxws.DialOptions{TLSConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13}}
 	url := "wss://" + addr + "/zmux"
-	c, err := zmuxws.Dial(ctx, url, o, wssConfig())
+	openedPipe, err := zmuxws.Dial(ctx, url, o)
 	if err != nil {
 		t.Fatal(err)
 	}
-	join, err := zmuxws.DialPipe(ctx, url, o)
+	c, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, wssConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	join, err := zmuxws.Dial(ctx, url, o)
 	if err != nil {
 		t.Fatal(err)
 	}

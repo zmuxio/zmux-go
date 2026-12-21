@@ -9,7 +9,7 @@
 // Deploy both ends together. On the client, use HTTP3Candidate or
 // zmuxhttp.Streaming with an http.Client. To serve clients that do not
 // negotiate HTTP Datagrams, run a separate http3.Server with
-// EnableDatagrams set to false and wrap its handler with HTTP3Handler.
+// EnableDatagrams set to false and ConnContext set to QUICConnContext.
 package zmuxh3
 
 import (
@@ -30,6 +30,7 @@ import (
 	"github.com/zmuxio/zmux-go/carrier"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
+	"github.com/zmuxio/zmux-go/internal/httpx"
 	"github.com/zmuxio/zmux-go/internal/labels"
 	"github.com/zmuxio/zmux-go/zmuxhttp"
 	"github.com/zmuxio/zmux-go/zmuxquic"
@@ -60,17 +61,15 @@ func (s quicState) CarrierSampler() *carrierstats.Sampler {
 	return zmuxquic.ConnectionSampler(s.qc)
 }
 
-type quicConnKey struct{}
-
 // QUICConnContext makes the concrete connection available to HTTP/3 and
 // WebTransport carrier adapters. Use it as http3.Server.ConnContext for a
 // caller-configured HTTP/3 server.
 func QUICConnContext(ctx context.Context, conn *quic.Conn) context.Context {
-	return context.WithValue(ctx, quicConnKey{}, quicState{qc: conn})
+	return context.WithValue(ctx, httpx.QUICConnKey{}, quicState{qc: conn})
 }
 
 func quicInContext(ctx context.Context) quicState {
-	s, _ := ctx.Value(quicConnKey{}).(quicState)
+	s, _ := ctx.Value(httpx.QUICConnKey{}).(quicState)
 	return s
 }
 
@@ -78,16 +77,16 @@ func quicInContext(ctx context.Context) quicState {
 // handler of zmuxhttp.NewHandler, which hands requests to a listener as
 // carriers; the caller starts it (ListenAndServe or Serve) and closes it.
 // It enables HTTP Datagram negotiation and reports carrier identity through
-// HTTP3Handler, whose o it takes. qconf may be nil: no
+// QUICConnContext. qconf may be nil: no
 // 0-RTT. With qconf.Allow0RTT a request may arrive in 0-RTT, before the
 // handshake completes; the zmux adapters answer such a carrier request 425
 // (Too Early).
-func NewServer(addr string, tlsConf *tls.Config, qconf *quic.Config, h http.Handler, o *zmuxhttp.Options) *http3.Server {
+func NewServer(addr string, tlsConf *tls.Config, qconf *quic.Config, h http.Handler) *http3.Server {
 	if qconf == nil {
 		qconf = &quic.Config{} // http3 would otherwise allow 0-RTT
 	}
 	return &http3.Server{Addr: addr, TLSConfig: http3.ConfigureTLSConfig(tlsConf), QUICConfig: qconf,
-		Handler: HTTP3Handler(h, o), EnableDatagrams: true, ConnContext: QUICConnContext}
+		Handler: h, EnableDatagrams: true, ConnContext: QUICConnContext}
 }
 
 // ---- WebTransport ----
@@ -116,68 +115,80 @@ func NewHandler(l *zmux.Listener, o *zmuxhttp.Options, s *Server) (http.Handler,
 	if o == nil {
 		o = &zmuxhttp.Options{}
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a, ok := l.Adapter().AdmitUpgrade(w, r, o.Trusted, o.Next)
-		if !ok {
-			return
-		}
-		// The successful CONNECT starts the session handshake clock.
-		// A deferred admission retains its original peek deadline.
-		var sess *Session
-		var abortResponse bool
-		err := a.PrepareCarrier(r.Context(), func(ctx context.Context) error {
-			var err error
-			var response upgradeState
-			sess, response, err = upgradeWithin(ctx, s, w, r)
-			if err != nil && !response.started && response.taken == nil {
-				if ctx.Err() == nil {
-					o.Fallback(w, r)
-				} else {
-					abortResponse = true
-				}
-			}
-			return err
-		})
-		if err != nil {
-			if a.SetupStopped(r.Context()) {
-				a.Release()
+	return &transportHandler{l: l, s: s, o: *o}, nil
+}
+
+type transportHandler struct {
+	l *zmux.Listener
+	s *Server
+	o zmuxhttp.Options
+}
+
+func (h *transportHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.ServeUpgrade(w, r, &h.o)
+}
+func (h *transportHandler) ServeUpgrade(w http.ResponseWriter, r *http.Request, o *zmuxhttp.Options) {
+	l, s := h.l, h.s
+	a, ok := l.Adapter().AdmitUpgrade(w, r, o.Trusted, o.Next)
+	if !ok {
+		return
+	}
+	// The successful CONNECT starts the session handshake clock.
+	// A deferred admission retains its original peek deadline.
+	var sess *Session
+	var abortResponse bool
+	err := a.PrepareCarrier(r.Context(), func(ctx context.Context) error {
+		var err error
+		var response upgradeState
+		sess, response, err = upgradeWithin(ctx, s, w, r)
+		if err != nil && !response.started && response.taken == nil {
+			if ctx.Err() == nil {
+				o.Fallback(w, r)
 			} else {
-				a.HandshakeFailed()
+				abortResponse = true
 			}
-			if sess != nil {
-				_ = sess.CloseWithError(0, "")
-			}
-			if abortResponse {
-				panic(http.ErrAbortHandler)
-			}
-			return
 		}
-		p, ok := a.AdmitFirst(r.Context(), func(ctx context.Context) (zmux.PipeIO, error) {
-			first, err := sess.AcceptStream(ctx)
-			if err != nil {
-				// Closing CONNECT also cancels its request. Settle admission first.
-				return zmux.PipeIO{}, err
-			}
-			return StreamPipe(sess, first), nil
-		})
-		if !ok {
-			if sess != nil && !a.Detached() { // a detached takeover leaves the session to the host
-				_ = sess.CloseWithError(0, "")
-			}
-			return
+		return err
+	})
+	if err != nil {
+		if a.SetupStopped(r.Context()) {
+			a.Release()
+		} else {
+			a.HandshakeFailed()
 		}
-		// The first setup belongs to this CONNECT request. Later streams
-		// use the session lifetime and obtain their own reservations.
-		first, cancel := context.WithCancel(r.Context())
-		dispatched := make(chan struct{})
-		labels.Go(first, "wt-pipe", func() {
-			defer close(dispatched)
-			_ = a.HandlePipe(first, p, zmux.PipeHint{})
-		})
-		_ = serve(sess.Context(), l, sess, a)
-		cancel()
-		<-dispatched
-	}), nil
+		if sess != nil {
+			_ = sess.CloseWithError(0, "")
+		}
+		if abortResponse {
+			panic(http.ErrAbortHandler)
+		}
+		return
+	}
+	p, ok := a.AdmitFirst(r.Context(), func(ctx context.Context) (zmux.PipeIO, error) {
+		first, err := sess.AcceptStream(ctx)
+		if err != nil {
+			// Closing CONNECT also cancels its request. Settle admission first.
+			return zmux.PipeIO{}, err
+		}
+		return StreamPipe(sess, first), nil
+	})
+	if !ok {
+		if sess != nil && !a.Detached() { // a detached takeover leaves the session to the host
+			_ = sess.CloseWithError(0, "")
+		}
+		return
+	}
+	// The first setup belongs to this CONNECT request. Later streams
+	// use the session lifetime and obtain their own reservations.
+	first, cancel := context.WithCancel(r.Context())
+	dispatched := make(chan struct{})
+	labels.Go(first, "wt-pipe", func() {
+		defer close(dispatched)
+		_ = a.HandlePipe(first, p, zmux.PipeHint{})
+	})
+	_ = serve(sess.Context(), l, sess, a)
+	cancel()
+	<-dispatched
 }
 
 // Serve hands the streams of an accepted WebTransport session to l, as
@@ -251,25 +262,27 @@ func sessionEnd(err error) error {
 	return err
 }
 
-// Dial opens a WebTransport session to url with t and the headers h and
+// DialOptions supplies HTTP inputs for a WebTransport connection.
+type DialOptions struct {
+	Header     http.Header
+	Credential zmux.CarrierCredential
+}
+
+// Connect opens a WebTransport session to url with t and opts.Header and
 // starts a zmux client session on its first bidirectional stream, as
-// zmuxquic.Dial does on a QUIC connection; the lanes the server opens are
-// accepted. The CONNECT request carries cfg.CarrierCredential (DialSession). The
+// zmuxquic.Connect does on a QUIC connection; the lanes the server opens are
+// accepted. The CONNECT request carries opts.Credential (Dial). The
 // caller, which may start further zmux sessions on the returned
-// WebTransport session (SessionPipe), closes it once the last of them has
+// WebTransport session (OpenPipe), closes it once the last of them has
 // wholly ended (Wait returned, or Done is closed), not sooner: closing it
 // resets its streams, the zmux close included. Its code is the last
 // session's (SessionCloseCode).
-func Dial(ctx context.Context, t *Transport, url string, h http.Header, cfg *zmux.Config) (*zmux.Conn, *Session, error) {
-	var cred zmux.CarrierCredential
-	if cfg != nil {
-		cred = cfg.CarrierCredential
-	}
-	sess, err := DialSession(ctx, t, url, h, cred)
+func Connect(ctx context.Context, t *Transport, url string, opts DialOptions, cfg *zmux.Config) (*zmux.Conn, *Session, error) {
+	sess, err := Dial(ctx, t, url, opts.Header, opts.Credential)
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := SessionPipe(ctx, sess)
+	p, err := OpenPipe(ctx, sess, zmux.OpenRequest{})
 	if err != nil {
 		_ = sess.CloseWithError(0, "")
 		return nil, nil, err
@@ -317,7 +330,7 @@ func acceptLanes(sess *Session) {
 		// HandleLane closes a refused or failed lane itself; there is no
 		// caller to report its error to.
 		labels.Go(context.Background(), "wt-lane", func() {
-			_ = zmux.HandleLane(sess.Context(), zmux.PipeIO{R: &laneReader{s: s, sess: sess}, Carrier: zmux.CarrierWebTransport})
+			_ = carrier.HandleLane(sess.Context(), zmux.PipeIO{R: &laneReader{s: s, sess: sess}, Carrier: zmux.CarrierWebTransport})
 		})
 	}
 }
@@ -341,7 +354,7 @@ type wtPooled struct {
 func (p *ConnPool) Shutdown() { p.pool.Shutdown() }
 
 // NewConnPool returns a pool that dials url with t, the headers h and cred
-// (DialSession), within lim.
+// (Dial), within lim.
 func NewConnPool(t *Transport, url string, h http.Header, cred zmux.CarrierCredential, lim carrier.PoolLimits) *ConnPool {
 	p := &ConnPool{}
 	p.pool = carrier.ConnPool[*wtPooled]{PoolLimits: lim, Close: closePooled,
@@ -349,7 +362,7 @@ func NewConnPool(t *Transport, url string, h http.Header, cred zmux.CarrierCrede
 			return zmuxquic.ConnectionTraffic(quicInContext(wp.sess.Context()).qc)
 		},
 		Dial: func(ctx context.Context) (*wtPooled, error) {
-			sess, err := DialSession(ctx, t, url, h, cred)
+			sess, err := Dial(ctx, t, url, h, cred)
 			if err != nil {
 				return nil, err
 			}
@@ -396,14 +409,20 @@ func (p *ConnPool) OpenPipe(ctx context.Context) (zmux.PipeIO, error) {
 	return pio, nil
 }
 
-// SessionPipe opens a bidirectional stream of a WebTransport session as a
-// pipe input (a bootstrap or a join).
-func SessionPipe(ctx context.Context, sess *Session) (zmux.PipeIO, error) {
+// OpenPipe opens a bidirectional stream of a WebTransport session as a
+// pipe input (a bootstrap or a join). Supply req.Credential only for
+// per-stream admission. A CONNECT credential has already been presented.
+func OpenPipe(ctx context.Context, sess *Session, req zmux.OpenRequest) (zmux.PipeIO, error) {
 	s, err := sess.OpenStreamSync(ctx)
 	if err != nil {
 		return zmux.PipeIO{}, err
 	}
-	return StreamPipe(sess, s), nil
+	p := StreamPipe(sess, s)
+	if err := zmux.PresentPipe(ctx, p, req.Credential); err != nil {
+		p.W.(*wtStream).Abort(err)
+		return zmux.PipeIO{}, err
+	}
+	return p, nil
 }
 
 // StreamPipe adapts a bidirectional stream of a WebTransport session
@@ -505,12 +524,12 @@ func (l *laneReader) CarrierSampler() *carrierstats.Sampler {
 
 // WebTransportCandidate is a WebTransport stream to url for the session controller,
 // for a client that reaches the server directly: each carrier is the first
-// stream of a new WebTransport session (DialSession with the headers h and
-// the session's credential), which is closed once the pipe has ended, with
+// stream of a new WebTransport session (Dial with the headers h and
+// the request credential), which is closed once the pipe has ended, with
 // the zmux session's code.
 func WebTransportCandidate(t *Transport, url string, h http.Header) zmux.Candidate {
-	return zmux.Candidate{Kind: zmux.CarrierWebTransport, CanStart: true, Attachments: []zmux.AttachmentSpec{{Directions: zmux.Both}},
-		Open: func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
+	return zmux.Candidate{Kind: zmux.CarrierWebTransport, CanStart: true, Layout: []zmux.AttachmentSpec{{Directions: zmux.Both}},
+		Opener: func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
 			p := NewConnPool(t, url, h, req.Credential, carrier.PoolLimits{MaxPipesPerConnectionLifetime: 1})
 			pipe, err := p.OpenPipe(ctx)
 			return []zmux.PipeIO{pipe}, err
@@ -524,8 +543,8 @@ func WebTransportCandidate(t *Transport, url string, h http.Header) zmux.Candida
 func HTTP3Candidate(client *http.Client, url string, h http.Header) zmux.Candidate {
 	c := zmuxhttp.Streaming{Client: client, URL: url, Header: h}.Candidate()
 	c.Kind = zmux.CarrierHTTP3
-	open := c.Open
-	c.Open = func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
+	open := c.Opener
+	c.Opener = func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
 		pipes, err := open(ctx, req)
 		for i := range pipes {
 			pipes[i].Carrier = zmux.CarrierHTTP3

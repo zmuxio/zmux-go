@@ -2,6 +2,7 @@ package zmuxhttp
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"testing"
 
@@ -23,5 +24,32 @@ func TestNextBatchTransportCredentialConflict(t *testing.T) {
 	}
 	if name, value, err := CredentialHeader(credential, info, nil); err != nil || name != "X-Carrier-Test" || value != "value" {
 		t.Fatalf("credential header = %q %q, %v", name, value, err)
+	}
+}
+
+type prefixProbe struct {
+	testHeaderCredential
+	calls int
+}
+
+func (p *prefixProbe) Prefix(*zmux.CarrierInfo) ([]byte, error) { p.calls++; return nil, io.EOF }
+
+func TestCandidateCredential(t *testing.T) {
+	for _, explicit := range []bool{true, false} {
+		for _, split := range []bool{true, false} {
+			def, own := new(prefixProbe), new(prefixProbe)
+			var cred zmux.CarrierCredential
+			if explicit {
+				cred = own
+			}
+			c := Streaming{URL: "/", Credential: cred}.Candidate()
+			if split {
+				c = Split{URL: "/", Credential: cred}.Candidate()
+			}
+			_, err := c.Opener(t.Context(), zmux.OpenRequest{Credential: def})
+			if !errors.Is(err, io.EOF) || own.calls+def.calls != 1 || (own.calls == 1) != explicit {
+				t.Fatalf("explicit=%v split=%v default=%d own=%d err=%v", explicit, split, def.calls, own.calls, err)
+			}
+		}
 	}
 }

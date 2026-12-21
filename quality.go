@@ -62,7 +62,8 @@ func (b QualityBand) core() (core.QualityBand, error) {
 
 // SetQualityBand sets the default band of the session's pipes; the zero
 // QualityBand clears it.
-func (c *Conn) SetQualityBand(b QualityBand) error {
+func (view Observation) SetQualityBand(b QualityBand) error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -82,7 +83,8 @@ func (c *Conn) SetQualityBand(b QualityBand) error {
 
 // QualityBand returns the default band of the session's pipes, the zero
 // QualityBand when none is set. It does not fail or wait.
-func (c *Conn) QualityBand() QualityBand {
+func (view Observation) QualityBand() QualityBand {
+	c := view.c
 	if !c.ok() {
 		return QualityBand{}
 	}
@@ -97,7 +99,8 @@ func (c *Conn) QualityBand() QualityBand {
 
 // CapacityFloor returns the capacity floor of the outbound direction, the
 // zero CapacityFloor when none is set. It does not fail or wait.
-func (c *Conn) CapacityFloor() CapacityFloor {
+func (view Observation) CapacityFloor() CapacityFloor {
+	c := view.c
 	if !c.ok() {
 		return CapacityFloor{}
 	}
@@ -120,7 +123,8 @@ func validRatio(r float64) bool {
 // SetCapacityFloor sets the capacity floor of the outbound direction; a
 // RecoveryRatio that is not valid (see CapacityFloor) is ErrInvalidConfig, as
 // in a QualityBand.
-func (c *Conn) SetCapacityFloor(f CapacityFloor) error {
+func (view Observation) SetCapacityFloor(f CapacityFloor) error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}

@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zmuxio/zmux-go/adapter"
 )
 
 // The classification of every exported interface of the package against
@@ -29,31 +31,31 @@ import (
 var (
 	// viewCaps are forwarded by every view (halfCaps).
 	viewCaps = []reflect.Type{
-		reflect.TypeFor[ConnectionStater](),
-		reflect.TypeFor[Handshaker](),
-		reflect.TypeFor[KeyingMaterialExporter](),
-		reflect.TypeFor[CarrierSecure](),
-		reflect.TypeFor[FailureReporter](),
-		reflect.TypeFor[CarrierConner](),
+		reflect.TypeFor[adapter.ConnectionStater](),
+		reflect.TypeFor[adapter.Handshaker](),
+		reflect.TypeFor[adapter.KeyingMaterialExporter](),
+		reflect.TypeFor[adapter.CarrierSecure](),
+		reflect.TypeFor[adapter.FailureReporter](),
+		reflect.TypeFor[adapter.CarrierConner](),
 		reflect.TypeFor[PhysicalCarrier](),
 		reflect.TypeFor[CloseCodeRecorder](),
-		reflect.TypeFor[CarrierRecordLimit](),
-		reflect.TypeFor[CarrierPeer](),
-		reflect.TypeFor[CarrierTaker](),
+		reflect.TypeFor[adapter.CarrierRecordLimit](),
+		reflect.TypeFor[adapter.CarrierPeer](),
+		reflect.TypeFor[adapter.CarrierTaker](),
 	}
 	// sendCaps are forwarded, beside viewCaps, by the views of a sending
 	// half (Takeover's, and its Conn).
 	sendOnlyCaps = []reflect.Type{
-		reflect.TypeFor[CloseWriter](),
-		reflect.TypeFor[Aborter](),
-		reflect.TypeFor[BuffersWriter](),
-		reflect.TypeFor[UnsentReporter](),
+		reflect.TypeFor[adapter.CloseWriter](),
+		reflect.TypeFor[adapter.Aborter](),
+		reflect.TypeFor[adapter.BuffersWriter](),
+		reflect.TypeFor[adapter.UnsentReporter](),
 		reflect.TypeFor[LaneSource](),
 		reflect.TypeFor[TLSRecordCarrier](),
 	}
 	// connOnlyCaps are the net.Conn view's (Takeover.Conn) besides.
 	connOnlyCaps = []reflect.Type{
-		reflect.TypeFor[NetConner](),
+		reflect.TypeFor[adapter.NetConner](),
 		reflect.TypeFor[io.WriterTo](),
 		reflect.TypeFor[io.ReaderFrom](),
 	}
@@ -111,7 +113,7 @@ func TestCarrierViewCapabilities(t *testing.T) {
 			}
 		}
 	}
-	mr, mw, mb := reflect.TypeFor[MessageReader](), reflect.TypeFor[MessageWriter](), reflect.TypeFor[MessageBatchWriter]()
+	mr, mw, mb := reflect.TypeFor[MessageReader](), reflect.TypeFor[adapter.MessageWriter](), reflect.TypeFor[adapter.MessageBatchWriter]()
 	for _, v := range []reflect.Type{reflect.TypeFor[*prefixReader](), reflect.TypeFor[readOnly](), reflect.TypeFor[*ownedReader]()} {
 		want(v, viewCaps)
 	}
@@ -166,57 +168,57 @@ func TestCarrierViewForwarding(t *testing.T) {
 		if unprefixed(v) != h {
 			t.Fatalf("%T does not view the half", v)
 		}
-		if v.(ConnectionStater).ConnectionState().ServerName != "cap" || !v.(CarrierSecure).CarrierSecure() ||
-			!v.(FailureReporter).ReportsFailure() || v.(CarrierConner).CarrierConn() != "cc" ||
+		if v.(adapter.ConnectionStater).ConnectionState().ServerName != "cap" || !v.(adapter.CarrierSecure).CarrierSecure() ||
+			!v.(adapter.FailureReporter).ReportsFailure() || v.(adapter.CarrierConner).CarrierConn() != "cc" ||
 			v.(PhysicalCarrier).PhysicalCarrier() != "pc" ||
-			v.(CarrierRecordLimit).MaxRecord() != 4096 || v.(CarrierPeer).CarrierPeer() != "peer" {
+			v.(adapter.CarrierRecordLimit).MaxRecord() != 4096 || v.(adapter.CarrierPeer).CarrierPeer() != "peer" {
 			t.Fatalf("%T: a value capability is not forwarded", v)
 		}
-		if k, err := v.(KeyingMaterialExporter).ExportKeyingMaterial("l", nil, 2); err != nil || string(k) != "km" {
+		if k, err := v.(adapter.KeyingMaterialExporter).ExportKeyingMaterial("l", nil, 2); err != nil || string(k) != "km" {
 			t.Fatalf("%T: exporter %q %v", v, k, err)
 		}
 		h.calls = nil
-		_ = v.(Handshaker).HandshakeContext(context.Background())
+		_ = v.(adapter.Handshaker).HandshakeContext(context.Background())
 		v.(CloseCodeRecorder).RecordCloseCode(1, "")
-		v.(CarrierTaker).CarrierTaken()
+		v.(adapter.CarrierTaker).CarrierTaken()
 		if strings.Join(h.calls, ",") != "hs,code,taken" {
 			t.Fatalf("%T: calls %v", v, h.calls)
 		}
 	}
 	h.calls = nil
-	_ = ownedW.(CloseWriter).CloseWrite()
+	_ = ownedW.(adapter.CloseWriter).CloseWrite()
 	if strings.Join(h.calls, ",") != "cw" {
 		t.Fatalf("calls %v", h.calls)
 	}
 	h.calls = nil
-	_ = conn.(CloseWriter).CloseWrite()
-	conn.(Aborter).Abort(nil)
-	n, _ := conn.(BuffersWriter).WriteBuffers(nil)
+	_ = conn.(adapter.CloseWriter).CloseWrite()
+	conn.(adapter.Aborter).Abort(nil)
+	n, _ := conn.(adapter.BuffersWriter).WriteBuffers(nil)
 	if strings.Join(h.calls, ",") != "cw,abort,wb" || n != 7 {
 		t.Fatalf("calls %v", h.calls)
 	}
-	if u, ok := conn.(UnsentReporter).Unsent(); u != 11 || !ok {
+	if u, ok := conn.(adapter.UnsentReporter).Unsent(); u != 11 || !ok {
 		t.Fatal("Unsent")
 	}
-	if !conn.(TLSRecordCarrier).TLSRecords() || conn.(NetConner).NetConn() != a {
+	if !conn.(TLSRecordCarrier).TLSRecords() || conn.(adapter.NetConner).NetConn() != a {
 		t.Fatal("TLSRecords or NetConn")
 	}
 
 	// Absent capabilities.
 	var plain net.Conn = prefixConn(a, []byte("x"), newHalfOwner(NetPipe(a)))
-	if plain.(ConnectionStater).ConnectionState().HandshakeComplete || plain.(CarrierSecure).CarrierSecure() ||
-		plain.(FailureReporter).ReportsFailure() || plain.(CarrierConner).CarrierConn() != nil ||
+	if plain.(adapter.ConnectionStater).ConnectionState().HandshakeComplete || plain.(adapter.CarrierSecure).CarrierSecure() ||
+		plain.(adapter.FailureReporter).ReportsFailure() || plain.(adapter.CarrierConner).CarrierConn() != nil ||
 		plain.(PhysicalCarrier).PhysicalCarrier() != nil ||
-		plain.(TLSRecordCarrier).TLSRecords() || plain.(NetConner).NetConn() != a {
+		plain.(TLSRecordCarrier).TLSRecords() || plain.(adapter.NetConner).NetConn() != a {
 		t.Fatal("absent capabilities reported present")
 	}
-	if _, err := plain.(KeyingMaterialExporter).ExportKeyingMaterial("l", nil, 2); !errors.Is(err, errors.ErrUnsupported) {
+	if _, err := plain.(adapter.KeyingMaterialExporter).ExportKeyingMaterial("l", nil, 2); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatal("exporter without one", err)
 	}
-	if err := plain.(CloseWriter).CloseWrite(); !errors.Is(err, errors.ErrUnsupported) {
+	if err := plain.(adapter.CloseWriter).CloseWrite(); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatal("CloseWrite without one", err)
 	}
-	if _, ok := plain.(UnsentReporter).Unsent(); ok {
+	if _, ok := plain.(adapter.UnsentReporter).Unsent(); ok {
 		t.Fatal("Unsent without one")
 	}
 	if _, ok := TerminatedTLS(PipeIO{R: plain, W: plain}); ok {
@@ -266,7 +268,7 @@ func TestCarrierViewStatsForWriterOnly(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c, err := Server(ctx, serverPipe, nil)
+		c, err := Start(ctx, NetPipe(serverPipe), RoleServer, nil)
 		serve <- err
 		if err == nil {
 			<-ctx.Done()
@@ -274,7 +276,7 @@ func TestCarrierViewStatsForWriterOnly(t *testing.T) {
 		}
 	}()
 	defer func() { openRead(); cancel(); <-done }()
-	c, err := Start(ctx, p, RoleClient, &Config{ReturnBeforeEstablished: true})
+	c, err := Start(ctx, p, RoleClient, &Config{Security: SecurityConfig{EarlyData: EarlyData{ReturnBeforeEstablished: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +296,7 @@ func TestCarrierViewStatsForWriterOnly(t *testing.T) {
 	if err := c.waitEstablished(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	if stats := c.PipeStats(); len(stats) != 1 || stats[0].CarrierSample != nil {
+	if stats := c.Observation().PipeStats(); len(stats) != 1 || stats[0].CarrierSample != nil {
 		t.Fatalf("write-only view stats = %+v", stats)
 	}
 	pipe, ok := c.Pipe(0)

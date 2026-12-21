@@ -14,7 +14,7 @@ import (
 
 func boundServerCfg() *zmux.Config {
 	c := mpConfig()
-	c.AllowRecordMode = func(in zmux.RecordPolicyInput, _ zmux.RecordMode, _ any) bool { return in.Secure && in.HasExporter }
+	c.Security.AllowRecordMode = func(in zmux.RecordPolicyInput, _ zmux.RecordMode, _ any) bool { return in.Secure && in.HasExporter }
 	return c
 }
 
@@ -31,7 +31,7 @@ func boundPipeURLs(t *testing.T, client *http.Client, url, joinURL string, lst *
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p, err := Streaming{Client: client, URL: url}.Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := Streaming{Client: client, URL: url}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func boundPipeURLs(t *testing.T, client *http.Client, url, joinURL string, lst *
 	}
 	defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
 	echoOnce(t, ctx, c, s)
-	q, err := Streaming{Client: client, URL: joinURL}.Pipe(ctx, zmux.DirectionBidirectional)
+	q, err := Streaming{Client: client, URL: joinURL}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +78,8 @@ func TestBoundOverTLS(t *testing.T) {
 				t.Fatal(err)
 			}
 			srv := httptest.NewUnstartedServer(hh)
+			srv.Listener = zmux.UnderTLS(srv.Listener)
+			srv.Config.ConnContext = ConnContext
 			srv.EnableHTTP2 = h2
 			srv.StartTLS()
 			defer srv.Close()
@@ -186,7 +188,7 @@ func TestBoundAcrossRedirects(t *testing.T) {
 	defer down.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	p, err := Streaming{Client: down.Client(), URL: down.URL}.Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := Streaming{Client: down.Client(), URL: down.URL}.Dial(ctx, zmux.DirectionBidirectional)
 	if err == nil {
 		var c *zmux.Conn
 		if c, err = zmux.Start(ctx, p, zmux.RoleClient, mpConfig()); err == nil {

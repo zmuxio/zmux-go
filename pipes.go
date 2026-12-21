@@ -31,10 +31,10 @@ type PipeOptions struct {
 	// Label names the pipe in statistics.
 	Label string
 	// Liveness are the pipe's own liveness settings; a zero field follows
-	// the session's (Config.Liveness). Default: the session's.
+	// the session's (Config.Scheduling.Liveness). Default: the session's.
 	Liveness Change[PipeLiveness]
 	// QualityBand is the pipe's own quality band for EventPipeQualityChanged
-	// (its outbound direction). Default: the session's (Conn.SetQualityBand).
+	// (its outbound direction). Default: the session's (Conn.Observation().SetQualityBand).
 	// Set(QualityBand{}) turns the pipe's reports off whatever the
 	// session's band is (the zero band is both halves off). A receive-only
 	// pipe has none: setting it is an ErrInvalidConfig error.
@@ -50,7 +50,7 @@ type PipeOptions struct {
 	// every candidate has 0.
 	Weight Change[uint64]
 	// Probation is the base of the pipe's probation. Default (and Set(0)):
-	// the session's (SchedulerParams.Probation); a negative value turns
+	// the session's (Scheduling.Probation); a negative value turns
 	// the pipe's probation off.
 	Probation Change[time.Duration]
 	// FateGroup groups pipes that share a path; a pipe that replaces a
@@ -68,7 +68,7 @@ type PipeOptions struct {
 	// Default: active.
 	ReceiveStandby Change[bool]
 	// RecordMode is the record mode of this carrier. Default:
-	// Config.RecordPolicy, else RecordSealed.
+	// Config.Security.RecordPolicy, else RecordSealed.
 	RecordMode Change[RecordMode]
 	// Direction from the local endpoint: DirectionBidirectional (the zero
 	// value), DirectionSendOnly (an uplink) or DirectionReceiveOnly (a downlink).
@@ -186,14 +186,14 @@ func (p *Pipe) admittedValue() any {
 // AddPipe joins a new carrier to the session with the Join handshake and returns
 // once the peer has attached the pipe (Pipe.WaitAttached), or with
 // PipeOptions.ReturnOnReply once the Reply has been verified. ctx bounds the call,
-// and otherwise Config.JoinTimeout. The carrier belongs to zmux from the call on:
+// and otherwise Config.Timeouts.JoinTimeout. The carrier belongs to zmux from the call on:
 // when AddPipe fails, ErrInvalidConfig included, it has been closed. A refusal returns ErrJoinRefused and starts the
 // backoff. A join that the attachment cap or the refusal backoff holds waits for room.
 // A pipe that the peer has not attached when ctx or the timeout ends is aborted, and
 // ctx's error returned; one that fails or goes first returns ErrPipeGone. A send-only
 // pipe is attached by an acknowledgement, which the peer sends on an inbound
 // direction: without another pipe that receives, the default wait lasts until the
-// deadline. In Bound, a carrier whose handshake (a *tls.Conn half, or a Handshaker)
+// deadline. In Bound, a carrier whose handshake (a *tls.Conn half, or a adapter.Handshaker)
 // has not completed is first driven through it with ctx; a failed handshake closes it.
 // On a session that returned before establishment (EarlyData), AddPipe first waits for it.
 func (c *Conn) AddPipe(ctx context.Context, p PipeIO, o PipeOptions) (*Pipe, error) {
@@ -206,6 +206,12 @@ func (c *Conn) AddPipe(ctx context.Context, p PipeIO, o PipeOptions) (*Pipe, err
 	out := c.newJoinOutcome(ctx, UnassignedPipeID, false, c.clk.wall(deadline), c.nextJoinRef())
 	jctx, cancel := timeshim.WithDeadline(ctx, c.clk.source(), out.deadlineAt())
 	defer cancel()
+	return c.joinOwned(jctx, p, o, out)
+}
+
+// joinOwned drives a single attachment from validation to confirmation.
+// A batch supplies the reservation and receives the same settled outcome.
+func (c *Conn) joinOwned(jctx context.Context, p PipeIO, o PipeOptions, out *joinOutcome) (*Pipe, error) {
 	var pp *Pipe
 	err := hostCall(c.cfg.Logger, "join setup", func() error { var err error; pp, err = c.addPipeCall(jctx, p, o, out); return err })
 	if err != nil {
@@ -244,8 +250,8 @@ func (c *Conn) addPipeCall(ctx context.Context, p PipeIO, o PipeOptions, out *jo
 		mode = rm
 	case c.cfg.RecordPolicy != nil:
 		pol := c.cfg.RecordPolicy
-		if !safeLog(c.cfg.Logger, "Config.RecordPolicy", func() { mode = pol(joinCarrierInfo(p, false)) }) {
-			return nil, fmt.Errorf("%w: Config.RecordPolicy panicked", ErrInvalidConfig)
+		if !safeLog(c.cfg.Logger, "Config.Security.RecordPolicy", func() { mode = pol(joinCarrierInfo(p, false)) }) {
+			return nil, fmt.Errorf("%w: Config.Security.RecordPolicy panicked", ErrInvalidConfig)
 		}
 	}
 	if mode > RecordTrusted {
@@ -273,9 +279,6 @@ func (c *Conn) addPipeCall(ctx context.Context, p PipeIO, o PipeOptions, out *jo
 	// parameters whether it has multipath at all.
 	if err := c.waitEstablished(ctx, nil); err != nil {
 		return nil, err
-	}
-	if a := out.attempt; a != nil {
-		j.Reservation, j.Member = a.reserve, a.member
 	}
 	pp, pd, err := c.addPipe(p, o, j, out)
 	if err != nil {
@@ -406,34 +409,22 @@ func (c *Conn) addPipe(p PipeIO, o PipeOptions, j core.JoinOptions, out *joinOut
 		if c.s.Now() >= j.Deadline {
 			return nil, ErrJoinTimeout
 		}
-		if aRun != nil {
-			if aRun.done || aRun.tx.ctx.Err() != nil {
-				return nil, context.Canceled
-			}
-			if err := aRun.tx.batch.Valid(); err != nil {
-				return nil, apiErr(err)
-			}
-			if !aRun.stillNeededLocked() {
-				aRun.finishLocked(ReasonNoLongerNeeded, nil, 0)
-				return nil, errRecoveryNoLongerNeeded
-			}
-		} else if !c.s.CanAcquireCarriers(pd.physical) {
-			return nil, ErrCarrierCapacity
+		if err := out.admitLocked(pd, &j); err != nil {
+			return nil, err
 		}
 		edge, err := nestPipe(c, a.outer)
 		if err != nil {
+			c.s.ReleaseCarriers(pd.physical)
 			return nil, err
 		}
 		pd.nest = edge
 		id, _, err := c.s.AddPipe(j)
 		if err != nil {
 			pd.nest.drop()
+			c.s.ReleaseCarriers(pd.physical)
 			return nil, apiErr(err)
 		}
 		if aRun != nil {
-			pd.physical = aRun.physical[out.index]
-			aRun.physical[out.index] = core.CarrierKeys{}
-			pd.physicalReserved = true
 			aRun.live++
 			pd.gs.afterIO = func() { c.locked(aRun.releaseLifeLocked) }
 			aRun.view.Attachments[out.index].Pipe = PipeID(id)
@@ -453,10 +444,9 @@ func (c *Conn) addPipe(p PipeIO, o PipeOptions, j core.JoinOptions, out *joinOut
 // JoinReady reports whether the maintenance target and join admission permit
 // dialing another pipe now: for a pool or an own redial loop, which dials
 // only when it may. Explicit AddPipe still follows the physical cap.
-func (a *ConnAdapter) JoinReady() bool { return (*Conn)(a).joinReady() }
-
-func (c *Conn) joinReady() bool {
-	if c == nil {
+func (a *ConnAdapter) JoinReady() bool {
+	c := (*Conn)(a)
+	if !c.ok() {
 		return false
 	}
 	return lockedValue(c, func() bool {
@@ -503,7 +493,7 @@ func Clear[T any]() Change[T] { return Change[T]{state: 2} }
 //     and DeadTimeout it turned suspect under.
 //   - QualityBand: set replaces the pipe's own band, the zero band
 //     turning the pipe's reports off; clear follows the session's
-//     (Conn.SetQualityBand). Nothing is sent. A pipe without an
+//     (Conn.Observation().SetQualityBand). Nothing is sent. A pipe without an
 //     outbound direction refuses either with ErrInvalidConfig.
 //
 // The fields fixed when the pipe is added (Direction, RecordMode, KeyGroup,
@@ -685,7 +675,7 @@ func (o *PipeOptions) apply(u PipeUpdate) {
 // as the zero Change, not as the value in force, which PipeStats reports.
 // The fields fixed when the pipe was created read the values it has:
 // Direction (from this endpoint's view), RecordMode (the mode chosen, also
-// when Config.RecordPolicy chose it), KeyGroup (the group of its Join, also
+// when Config.Security.RecordPolicy chose it), KeyGroup (the group of its Join, also
 // when AddPipe left it zero), FateGroup and Label. ReturnOnReply is what
 // AddPipe was given, so options read back and handed to the AddPipe of a
 // replacing pipe behave alike. It does not fail or wait, and once the pipe is
@@ -772,7 +762,8 @@ func (p *Pipe) Revalidate() error {
 
 // RevalidatePipes revalidates every live outbound pipe (after a network
 // change).
-func (c *Conn) RevalidatePipes() error {
+func (view Membership) RevalidatePipes() error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -838,21 +829,11 @@ func pipeErr(err error) error {
 	return apiErr(err)
 }
 
-// SetScheduler changes the session's send scheduling policy; it applies from
-// the next chunk. The session always has one: nil sets the default,
-// SchedulerAffinity. Streams that follow the session (Stream.SetScheduler
-// with nil) take the new policy too.
-func (c *Conn) SetScheduler(s Scheduler) {
-	if !c.ok() {
-		return
-	}
-	_ = c.SetDirectionalScheduler(DirectionSendOnly, s)
-}
-
-// SetDirectionalScheduler configures the send policy or the local receive
+// SetScheduler configures the send policy or the local receive
 // preference. The receive preference is neither sent to the peer nor used
 // for local sends. A nil policy selects SchedulerAffinity for the direction.
-func (c *Conn) SetDirectionalScheduler(dir Direction, s Scheduler) error {
+func (view Tuning) SetScheduler(dir Direction, s Scheduler) error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -885,19 +866,9 @@ func (c *Conn) setSendSchedulerLocked(s Scheduler) {
 	c.s.SetPolicy(s.policy())
 }
 
-// Scheduler returns the session's send scheduling policy: the
-// configured one until SetScheduler changes it. It does not fail or wait,
-// and answers on a closed session with the value it held last.
-func (c *Conn) Scheduler() Scheduler {
-	if !c.ok() {
-		return nil
-	}
-	s, _ := c.DirectionalScheduler(DirectionSendOnly)
-	return s
-}
-
-// DirectionalScheduler returns the configured policy for a single direction.
-func (c *Conn) DirectionalScheduler(dir Direction) (s Scheduler, err error) {
+// Scheduler returns the configured policy for a single direction.
+func (view Tuning) Scheduler(dir Direction) (s Scheduler, err error) {
+	c := view.c
 	if !c.ok() {
 		return nil, net.ErrClosed
 	}
@@ -1004,7 +975,7 @@ func (s InboundState) String() string {
 // relations between counts hold for their final values, not in every
 // snapshot. An absent field is its zero value: an estimate or duration
 // before the first sample, the fields that need acknowledgements when
-// ConnectionState shows pipe acknowledgement not in use, and every field
+// Info shows pipe acknowledgement not in use, and every field
 // of a direction the attachment does not have, whose state is then
 // OutboundNone or InboundNone.
 type PipeStats struct {
@@ -1016,7 +987,7 @@ type PipeStats struct {
 	RecordSplits shaping.RecordSplitStats
 	// Shaping are the account readings of the pipe's outbound attachment:
 	// its pipe accounts in full, and of each direction account what the
-	// pipe's own units paid (Conn.ShapingReadings sums the session).
+	// pipe's own units paid (Conn.Shaping().Readings sums the session).
 	Shaping shaping.Readings
 	// ReplaceBy is the scheduled make-before-break replacement time.
 	// It is zero when no replacement time is scheduled.
@@ -1250,7 +1221,8 @@ func (c *Conn) Pipes() []*Pipe {
 
 // PipeStats returns a snapshot of every attachment. A session without
 // multipath reports pipe 0.
-func (c *Conn) PipeStats() []PipeStats {
+func (view Observation) PipeStats() []PipeStats {
+	c := view.c
 	if !c.ok() {
 		return nil
 	}
@@ -1309,7 +1281,7 @@ func (c *Conn) pipeStats(pi core.PipeInfo) PipeStats {
 		AttachedFor: time.Duration(pi.AttachedFor), SuspectCount: pi.SuspectCount, FailureCount: pi.FailureCount,
 		Failure: pi.Failure, SendPriority: pi.SendPriority, SendPrioritySource: pi.PrioritySource,
 		Standby: pi.Standby, StandbySource: pi.StandbySource, Held: pi.Held, HeldBy: HoldSource(pi.HeldBy), HoldSettled: pi.HoldSettled,
-		MemberID: c.s.MemberOf(pi.ID), ReceivePriority: pi.ReceivePriority,
+		MemberID: MemberID(c.s.MemberOf(pi.ID)), ReceivePriority: pi.ReceivePriority,
 		ReceiveStandby: pi.ReceiveStandby, RequestSeq: pi.StatusSeq, Weight: pi.Weight,
 		InProbation: pi.InProbation, Revalidating: pi.Revalidating, Eligible: pi.Eligible,
 		Writable: pi.Writable, Saturated: pi.Saturated, RTTSource: pi.RTTSource, HasRTT: pi.HasRTT,
@@ -1402,28 +1374,14 @@ func (c *Conn) pipeModeLocked(id uint64) RecordMode {
 	return RecordMode(c.s.PipeMode(id))
 }
 
-// WeakestRecordMode is the session's protection: that of its weakest pipe, Unmanaged
-// included. A host can authorize by it.
-func (c *Conn) WeakestRecordMode() RecordMode {
-	if !c.ok() {
-		return 0
-	}
-	return lockedValue(c, func() RecordMode {
-		m, unmanaged := c.s.WeakestMode()
-		if unmanaged {
-			return RecordUnmanaged
-		}
-		return RecordMode(m)
-	})
-}
-
 // DeclareEndToEnd states that the host has proven pipe 0 end to end, for example with a
 // pinned certificate or an attestation over an exporter of its own label. It is local
 // and sends nothing. Until then a session whose first pipe is not on the secure carrier
 // has no join keys: local joins fail with ErrJoinPending and the peer's are held. The
 // library stops a host from forgetting or joining too early, not from declaring falsely.
 // A session on a secure first pipe needs no call, and one is a no-op.
-func (c *Conn) DeclareEndToEnd() {
+func (view Security) DeclareEndToEnd() {
+	c := view.c
 	if !c.ok() {
 		return
 	}
@@ -1441,3 +1399,42 @@ const (
 	// HoldPeer means the peer holds it; only the peer can release that hold.
 	HoldPeer = HoldSource(core.HoldPeer)
 )
+
+// reserveCarriersLocked charges each distinct physical carrier against
+// the current policy. A rejected layout keeps none of the references.
+func (c *Conn) reserveCarriersLocked(keys []core.CarrierKeys) error {
+	for i, k := range keys {
+		if !c.s.CanAcquireCarriers(k) {
+			for _, acquired := range keys[:i] {
+				c.s.ReleaseCarriers(acquired)
+			}
+			return ErrCarrierCapacity
+		}
+		c.s.AcquireCarriers(k)
+	}
+	return nil
+}
+
+// admitLocked transfers one reservation to the driver. Until binding,
+// setup owns rollback. Once bound the final IO release owns it.
+func (o *joinOutcome) admitLocked(pd *pipeDrv, j *core.JoinOptions) error {
+	if a := o.attempt; a != nil {
+		if a.done || a.tx.ctx.Err() != nil {
+			return context.Canceled
+		}
+		if err := a.tx.batch.Valid(); err != nil {
+			return apiErr(err)
+		}
+		if !a.stillNeededLocked() {
+			a.finishLocked(ReasonNoLongerNeeded, nil, 0)
+			return errRecoveryNoLongerNeeded
+		}
+		j.Reservation, j.Member = a.reserve, a.member
+		pd.physical = a.physical[o.index]
+		a.physical[o.index] = core.CarrierKeys{}
+	} else if err := o.c.reserveCarriersLocked([]core.CarrierKeys{pd.physical}); err != nil {
+		return err
+	}
+	pd.physicalReserved = true
+	return nil
+}

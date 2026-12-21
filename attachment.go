@@ -30,18 +30,17 @@ const (
 type attachment struct {
 	classification *core.ReaderFlight
 	*attachmentLife
-	ctx           context.Context
-	parentsEnded  func() bool
-	stopHandshake <-chan struct{} // Shutdown interrupts a bootstrap already negotiating at the drain cutoff
-	lim           *ListenerLimits // fixed with the pending slot
-	clock         setupClock      // every setup deadline of this carrier
-	policy        drainPolicy     // fixed at classification or split pairing
-	head          func(context.Context) error
-	pair          *attachment // aggregate physical lifetime after split pairing
-	boot          *bootstrap  // offered parameters and, once selected, the new session
-	pipe          PipeIO
-	identity      identitySource // the setup hooks' view of the carrier
-	state         atomic.Uint32
+	ctx          context.Context
+	parentsEnded func() bool
+	lim          *ListenerLimits // fixed with the pending slot
+	clock        setupClock      // every setup deadline of this carrier
+	policy       drainPolicy     // fixed at classification or split pairing
+	head         func(context.Context) error
+	pair         *attachment // aggregate physical lifetime after split pairing
+	boot         *bootstrap  // offered parameters and, once selected, the new session
+	pipe         PipeIO
+	identity     identitySource // the setup hooks' view of the carrier
+	state        atomic.Uint32
 }
 
 // Only the shared release state follows the carrier into active I/O.

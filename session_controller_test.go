@@ -17,11 +17,11 @@ import (
 
 func testChange(t *testing.T, c *Conn, add []MemberSpec, drain ...MemberID) *CapacityChange {
 	t.Helper()
-	v, err := c.Capacity()
+	v, err := c.Membership().Capacity()
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx, err := c.BeginChange(t.Context(), ChangeRequest{PolicyRevision: v.PolicyRevision, Observed: v.Observed, Add: add, Drain: drain})
+	tx, err := c.Membership().BeginChange(t.Context(), ChangeRequest{PolicyRevision: v.PolicyRevision, Observed: v.Observed, Add: add, Drain: drain})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func (l *testCarrierLane) PhysicalCarrier() any { return l.physical }
 func TestCapacitySharesPhysicalConnectionAcrossLanes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
-		cfg.SessionPolicy.Limits.LocalCarriers = 2
+		cfg.Multipath.LocalCarriers = 2
 		e := newMemMPEnv(t, cfg, mpConfig())
 		tx := testChange(t, e.client, []MemberSpec{{Attachments: []AttachmentSpec{{Directions: Send}, {Directions: Receive}}}})
 		shared := new(int)
@@ -111,7 +111,7 @@ func TestCapacitySharesPhysicalConnectionAcrossLanes(t *testing.T) {
 		if _, err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		if v, err := e.client.Capacity(); err != nil || v.LocalCarriers != 2 || v.OwnAttachments != 3 {
+		if v, err := e.client.Membership().Capacity(); err != nil || v.LocalCarriers != 2 || v.OwnAttachments != 3 {
 			t.Fatalf("two lanes on one physical connection: %+v, %v", v, err)
 		}
 		for i, id := range r.Pipes {
@@ -124,7 +124,7 @@ func TestCapacitySharesPhysicalConnectionAcrossLanes(t *testing.T) {
 			}
 			synctest.Wait()
 			want := 2 - i
-			if v, err := e.client.Capacity(); err != nil || v.LocalCarriers != want {
+			if v, err := e.client.Membership().Capacity(); err != nil || v.LocalCarriers != want {
 				t.Fatalf("after retiring lane %d: %+v, %v, want %d physical connections", id, v, err, want)
 			}
 		}
@@ -135,7 +135,7 @@ func TestControllerBootstrapStagger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := timeshim.NewFake(time.Now())
 		domain := NewClockDomain(clk)
-		cfg := &Config{ClockDomain: domain}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: domain}}
 		lst := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = lst.Close() }()
 		ln := netx.NewChanListener(nil, 0)
@@ -151,12 +151,12 @@ func TestControllerBootstrapStagger(t *testing.T) {
 		}()
 		firstStarted, secondStarted, late := make(chan struct{}), make(chan struct{}), newCountingCarrier()
 		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: domain, Candidates: []Candidate{
-			{ID: "first", CacheKey: "first", Kind: CarrierRaw, CanStart: true, Open: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+			{ID: "first", CacheKey: "first", Kind: CarrierRaw, CanStart: true, Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 				close(firstStarted)
 				<-ctx.Done()
 				return []PipeIO{{R: late, W: late}}, nil
 			}},
-			{ID: "second", CacheKey: "second", Kind: CarrierRaw, CanStart: true, Open: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+			{ID: "second", CacheKey: "second", Kind: CarrierRaw, CanStart: true, Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 				close(secondStarted)
 				if req.Stage != OpenBootstrap || len(req.Layout) != 1 || req.Layout[0].Directions != Both {
 					return nil, errors.New("wrong bootstrap layout")
@@ -210,17 +210,17 @@ func TestPeerMemberRevocationDrains(t *testing.T) {
 		server := mpConfig()
 		e := newMemMPEnv(t, mpConfig(), server)
 		r := testMember(t, e, "peer", Both)
-		id, err := e.server.MemberOf(r.Pipes[0])
+		id, err := e.server.Membership().MemberOf(r.Pipes[0])
 		if err != nil {
 			t.Fatal(err)
 		}
-		policy := server.SessionPolicy
+		policy := server.Multipath.policy()
 		policy.Revision++
 		policy.RevokeJoinAuthorization = true
-		if err := e.server.SetSessionPolicy(policy); err != nil {
+		if err := e.server.Membership().SetSessionPolicy(policy); err != nil {
 			t.Fatal(err)
 		}
-		v, err := e.server.Capacity()
+		v, err := e.server.Membership().Capacity()
 		if err != nil || v.Covered != Both {
 			t.Fatalf("revocation lost bootstrap coverage: %+v, %v", v, err)
 		}
@@ -235,22 +235,22 @@ func TestPeerMemberRevocationDrains(t *testing.T) {
 func TestControllerRecoveryRacesAlternativesInOneBatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.ResumeTimeout = time.Minute
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.ResumeTimeout = time.Minute
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		first, second := make(chan OpenRequest, 1), make(chan OpenRequest, 1)
 		permitWinner := make(chan struct{})
 		candidates := []Candidate{
-			{ID: "first", CacheKey: "first", Kind: CarrierRaw, Attachments: []AttachmentSpec{{Directions: Send}},
-				Open: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
+			{ID: "first", CacheKey: "first", Kind: CarrierRaw, Layout: []AttachmentSpec{{Directions: Send}},
+				Opener: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 					first <- r
 					<-ctx.Done()
 					return nil, ctx.Err()
 				}},
-			{ID: "standby", CacheKey: "standby", Kind: CarrierRaw, Standby: true, Attachments: []AttachmentSpec{{Directions: Send}},
-				Open: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
+			{ID: "standby", CacheKey: "standby", Kind: CarrierRaw, Standby: true, Layout: []AttachmentSpec{{Directions: Send}},
+				Opener: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 					second <- r
 					select {
 					case <-ctx.Done():
@@ -260,12 +260,12 @@ func TestControllerRecoveryRacesAlternativesInOneBatch(t *testing.T) {
 					}
 				}},
 		}
-		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: client.ClockDomain, Candidates: candidates})
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain, Candidates: candidates})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = ctl.Close(); <-ctl.Done() }()
-		control, err := ctl.Manage(env.client, SessionTarget{})
+		control, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -317,8 +317,8 @@ func TestControllerRecoveryRacesAlternativesInOneBatch(t *testing.T) {
 func TestControllerRecoveryWithdrawnWhenExternalCarrierFillsNeed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.ResumeTimeout = time.Minute
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.ResumeTimeout = time.Minute
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -326,19 +326,19 @@ func TestControllerRecoveryWithdrawnWhenExternalCarrierFillsNeed(t *testing.T) {
 		unblock := sync.OnceFunc(func() { close(release) })
 		late := newCountingCarrier()
 		candidate := Candidate{ID: "repair", CacheKey: "repair", Kind: CarrierRaw,
-			Attachments: []AttachmentSpec{{Directions: Send}},
-			Open: func(context.Context, OpenRequest) ([]PipeIO, error) {
+			Layout: []AttachmentSpec{{Directions: Send}},
+			Opener: func(context.Context, OpenRequest) ([]PipeIO, error) {
 				close(started)
 				<-release
 				return []PipeIO{late.pipe()}, nil
 			}}
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: client.ClockDomain})
-		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: client.ClockDomain, Cache: cache, Candidates: []Candidate{candidate}})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: client.Runtime.ClockDomain})
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{candidate}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { unblock(); _ = ctl.Close(); <-ctl.Done() }()
-		control, err := ctl.Manage(env.client, SessionTarget{})
+		control, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -355,7 +355,7 @@ func TestControllerRecoveryWithdrawnWhenExternalCarrierFillsNeed(t *testing.T) {
 		var liveBatch bool
 		env.client.peek(func() { liveBatch = control.batch != nil || len(env.client.activeChanges()) != 0 })
 		for _, m := range v.Capacity.Members {
-			if m.ID == a.member.ID {
+			if m.ID == MemberID(a.member.ID) {
 				t.Fatal("withdrawn provisional member remains in the session")
 			}
 		}

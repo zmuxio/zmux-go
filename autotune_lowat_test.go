@@ -48,7 +48,7 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 	clock := timeshim.NewFake(time.Now())
 	receiver := &virtualTCPDelay{Conn: b, clock: clock, enabled: true}
 	ccfg, scfg := mpConfig(), mpConfig()
-	scfg.ClockDomain = NewClockDomain(clock)
+	scfg.Runtime.ClockDomain = NewClockDomain(clock)
 	closeCarrier := func() { _ = a.Close(); _ = b.Close() }
 	defer closeCarrier()
 	stop := context.AfterFunc(ctx, closeCarrier)
@@ -62,7 +62,7 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 		s, err := startServerNoListener(ctx, NetPipe(receiver), scfg)
 		server <- result{s, err}
 	}()
-	c, err := Client(ctx, a, ccfg)
+	c, err := Start(ctx, NetPipe(a), RoleClient, ccfg)
 	r := <-server
 	defer func() {
 		for _, conn := range []*Conn{c, r.conn} {
@@ -127,7 +127,7 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 		}
 	})
 
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 	if _, err := st.Write(burst); err != nil {
 		t.Fatal(err)
 	}
-	as, err := s.AcceptStream(ctx)
+	as, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 		}
 	}
 	if w := as.Stats().RecvWindow; w <= 256<<10 {
-		t.Fatalf("receive window stayed at %d; pipes %+v", w, s.PipeStats())
+		t.Fatalf("receive window stayed at %d; pipes %+v", w, s.Observation().PipeStats())
 	}
 	if initial, limit := as.ReceiveWindow(); initial != 256<<10 || limit != 0 {
 		t.Fatalf("receive window setting %d %d after auto-tuning, want 262144 0", initial, limit)

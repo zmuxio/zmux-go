@@ -187,13 +187,22 @@ func (q *fifo[T]) reclaim() {
 	}
 }
 
-// TrimIdleWriter drops only empty workspaces when the driver retires an
-// idle writer. Other lanes may still be busy. Neither ACK evidence nor
-// retained frames can be discarded merely because a writer is parked.
+// ParkWriter returns optional paid capacity before a blocking wait.
+// The last ACK can arrive later and completes the same cleanup.
+func (s *Session) ParkWriter(pipe, lane uint64) {
+	if s.observationBytes != 0 || s.history != nil {
+		s.trimWriter(pipe, lane, false)
+	}
+}
+
 func (s *Session) TrimIdleWriter(pipe, lane uint64) {
 	if len(s.events) == 0 {
 		s.events = nil
 	}
+	s.trimWriter(pipe, lane, true)
+}
+
+func (s *Session) trimWriter(pipe, lane uint64, retire bool) {
 	p := s.pipe(pipe)
 	if p == nil || p.out == nil {
 		return
@@ -201,10 +210,13 @@ func (s *Session) TrimIdleWriter(pipe, lane uint64) {
 	p.out.snd.sampleSpace.park(s, &p.out.snd.samples)
 	p.out.snd.deliverySpace.park(s, &p.out.snd.deliveryEnds)
 	if l := p.out.lane(lane); l != nil {
-		if l.log.n == 0 && l.frozen == nil {
+		if l.log.n == 0 && l.frozen == nil && (retire || l.log.optional()) {
 			l.log.release()
 		}
 		l.activitySpace.park(s, &l.activity)
+		if !retire {
+			return
+		}
 		if l.answers.n == 0 {
 			l.answers.reclaim()
 		}
@@ -214,20 +226,32 @@ func (s *Session) TrimIdleWriter(pipe, lane uint64) {
 	}
 }
 
+func (m *recvMemory) trimSpare() {
+	if m.recvIndex == nil {
+		return
+	}
+	pieces := int64(m.spareCount) * piecesCost
+	cost := pieces + int64(m.nfree)*pieceCost + int64(m.nrootFree)*rootCost
+	m.spare, m.free, m.rootFree = nil, nil, nil
+	m.spareCount, m.nfree, m.nrootFree = 0, 0, 0
+	m.piecesBytes -= uint64(pieces)
+	if x := m.receiptSpare; x != nil {
+		m.receiptSpare = nil
+		meta := indexCost + int64(cap(x.runs))*runCost
+		m.pageMeta -= uint64(meta)
+		cost += meta
+	}
+	if cost != 0 && m.account != nil {
+		m.account.memory.adjust(-cost)
+	}
+}
+
 // A single pressure edge trims even stores that have not yet fallen below
 // the normal low water mark. A batch owned by a carrier is never touched.
 func (s *Session) trimPeak() {
 	pagePools.Clear()
 	s.trimStreams(true)
-	if s.conn.rx.recvIndex != nil {
-		n := s.conn.rx.spareCount
-		s.conn.rx.spare, s.conn.rx.spareCount = nil, 0
-		s.conn.rx.pricePieces(-int64(n) * piecesCost)
-		if x := s.conn.rx.receiptSpare; x != nil {
-			s.conn.rx.receiptSpare = nil
-			s.conn.rx.receiptCost(-indexCost - int64(cap(x.runs))*runCost)
-		}
-	}
+	s.conn.rx.trimSpare()
 	if s.streamQueues != nil {
 		for i := range s.acceptQ {
 			s.acceptQ[i].reclaim()

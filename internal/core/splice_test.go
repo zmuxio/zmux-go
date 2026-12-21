@@ -278,7 +278,8 @@ func TestSpliceCapsuleDecisionUsesCarrierLimit(t *testing.T) {
 			p.out.lanes[0].info.TLS = tc.tls
 			st := s.newStream(true, false)
 			limit, known := s.streamDatagramStructuralLimit(st, 0)
-			if want := s.StreamMaxDatagramPayload(st, 0); !known || limit <= 0 || limit > want+7 {
+			s.refreshDatagramCeiling()
+			if want := s.DatagramCeiling(st, 0); !known || limit <= 0 || limit > want+7 {
 				t.Fatalf("limit %d known=%v, stream max %d", limit, known, want)
 			}
 			if tc.tls && limit >= wire.DefaultMaxRecordSize {
@@ -292,5 +293,113 @@ func TestSpliceCapsuleDecisionUsesCarrierLimit(t *testing.T) {
 				t.Fatal("a datagram at the limit was converted")
 			}
 		})
+	}
+}
+
+func TestSplicePeekFullBudget(t *testing.T) {
+	cfg := DefaultConfig()
+	b := NewBudget(32 << 20)
+	cfg.Budget = b
+	s := admitBudgetSession(t, cfg)
+	s.exchange = awaitingLocal
+	data := bytes.Repeat([]byte{2}, 16<<10)
+	if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: 1, Data: data}); err != nil {
+		t.Fatal(err)
+	}
+	src := s.streams[1]
+	dst := capacitySession()
+	dst.cfg.Budget = b
+	dst.sendMemory = newBudgetAllowance(b, 0)
+	out := dst.newStream(true, true)
+	defer out.snd.q.drop()
+	if !b.SetLimit(b.Used()) {
+		t.Fatal(b.Snapshot())
+	}
+	if n, err := dst.WritableRoom(out); n != 0 || err != nil {
+		t.Fatal(n, err)
+	}
+	v, copied := s.PeekSplice(src, 0, len(data), RecvBlockSize)
+	if copied || v.Len() != len(data) {
+		t.Fatal(copied, v.Len())
+	}
+	v.Buf.ReleaseLoan()
+	if s.Readable(src) != uint64(len(data)) || s.CommitSplice(src, 1, 1) {
+		t.Fatal("peek consumed input")
+	}
+	v, copied = s.PeekSplice(src, 0, len(data), RecvBlockSize)
+	if copied || v.Len() != len(data) {
+		t.Fatal(copied, v.Len())
+	}
+	defer v.Buf.ReleaseLoan()
+	dst.SetSendBuffer(out, 16<<10)
+	if n, err := dst.WriteChunk(out, v.Bytes()[:57], v.Buf, false); n != 57 || err != nil || !s.CommitSplice(src, 0, n) {
+		t.Fatal(n, err)
+	}
+	if s.CommitSplice(src, 0, 1) || s.SpliceReadState(src).Offset != 57 || s.Readable(src) != uint64(len(data)-57) {
+		t.Fatal("stale prefix")
+	}
+	if out.snd.q.segs[0].rb != v.Buf {
+		t.Fatal("same-domain prefix copied")
+	}
+}
+
+func TestSplicePackedPeek(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Budget = NewBudget(16 << 20)
+	s := admitBudgetSession(t, cfg)
+	s.exchange = awaitingLocal
+	if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: 1, Data: []byte("abc")}); err != nil {
+		t.Fatal(err)
+	}
+	st := s.streams[1]
+	v, copied := s.PeekSplice(st, 0, 3, 2)
+	if !copied || string(v.Bytes()) != "ab" || cap(v.Buf.B) != 2 {
+		t.Fatal(copied, v)
+	}
+	v.Buf.Unref()
+	var buf [3]byte
+	if n, _, err := s.Read(st, buf[:]); n != 3 || string(buf[:]) != "abc" || err != nil {
+		t.Fatal(n, err)
+	}
+}
+
+func TestDatagramGroupSingleOffer(t *testing.T) {
+	s, _, _ := quietWriterPipes()
+	s.feat.Family = true
+	s.peerMaxDgram, s.gates.MaxDatagram = 100, 100
+	s.loc[0].limit = 1
+	st := s.newStream(true, true)
+	b := NewBudget(1 << 20)
+	s.cfg.Budget = b
+	s.datagramMemory = newBudgetAllowance(b, 0)
+	held := uint64(1 << 16)
+	if !b.TryCharge(held) || !b.SetLimit(held) {
+		t.Fatal(b.Snapshot())
+	}
+	items := []DatagramGroupMember{{Payload: []byte("a")}, {Payload: []byte("bc")}}
+	var wait *BudgetWait
+	r := DatagramRequest{Stream: st, At: s.now, Funding: &wait}
+	if class, err := s.AdmitDatagramGroup(r, items); class != DatagramRefused || !errors.Is(err, ErrMemoryBudget) || wait == nil || st.idSet || b.Used() != held || s.dg.sendCount != 0 {
+		t.Fatal(class, err, b.Snapshot())
+	}
+	need := wait.need
+	b.Release(need - 1)
+	if wait.Ready() {
+		t.Fatal("partial offer")
+	}
+	b.Release(1)
+	if !wait.Ready() {
+		t.Fatal("missing whole offer")
+	}
+	r.BeginFunding()
+	class, err := s.AdmitDatagramGroup(r, items)
+	r.EndFunding()
+	if err != nil || class != DatagramQueued || b.Used() != held || s.dg.sendCount != 2 || wait != nil {
+		t.Fatal(class, err, b.Snapshot())
+	}
+	s.closeDatagramSends()
+	b.Release(held - need)
+	if b.Used() != 0 {
+		t.Fatal(b.Snapshot())
 	}
 }

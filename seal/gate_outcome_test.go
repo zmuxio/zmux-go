@@ -121,8 +121,8 @@ func TestSessionHandshakeStartsAtCommit(t *testing.T) {
 	// Commit also outlasts the entire first-record interval. Both
 	// clocks must still have their full interval when Seal returns.
 	lc := &zmux.ListenerConfig{
-		WrapPipe: &f.server, FirstRecordTimeout: 250 * time.Millisecond, HandshakeTimeout: 500 * time.Millisecond,
-		Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)},
+		WrapPipe: &f.server, Limits: zmux.ListenerLimits{FirstRecordTimeout: 250 * time.Millisecond, HandshakeTimeout: 500 * time.Millisecond},
+		Config: &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}},
 	}
 	l, addr := listen(t, ctx, lc)
 	p, err := seal.Establish(ctx, zmux.NetPipe(dial(t, addr)), &f.client)
@@ -219,8 +219,8 @@ func TestBootstrapDeadlineBeforeGateCommit(t *testing.T) {
 		clk.Advance(time.Second)
 		return true
 	}
-	lc := &zmux.ListenerConfig{WrapPipe: &f.server, HandshakeTimeout: time.Second,
-		Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}}
+	lc := &zmux.ListenerConfig{WrapPipe: &f.server, Limits: zmux.ListenerLimits{HandshakeTimeout: time.Second},
+		Config: &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}}}
 	l, err := zmux.NewListener(lc)
 	if err != nil {
 		t.Fatal(err)

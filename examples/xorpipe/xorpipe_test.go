@@ -72,12 +72,14 @@ func newServer(t *testing.T) *server {
 }
 
 func clientConfig() *zmux.Config {
-	return &zmux.Config{EarlyData: zmux.EarlyData{HoldFirstFlight: true}}
+	return &zmux.Config{Security: zmux.SecurityConfig{EarlyData: zmux.EarlyData{
+
+		// session dials the server through the transform with nonce, sends hello
+		// on a stream opened before the first flight is released, and returns
+		// the sessions, the carrier and what the server read from that stream.
+		HoldFirstFlight: true}}}
 }
 
-// session dials the server through the transform with nonce, sends hello
-// on a stream opened before the first flight is released, and returns
-// the sessions, the carrier and what the server read from that stream.
 func session(t *testing.T, ctx context.Context, s *server, nonce [8]byte, hello []byte) (c, sc *zmux.Conn, rc *recConn, got []byte) {
 	t.Helper()
 	nc, err := net.Dial("tcp", s.addr)
@@ -90,7 +92,7 @@ func session(t *testing.T, ctx context.Context, s *server, nonce [8]byte, hello 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close(); _ = c.Wait() })
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,13 +100,13 @@ func session(t *testing.T, ctx context.Context, s *server, nonce [8]byte, hello 
 		t.Fatal(err)
 	}
 	_ = st.Close()
-	c.ReleaseFirstFlight()
+	c.Security().ReleaseFirstFlight()
 	sc, err = s.lst.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sc.Close(); _ = sc.Wait() })
-	ss, err := sc.AcceptStream(ctx)
+	ss, err := sc.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +186,7 @@ func TestPlainNextToTransform(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := zmux.Client(ctx, nc, &zmux.Config{})
+	c, err := zmux.Start(ctx, zmux.NetPipe(nc), zmux.RoleClient, &zmux.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,13 +204,13 @@ func TestPlainNextToTransform(t *testing.T) {
 func echo(t *testing.T, ctx context.Context, c, s *zmux.Conn) {
 	t.Helper()
 	go func() {
-		st, err := s.AcceptStream(ctx)
+		st, err := s.AcceptBi(ctx)
 		if err == nil {
 			_, _ = io.Copy(st, st)
 			_ = st.Close()
 		}
 	}()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

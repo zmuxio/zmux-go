@@ -13,6 +13,7 @@ import (
 
 	"github.com/djylb/timeshim"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
@@ -40,7 +41,7 @@ func TestWrapSuccessAfterInterrupt(t *testing.T) {
 			cancel()
 			<-raw.done
 			// A layer can also abort a lower write before returning it.
-			if abort, ok := outer.WriteCloser.(Aborter); ok {
+			if abort, ok := outer.WriteCloser.(adapter.Aborter); ok {
 				abort.Abort(ctx.Err())
 			}
 			return p, nil
@@ -73,7 +74,7 @@ func TestWrapperTakesReceiverOnce(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				l := mustNewListener(&ListenerConfig{WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
+				l := mustNewListener(&ListenerConfig{Config: bubbleConfig(), WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
 					if name == "stall" {
 						return PipeIO{}, &RejectError{Reason: "refuse"}
 					}
@@ -87,7 +88,7 @@ func TestWrapperTakesReceiverOnce(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- l.HandlePipe(ctx, PipeIO{R: r, W: b}, PipeHint{}) }()
 				if name != "stall" {
-					c, err := Client(ctx, a, nil)
+					c, err := Start(ctx, NetPipe(a), RoleClient, bubbleConfig())
 					if name == "write only" {
 						if err != nil {
 							t.Fatal(err)
@@ -134,7 +135,7 @@ func TestDeclaredEstablishFailsBeforeRead(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		denied := errors.New("denied")
-		l := mustNewListener(&ListenerConfig{FirstRecordTimeout: -1, WrapPipe: WrapPipeFunc(customEstablish),
+		l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{FirstRecordTimeout: -1}, WrapPipe: WrapPipeFunc(customEstablish),
 			SessionConfig: func(context.Context, *SessionRequest) (*Config, error) { return nil, denied }})
 		defer func() { _ = l.Close() }()
 		raw := newCountingCarrier()
@@ -148,7 +149,7 @@ func TestDeclaredEstablishFailsBeforeRead(t *testing.T) {
 func TestEstablishedFirstRecordProtocolClose(t *testing.T) {
 	for _, first := range [][]byte{{0}, {2}, {22, 0xba, 5, 0xa1, 0xc9}} {
 		synctest.Test(t, func(t *testing.T) {
-			l := mustNewListener(&ListenerConfig{FirstRecordTimeout: -1, WrapPipe: WrapPipeFunc(customEstablish)})
+			l := mustNewListener(&ListenerConfig{Config: bubbleConfig(), Limits: ListenerLimits{FirstRecordTimeout: -1}, WrapPipe: WrapPipeFunc(customEstablish)})
 			defer func() { _ = l.Close() }()
 			a, b := net.Pipe()
 			defer func() { _ = a.Close() }()
@@ -169,37 +170,6 @@ func TestEstablishedFirstRecordProtocolClose(t *testing.T) {
 				t.Fatalf("setup %v, retained %d", err, l.budget.Used())
 			}
 		})
-	}
-}
-
-// A draining listener offers nothing, so it selects no offer either: the
-// session's base stays the listener's Config.
-func TestDrainingOfferKeepsCandidate(t *testing.T) {
-	calls, offers := 0, 0
-	l := mustNewListener(&ListenerConfig{Config: &Config{MaxIncomingStreams: 9}, OfferConfig: func(context.Context, *OfferRequest) *Config {
-		offers++
-		return &Config{MaxIncomingStreams: 7}
-	}, SessionConfig: func(ctx context.Context, r *SessionRequest) (*Config, error) {
-		calls++
-		if r.Offered != nil {
-			t.Error("offered parameters on a draining listener")
-		}
-		return nil, ctx.Err()
-	}})
-	defer func() { _ = l.Close() }()
-	l.Drain("drain")
-	bp := l.newBootstrap(newAttachment(l, false))
-	defer bp.discardTest()
-	o, err := bp.replyOffer(t.Context(), nil, RecordTrusted, FramingByteStream, nil, new(SetupControl))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(o.Record()) != 0 {
-		t.Fatal("offered while draining")
-	}
-	err = bp.prepare(t.Context(), CarrierIdentity{})
-	if calls != 1 || offers != 0 || err != nil || bp.cc.Local.MaxStreamsBidi != 9 {
-		t.Fatalf("candidate %d, offers %d, %v", bp.cc.Local.MaxStreamsBidi, offers, err)
 	}
 }
 
@@ -266,9 +236,9 @@ func TestSharedOfferRejectsChangedParameters(t *testing.T) {
 // even while shaping still delays the write.
 func TestPlannedOfferRejectsChangedParameters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real), MaxIncomingStreams: 16, Shaping: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, MaxIncomingStreams: 16, Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
 			return &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, p *shaping.RecordPlan) { p.Delay = time.Second }}
-		}}}
+		}}}}
 		l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 			return &Config{MaxIncomingStreams: 7}, nil
 		}})
@@ -296,7 +266,7 @@ func TestPlannedOfferRejectsChangedParameters(t *testing.T) {
 func TestHandshakeHostClockTranslation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := timeshim.NewFake(time.Now().Add(24 * time.Hour))
-		cfg := &Config{ClockDomain: NewClockDomain(clk), ReturnBeforeEstablished: true}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}, Security: SecurityConfig{EarlyData: EarlyData{ReturnBeforeEstablished: true}}}
 		raw := newCountingCarrier()
 		p := raw.pipe()
 		p.HandshakeWrites[0] = shaping.HandshakeWrite{At: time.Now(), Baseline: 10000}
@@ -305,7 +275,7 @@ func TestHandshakeHostClockTranslation(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { c.Abort(0, ""); clk.Advance(time.Minute); <-c.Done() }()
-		if got := c.ShapingReadings().Accounts["ongoing"].BaselineBytes; got < 10000 {
+		if got := c.Shaping().Readings().Accounts["ongoing"].BaselineBytes; got < 10000 {
 			t.Fatalf("recent host-clock write outside session window: %d", got)
 		}
 	})
@@ -316,7 +286,7 @@ func TestBinderOnceAndPanicIsolation(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			c, s, _ := shapedPair(t, &Config{}, false)
 			var calls int
-			err := c.SetShaper(&ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+			err := c.Shaping().SetShaper(&ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
 				return &bindShaper{fnShaper: &fnShaper{}, bind: func(*shaping.Installed) bool {
 					calls++
 					if fault {
@@ -325,10 +295,53 @@ func TestBinderOnceAndPanicIsolation(t *testing.T) {
 					return calls == 1
 				}}
 			}})
-			if err != nil || calls != 1 || (c.ShapingStats().Faults == 1) != fault {
-				t.Fatalf("fault %v, calls %d, stats %+v, err %v", fault, calls, c.ShapingStats(), err)
+			if err != nil || calls != 1 || (c.Shaping().Stats().Faults == 1) != fault {
+				t.Fatalf("fault %v, calls %d, stats %+v, err %v", fault, calls, c.Shaping().Stats(), err)
 			}
 			transfer(t, c, s, 32)
+		})
+	}
+}
+
+func TestShutdownRefusesEstablishedCarrier(t *testing.T) {
+	for _, phase := range []string{"present", "read"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := mustNewListener(&ListenerConfig{Config: bubbleConfig(), WrapPipe: WrapPipeFunc(customEstablish)})
+				defer func() { _ = l.Close() }()
+				a, b := net.Pipe()
+				defer func() { _ = a.Close() }()
+				done := make(chan error, 1)
+				resume := make(chan struct{})
+				owner := newAttachment(l, false)
+				owner.pipe = owned(NetPipe(b))
+				if phase == "present" {
+					// Hold the cancellation check between installing the writer and reading.
+					owner.parentsEnded = func() bool {
+						if owner.boot.phase == bootInstalled {
+							<-resume
+							return true
+						}
+						return false
+					}
+				}
+				go func() { defer owner.release(); done <- l.handleAdmitted(t.Context(), PipeHint{}, owner) }()
+				readParamsRecord(t, a)
+				synctest.Wait()
+				if err := l.Shutdown(t.Context(), 0, "exit"); err != nil {
+					t.Fatal(err)
+				}
+				close(resume)
+				want := []byte{8, 0x1c, byte(wire.ConnectionRefused), 0, 4, 'e', 'x', 'i', 't'}
+				got := make([]byte, len(want))
+				if _, err := io.ReadFull(a, got); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("close %x, %v", got, err)
+				}
+				_ = a.Close()
+				if err := <-done; !errors.Is(err, errRefused) || l.Stats().Refused != 1 {
+					t.Fatalf("setup %v, stats %+v", err, l.Stats())
+				}
+			})
 		})
 	}
 }

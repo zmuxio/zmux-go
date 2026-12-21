@@ -27,7 +27,7 @@ func TestNestedSession(t *testing.T) {
 	}
 	srv := make(chan res, 1)
 	go func() {
-		st, err := os.AcceptStream(ctx)
+		st, err := os.AcceptBi(ctx)
 		if err != nil {
 			srv <- res{nil, err}
 			return
@@ -61,14 +61,14 @@ func TestNestedSession(t *testing.T) {
 	msg := make([]byte, 8<<20) // the outer stream references the nested blocks
 	_, _ = rand.Read(msg)
 	go func() {
-		s, err := ns.AcceptStream(ctx)
+		s, err := ns.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
 		_, _ = io.Copy(s, s)
 		_ = s.Close()
 	}()
-	s, err := nc.OpenStreamSync(ctx)
+	s, err := nc.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestNestedLaneCredit(t *testing.T) {
 		defer cancel()
 		var app []*Stream
 		for {
-			s, err := c.OpenStream()
+			s, err := c.TryOpenBi()
 			if err != nil {
 				break
 			}
@@ -152,7 +152,7 @@ func TestNestedLaneCredit(t *testing.T) {
 		}
 		opened := make(chan *Stream, 1)
 		go func() {
-			s, _ := c.OpenStreamSync(ctx)
+			s, _ := c.OpenBi(ctx)
 			opened <- s
 		}()
 		synctest.Wait()
@@ -187,7 +187,7 @@ func TestStreamPipeLocalOpen(t *testing.T) {
 	}
 	srv := make(chan res, 1)
 	go func() {
-		st, err := os.AcceptStream(ctx)
+		st, err := os.AcceptBi(ctx)
 		if err != nil {
 			srv <- res{err: err}
 			return
@@ -195,7 +195,7 @@ func TestStreamPipeLocalOpen(t *testing.T) {
 		c, err := Start(ctx, StreamPipe(st), RoleServer, nil)
 		srv <- res{c: c, info: st.Preamble(), err: err}
 	}()
-	s, err := oc.OpenStreamSync(ctx)
+	s, err := oc.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,14 +223,14 @@ func TestStreamPipeLocalOpen(t *testing.T) {
 		t.Fatalf("OPEN_INFO = %q", r.info)
 	}
 	go func() {
-		st, err := r.c.AcceptStream(ctx)
+		st, err := r.c.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
 		_, _ = io.Copy(st, st)
 		_ = st.Close()
 	}()
-	ns, err := nc.OpenStreamSync(ctx)
+	ns, err := nc.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestPreamblePriority(t *testing.T) {
 	oc, os := pair(t, a, b, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	s, err := oc.OpenStreamSync(ctx)
+	s, err := oc.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,19 +255,19 @@ func TestPreamblePriority(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = s.Write([]byte("x"))
-	r, err := os.AcceptStream(ctx)
+	r, err := os.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if u, inc, ok := r.PreamblePriority(); !ok || u != UrgencyHighest || !inc {
 		t.Fatalf("PreamblePriority = %v %v %v", u, inc, ok)
 	}
-	s2, err := oc.OpenStreamSync(ctx)
+	s2, err := oc.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = s2.Write([]byte("y"))
-	r2, err := os.AcceptStream(ctx)
+	r2, err := os.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

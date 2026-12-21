@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -91,27 +90,28 @@ func (ctl *SessionController) Open(ctx context.Context, cfg *Config, initial Ses
 		return nil, nil, net.ErrClosed
 	}
 	cfg = cfg.Clone()
-	if cfg.ClockDomain != nil && cfg.ClockDomain.resolved() != ctl.opts.ClockDomain.resolved() {
+	if cfg.Runtime.ClockDomain != nil && cfg.Runtime.ClockDomain.resolved() != ctl.opts.ClockDomain.resolved() {
 		return nil, nil, ErrClockDomainMismatch
 	}
 	target, err := ctl.validateTarget(initial)
 	if err != nil {
 		return nil, nil, err
 	}
-	cfg.ClockDomain = ctl.opts.ClockDomain
-	cfg.EarlyData, cfg.ReturnBeforeEstablished = EarlyData{}, false
-	c, err := ctl.openBootstrap(ctx, cfg)
+	cfg.Runtime.ClockDomain = ctl.opts.ClockDomain
+	cfg.Timeouts.HandshakeTimeout = cfg.handshakeTimeout()
+	cfg.Security.EarlyData, cfg.Security.EarlyData.ReturnBeforeEstablished = EarlyData{}, false
+	c, err := ctl.openBootstrap(ctx, cfg, target.Credential)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !c.ConnectionState().Multipath {
+	if !c.Info().Multipath {
 		if hasSessionTarget(target) {
 			c.Abort(0, "multipath not negotiated")
 			return nil, nil, ErrNotNegotiated
 		}
 		return c, nil, nil
 	}
-	sc, err := ctl.Manage(c, target)
+	sc, err := ctl.Manage(c, target, ManageOptions{})
 	if err != nil {
 		c.Abort(0, "controller setup")
 		return nil, nil, err
@@ -119,7 +119,7 @@ func (ctl *SessionController) Open(ctx context.Context, cfg *Config, initial Ses
 	return c, sc, nil
 }
 
-func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*Conn, error) {
+func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config, credential CarrierCredential) (*Conn, error) {
 	var demand controllerDemand
 	ctl.mu.Lock()
 	if ctl.closed {
@@ -132,8 +132,8 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 		return nil, err
 	}
 	defer ctl.dropDemand(&demand)
-	clk := cfg.ClockDomain.clockSource()
-	setup, cancel := timeshim.WithTimeout(ctx, clk, cfg.handshakeTimeout())
+	clk := cfg.Runtime.ClockDomain.clockSource()
+	setup, cancel := timeshim.WithTimeout(ctx, clk, cfg.Timeouts.HandshakeTimeout)
 	defer cancel()
 	stop := context.AfterFunc(ctl.ctx, cancel)
 	defer stop()
@@ -207,7 +207,7 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config) (*
 					continue
 				}
 				tails++
-				go ctl.prepareBootstrap(setup, cfg, c, work, &starts, prepared)
+				go ctl.prepareBootstrap(setup, cfg, credential, c, work, &starts, prepared)
 				used[c.ID] = true
 				startAfter = now.Add(controllerStagger)
 				break
@@ -300,16 +300,16 @@ func establishedBefore(setup context.Context, c *Conn) bool {
 	})
 }
 
-func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Config, candidate Candidate, work *controllerWork, starts *bootstrapStarts, results chan<- bootstrapResource) {
+func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Config, credential CarrierCredential, candidate Candidate, work *controllerWork, starts *bootstrapStarts, results chan<- bootstrapResource) {
 	life, endLife := context.WithCancel(context.WithoutCancel(setup))
 	deadline := boundedAttemptDeadline(setup, work.reservedAt, work.reservedAt, ctl.opts.Limits.AttemptTimeout)
-	attempt, cancel := timeshim.WithDeadline(setup, cfg.ClockDomain.clockSource(), deadline)
+	attempt, cancel := timeshim.WithDeadline(setup, cfg.Runtime.ClockDomain.clockSource(), deadline)
 	stop := context.AfterFunc(attempt, work.releaseKey)
 	req := OpenRequest{Cause: AttemptBootstrap, Need: Both, Stage: OpenBootstrap,
-		Layout: []AttachmentSpec{{Directions: Both}}, Credential: cfg.CarrierCredential, Lifetime: life}
+		Layout: []AttachmentSpec{{Directions: Both}}, Credential: credential, Lifetime: life}
 	started := false
-	ps, panicked, err := invokeOpener(attempt, cfg.Logger, func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
-		id, err := starts.start(attempt, cfg.ClockDomain, work.key)
+	ps, panicked, err := invokeOpener(attempt, cfg.Hooks.Logger, func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
+		id, err := starts.start(attempt, cfg.Runtime.ClockDomain, work.key)
 		if err != nil {
 			return nil, err
 		}
@@ -349,19 +349,13 @@ func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Confi
 	}
 }
 
-// testHookBootstrapStarted, when set, runs after Start returns a
-// bootstrap session and before the controller takes it (tests).
-var testHookBootstrapStarted atomic.Pointer[func(CandidateID)]
-
 func (ctl *SessionController) bootstrap(cfg *Config, resource bootstrapResource, results chan<- bootstrapResult) {
 	// Start bounds establishment by the attempt deadline: a session it
 	// returns was established (or handed over early) before the deadline
 	// fired. The clock is not read again here, since this goroutine may
 	// run late.
 	c, err := Start(resource.attempt, resource.pipe, RoleClient, cfg)
-	if h := testHookBootstrapStarted.Load(); h != nil {
-		(*h)(resource.candidate.ID)
-	}
+	interopBootstrapStarted(resource.candidate.ID)
 	key := resource.work.key.cacheKey()
 	if err == nil {
 		_ = ctl.cache.update(key, CacheUsable, CarrierObservation{})

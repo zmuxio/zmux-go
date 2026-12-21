@@ -59,7 +59,7 @@ func TestClassifyHTTP(t *testing.T) {
 		{name: "put", r: req(http.MethodPut, nil, body, -1), want: ClassNone},
 		{name: "plain connect", r: req(http.MethodConnect, nil, nil, -1), want: ClassNone},
 	} {
-		if got := Classify(c.r); got != c.want {
+		if got := (*Options)(nil).Classify(c.r); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -102,7 +102,7 @@ func newUnifiedEnv(t *testing.T, cfg *zmux.Config, adm *zmux.Admission, trusted 
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.srv = httptest.NewServer(&Mux{Options: o, Stream: stream, Exchange: e.ex})
+	e.srv = httptest.NewServer(testMux(t, o, Routes{Stream: stream, Exchange: e.ex}))
 	return e
 }
 
@@ -134,11 +134,11 @@ func TestHTTPMux(t *testing.T) {
 	defer cancel()
 	dials := map[string]func() (zmux.PipeIO, error){
 		"streaming": func() (zmux.PipeIO, error) {
-			return Streaming{Client: hc, URL: e.srv.URL}.Pipe(ctx, zmux.DirectionBidirectional)
+			return Streaming{Client: hc, URL: e.srv.URL}.Dial(ctx, zmux.DirectionBidirectional)
 		},
-		"split": func() (zmux.PipeIO, error) { return Split{Client: hc, URL: e.srv.URL}.Pipe(ctx) },
+		"split": func() (zmux.PipeIO, error) { return Split{Client: hc, URL: e.srv.URL}.Dial(ctx) },
 		"exchange": func() (zmux.PipeIO, error) {
-			return (&exCfg{PSK: bytes.Repeat([]byte{5}, 32)}).exchange(hc, e.srv.URL).Pipe(ctx)
+			return (&exCfg{PSK: bytes.Repeat([]byte{5}, 32)}).exchange(hc, e.srv.URL).Dial(ctx)
 		},
 	}
 	for name, dial := range dials {
@@ -159,7 +159,7 @@ func TestHTTPMux(t *testing.T) {
 			want := map[string]zmux.CarrierKind{"streaming": zmux.CarrierStream, "split": zmux.CarrierSplit,
 				"exchange": zmux.CarrierExchange}[name]
 			for _, x := range []*zmux.Conn{c, s} {
-				if st := x.PipeStats(); len(st) == 0 || st[0].Carrier != want {
+				if st := x.Observation().PipeStats(); len(st) == 0 || st[0].Carrier != want {
 					t.Fatalf("carrier kind %+v, want %v", st, want)
 				}
 			}
@@ -188,7 +188,7 @@ func TestHTTPMux(t *testing.T) {
 // echoOnce echoes one message over a new stream of c served by s.
 func echoOnce(t *testing.T, ctx context.Context, c, s *zmux.Conn) {
 	t.Helper()
-	teststream.Echo(t, ctx, c.OpenStreamSync, s.AcceptStream, bytes.Repeat([]byte("zmux"), 4096))
+	teststream.Echo(t, ctx, c.OpenBi, s.AcceptBi, bytes.Repeat([]byte("zmux"), 4096))
 }
 
 // TestHTTPEarlyData checks that a carrier request forwarded from early data
@@ -368,11 +368,11 @@ func TestHTTPPairField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(&Mux{Stream: stream, Options: o})
+	srv := httptest.NewServer(testMux(t, o, Routes{Stream: stream}))
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	p, err := Split{Client: srv.Client(), URL: srv.URL, PairField: "X-Link-Id"}.Pipe(ctx)
+	p, err := Split{Client: srv.Client(), URL: srv.URL, PairField: "X-Link-Id"}.Dial(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +385,7 @@ func TestHTTPPairField(t *testing.T) {
 		t.Fatal(err)
 	}
 	echoOnce(t, ctx, c, s)
-	if st := s.PipeStats(); len(st) == 0 || st[0].Carrier != zmux.CarrierSplit {
+	if st := s.Observation().PipeStats(); len(st) == 0 || st[0].Carrier != zmux.CarrierSplit {
 		t.Fatalf("carrier %+v, want split", st)
 	}
 	_ = c.Close()
@@ -426,8 +426,8 @@ func TestExchangePairField(t *testing.T) {
 	}
 	defer func() { _ = ex.Close() }()
 	streamed := false
-	e := &Mux{Options: o, Exchange: ex,
-		Stream: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { streamed = true })}
+	e := testMux(t, o, Routes{Exchange: ex,
+		Stream: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { streamed = true })})
 	req := func() *http.Request {
 		r := httptest.NewRequest(http.MethodPost, "http://example.test/", strings.NewReader("x"))
 		r.Header.Set("X-Link-Id", "x")
@@ -442,4 +442,43 @@ func TestExchangePairField(t *testing.T) {
 	if !streamed {
 		t.Fatal("endpoint did not dispatch the uplink to Stream")
 	}
+}
+
+func BenchmarkMuxDispatch(b *testing.B) {
+	o := &Options{Next: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}
+	m := testMux(b, o, Routes{Stream: o.Next})
+	r := httptest.NewRequest(http.MethodPost, "/", http.NoBody)
+	r.ContentLength = -1
+	b.ReportAllocs()
+	for b.Loop() {
+		m.ServeHTTP(nil, r)
+	}
+}
+
+func TestMuxSingleOptions(t *testing.T) {
+	l := mustNewListener(nil)
+	defer func() { _ = l.Close() }()
+	o := &Options{PairField: "X-Link", Next: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })}
+	ex, err := (&exCfg{PSK: bytes.Repeat([]byte{5}, 32)}).handler(l, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ex.Close() }()
+	m := testMux(t, o, Routes{Exchange: ex})
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("x"))
+	r.Header.Set(HeaderPair, "other")
+	w := httptest.NewRecorder()
+	m.ServeHTTP(w, r)
+	if w.Code != http.StatusTeapot {
+		t.Fatalf("fallback=%d", w.Code)
+	}
+}
+
+func testMux(t testing.TB, o *Options, r Routes) *Mux {
+	t.Helper()
+	m, err := NewMux(o, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }

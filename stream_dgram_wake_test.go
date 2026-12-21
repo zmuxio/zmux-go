@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/djylb/timeshim"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // bubblePair returns a client and a server session over net.Pipe inside the
@@ -28,13 +29,13 @@ func bubblePairOn(t *testing.T, a, b net.Conn, cfg func() *Config) (*Conn, *Conn
 	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 	ch := make(chan *Conn, 1)
 	go func() {
-		s, err := Server(ctx, b, cfg())
+		s, err := Start(ctx, NetPipe(b), RoleServer, cfg())
 		if err != nil {
 			s = nil
 		}
 		ch <- s
 	}()
-	client, err := Client(ctx, a, cfg())
+	client, err := Start(ctx, NetPipe(a), RoleClient, cfg())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,20 +58,20 @@ func TestStreamDatagramReaderWakes(t *testing.T) {
 	}{
 		{name: "deadline", cut: func(st *Stream) { _ = st.SetReadDeadline(time.Unix(1, 0)) },
 			want: func(err error) bool { return errors.Is(err, os.ErrDeadlineExceeded) }},
-		{name: "cancel-read", cut: func(st *Stream) { st.CancelRead(7) },
+		{name: "cancel-read", cut: func(st *Stream) { st.Stop(7) },
 			want: func(err error) bool { return errors.Is(err, io.EOF) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, _ := bubblePair(t, func() *Config {
-					return &Config{ClockDomain: NewClockDomain(timeshim.Real), EnableDatagrams: true, Liveness: Liveness{KeepAlivePeriod: -1}, MaxIdleTimeout: -1}
+					return &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true, Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}, Timeouts: Timeouts{MaxIdleTimeout: -1}}
 				})
-				st, err := client.OpenStream()
+				st, err := client.TryOpenBi()
 				if err != nil {
 					t.Fatal(err)
 				}
-				if st.h.dsig != nil {
+				if streamref.Get(st).dsig != nil {
 					t.Fatal("open allocated a datagram signal")
 				}
 				got := make(chan error, 1)
@@ -79,7 +80,7 @@ func TestStreamDatagramReaderWakes(t *testing.T) {
 					got <- err
 				}()
 				synctest.Wait()
-				if st.h.dsig == nil {
+				if streamref.Get(st).dsig == nil {
 					t.Fatal("blocked datagram reader has no signal")
 				}
 				tc.cut(st)
@@ -104,15 +105,15 @@ func TestStreamDatagramReaderWakes(t *testing.T) {
 func TestStreamDatagramsSurviveAutoRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := bubblePair(t, func() *Config {
-			return &Config{ClockDomain: NewClockDomain(timeshim.Real), EnableDatagrams: true, Liveness: Liveness{KeepAlivePeriod: -1}, MaxIdleTimeout: -1}
+			return &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true, Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}, Timeouts: Timeouts{MaxIdleTimeout: -1}}
 		})
 		ctx := context.Background()
-		st, err := client.OpenStream()
+		st, err := client.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
 		for i := range byte(3) {
-			if err := st.SendDatagram(1, []byte{i}); err != nil {
+			if err := st.TrySendDatagram(1, []byte{i}, DatagramSendOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -122,7 +123,7 @@ func TestStreamDatagramsSurviveAutoRelease(t *testing.T) {
 		if err := st.Close(); err != nil {
 			t.Fatal(err)
 		}
-		rst, err := server.AcceptStream(ctx)
+		rst, err := server.AcceptBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -133,7 +134,7 @@ func TestStreamDatagramsSurviveAutoRelease(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		for server.ConnectionStats().StreamsActive != 0 {
+		for server.Stats().StreamsActive != 0 {
 			time.Sleep(time.Millisecond)
 			synctest.Wait()
 		}
@@ -146,7 +147,7 @@ func TestStreamDatagramsSurviveAutoRelease(t *testing.T) {
 		if _, _, err := rst.ReceiveDatagram(ctx); !errors.Is(err, io.EOF) {
 			t.Fatalf("after the queue: %v", err)
 		}
-		if n := server.ConnectionStats().DatagramsDroppedRecv; n != 0 {
+		if n := server.Stats().DatagramsDroppedRecv; n != 0 {
 			t.Fatalf("%d datagrams dropped", n)
 		}
 	})

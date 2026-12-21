@@ -30,7 +30,7 @@ func newCreditPaths(t *testing.T) (*creditRig, *Pipe, *Pipe) {
 
 func (r *creditRig) stream(n int) *Stream {
 	r.t.Helper()
-	st, err := r.s.OpenStream(true)
+	st, err := r.s.TryOpen(true, nil, nil)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -216,9 +216,9 @@ func TestCreditHoldEnds(t *testing.T) {
 	}
 }
 
-// Copies are bounded by ReplicaPercent: the batch that carries them does not
-// prove the pipe's share.
-func TestCopiesRestrictDelivery(t *testing.T) {
+// Redundant copies neither prove nor disprove a backlog: a batch of copies
+// alone counts as no stream data and limits no window it falls in.
+func TestCopiesLeaveDeliveryAlone(t *testing.T) {
 	r, p, q := newCreditPaths(t)
 	s := r.s
 	st := r.stream(4 << 10)
@@ -231,7 +231,7 @@ func TestCopiesRestrictDelivery(t *testing.T) {
 	if st.snd.mps.bind.pipe == p.id {
 		to = q
 	}
-	to.out.lanes[0].info.LowWater = true // unpaced: only the copy restricts
+	to.out.lanes[0].info.LowWater = true // unpaced
 	if !s.deliveryUnrestricted(to) {
 		t.Fatal("the pipe itself is restricted")
 	}
@@ -242,7 +242,7 @@ func TestCopiesRestrictDelivery(t *testing.T) {
 	s.wakeAllWriters()
 	r.drain(to)
 	x := to.out.snd.samples.at(to.out.snd.samples.n - 1)
-	if to.mp.redundantBytes == 0 || !x.stream || x.limits&limitRestricted == 0 {
+	if to.mp.redundantBytes == 0 || x.stream || x.limits&limitRestricted != 0 {
 		t.Fatalf("copied %d bytes, stream %v, limits %b", to.mp.redundantBytes, x.stream, x.limits)
 	}
 }

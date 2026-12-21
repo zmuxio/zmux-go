@@ -11,19 +11,19 @@ import (
 func TestQuotaRolesManaged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
-			cfg.SessionPolicy.StabilityPolicy.HoldFor = Set(time.Millisecond)
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
+			cfg.Multipath.StabilityPolicy.HoldFor = Set(time.Millisecond)
 		})
 		env := newMemMPEnv(t, cc, server)
 		cleanupFakeMPEnv(t, env, clk)
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain})
 		var candidates []Candidate
 		for _, id := range []CandidateID{"x", "y"} {
 			candidates = append(candidates, Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw,
-				Attachments: testMemberSpec(id, Both).Attachments, Open: testMemberOpener(env)})
+				Layout: testMemberSpec(id, Both).Attachments, Opener: testMemberOpener(env)})
 		}
-		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.ClockDomain, Cache: cache, Candidates: candidates})
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: candidates})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // finished closes once the owner finished and the last goroutine ended,
@@ -119,15 +120,16 @@ func TestIdleWriterConcurrentClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
 		gate := &writerGate{Conn: a}
-		client, server := pair(t, gate, b, nil, nil)
-		out, err := client.OpenStreamSync(t.Context())
+		cfg := bubbleConfig()
+		client, server := pair(t, gate, b, cfg, cfg)
+		out, err := client.OpenBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err = out.Write([]byte{0}); err != nil {
 			t.Fatal(err)
 		}
-		in, err := server.AcceptStream(t.Context())
+		in, err := server.AcceptBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,7 +191,7 @@ func TestIdleWriterConcurrentClose(t *testing.T) {
 func TestTakeWaitsForRestartedWriter(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
-		l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}})
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}})
 		defer func() { _ = l.Close() }()
 		a, b := net.Pipe()
 		g := &writerGate{Conn: b}
@@ -204,7 +206,7 @@ func TestTakeWaitsForRestartedWriter(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- run(t.Context()) }()
-		c, err := Client(t.Context(), a, &Config{ClockDomain: NewClockDomain(timeshim.Real)})
+		c, err := Start(t.Context(), NetPipe(a), RoleClient, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -212,7 +214,7 @@ func TestTakeWaitsForRestartedWriter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := server.OpenStreamSync(t.Context())
+		out, err := server.OpenBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -249,10 +251,10 @@ func TestWriterIdleDeadlineAndReuse(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		clk := timeshim.NewFake(time.Now())
-		cfg := &Config{ClockDomain: NewClockDomain(clk), MaxIdleTimeout: -1}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}, Timeouts: Timeouts{MaxIdleTimeout: -1}}
 		a, b := net.Pipe()
 		client, server := pair(t, a, b, cfg, cfg)
-		out, err := client.OpenStreamSync(t.Context())
+		out, err := client.OpenBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -270,7 +272,7 @@ func TestWriterIdleDeadlineAndReuse(t *testing.T) {
 			}
 		}
 		send(out, 0)
-		in, err := server.AcceptStream(t.Context())
+		in, err := server.AcceptBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -303,7 +305,7 @@ func TestWriterIdleDeadlineAndReuse(t *testing.T) {
 				t.Fatal("writer never parked")
 			}
 			client.expireWritersLocked(writer.idleAt)
-			if n, err := client.s.Write(out.h.st, []byte{42}, false); n != 1 || err != nil {
+			if n, err := client.s.Write(streamref.Get(out).st, []byte{42}, false); n != 1 || err != nil {
 				t.Errorf("write at expiry: %d, %v", n, err)
 			}
 		})
@@ -336,7 +338,7 @@ func TestMultipathWriterIdleExpiry(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
-		cc.Liveness.ProbeInterval, sc.Liveness.ProbeInterval = -1, -1
+		cc.Scheduling.Liveness.ProbeInterval, sc.Scheduling.Liveness.ProbeInterval = -1, -1
 		e := newMemMPEnv(t, cc, sc)
 		synctest.Wait()
 		<-time.After(writerIdle + 500*time.Millisecond) // virtual time, including the bootstrap acknowledgement
@@ -417,7 +419,7 @@ func TestSessionTimerDeferredDeadline(t *testing.T) {
 		domain := NewClockDomain(clk)
 		cfg := core.DefaultConfig()
 		cfg.HoldFirstFlight = true
-		c := newConn(&Config{ClockDomain: domain}, cfg, newClock(domain))
+		c := newConn(&Config{Runtime: RuntimeConfig{ClockDomain: domain}}, cfg, newClock(domain))
 		c.handles, c.sweepAt = 1, core.Time(core.Second)
 		c.rearmLocked(core.Never)
 		defer c.timer.Stop()
@@ -460,7 +462,7 @@ func TestPreciseCallbackDoesNotDelayEarlierDeadline(t *testing.T) {
 		domain := NewClockDomain(f)
 		cfg := core.DefaultConfig()
 		cfg.HoldFirstFlight = true
-		c := newConn(&Config{ClockDomain: domain}, cfg, newClock(domain))
+		c := newConn(&Config{Runtime: RuntimeConfig{ClockDomain: domain}}, cfg, newClock(domain))
 		clk := &preciseGateClock{Fake: f, entered: make(chan struct{}), release: make(chan struct{})}
 		c.clk.ext = clk
 		c.handles, c.timerPrecise, c.timerArm, c.timerAt = 1, true, 0, core.Time(core.Millisecond)
@@ -484,7 +486,7 @@ func TestPreciseCallbackDoesNotDelayEarlierDeadline(t *testing.T) {
 func TestIdleWriterReleasesTimerAndRestarts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := fpConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		a, b := net.Pipe()
 		client, server := pair(t, a, b, cfg, cfg)
 		time.Sleep(2 * writerIdle)
@@ -496,14 +498,14 @@ func TestIdleWriterReleasesTimerAndRestarts(t *testing.T) {
 				}
 			})
 		}
-		out, err := client.OpenStreamSync(t.Context())
+		out, err := client.OpenBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err = out.Write([]byte{42}); err != nil {
 			t.Fatal(err)
 		}
-		in, err := server.AcceptStream(t.Context())
+		in, err := server.AcceptBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -18,7 +18,7 @@ func TestArrivalFirstStreamPhases(t *testing.T) {
 	for _, mode := range []string{"ready", "waiting", "prepared", "peek"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				cfg := &ListenerConfig{HandshakeTimeout: 10 * time.Second, Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}, FirstRecordTimeout: 2 * time.Second}
+				cfg := &ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: 10 * time.Second, FirstRecordTimeout: 2 * time.Second}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}}
 				if mode == "peek" {
 					cfg.Admission = &Admission{PeekTimeout: 2 * time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision { return Decision{Verdict: VerdictAccept} }}
 				}
@@ -69,7 +69,7 @@ func TestArrivalFirstStreamTimeoutCategory(t *testing.T) {
 	for _, phase := range []string{"handshake", "first", "waiting", "peek"} {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				cfg := &ListenerConfig{HandshakeTimeout: 10 * time.Second, Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}, FirstRecordTimeout: 2 * time.Second}
+				cfg := &ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: 10 * time.Second, FirstRecordTimeout: 2 * time.Second}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}}
 				if phase == "peek" {
 					cfg.Admission = &Admission{PeekTimeout: 2 * time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision {
 						t.Fatal("decision without stream")
@@ -92,7 +92,7 @@ func TestArrivalFirstStreamTimeoutCategory(t *testing.T) {
 					a.HandshakePending(make(chan struct{}))
 				case "first":
 					a.HandshakePending(closedChan)
-					d = cfg.FirstRecordTimeout
+					d = cfg.Limits.FirstRecordTimeout
 				case "waiting":
 					a.HandshakePending(ready)
 					d = 11 * time.Second
@@ -111,7 +111,7 @@ func TestArrivalFirstStreamTimeoutCategory(t *testing.T) {
 					return PipeIO{}, bound.Err()
 				})
 				s := l.Stats()
-				if ok || time.Since(start) != d || (s.SetupFailures == 1) != (phase == "handshake") || (s.TimedOut == 1) != (phase == "first" || phase == "waiting") || (s.Admission.PeekTimedOut == 1) != (phase == "peek") || s.Admission.HandshakeFailed != 0 {
+				if ok || time.Since(start) != d || s.SetupFailures != 0 || (s.TimedOut == 1) != (phase != "peek") || (s.Admission.PeekTimedOut == 1) != (phase == "peek") || s.Admission.HandshakeFailed != 0 {
 					t.Errorf("elapsed %v, stats %+v", time.Since(start), s)
 				}
 				checkPendingEmpty(t, l)
@@ -130,7 +130,7 @@ func TestArrivalFirstStreamUpgrade(t *testing.T) {
 				if expire {
 					handshake, first = first, handshake
 				}
-				cfg := &ListenerConfig{HandshakeTimeout: handshake, Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}, FirstRecordTimeout: first}
+				cfg := &ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: handshake, FirstRecordTimeout: first}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}}
 				if withAdmission {
 					cfg.Admission = &Admission{Decide: func(context.Context, CarrierInfo, []byte) Decision { return Decision{Verdict: VerdictAccept} }}
 				}
@@ -153,7 +153,11 @@ func TestArrivalFirstStreamUpgrade(t *testing.T) {
 				})
 				if expire {
 					st := l.Stats()
-					if ok || time.Since(start) != handshake || st.TimedOut != 0 || st.SetupFailures+st.Admission.HandshakeFailed != 1 {
+					want := ListenerStats{TimedOut: 1, PeakPending: 1}
+					if withAdmission {
+						want = ListenerStats{Admission: AdmissionStats{HandshakeFailed: 1}, PeakPending: 1}
+					}
+					if ok || time.Since(start) != handshake || st != want {
 						t.Fatalf("upgrade timeout after %v, stats %+v", time.Since(start), st)
 					}
 				} else if c := &a.first.clock; !ok || c.current() != clockFirst || !c.exchange.Equal(time.Now()) || !c.at(boundFirst).Equal(time.Now().Add(first)) {

@@ -1,6 +1,9 @@
 package core
 
-import "sync/atomic"
+import (
+	"slices"
+	"sync/atomic"
+)
 
 // WriteSignal coalesces a lane's requests for a transmit poll. The core
 // sets it and the driver clears it immediately before polling, under the
@@ -51,11 +54,15 @@ func (s *Session) TakePollRequests() []PollRequest {
 // later changes until the next test, even across unlocks.
 type Signal struct {
 	C          chan struct{}
+	next       *Signal
+	Funding    *BudgetWait            // current operation, under the session lock
 	Hook       atomic.Pointer[func()] // pending readability callback, delivered outside the lock
 	waiters    atomic.Int32
 	queued     bool
 	armed      bool
 	continuous bool
+	turn       bool
+	credit     uint64
 }
 
 // NewSignal returns a subscription for the lifetime of a dedicated slot.
@@ -129,10 +136,12 @@ func (s *Signal) fire() {
 }
 
 func (s *Session) wake(sig *Signal) {
-	if sig == nil || sig.queued {
-		return
+	for ; sig != nil; sig = sig.next {
+		s.wakeOne(sig)
 	}
-	if (!sig.armed && !sig.continuous || sig.waiters.Load() == 0) && sig.Hook.Load() == nil {
+}
+func (s *Session) wakeOne(sig *Signal) {
+	if sig.queued || (!sig.armed && !sig.continuous || sig.waiters.Load() == 0) && sig.Hook.Load() == nil {
 		return
 	}
 	sig.armed = false
@@ -158,3 +167,38 @@ func (s *Session) TakeWakes(dst []*Signal) []*Signal {
 // WakeSignal schedules a driver deadline wake with the other notifications
 // of this turn, including the readability hook after unlocking.
 func (s *Session) WakeSignal(sig *Signal) { s.wake(sig) }
+
+// WatchTurn subscribes to termination and deadlines. Only the FIFO
+// owner can pass this operation its turn.
+func (st *Stream) WatchTurn() *Signal {
+	sig := st.WatchWrite()
+	sig.turn = true
+	return sig
+}
+
+// WatchWrite gives a concurrent observer its own slot for state and
+// deadline changes. It cannot drain the active writer's signal.
+func (st *Stream) WatchWrite() *Signal {
+	sig := NewSignal()
+	sig.next, st.wsig.next = st.wsig.next, sig
+	return sig
+}
+
+func (st *Stream) observed() bool {
+	return st.wsig != nil && st.wsig.next != nil
+}
+
+func (s *Session) UnwatchWrite(st *Stream, sig *Signal) {
+	sig.Leave()
+	for link := &st.wsig.next; *link != nil; link = &(*link).next {
+		if *link == sig {
+			*link, sig.next = sig.next, nil
+			break
+		}
+	}
+	if !st.observed() && !st.snd.wwait && s.streamQueues != nil {
+		if i := slices.Index(s.roomWatch, st); i >= 0 {
+			s.roomWatch = slices.Delete(s.roomWatch, i, i+1)
+		}
+	}
+}

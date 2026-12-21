@@ -85,7 +85,7 @@ type ReplaceIntent struct {
 }
 
 // CandidateAvoidance keeps a ReplaceIntent's replacement off a candidate
-// until Until, on the controller's clock (Config.ClockDomain); a zero
+// until Until, on the controller's clock (Config.Runtime.ClockDomain); a zero
 // Until avoids it while the intent is pending. An expired entry has no
 // effect: the host need not remove it.
 type CandidateAvoidance struct {
@@ -95,9 +95,11 @@ type CandidateAvoidance struct {
 
 // SessionTarget is a versioned desired set of members.
 type SessionTarget struct {
-	Groups   []GroupTarget
-	Replace  []ReplaceIntent
-	Revision uint64
+	// Credential supplies the default for bootstrap, joins and recovery.
+	Credential CarrierCredential
+	Groups     []GroupTarget
+	Replace    []ReplaceIntent
+	Revision   uint64
 }
 
 // ChoicePolicy selects the candidate ranking algorithm.
@@ -253,16 +255,16 @@ func NewSessionController(opts ControllerOptions) (*SessionController, error) {
 	index := make(map[CandidateID]int, len(list))
 	for i, c := range list {
 		_, duplicate := index[c.ID]
-		if c.ID == "" || c.CacheKey == "" || c.Open == nil || c.Kind == 0 || int(c.Kind) >= len(carrierKindNames) || duplicate ||
-			len(c.Attachments) > opts.Limits.CleanupAttachments {
+		if c.ID == "" || c.CacheKey == "" || c.Opener == nil || c.Kind == 0 || int(c.Kind) >= len(carrierKindNames) || duplicate ||
+			len(c.Layout) > opts.Limits.CleanupAttachments {
 			return nil, fmt.Errorf("%w: invalid candidate at index %d", ErrInvalidConfig, i)
 		}
-		if len(c.Attachments) != 0 {
-			if _, err := (MemberSpec{Candidate: c.ID, Attachments: c.Attachments}).corePlan(); err != nil {
+		if len(c.Layout) != 0 {
+			if _, err := (MemberSpec{Candidate: c.ID, Attachments: c.Layout}).corePlan(); err != nil {
 				return nil, err
 			}
 		}
-		c.Attachments = slices.Clone(c.Attachments)
+		c.Layout = slices.Clone(c.Layout)
 		list[i], index[c.ID] = c, i
 	}
 	opts.Candidates = nil
@@ -592,7 +594,7 @@ func (ctl *SessionController) order(allowed []CandidateID, boot bool) []Candidat
 func (ctl *SessionController) orderIn(reg *candidateRegistry, allowed []CandidateID, boot bool) []Candidate {
 	list := make([]Candidate, 0, len(reg.list))
 	for _, c := range reg.list {
-		if boot && (!c.CanStart || !c.bootstrapLayout(Both)) || !boot && len(c.Attachments) == 0 ||
+		if boot && (!c.CanStart || !c.bootstrapLayout(Both)) || !boot && len(c.Layout) == 0 ||
 			len(allowed) != 0 && !slices.Contains(allowed, c.ID) {
 			continue
 		}
@@ -884,33 +886,26 @@ type ManageOptions struct {
 
 // Manage binds an established multipath session to a target.
 // At most one options value may be supplied.
-func (ctl *SessionController) Manage(c *Conn, initial SessionTarget, options ...ManageOptions) (*SessionControl, error) {
-	return ctl.bind(c, nil, initial, options...)
+func (ctl *SessionController) Manage(c *Conn, initial SessionTarget, options ManageOptions) (*SessionControl, error) {
+	return ctl.bind(c, nil, initial, options)
 }
 
 // TakeOver transfers management of the session identified by its current handle.
-func (ctl *SessionController) TakeOver(previous *SessionControl, initial SessionTarget, options ...ManageOptions) (*SessionControl, error) {
+func (ctl *SessionController) TakeOver(previous *SessionControl, initial SessionTarget, options ManageOptions) (*SessionControl, error) {
 	if previous == nil {
 		return nil, ErrStaleBinding
 	}
-	return ctl.bind(previous.c, previous, initial, options...)
+	return ctl.bind(previous.c, previous, initial, options)
 }
 
-func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial SessionTarget, options ...ManageOptions) (*SessionControl, error) {
+func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial SessionTarget, options ManageOptions) (*SessionControl, error) {
 	if ctl == nil || c == nil {
 		return nil, net.ErrClosed
 	}
 	if c.clk.domain != ctl.opts.ClockDomain.resolved() {
 		return nil, ErrClockDomainMismatch
 	}
-	var boot CandidateID
-	switch len(options) {
-	case 0:
-	case 1:
-		boot = options[0].BootstrapCandidate
-	default:
-		return nil, fmt.Errorf("%w: Manage takes at most one options value", ErrInvalidConfig)
-	}
+	boot := options.BootstrapCandidate
 	target, err := ctl.validateTarget(initial)
 	if err != nil {
 		return nil, err
@@ -1031,8 +1026,8 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 					candidate.recordAttribution(member)
 				}
 			}
-			if m.Complete && sc.feedback[m.ID] == nil {
-				sc.trackMemberLocked(m.ID, CandidateID(m.Candidate), m.Expected, m.Covered, m.Stable)
+			if m.Complete && sc.feedback[MemberID(m.ID)] == nil {
+				sc.trackMemberLocked(MemberID(m.ID), CandidateID(m.Candidate), Directions(m.Expected), Directions(m.Covered), Directions(m.Stable))
 			}
 		}
 		sc.publishTargetLocked()
@@ -1066,11 +1061,11 @@ func (ctl *SessionController) bindBootstrapLocked(c *Conn, id CandidateID) error
 		if !m.Complete || m.Draining {
 			return fmt.Errorf("%w: bootstrap member is not confirmed and available", ErrInvalidConfig)
 		}
-		if !candidate.bootstrapLayout(m.Expected) {
+		if !candidate.bootstrapLayout(Directions(m.Expected)) {
 			return ErrInvalidConfig
 		}
 		if m.Candidate == string(id) {
-			if actual := c.s.CandidateIdentity(m.ID); actual != nil && actual.AttributionLayout != "" && !ctl.candidates().indexedMember(c.s, m.ID) {
+			if actual := c.s.CandidateIdentity(m.ID); actual != nil && actual.AttributionLayout != "" && !ctl.candidates().indexedMember(c.s, MemberID(m.ID)) {
 				return ErrStaleDecision
 			}
 
@@ -1314,7 +1309,7 @@ func (ctl *SessionController) validateBindingLocked(c *Conn, t SessionTarget) er
 			least := math.MaxInt
 			for _, choice := range q.Candidates {
 				candidate := reg.candidate(choice.ID)
-				dirs, n := candidateDirections(candidate), len(candidate.Attachments)
+				dirs, n := candidateDirections(candidate), len(candidate.Layout)
 				if n == 0 && candidate.CanStart {
 					dirs, n = Both, 1
 				}
@@ -1339,7 +1334,7 @@ func (ctl *SessionController) validateBindingLocked(c *Conn, t SessionTarget) er
 		if actual == nil || actual.AttributionLayout == "" {
 			continue
 		}
-		if !reg.indexedMember(c.s, m.ID) {
+		if !reg.indexedMember(c.s, MemberID(m.ID)) {
 			return ErrInvalidConfig
 		}
 	}
@@ -1347,14 +1342,14 @@ func (ctl *SessionController) validateBindingLocked(c *Conn, t SessionTarget) er
 }
 
 func (c Candidate) bootstrapLayout(directions Directions) bool {
-	return len(c.Attachments) == 0 && directions == Both ||
-		len(c.Attachments) == 1 && c.Attachments[0].Directions == directions
+	return len(c.Layout) == 0 && directions == Both ||
+		len(c.Layout) == 1 && c.Layout[0].Directions == directions
 }
 
 func (c Candidate) registeredLayout() string {
-	layout := make([]byte, len(c.Attachments))
-	for i := range c.Attachments {
-		layout[i] = byte(c.Attachments[i].Directions)
+	layout := make([]byte, len(c.Layout))
+	for i := range c.Layout {
+		layout[i] = byte(c.Layout[i].Directions)
 	}
 	if len(layout) == 0 {
 		return string([]byte{byte(Both)})
@@ -1381,7 +1376,7 @@ func attributionKey(m *core.Member) (key CarrierCacheKey, ok bool) {
 // its registered candidate. The key is not compared: a rekeyed candidate
 // or another controller's key leaves the member's own key in place.
 func (r *candidateRegistry) indexedMember(s *core.Session, id MemberID) bool {
-	m := s.CandidateIdentity(id)
+	m := s.CandidateIdentity(core.MemberID(id))
 	if m == nil {
 		return false
 	}

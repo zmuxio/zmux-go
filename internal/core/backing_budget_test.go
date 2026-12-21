@@ -67,17 +67,19 @@ func TestBackingBudgetSendLimitRoundsDownToPhysicalBlocks(t *testing.T) {
 	cfg.Budget = NewBudget(limit)
 	defer cfg.Budget.SetLimit(UnlimitedBudget)
 	s := New(cfg, 0)
+	s.sendMemory = newBudgetAllowance(cfg.Budget, 0)
+	st := s.newStream(true, true)
 
 	if !cfg.Budget.TryCharge(limit - (sendBlockCharge - 1)) {
 		t.Fatal("could not set up a sub-block budget remainder")
 	}
-	if got := s.sendBackingRoom(); got != held {
+	if got := s.SendRoom(st); got != held {
 		t.Fatalf("send-buffer limit %d with no room for a backing, want %d", got, held)
 	}
 	if !cfg.Budget.Release(1) {
 		t.Fatal("could not return the last byte of a block")
 	}
-	if got := s.sendBackingRoom(); got != held+blockSize {
+	if got := s.SendRoom(st); got != held+blockSize {
 		t.Fatalf("send-buffer limit %d with room for one backing, want %d", got, held+blockSize)
 	}
 }
@@ -90,7 +92,9 @@ func TestBackingChargeFollowsOutstandingLoan(t *testing.T) {
 	}
 	s := New(cfg, 0)
 	st := s.newStream(true, false)
-	st.id, st.idSet = 1, true
+	st.id, st.idSet, st.accepted = 1, true, true
+	st.rcv.finKnown, st.rcv.final, st.rcv.state = true, 4096, recvDataRecvd
+	st.snd.state = sendDataRecvd
 	s.streams[1] = st
 	b := NewBuf(make([]byte, 4096))
 	if n := st.rcv.buf.insert(0, b, 0, len(b.B)); n != 4096 {
@@ -98,9 +102,17 @@ func TestBackingChargeFollowsOutstandingLoan(t *testing.T) {
 	}
 	b.Unref()
 	s.bufAdd(4096)
+	s.Shutdown(0, nil)
 	v, _, err := s.ReadChunk(st, 4096)
 	if err != nil || v.Buf != b {
 		t.Fatalf("loan %+v, error %v", v, err)
+	}
+	if !st.discarded || cfg.Budget.Snapshot().Loaned != 4096 {
+		t.Fatal("last loan must retire the stream but retain its backing")
+	}
+	s.Settle()
+	if !s.isClosing() {
+		t.Fatal("shutdown waited for the handle")
 	}
 	s.finishClose()
 	if used := cfg.Budget.Used(); used != 4096+pieceCost {
@@ -247,12 +259,12 @@ func TestFundedFirstReplyAfterLoss(t *testing.T) {
 		for i := range cfg {
 			cfg[i].Budget = NewBudget(24 << 20)
 			cfg[i].Redundancy = false
-			cfg[i].Test.Seed = uint64(i + 1)
 			if err := cfg[i].ReserveReceive(); err != nil {
 				t.Fatal(err)
 			}
 		}
 		m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords}, 20*Millisecond)
+		m.seed([2]uint64{1, 2})
 		m.established()
 		m.join()
 		m.run(500*Millisecond, func() bool { return false })
@@ -264,7 +276,7 @@ func TestFundedFirstReplyAfterLoss(t *testing.T) {
 		}
 		client, server := m.end[0], m.end[1]
 		for turn := range 2 {
-			st, err := client.OpenStream(true)
+			st, err := client.TryOpen(true, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

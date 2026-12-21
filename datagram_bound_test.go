@@ -32,22 +32,22 @@ func TestDatagramAtMaxPayload(t *testing.T) {
 				t.Fatalf("TLS stream bound %d", m)
 			}
 			var tl *DatagramTooLargeError
-			if err := cs.SendDatagram(0, make([]byte, m+1)); !errors.As(err, &tl) || tl.MaxDatagramPayloadSize != int64(m) {
+			if err := cs.TrySendDatagram(0, make([]byte, m+1), DatagramSendOptions{}); !errors.As(err, &tl) || tl.MaxDatagramPayloadSize != int64(m) {
 				t.Fatalf("one byte above: %v", err)
 			}
 			for _, n := range []int{m, 1} {
-				if err := cs.SendDatagram(0, make([]byte, n)); err != nil {
+				if err := cs.TrySendDatagram(0, make([]byte, n), DatagramSendOptions{}); err != nil {
 					t.Fatal(err)
 				}
 				if _, p, err := ss.ReceiveDatagram(ctx); err != nil || len(p) != n {
 					t.Fatalf("stream datagram of %d: %d bytes, %v", n, len(p), err)
 				}
 			}
-			sm := client.ConnectionState().MaxDatagramPayload
-			if err := client.SendDatagram(make([]byte, sm+1)); !errors.As(err, &tl) {
+			sm := client.MaxDatagramPayload()
+			if err := client.TrySendDatagram(make([]byte, sm+1), DatagramSendOptions{}); !errors.As(err, &tl) {
 				t.Fatalf("session datagram one byte above: %v", err)
 			}
-			if err := client.SendDatagram(make([]byte, sm)); err != nil {
+			if err := client.TrySendDatagram(make([]byte, sm), DatagramSendOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			if p, err := server.ReceiveDatagram(ctx); err != nil || len(p) != sm {

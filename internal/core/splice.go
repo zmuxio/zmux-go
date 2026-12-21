@@ -31,7 +31,8 @@ func (s *Session) SpliceReadState(st *Stream) SpliceReadState {
 // SpliceBindable reports whether the application's two halves are
 // available for a relay. A pending peer FIN or reset is still readable.
 func (s *Session) SpliceBindable(st *Stream) bool {
-	return st.bidi && !st.releasedR && !st.releasedS && s.writable(st)
+	read, write := st.AppDirections()
+	return read && write
 }
 
 // SpliceWriteOffset includes data written by the application before splice.
@@ -51,7 +52,7 @@ func (s *Session) SpliceResetBoundary(st *Stream, boundary uint64) {
 func (s *Session) SpliceResetAt() bool { return s.peer.Has&wire.HasResetAt != 0 }
 
 func (s *Session) canUseCapsule(st *Stream, cx uint64, size int, strict bool, deadline, now Time) bool {
-	if strict || st == nil || st.appReleased() || s.err != nil || deadline <= now ||
+	if strict || st == nil || st.flowEnded() || s.err != nil || deadline <= now ||
 		s.datagramExhausted() || cx > varint.MaxVarint {
 		return false
 	}
@@ -129,7 +130,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	if r.Egress != nil && err == nil {
 		*r.Egress = plan.egress
 	}
-	if result != DatagramQueued {
+	if err != nil || result != DatagramQueued {
 		return result, err
 	}
 	s.pruneDatagramHeads()
@@ -139,36 +140,46 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	if len(members) > slots {
 		return DatagramRefused, s.rejectDatagram(DatagramDropQueueOverflow)
 	}
-	var copied uint64
-	views := make([]dgramView, 0, len(members))
-	defer func() {
-		for _, view := range views {
-			view.unref()
-		}
-	}()
-	for _, member := range members {
-		r.Payload, r.Backing = member.Payload, member.Backing
-		view, n, err := s.allocateDatagram(r, plan.prefix[:plan.prefixLen])
-		if err != nil {
-			return DatagramRefused, err
-		}
-		views = append(views, view)
-		copied += uint64(n)
-		room -= len(member.Payload)
-		if room < 0 {
+	type child struct {
+		layout originalLayout
+		view   dgramView
+	}
+	var one [1]child
+	children := one[:]
+	if len(members) != 1 {
+		children = make([]child, len(members))
+	}
+	var need int64
+	for i, member := range members {
+		if len(member.Payload) > room {
 			return DatagramRefused, s.rejectDatagram(DatagramDropQueueOverflow)
 		}
+		room -= len(member.Payload)
+		r.Payload, r.Backing = member.Payload, member.Backing
+		children[i].layout = s.originalLayout(r, plan.prefixLen)
+		need += children[i].layout.cost()
+	}
+	if !s.fundWhole(s.datagramMemory, need, int64(len(members))*originalCost, false, r.Funding, r.prior) {
+		return DatagramRefused, ErrMemoryBudget
+	}
+	var copied uint64
+	late := false
+	defer func() {
+		for i := range children {
+			children[i].view.unref()
+		}
+	}()
+	for i, m := range members {
+		view, n := children[i].layout.allocate(s.datagramMemory, plan.prefix[:plan.prefixLen], m.Payload)
+		children[i].view = view
+		copied += uint64(n)
+		late = late || s.originalLate(r.Stream, plan, view)
+	}
+	if late {
+		return DatagramRefused, s.rejectDatagram(DatagramDropDeadline)
 	}
 	if err := s.pinDatagramStream(r.Stream); err != nil {
 		return DatagramRefused, err
-	}
-	for i, view := range views {
-		member := members[i]
-		//goland:noinspection GoDfaErrorMayBeNotNil // DatagramQueued carries a nil error
-		candidate := outDgram{egress: plan.egress, data: view, st: r.Stream, n: len(member.Payload), opts: plan.options, deadline: plan.deadline, at: s.now}
-		if ready, _ := candidate.ready(); ready && s.Established() && s.datagramPathFor(&candidate, true).late {
-			return DatagramRefused, s.rejectDatagram(DatagramDropDeadline)
-		}
 	}
 	first := 0
 	if f := d.flows[r.Stream]; f != nil {
@@ -177,7 +188,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	var f *datagramFlow
 	for i := range members {
 		r.Payload = members[i].Payload
-		entry := s.datagramEntry(r, plan, views[i], d)
+		entry := s.datagramEntry(r, plan, children[i].view, d)
 		s.attachDatagramHandoff(&entry, r)
 		f = d.appendDatagram(entry)
 		members[i].Queued = true
@@ -211,6 +222,44 @@ func (r SpliceReadBudget) fitsNew(capacity int) bool {
 	return capacity <= r.Remaining && (!r.ForQueue || capacity <= r.QueueRemaining)
 }
 
+// PeekSplice pins the first immutable range without advancing credit.
+// A packed or unlendable range may need a bounded independent copy.
+// The stream's application offset is the generation of this range.
+func (s *Session) PeekSplice(st *Stream, off uint64, limit, backing int) (Span, bool) {
+	if off != st.cnt.appRead || limit <= 0 || st.rcv.stopped {
+		return Span{}, false
+	}
+	ready, _ := s.ReadReady(st)
+	limit = min(limit, int(min(ready, uint64(limit))), backing)
+	if limit <= 0 {
+		return Span{}, false
+	}
+	r := &st.rcv
+	v := r.buf.front(r.readOff, limit)
+	if r.buf.slab == nil && cap(v.Buf.B) <= backing {
+		if a := r.buf.memory.accountFor(v.Buf); a != nil && v.Buf.borrowRoot(a) {
+			return v, false
+		}
+	}
+	b := NewBuf(make([]byte, v.Len()))
+	copy(b.B, v.Bytes())
+	return b.Span(0, v.Len()), true
+}
+
+// CommitSplice advances only the accepted part of the current range.
+// Repacking can change the backing while the pinned bytes remain valid.
+func (s *Session) CommitSplice(st *Stream, off uint64, n int) bool {
+	if off != st.cnt.appRead || n <= 0 {
+		return false
+	}
+	ready, _ := s.ReadReady(st)
+	if uint64(n) > ready {
+		return false
+	}
+	took, _, _, err := s.consume(st, nil, n, true, &spliceRead{commit: true})
+	return err == nil && took == n
+}
+
 // SpliceReadChunk transfers the receive loan at the same commit that advances
 // credit. A refusal leaves the entire range available to an ordinary read.
 func (s *Session) SpliceReadChunk(st *Stream, limit int, budget SpliceReadBudget) (Span, *SpliceLease, bool, error) {
@@ -220,6 +269,7 @@ func (s *Session) SpliceReadChunk(st *Stream, limit int, budget SpliceReadBudget
 }
 
 type spliceRead struct {
+	commit bool
 	budget SpliceReadBudget
 	lease  *SpliceLease
 }
@@ -275,6 +325,18 @@ func (l *SpliceLease) Release() {
 }
 
 func (rb *recvBuf) takeSplice(off uint64, limit int, read *spliceRead) (int, Span, error) {
+	if read.commit {
+		for used := 0; used < limit; {
+			pos := off + uint64(used)
+			n := rb.front(pos, limit-used).Len()
+			if n == 0 {
+				return used, Span{}, ErrInvalid
+			}
+			rb.advance(pos, n)
+			used += n
+		}
+		return limit, Span{}, nil
+	}
 	v := rb.front(off, limit)
 	n := v.Len()
 	if n == 0 {

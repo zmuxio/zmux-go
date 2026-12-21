@@ -3,48 +3,27 @@ package core
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
 )
 
-type qualityCounters struct {
-	carrier    carrierstats.CarrierID
-	generation uint64
-	sent, lost uint64
-}
-
-// qualityScope identifies a physical carrier counter stream.
-type qualityScope struct {
-	carrier    carrierstats.CarrierID
-	generation uint64
-}
-
-func (c qualityCounters) scope() qualityScope { return qualityScope{c.carrier, c.generation} }
-
-type qualityInterval struct {
-	MeasuredDelivery
-	counters qualityCounters
-}
-
 // queueQuality adds a delivery window to p's next report. A window chained
 // to the pending span extends it, its interval and bytes added and the
-// weakest load taken, while the span stays within the interval bound;
+// weakest load taken, while the span stays within deliveryWindowTarget;
 // otherwise the pending span is complete and waits as the ready one. A
 // report carries one span of a pipe and reports are at least 1 s apart, so
-// a span completed while the ready one waits replaces it with its counts:
-// reports are the latest samples, not an account of every byte.
-func (s *Session) queueQuality(p *Pipe, obs MeasuredDelivery, counters qualityCounters, chained bool) {
-	if obs.Interval < Microsecond || obs.Interval > wire.MaxQualityIntervalUS*Microsecond ||
-		obs.Bytes > varint.MaxVarint || obs.Bytes == 0 && obs.Load == LoadApplicationLimited {
+// a span completed while the ready one waits replaces it: reports are the latest samples, not an account of every byte.
+func (s *Session) queueQuality(p *Pipe, obs MeasuredDelivery, chained bool) {
+	if obs.Interval < Microsecond || obs.Bytes > varint.MaxVarint || obs.Bytes == 0 && obs.Load == LoadApplicationLimited {
 		return
 	}
 	ps := &p.out.snd
 	if q := ps.qualityPending; q != nil {
 		interval := q.Interval + obs.Interval
-		if chained && interval <= wire.MaxQualityIntervalUS*Microsecond && q.Bytes <= varint.MaxVarint-obs.Bytes {
-			q.counters = counters.merge(q.counters)
+		if chained && interval <= deliveryWindowTarget && q.Bytes <= varint.MaxVarint-obs.Bytes {
 			q.End, q.Interval, q.Bytes = obs.End, interval, q.Bytes+obs.Bytes
 			q.BytesPerSecond, q.Load = float64(q.Bytes)*1e9/float64(interval), min(q.Load, obs.Load)
 			return
@@ -52,13 +31,13 @@ func (s *Session) queueQuality(p *Pipe, obs MeasuredDelivery, counters qualityCo
 		ps.qualityReady, ps.qualityPending = q, ps.qualityReady
 	}
 	if ps.qualityPending == nil {
-		ps.qualityPending = new(qualityInterval)
+		ps.qualityPending = new(MeasuredDelivery)
 	}
-	*ps.qualityPending = qualityInterval{MeasuredDelivery: obs, counters: counters}
+	*ps.qualityPending = obs
 }
 
 // qualityReport is the span p's next report carries: the ready one first.
-func (ps *pipeSend) qualityReport() *qualityInterval {
+func (ps *pipeSend) qualityReport() *MeasuredDelivery {
 	if ps.qualityReady != nil {
 		return ps.qualityReady
 	}
@@ -73,39 +52,138 @@ func (ps *pipeSend) qualityReported() {
 	}
 }
 
-func (s *Session) qualityCounters(p *Pipe, obs MeasuredDelivery) qualityCounters {
+// sampleCarrier refreshes the counter sample of p's carrier for a later
+// report. The query runs in the background, so neither the session nor its
+// lock waits; the sampler says when the next request is due.
+func (s *Session) sampleCarrier(p *Pipe, now Time) {
+	wait := time.Second
+	if sampler := p.out.lanes[0].info.CounterSampler; sampler != nil {
+		if refresh := s.cfg.traceSampleCarrier(); refresh != nil {
+			wait = refresh(sampler)
+		} else {
+			wait = carrierstats.Refresh(sampler)
+		}
+	}
+	p.out.snd.sampleDue = now.Add(Duration(wait))
+}
+
+// carrierLoss is a loss report of one physical carrier. sample becomes the
+// carrier's baseline once the report is committed, and published is the
+// publication it was taken from.
+type carrierLoss struct {
+	wire.QualityLoss
+	carrier   *carrierstats.Sampler
+	sample    carrierstats.Observation
+	published uint64
+}
+
+// lossReporter reports whether p may name its carrier in a loss entry: the
+// peer has the attachment, confirmed and not abandoned.
+func lossReporter(p *Pipe) bool {
+	return p.out != nil && p.out.lanes[0].info.CounterSampler != nil &&
+		(p.mp == nil || p.mp.out != OutNone && p.mp.out != OutJoining && p.mp.out != OutFailed && p.mp.out != OutClosed &&
+			!p.mp.retired && !p.mp.abandonSent && !p.mp.abandonRecv)
+}
+
+// carrierLosses appends the loss due of each physical carrier, under the
+// lowest Pipe ID on it. While no sampler published anything new it only
+// reads their publication counts.
+func (a *ackState) carrierLosses(losses []carrierLoss) []carrierLoss {
+	if a.s.cfg.ClockOrigin.IsZero() {
+		return losses
+	}
+	for _, p := range a.s.pipes {
+		if !lossReporter(p) {
+			continue
+		}
+		carrier := p.out.lanes[0].info.CounterSampler
+		published := carrier.Published()
+		if published == p.out.snd.lossChecked || slices.ContainsFunc(losses, func(l carrierLoss) bool { return l.carrier == carrier }) {
+			continue
+		}
+		loss, ok := a.carrierLoss(p)
+		if !ok {
+			a.lossExamined(carrier, published)
+			continue
+		}
+		for _, q := range a.s.pipes {
+			if q.id < loss.PipeID && lossReporter(q) && q.out.lanes[0].info.CounterSampler == carrier {
+				loss.PipeID = q.id
+			}
+		}
+		loss.published = published
+		losses = append(losses, loss)
+	}
+	slices.SortFunc(losses, func(a, b carrierLoss) int { return cmp.Compare(a.PipeID, b.PipeID) })
+	return losses
+}
+
+// lossExamined records that the carrier's sample was reported or gave
+// nothing to report, for every pipe on the carrier.
+func (a *ackState) lossExamined(carrier *carrierstats.Sampler, published uint64) {
+	for _, p := range a.s.pipes {
+		if p.out != nil && p.out.lanes[0].info.CounterSampler == carrier {
+			p.out.snd.lossChecked = published
+		}
+	}
+}
+
+// carrierLoss compares the latest counter sample of p's carrier with the
+// carrier's baseline. Samples that cannot be compared only move the baseline.
+func (a *ackState) carrierLoss(p *Pipe) (loss carrierLoss, ok bool) {
 	info := &p.out.lanes[0].info
-	// A native pair is meaningful only with a physical scope identified
-	// by the carrier binding, and when its timestamps match the interval.
-	if info.CounterSampler == nil || info.CarrierIdentity == nil || s.cfg.ClockOrigin.IsZero() {
-		return qualityCounters{}
+	next := carrierstats.Cached(info.CounterSampler)
+	if !next.Known {
+		return loss, false
 	}
-	c := carrierstats.Cached(info.CounterSampler)
-	end := Duration(c.At.Sub(s.cfg.ClockOrigin))
-	start := Duration(c.At.Add(-c.Interval).Sub(s.cfg.ClockOrigin))
-	if c.Interval <= 0 || c.DeltaSent > varint.MaxVarint || c.DeltaLost > c.DeltaSent ||
-		end/Microsecond != Duration(obs.End)/Microsecond || start/Microsecond != Duration(obs.Start)/Microsecond ||
-		s.ack.qualitySource != "" && s.ack.qualitySource != c.Source {
-		return qualityCounters{}
+	base, known := a.lossBase[info.CounterSampler]
+	if !known {
+		base = info.CounterStart
 	}
-	s.ack.qualitySource = c.Source
-	return qualityCounters{carrier: c.ID, generation: c.Generation, sent: c.DeltaSent, lost: c.DeltaLost}
+	if !next.At.After(base.At) {
+		return loss, false
+	}
+	if !base.Known || base.Source != next.Source || base.Generation != next.Generation || next.Sent < base.Sent || next.Lost < base.Lost ||
+		next.Sent-base.Sent > varint.MaxVarint {
+		a.setLossBase(info.CounterSampler, next)
+		return loss, false
+	}
+	interval := next.At.Sub(base.At) / time.Microsecond
+	loss = carrierLoss{carrier: info.CounterSampler, sample: next,
+		PipeID: p.id, Interval: uint64(interval), Sent: next.Sent - base.Sent, Lost: next.Lost - base.Lost,
+		// The sampler can finish after the session read its clock.
+		Delay: uint64(max(a.s.now.Sub(Time(next.At.Sub(a.s.cfg.ClockOrigin))), 0) / Microsecond),
+	}
+	// Packets sent before the baseline can be declared lost after it. Until
+	// the sent count covers them, the baseline stays.
+	return loss, interval > 0 && loss.Sent != 0 && loss.Lost <= loss.Sent
 }
 
-func (c qualityCounters) merge(previous qualityCounters) qualityCounters {
-	if c.carrier == (carrierstats.CarrierID{}) || c.carrier != previous.carrier ||
-		c.generation != previous.generation || c.sent > varint.MaxVarint-previous.sent {
-		return qualityCounters{}
+func (a *ackState) setLossBase(carrier *carrierstats.Sampler, sample carrierstats.Observation) {
+	if a.lossBase == nil {
+		a.lossBase = make(map[*carrierstats.Sampler]carrierstats.Observation)
 	}
-	c.sent += previous.sent
-	c.lost += previous.lost
-	return c
+	a.lossBase[carrier] = sample
 }
 
-func (q *qualityInterval) entry(id uint64, now Time) wire.QualityEntry {
+// forgetCarrierLoss drops the baseline of the carrier of a retired pipe
+// unless another pipe still uses it.
+func (s *Session) forgetCarrierLoss(retired *Pipe) {
+	if s.ack == nil || len(s.ack.lossBase) == 0 || retired.out == nil {
+		return
+	}
+	carrier := retired.out.lanes[0].info.CounterSampler
+	for _, p := range s.pipes {
+		if p.out != nil && p.out.lanes[0].info.CounterSampler == carrier {
+			return
+		}
+	}
+	delete(s.ack.lossBase, carrier)
+}
+
+func qualityEntry(id uint64, q *MeasuredDelivery, now Time) wire.QualityEntry {
 	return wire.QualityEntry{PipeID: id, Interval: uint64(q.Interval / Microsecond),
-		Delay: uint64(now.Sub(q.End) / Microsecond), Delivered: q.Bytes, Load: uint64(q.Load),
-		Sent: q.counters.sent, Lost: q.counters.lost, HasLoss: q.counters.carrier != (carrierstats.CarrierID{})}
+		Delay: uint64(now.Sub(q.End) / Microsecond), Delivered: q.Bytes, Load: uint64(q.Load)}
 }
 
 // qualityAdmits reports whether the open record, one the session writes
@@ -135,58 +213,100 @@ func (s *Session) qualityPipeAdmits(p *Pipe) bool {
 	return first == p
 }
 
+// qualityTables are the entries of one report: the delivery spans of pipes
+// and the losses of carriers, each with its encoded table.
+type qualityTables struct {
+	pipes            []*Pipe
+	losses           []carrierLoss
+	entries, encoded []byte
+	sequence         uint64
+	room             int
+}
+
+func (q *qualityTables) size() int {
+	return wire.PipeQualitySize(q.sequence, len(q.pipes), len(q.entries), len(q.losses), len(q.encoded))
+}
+
+// addDeliveries adds the spans of due that fit and reports whether all did.
+func (q *qualityTables) addDeliveries(due []*Pipe, now Time) bool {
+	for _, p := range due {
+		before := len(q.entries)
+		q.entries = wire.AppendQualityEntry(q.entries, qualityEntry(p.id, p.out.snd.qualityReport(), now))
+		q.pipes = append(q.pipes, p)
+		if q.size() > q.room {
+			q.entries, q.pipes = q.entries[:before], q.pipes[:len(q.pipes)-1]
+		}
+	}
+	return len(q.pipes) == len(due)
+}
+
+// addLosses adds the losses of due that fit and reports whether all did.
+func (q *qualityTables) addLosses(due []carrierLoss) bool {
+	for _, l := range due {
+		before := len(q.encoded)
+		q.encoded = wire.AppendQualityLoss(q.encoded, l.QualityLoss)
+		q.losses = append(q.losses, l)
+		if q.size() > q.room {
+			q.encoded, q.losses = q.encoded[:before], q.losses[:len(q.losses)-1]
+		}
+	}
+	return len(q.losses) == len(due)
+}
+
 func (a *ackState) writeQuality(w *recWriter) {
 	if a.qualitySeq == varint.MaxVarint || a.qualitySeq != 0 && a.s.now.Sub(a.qualityAt) < Second {
 		return
 	}
-	room := w.qualityRoom()
-	sequence := a.qualitySeq + 1
-	header := varint.SizeVarint(wire.TypePipeQuality) + varint.SizeVarint(sequence)
-	if room <= header {
+	sequence, room := a.qualitySeq+1, w.qualityRoom()
+	if room < wire.MinPipeQualitySize {
 		return
 	}
-	var local [8]*Pipe
-	pipes := local[:0]
+	var dueScratch [8]*Pipe
+	due := dueScratch[:0]
 	for _, p := range a.s.pipes {
 		if p.out != nil && p.out.snd.qualityReport() != nil {
-			pipes = append(pipes, p)
+			due = append(due, p)
 		}
 	}
-	slices.SortFunc(pipes, func(a, b *Pipe) int { return cmp.Compare(a.id, b.id) })
-	var scratch [256]byte
-	entries := scratch[:0]
-	n := 0
-	for _, p := range pipes {
-		q := p.out.snd.qualityReport()
-		entry := q.entry(p.id, a.s.now)
-		if entry.HasLoss && q.Start < a.qualityLossEnd[q.counters.scope()] {
-			// An earlier batch already reported this carrier interval.
-			entry.HasLoss, q.counters = false, qualityCounters{}
-		}
-		if entry.HasLoss {
-			for _, prior := range pipes[:n] {
-				if qualityLossOverlaps(q, prior.out.snd.qualityReport()) {
-					entry.HasLoss = false
-					q.counters = qualityCounters{}
-					break
-				}
-			}
-		}
-		next := wire.AppendQualityEntry(entries, entry)
-		if header+varint.SizeVarint(uint64(n+1))+len(next) > room {
-			break
-		}
-		entries = next
-		n++
-	}
-	if n == 0 {
+	var lossDue [2]carrierLoss
+	losses := a.carrierLosses(lossDue[:0])
+	if len(due) == 0 && len(losses) == 0 {
 		return
+	}
+	shortest := wire.MaxPipeQualitySize
+	for _, p := range due {
+		shortest = min(shortest, wire.QualityEntrySize(qualityEntry(p.id, p.out.snd.qualityReport(), a.s.now)))
+	}
+	for _, l := range losses {
+		shortest = min(shortest, wire.QualityLossSize(l.QualityLoss))
+	}
+	if wire.PipeQualitySize(sequence, 1, shortest, 0, 0) > room {
+		return
+	}
+	slices.SortFunc(due, func(a, b *Pipe) int { return cmp.Compare(a.id, b.id) })
+	// The frame's scratch moves to the heap. With a shaping allowance that
+	// stays too small every record gets this far, so nothing above allocates.
+	var pipeScratch [8]*Pipe
+	var lossScratch [2]carrierLoss
+	var scratch [256]byte
+	var lossBytes [64]byte
+	q := qualityTables{pipes: pipeScratch[:0], losses: lossScratch[:0], entries: scratch[:0], encoded: lossBytes[:0],
+		sequence: sequence, room: room}
+	// What does not fit stays due. A table never holds back the other: the
+	// one that took the room second takes it first next time.
+	var all bool
+	if a.lossFirst {
+		all = q.addLosses(losses)
+		all = q.addDeliveries(due, a.s.now) && all
+	} else {
+		all = q.addDeliveries(due, a.s.now)
+		all = q.addLosses(losses) && all
 	}
 	base := w.recBytes + w.pendLen(false)
 	lengthStart, lengthLen := base-w.pend.n, w.pendLen(true)-w.pendLen(false)
 	qualityStart := base + lengthLen
-	if !w.controlFrame(header+varint.SizeVarint(uint64(n))+len(entries), false, true, func(b []byte) []byte {
-		return append(wire.AppendPipeQualityHeader(b, sequence, n), entries...)
+	if !w.controlFrame(q.size(), false, true, func(b []byte) []byte {
+		return wire.AppendPipeQuality(b, q.sequence, len(q.pipes), q.entries, len(q.losses), q.encoded)
 	}) {
 		return
 	}
@@ -196,36 +316,17 @@ func (a *ackState) writeQuality(w *recWriter) {
 		w.qualityLengthStart, w.qualityLengthLen = lengthStart, lengthLen
 		w.recAdded += uint64(w.recordWire(w.recBytes) - w.recordWire(base))
 	}
-	for _, sent := range pipes[:n] {
-		q := sent.out.snd.qualityReport()
-		if q.counters.carrier != (carrierstats.CarrierID{}) {
-			for _, other := range pipes[n:] {
-				if pending := other.out.snd.qualityReport(); qualityLossOverlaps(q, pending) {
-					pending.counters = qualityCounters{}
-				}
-			}
-		}
-		if q.counters.carrier != (carrierstats.CarrierID{}) {
-			if a.qualityLossEnd == nil {
-				a.qualityLossEnd = make(map[qualityScope]Time)
-			}
-			sc := q.counters.scope()
-			a.qualityLossEnd[sc] = max(a.qualityLossEnd[sc], q.End)
-		}
+	for _, sent := range q.pipes {
 		sent.out.snd.qualityReported()
 	}
-	// Intervals are reported within moments of ending; forget older ones.
-	for sc, end := range a.qualityLossEnd {
-		if end < a.s.now.Add(-10*Second) {
-			delete(a.qualityLossEnd, sc)
-		}
+	for _, loss := range q.losses {
+		a.setLossBase(loss.carrier, loss.sample)
+		a.lossExamined(loss.carrier, loss.published)
 	}
-	a.qualityAt, a.qualitySeq = a.s.now, sequence
-}
-
-func qualityLossOverlaps(a, b *qualityInterval) bool {
-	return a.counters.carrier == b.counters.carrier && a.counters.generation == b.counters.generation &&
-		a.Start < b.End && b.Start < a.End
+	if !all {
+		a.lossFirst = !a.lossFirst
+	}
+	a.qualityAt, a.qualitySeq = a.s.now, q.sequence
 }
 
 // qualityRoom is space in this record and existing shaping allowance,

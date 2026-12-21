@@ -305,7 +305,7 @@ func (p reconcilePlan) layouts() []CandidateID {
 
 func candidateDirections(c Candidate) Directions {
 	var out Directions
-	for _, a := range c.Attachments {
+	for _, a := range c.Layout {
 		out |= a.Directions
 	}
 	return out
@@ -346,7 +346,7 @@ func (sc *SessionControl) pick(p reconcilePlan, round *recoveryRound) (Candidate
 		wake = earliest(wake, next)
 		if err != nil {
 			if sharedControllerBlock(err) && sel.candidate.ID != "" {
-				if qerr := sc.ctl.awaitPermits(&sc.demand, len(sel.candidate.Attachments)); qerr != nil {
+				if qerr := sc.ctl.awaitPermits(&sc.demand, len(sel.candidate.Layout)); qerr != nil {
 					err = qerr
 				}
 			}
@@ -396,7 +396,7 @@ func (sc *SessionControl) reserve(p reconcilePlan, round *recoveryRound, sel sel
 			err = errEligibilityChanged
 		default:
 			c := sel.candidate
-			work, next, err = sc.ctl.acquire(c, sel.intent, &sc.demand, len(c.Attachments), sel.cutoff)
+			work, next, err = sc.ctl.acquire(c, sel.intent, &sc.demand, len(c.Layout), sel.cutoff)
 			if work != nil {
 				work.round, work.affinity = round, p.affinity
 				work.eligibility, work.quotaDirections = sel.stamp, sel.directions
@@ -511,9 +511,9 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 			if at := sc.dialAfter[c.ID]; now.Before(at) {
 				after = at
 			}
-			admitNext, admitErr := sc.ctl.admissible(c, intent, &sc.demand, len(c.Attachments), cutoff)
+			admitNext, admitErr := sc.ctl.admissible(c, intent, &sc.demand, len(c.Layout), cutoff)
 			admitRetry := retryGate(admitErr)
-			joinShort := round == nil && len(p.drain) != 0 && sc.c.s.ReplacementJoinRoom(p.drain[:1]) < len(c.Attachments)
+			joinShort := round == nil && len(p.drain) != 0 && sc.c.s.ReplacementJoinRoom([]core.MemberID{core.MemberID(p.drain[0])}) < len(c.Layout)
 			next = latest(avoidUntil, degraded, refusal, after)
 			if admitRetry {
 				next = latest(next, admitNext)
@@ -522,7 +522,7 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 			switch {
 			case errors.Is(admitErr, net.ErrClosed):
 				err = admitErr
-			case !sc.c.s.CandidateAllowed(string(c.ID), dirs):
+			case !sc.c.s.CandidateAllowed(string(c.ID), core.Directions(dirs)):
 				err = ErrTopologyExcluded
 			case avoided:
 				err = ErrCandidateAvoided
@@ -632,7 +632,7 @@ func (ctl *SessionController) recoveryOrder(reg *candidateRegistry, order []Cand
 }
 
 func applyPreference(c Candidate, q *MemberQuota) MemberSpec {
-	m := MemberSpec{Candidate: c.ID, Attachments: slices.Clone(c.Attachments)}
+	m := MemberSpec{Candidate: c.ID, Attachments: slices.Clone(c.Layout)}
 	var pref TargetCandidate
 	if q != nil {
 		for _, x := range q.Candidates {
@@ -878,8 +878,9 @@ func (sc *SessionControl) replaceBatch(p reconcilePlan, candidate Candidate) int
 	size := min(max(1, p.group.MaxReplaceBatch), max(1, count/2+count%2), max(1, missing), len(p.drain))
 	// The room depends on the drained prefix: only local
 	// attachments of drained members return a steady slot.
+	drain := memberIDs[core.MemberID](p.drain[:size])
 	sc.c.peek(func() {
-		for size > 0 && sc.c.s.ReplacementJoinRoom(p.drain[:size]) < size*len(candidate.Attachments) {
+		for size > 0 && sc.c.s.ReplacementJoinRoom(drain[:size]) < size*len(candidate.Layout) {
 			size--
 		}
 	})
@@ -1082,7 +1083,7 @@ var ErrNoJoinCapacity = errors.New("no_join_capacity")
 var errControllerBatchLayout = errors.New("zmux: internal controller batch contains multiple logical member transactions")
 
 func openCandidate(ctx context.Context, req OpenRequest, c Candidate) ([]PipeIO, error) {
-	ps, err := c.Open(ctx, req)
+	ps, err := c.Opener(ctx, req)
 	for i := range ps {
 		p := &ps[i]
 		if err == nil && (p.Carrier != 0 && c.Kind != 0 && p.Carrier != c.Kind ||
@@ -1106,7 +1107,7 @@ func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate,
 	if !sc.currentLocked(revision) {
 		return ErrTargetConflict
 	}
-	if !sc.c.s.CandidateAllowed(string(candidate.ID), candidateDirections(candidate)) {
+	if !sc.c.s.CandidateAllowed(string(candidate.ID), core.Directions(candidateDirections(candidate))) {
 		return ErrTopologyExcluded
 	}
 	now := sc.c.clk.source().Now()
@@ -1189,14 +1190,14 @@ func (sc *SessionControl) applyPreferences(revision uint64, preferences []matche
 				flipped = true
 			}
 			rotation := slot.group.Rotation
-			sc.c.s.SetMemberRotation(m.ID, rotation.SendBytes, rotation.ReceiveBytes)
+			sc.c.s.SetMemberRotation(core.MemberID(m.ID), rotation.SendBytes, rotation.ReceiveBytes)
 			candidate := sc.ctl.candidate(m.Candidate)
 			for _, id := range m.Pipes {
 				directions := sc.c.s.PipeDirections(uint64(id))
 				if directions == 0 {
 					continue
 				}
-				candidate.Attachments = []AttachmentSpec{{Directions: directions}}
+				candidate.Layout = []AttachmentSpec{{Directions: Directions(directions)}}
 				spec := applyPreference(candidate, slot.quota)
 				if item.standby {
 					spec = withStandby(spec)

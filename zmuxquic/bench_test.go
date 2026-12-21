@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zmuxio/zmux-go"
 )
 
 // BenchmarkBulkQUIC measures one bulk stream over a QUIC stream pipe.
@@ -13,7 +15,7 @@ func BenchmarkBulkQUIC(b *testing.B) {
 	e := newEnv(b, mpConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	c, err := Dial(ctx, e.ln.Addr().String(), e.cli, nil, mpConfig())
+	c, err := Connect(ctx, e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, mpConfig())
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -28,13 +30,13 @@ func BenchmarkBulkQUIC(b *testing.B) {
 		_ = s.Wait()
 	}()
 	go func() {
-		st, err := s.AcceptStream(context.Background())
+		st, err := s.AcceptBi(context.Background())
 		if err == nil {
 			_, _ = io.Copy(io.Discard, st)
 			_ = st.Close()
 		}
 	}()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -55,11 +57,11 @@ func BenchmarkBulkQUIC(b *testing.B) {
 func BenchmarkBulkQUICLanes(b *testing.B) {
 	const streams, chunk = 8, 64 << 10
 	cfg := mpConfig()
-	cfg.MaxLanes = streams + 1
+	cfg.Multipath.MaxLanes = streams + 1
 	e := newEnv(b, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	c, err := Dial(ctx, e.ln.Addr().String(), e.cli, nil, cfg)
+	c, err := Connect(ctx, e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, cfg)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -78,7 +80,7 @@ func BenchmarkBulkQUICLanes(b *testing.B) {
 	deadline, _ := ctx.Deadline()
 	var senders [streams]func()
 	for i := range senders {
-		st, err := c.OpenUniStreamSync(ctx)
+		st, err := c.OpenUni(ctx)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -106,7 +108,7 @@ func BenchmarkBulkQUICLanes(b *testing.B) {
 		var drains sync.WaitGroup
 		defer drains.Wait()
 		for range streams {
-			st, err := s.AcceptUniStream(ctx)
+			st, err := s.AcceptUni(ctx)
 			if err != nil {
 				b.Error(err)
 				return
@@ -132,7 +134,7 @@ func BenchmarkBulkQUICLanes(b *testing.B) {
 	readers.Wait()
 	b.StopTimer()
 	if b.N > 32 {
-		for _, p := range c.PipeStats() {
+		for _, p := range c.Observation().PipeStats() {
 			if p.LanesOut > 1 {
 				return
 			}

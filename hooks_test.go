@@ -29,7 +29,7 @@ func TestTracerSeesEstablishedAndClosed(t *testing.T) {
 		Closed:      func(_ SessionID, err error) { closed <- err },
 	}
 	a, b := tcpPair(t)
-	c, s := pair(t, a, b, &Config{Tracer: tr}, nil)
+	c, s := pair(t, a, b, &Config{Hooks: Hooks{Tracer: tr}}, nil)
 	_ = s
 	c.Abort(3, "bye")
 	select {
@@ -66,20 +66,20 @@ func TestCustomPolicy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pol := &pickLast{}
 		ccfg := mpConfig()
-		ccfg.Scheduler = SchedulerCustom(pol)
+		ccfg.Scheduling.Scheduler = SchedulerCustom(pol)
 		e := newMemMPEnv(t, ccfg, mpConfig())
 		p2 := e.addPipe(t, PipeOptions{SendPriority: Set[uint64](1)})
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		received := make(chan error, 1)
 		go func() {
-			s, err := e.server.AcceptStream(ctx)
+			s, err := e.server.AcceptBi(ctx)
 			if err == nil {
 				_, err = io.Copy(io.Discard, s)
 			}
 			received <- err
 		}()
-		s, err := e.client.OpenStreamSync(ctx)
+		s, err := e.client.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -92,7 +92,7 @@ func TestCustomPolicy(t *testing.T) {
 		}
 		if st := pipeStat(t, p2); st.BytesSent <= 200<<10 {
 			t.Fatalf("pipe 2 carried %d bytes; policy called %d times, %d fallbacks",
-				st.BytesSent, pol.calls.Load(), e.client.ConnectionStats().SchedulerFallbacks)
+				st.BytesSent, pol.calls.Load(), e.client.Stats().SchedulerFallbacks)
 		}
 	})
 }
@@ -114,7 +114,7 @@ func TestTracerMayWait(t *testing.T) {
 		},
 	}
 	a, b := tcpPair(t)
-	c, _ = pair(t, a, b, &Config{Tracer: tr}, nil)
+	c, _ = pair(t, a, b, &Config{Hooks: Hooks{Tracer: tr}}, nil)
 	close(ready)
 	c.Abort(3, "bye")
 	waitDone(t, c)
@@ -169,7 +169,7 @@ func (p *gatedPick) writeAndWaitPick(t *testing.T, s *Stream, what string) {
 	for {
 		select {
 		case ids := <-p.asked:
-			if slices.Contains(ids, testStreamID(t, s)) {
+			if slices.Contains(ids, testPinID(t, s)) {
 				return
 			}
 		default:
@@ -187,22 +187,22 @@ func TestSlowTracerDoesNotDelayPick(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
 		ccfg := mpConfig()
-		ccfg.Scheduler = SchedulerCustom(pol)
-		ccfg.Tracer = &Tracer{Established: func(SessionID) { <-release }, Event: func(SessionID, Event) { <-release }}
+		ccfg.Scheduling.Scheduler = SchedulerCustom(pol)
+		ccfg.Hooks.Tracer = &Tracer{Established: func(SessionID) { <-release }, Event: func(SessionID, Event) { <-release }}
 		e := newMemMPEnv(t, ccfg, mpConfig())
 		_ = e.addPipe(t, PipeOptions{})
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		got := make(chan int64, 1)
 		go func() {
-			s, err := e.server.AcceptStream(ctx)
+			s, err := e.server.AcceptBi(ctx)
 			var n int64
 			if err == nil {
 				n, _ = io.Copy(io.Discard, s)
 			}
 			got <- n
 		}()
-		s, err := e.client.OpenStreamSync(ctx)
+		s, err := e.client.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -230,7 +230,7 @@ func TestPickAskedAgainAfterWithdrawnQuestion(t *testing.T) {
 		free := sync.OnceFunc(func() { close(pol.gate) })
 		defer free()
 		ccfg := mpConfig()
-		ccfg.Scheduler = SchedulerCustom(pol)
+		ccfg.Scheduling.Scheduler = SchedulerCustom(pol)
 		e := newMemMPEnv(t, ccfg, mpConfig())
 		_ = e.addPipe(t, PipeOptions{})
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -239,7 +239,7 @@ func TestPickAskedAgainAfterWithdrawnQuestion(t *testing.T) {
 		signalB := sync.OnceFunc(func() { close(readB) })
 		go func() {
 			for range 3 {
-				s, err := e.server.AcceptStream(ctx)
+				s, err := e.server.AcceptBi(ctx)
 				if err != nil {
 					return
 				}
@@ -247,7 +247,7 @@ func TestPickAskedAgainAfterWithdrawnQuestion(t *testing.T) {
 					buf := make([]byte, 512)
 					for {
 						n, err := s.Read(buf)
-						if testStreamID(t, s) == 4 && n > 0 {
+						if testPinID(t, s) == 4 && n > 0 {
 							signalB()
 						}
 						if err != nil {
@@ -258,7 +258,7 @@ func TestPickAskedAgainAfterWithdrawnQuestion(t *testing.T) {
 			}
 		}()
 		open := func() *Stream {
-			s, err := e.client.OpenStreamSync(ctx)
+			s, err := e.client.OpenBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -269,8 +269,8 @@ func TestPickAskedAgainAfterWithdrawnQuestion(t *testing.T) {
 		pol.writeAndWaitPick(t, a, "for the first stream")
 		// Stream b asks meanwhile; the fallback carries all its data.
 		b := open()
-		if testStreamID(t, b) != 4 {
-			t.Fatalf("stream b is %d", testStreamID(t, b))
+		if testPinID(t, b) != 4 {
+			t.Fatalf("stream b is %d", testPinID(t, b))
 		}
 		if _, err := b.Write([]byte("b")); err != nil {
 			t.Fatal(err)
@@ -304,7 +304,7 @@ func TestTracerNamesTheSession(t *testing.T) {
 		Closed:      func(id SessionID, _ error) { closed <- id },
 	}
 	a, b := tcpPair(t)
-	c, s := pair(t, a, b, &Config{Tracer: tr}, &Config{Tracer: tr})
+	c, s := pair(t, a, b, &Config{Hooks: Hooks{Tracer: tr}}, &Config{Hooks: Hooks{Tracer: tr}})
 	if c.ID() == s.ID() || c.ID() == 0 || s.ID() == 0 {
 		t.Fatalf("ids %d %d", c.ID(), s.ID())
 	}
@@ -424,7 +424,7 @@ func TestTraceBlockedTracerSession(t *testing.T) {
 		Closed:  func(SessionID, error) { rec.add("closed"); close(closed) },
 	}
 	a, b := tcpPair(t)
-	c, _ := pair(t, a, b, &Config{Tracer: tr}, nil)
+	c, _ := pair(t, a, b, &Config{Hooks: Hooks{Tracer: tr}}, nil)
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
@@ -494,8 +494,8 @@ func TestLogLinesDropped(t *testing.T) {
 	release := sync.OnceFunc(func() { close(h.release) })
 	defer release()
 	a, b := tcpPair(t)
-	c, _ := pair(t, a, b, &Config{Logger: slog.New(h)}, nil)
-	if n := c.ConnectionStats().LogLinesDropped; n != 0 {
+	c, _ := pair(t, a, b, &Config{Hooks: Hooks{Logger: slog.New(h)}}, nil)
+	if n := c.Stats().LogLinesDropped; n != 0 {
 		t.Fatalf("%d lines dropped before any", n)
 	}
 	c.locked(func() { c.hk.warn("first") })
@@ -510,12 +510,12 @@ func TestLogLinesDropped(t *testing.T) {
 			c.hk.warn("line")
 		}
 	})
-	if n := c.ConnectionStats().LogLinesDropped; n != sent-warnQueueMax {
+	if n := c.Stats().LogLinesDropped; n != sent-warnQueueMax {
 		t.Fatalf("%d lines dropped, want %d", n, sent-warnQueueMax)
 	}
 	release()
 	waitTestSignal(t, h.drained, "the queued log lines")
-	if n := c.ConnectionStats().LogLinesDropped; n != sent-warnQueueMax {
+	if n := c.Stats().LogLinesDropped; n != sent-warnQueueMax {
 		t.Fatalf("%d lines dropped after delivery", n)
 	}
 }
@@ -528,7 +528,7 @@ func TestTracerStreamPlacement(t *testing.T) {
 			cfg := mpConfig()
 			events := make(chan Event, 1)
 			done := make(chan struct{})
-			cfg.Tracer = &Tracer{
+			cfg.Hooks.Tracer = &Tracer{
 				StreamEvents: enabled,
 				Event: func(_ SessionID, ev Event) {
 					if ev.Kind == EventStreamPlaced {
@@ -542,7 +542,7 @@ func TestTracerStreamPlacement(t *testing.T) {
 			}
 			env := newMemMPEnv(t, cfg, mpConfig())
 			c, srv := env.client, env.server
-			st, err := c.OpenStreamSync(ctx)
+			st, err := c.OpenBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -550,7 +550,7 @@ func TestTracerStreamPlacement(t *testing.T) {
 			if _, err := st.Write(payload); err != nil {
 				t.Fatal(err)
 			}
-			remote, err := srv.AcceptStream(ctx)
+			remote, err := srv.AcceptBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -567,7 +567,7 @@ func TestTracerStreamPlacement(t *testing.T) {
 			}
 			select {
 			case ev := <-events:
-				if !enabled || ev.Direction != DirectionSendOnly || ev.PipeID != 0 || ev.StreamID != testStreamID(t, st) || ev.StreamOffset != 0 ||
+				if !enabled || ev.Direction != DirectionSendOnly || ev.PipeID != 0 || ev.StreamID != testPinID(t, st) || ev.StreamOffset != 0 ||
 					ev.StreamLength < uint64(len(payload)) || ev.StreamAt.IsZero() {
 					t.Fatalf("unexpected stream trace event %+v", ev)
 				}
@@ -582,7 +582,7 @@ func TestTracerStreamPlacement(t *testing.T) {
 
 func TestTraceStreamGenerationRequiresEventCallback(t *testing.T) {
 	for _, tr := range []*Tracer{nil, {StreamEvents: true}} {
-		cfg := &Config{Tracer: tr}
+		cfg := &Config{Hooks: Hooks{Tracer: tr}}
 		got, err := cfg.coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if err != nil {
 			t.Fatal(err)

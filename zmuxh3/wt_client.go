@@ -188,10 +188,10 @@ func (c *ClientConn) dial(req *http.Request) (*http.Response, *Session, error) {
 	return resp, sess, nil
 }
 
-// DialSession opens a WebTransport session on a new QUIC connection. The
+// Dial opens a WebTransport session on a new QUIC connection. The
 // session owns the connection, which closes after CONNECT finishes. A
 // credential is bound to the completed TLS handshake and carried as a header.
-func DialSession(ctx context.Context, t *Transport, rawURL string, h http.Header, cred zmux.CarrierCredential) (*Session, error) {
+func Dial(ctx context.Context, t *Transport, rawURL string, h http.Header, cred zmux.CarrierCredential) (*Session, error) {
 	if t == nil {
 		return nil, net.ErrClosed
 	}

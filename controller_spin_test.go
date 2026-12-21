@@ -14,8 +14,8 @@ import (
 func TestControllerCapacityBlockWaits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.SessionPolicy.Limits.SteadyAttachments = 2 // the bootstrap pipe and one more
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.SteadyAttachments = 2 // the bootstrap pipe and one more
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)

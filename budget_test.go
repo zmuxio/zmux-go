@@ -35,7 +35,7 @@ func TestListenerMemoryBudget(t *testing.T) {
 		cl, sv := net.Pipe()
 		server := make(chan error, 1)
 		go func() { server <- l.HandlePipe(ctx, NetPipe(sv), PipeHint{}) }()
-		c, err := Client(ctx, cl, nil)
+		c, err := Start(ctx, NetPipe(cl), RoleClient, nil)
 		if err != nil {
 			_ = cl.Close()
 		}
@@ -123,19 +123,21 @@ func TestSharedBudgetMultipath(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := NewMemoryBudget(24 << 20)
 		cfg := mpConfig()
-		cfg.InitialStreamReceiveWindow, cfg.MaxStreamReceiveWindow = 32<<10, 4<<20
-		cfg.InitialConnectionReceiveWindow, cfg.MaxConnectionReceiveWindow = 256<<10, 8<<20
+		cfg.Windows.InitialStreamReceiveWindow, cfg.Windows.MaxStreamReceiveWindow = 32<<10, 4<<20
+		cfg.Windows.InitialConnectionReceiveWindow, cfg.Windows.MaxConnectionReceiveWindow = 256<<10, 8<<20
 		cfg.MaxIncomingStreams, cfg.MaxIncomingUniStreams = 32, -1
-		cfg.SendBuffer, cfg.MemoryBudget = 1<<20, b
-		cfg.DatagramSendBytes, cfg.DatagramReceiveBytes = 256<<10, 256<<10
-		cfg.ResumeTimeout = time.Minute
+		cfg.Windows.SendBuffer, cfg.MemoryBudget = 1<<20, b
+		cfg.Datagram.SendBytes, cfg.Datagram.ReceiveBytes = 256<<10, 256<<10
+		cfg.Multipath.ResumeTimeout = time.Minute
 		t.Cleanup(func() {
 			if n := b.Used(); n != 0 {
 				t.Errorf("leaked %d", n)
 			}
 		})
-		lcfg := &ListenerConfig{Config: cfg, MemoryBudget: b}
-		lcfg.SessionReceiveGrowthLimit = 2 << 20
+		inbound := cfg.Clone()
+		inbound.MemoryBudget = nil
+		lcfg := &ListenerConfig{Config: inbound, MemoryBudget: b}
+		lcfg.Limits.SessionReceiveGrowthLimit = 2 << 20
 		e := newMemMPEnvOn(t, cfg, lcfg)
 		extra := e.addPipe(t, PipeOptions{})
 		ctx := t.Context()
@@ -151,7 +153,7 @@ func TestSharedBudgetMultipath(t *testing.T) {
 		// An orphan cleanup would cancel the writer during exhaustion.
 		defer func() { runtime.KeepAlive(peers) }()
 		for i := range writers {
-			st, err := e.client.OpenStreamSync(ctx)
+			st, err := e.client.OpenBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -159,7 +161,7 @@ func TestSharedBudgetMultipath(t *testing.T) {
 			if _, err = st.Write([]byte{1}); err != nil {
 				t.Fatal(err)
 			}
-			peer, err := e.server.AcceptStream(ctx)
+			peer, err := e.server.AcceptBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -218,7 +220,7 @@ func TestSharedBudgetMultipath(t *testing.T) {
 			t.Fatal("pressure remained after refund")
 		}
 		for _, st := range writers {
-			st.CancelWrite(0)
+			st.Reset(0)
 		}
 	})
 }
@@ -231,7 +233,7 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 		// The sessions run on the bubble's clock: the host clock of some
 		// platforms (QueryPerformanceCounter on Windows) does not follow
 		// synctest time, so the delayed PIPE_ACK below would wait real time.
-		cfg := &Config{MemoryBudget: b, ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{MemoryBudget: b, Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		t.Cleanup(func() {
 			if b.Used() != 0 {
 				t.Errorf("closed sessions retained %d", b.Used())
@@ -243,21 +245,21 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 		// its batches were cut. The unit is the fixed part; the ledger must
 		// still equal what the sessions hold.
 		fixed := func(c *Conn) int64 {
-			m := c.ConnectionStats().Memory
+			m := c.Stats().Memory
 			return int64(m.Committed - (m.LiveUniqueBacking - m.CarrierBacking))
 		}
 		var unit int64
 		var conns []*Conn
 		for {
 			a, peer := net.Pipe()
-			c, _ := pair(t, a, peer, cfg, nil)
+			c, _ := pair(t, a, peer, cfg, &Config{Runtime: RuntimeConfig{ClockDomain: cfg.Runtime.ClockDomain}})
 			synctest.Wait()
 			// Let the default delayed PIPE_ACK settle the last handshake
 			// batch. Quiescence alone can leave its paid cursors in flight.
 			time.Sleep(25 * time.Millisecond)
 			synctest.Wait()
 			snap := b.Snapshot()
-			mem := c.ConnectionStats().Memory
+			mem := c.Stats().Memory
 			if len(conns) == 0 {
 				unit = fixed(c)
 				t.Logf("core=%d reader=%d unit=%d", mem.CoreCommitted, mem.CarrierCommitted, unit)
@@ -282,7 +284,7 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 				if got := fixed(x); got != unit {
 					t.Fatalf("session %d of %d: fixed commitments %d", i+1, len(conns), got)
 				}
-				held += x.ConnectionStats().Memory.Committed
+				held += x.Stats().Memory.Committed
 			}
 			if b.Used() != int64(held) {
 				t.Fatalf("%d sessions hold %d, the budget %d", len(conns), held, b.Used())
@@ -305,7 +307,7 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 		}
 		a, peer := net.Pipe()
 		defer func() { _ = peer.Close() }()
-		if c, err := Client(t.Context(), a, cfg); !errors.Is(err, ErrMemoryBudget) {
+		if c, err := Start(t.Context(), NetPipe(a), RoleClient, cfg); !errors.Is(err, ErrMemoryBudget) {
 			if c != nil {
 				c.Abort(0, "")
 				_ = c.Wait()

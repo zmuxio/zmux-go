@@ -27,7 +27,7 @@ func TestWrapPipeFailure(t *testing.T) {
 				_, err := p.R.Read(b[:]) // ignores ctx: ends when p is closed
 				return PipeIO{}, err
 			}
-			lst := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 200 * time.Millisecond, WrapPipe: WrapPipeFunc(wrap)})
+			lst := mustNewListener(&ListenerConfig{Config: cfg, Limits: ListenerLimits{FirstRecordTimeout: 200 * time.Millisecond}, WrapPipe: WrapPipeFunc(wrap)})
 			defer func() { _ = lst.Close() }()
 			a, b := net.Pipe()
 			done := make(chan error, 1)
@@ -72,7 +72,7 @@ func TestWrapPipeCarrierPeer(t *testing.T) {
 	selected := make(chan any, 1)
 	principals := make(chan any, 1)
 	scfg := mpConfig()
-	scfg.SessionPolicy.AuthorizeJoin = func(_ context.Context, a JoinAuthorization) (JoinVerdict, error) {
+	scfg.Multipath.AuthorizeJoin = func(_ context.Context, a JoinAuthorization) (JoinVerdict, error) {
 		principals <- a.Principal
 		return JoinPermit, nil
 	}

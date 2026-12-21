@@ -15,7 +15,7 @@ func TestCandidateKinds(t *testing.T) {
 		{WebTransportCandidate(nil, "https://example.test/wt", nil), zmux.CarrierWebTransport},
 		{HTTP3Candidate(&http.Client{}, "https://example.test/h3", nil), zmux.CarrierHTTP3},
 	} {
-		if c.c.Kind != c.kind || !c.c.CanStart || c.c.Open == nil {
+		if c.c.Kind != c.kind || !c.c.CanStart || c.c.Opener == nil {
 			t.Fatalf("candidate %v: %+v", c.kind, c.c)
 		}
 	}

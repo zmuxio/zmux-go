@@ -34,7 +34,7 @@ func TestWrapPipeSplit(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p, err := Split{Client: srv.Client(), URL: srv.URL}.Pipe(ctx)
+	p, err := Split{Client: srv.Client(), URL: srv.URL}.Dial(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,7 +24,7 @@ func TestListenerCloseEndsBacklog(t *testing.T) {
 		cfg := atkConfig()
 		// The net.Pipe cannot half-close, so session teardown may need the
 		// linger timer. Keep its clock in the same bubble as the deadline.
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		l := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = l.Close() }()
 		client, server := net.Pipe()

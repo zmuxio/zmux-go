@@ -12,8 +12,8 @@ func TestConnWireAccountContinuity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const initial = 128
 		client, server := mpConfig(), mpConfig()
-		client.ResumeTimeout, server.ResumeTimeout = time.Minute, time.Minute
-		client.Shaping = &ShapingPolicy{
+		client.Multipath.ResumeTimeout, server.Multipath.ResumeTimeout = time.Minute, time.Minute
+		client.Shaping.Shaper = &ShapingPolicy{
 			Budget: func() shaping.Budget {
 				return withCover(shaping.Lightweight(), shaping.Account{Ceiling: 512, Initial: initial})
 			},
@@ -60,18 +60,18 @@ func TestConnWireAccountContinuity(t *testing.T) {
 			t.Fatal(err)
 		}
 		check("close B", left, spent)
-		if !c.ConnectionState().Suspended {
+		if !c.Info().Suspended {
 			t.Fatal("session did not suspend")
 		}
 		env.addPipe(t, PipeOptions{})
 		check("resume", left, spent)
-		if c.ConnectionState().Suspended {
+		if c.Info().Suspended {
 			t.Fatal("session did not resume")
 		}
 		policy := &ShapingPolicy{Budget: func() shaping.Budget {
 			return withCover(shaping.Lightweight(), shaping.Account{Ceiling: 512, Initial: 512})
 		}}
-		if err := c.SetShaper(policy); err != nil {
+		if err := c.Shaping().SetShaper(policy); err != nil {
 			t.Fatal(err)
 		}
 		check("replace policy", left, spent)

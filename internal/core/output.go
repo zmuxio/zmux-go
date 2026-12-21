@@ -406,13 +406,16 @@ func (s *Session) pathControlOn(p *Pipe) bool {
 // bytes. It returns false when nothing is due.
 func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time) bool {
 	s.SetNow(now)
-	s.expireHandshake()
-	if s.mp != nil && s.mp.prefixScheduler != nil &&
-		(s.mp.prefixPending != 0 || s.mp.prefixAt != 0 && s.mp.prefixAt <= s.now) {
-		// A writer can get the owner before its timer callback. Use the
-		// same health-before-repair order at this handoff cut.
-		s.expirePathDeadlines(s.now)
-		s.prefixTimers(s.now, true)
+	if s.exchange != awaitingPeer {
+		s.expireHandshake()
+	}
+	if s.mp != nil && s.mp.prefixScheduler != nil && s.mp.prefixAt != 0 && s.mp.prefixAt <= s.now {
+		// Leave a simultaneous health verdict and repair to the timer.
+		// Only the timer has given pending acknowledgements a turn.
+		s.refreshRelativeStalls(s.now)
+		if s.mp.clock.due.Next() > s.now {
+			s.prefixTimers(s.now, true)
+		}
 	}
 	b.reset()
 	if s.conn.rx.pressure && !b.discardOnPut {
@@ -553,7 +556,7 @@ func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) boo
 	if s.ack != nil {
 		s.rateMoment(p)
 	}
-	ol.writing = true
+	ol.writing, ol.streamWrite = true, w.streamWrite
 	if ps != nil {
 		ps.laneBlocked(ol)
 		if lane == 0 && ps.delayActive {
@@ -606,7 +609,7 @@ func (s *Session) afterBatch(w *recWriter, p *Pipe, ol *outLane) {
 	}
 	s.stats.BytesSent += uint64(pos)
 	if s.ack != nil {
-		defer s.paceSent(p, uint64(pos))
+		defer s.paceSent(p, w.b)
 	}
 	s.stats.RecordsSent += uint64(w.recs)
 	p.out.records += uint64(w.recs)
@@ -733,7 +736,10 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 	b.release()
 	s.completeShape(b, n, ol)
 	if ol != nil && b.owner == ol {
-		ol.writing = false
+		if ol.streamWrite && (s.state == StateClosing || n < b.Len()) {
+			s.settleDrainWrite(b, n, err)
+		}
+		ol.writing, ol.streamWrite = false, false
 		if ol.frozen != nil && err == nil && ol.frozen.ready() <= now {
 			s.wakeLaneWriter(p, ol)
 		}
@@ -744,7 +750,9 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 			}
 		}
 		ol.handed -= min64(ol.handed, b.pos)
-		ol.closeDone = ol.closeSent && err == nil
+		if ol.closeSent && !ol.closeDone && err == nil && n == b.Len() {
+			ol.closeDone = true
+		}
 		if err == nil && b.Pipe == 0 && b.Lane == 0 && ol.tpSent && !s.BootParamsWritten() {
 			s.parametersWritten()
 		}
@@ -782,6 +790,9 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 	b.owner = nil
 	s.closeDonePipes()
 	s.startLinger()
+	if s.state == StateClosing && s.closeFr.lingering {
+		s.checkLingerDone()
+	}
 }
 
 // peerCloseRead records that the peer's CONNECTION_CLOSE was read on p.
@@ -925,7 +936,7 @@ func (s *Session) writeParams(w *recWriter, ol *outLane) {
 
 func (s *Session) paramsSent(ol *outLane) {
 	ol.tpSent = true
-	if !ol.info.MinRTT && !s.cfg.Test.Enabled && s.ping.outstanding == 0 {
+	if !ol.info.MinRTT && !s.cfg.traceEnabled() && s.ping.outstanding == 0 {
 		s.ping.requestFirst = true
 	}
 }
@@ -1001,7 +1012,8 @@ func (s *Session) checkLingerDone() {
 		}
 		return
 	}
-	if !s.inboundEnded() {
+	// A peer can finish reading before the carrier writer reports its result.
+	if s.drain.outstanding != 0 || !s.CloseHandedOff() || !s.inboundEnded() {
 		return
 	}
 	if s.drain.on && s.drain.left > 0 {
@@ -1236,8 +1248,8 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 			s.syncUnsent(st)
 			w.activity, w.traffic = true, true
 			w.onlyPing = false
-			// Outside multipath a written reset is acknowledged.
-			if !s.feat.Multipath {
+			// A provisional reset may still need replay.
+			if !s.feat.Multipath && !s.holdSends() {
 				s.sendTerminal(st, sendResetRecvd)
 			}
 		}
@@ -1550,7 +1562,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 		sp.mps.pending++
 	}
 	w.logFrame(frameDesc{kind: dStream, id: st.id, off: off, n: n, fin: fin, ackSlot: slot,
-		fresh: d != nil && !s.cfg.Test.NoPrefixRepair && !p.resend && n > 0, repair: repair})
+		fresh: d != nil && !s.cfg.traceNoPrefixRepair() && !p.resend && n > 0, repair: repair})
 	w.spendData(n)
 	st.countFrame(off, n)
 	if p.resend {

@@ -75,7 +75,7 @@ func TestServePendingOwnership(t *testing.T) {
 			}
 			defer func() { _ = qc.CloseWithError(0, "") }()
 			clk := timeshim.NewFake(time.Unix(1, 0))
-			l := mustNewListener(&zmux.ListenerConfig{Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}})
+			l := mustNewListener(&zmux.ListenerConfig{Config: &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}}})
 			defer func() { _ = l.Close() }()
 			setup, stop := context.WithCancel(t.Context())
 			defer stop()
@@ -148,7 +148,7 @@ func TestBorrowedConnListenerStop(t *testing.T) {
 			adm := &zmux.Admission{PeekTimeout: time.Second, Decide: func(context.Context, zmux.CarrierInfo, []byte) zmux.Decision {
 				return zmux.Decision{Verdict: zmux.VerdictAccept}
 			}}
-			l := mustNewListener(&zmux.ListenerConfig{Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}, Admission: adm})
+			l := mustNewListener(&zmux.ListenerConfig{Config: &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}}, Admission: adm})
 			defer func() { _ = l.Close() }()
 			a, err := l.Adapter().Arrive(addrPort(qc.RemoteAddr()), addrPort(qc.RemoteAddr()))
 			if err != nil {

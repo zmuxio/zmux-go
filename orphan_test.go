@@ -1,6 +1,7 @@
 package zmux
 
 import (
+	"context"
 	"errors"
 	"io"
 	"runtime"
@@ -10,6 +11,8 @@ import (
 	"weak"
 
 	"github.com/djylb/timeshim"
+	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // A stream handle collected unclosed inside a synctest bubble is queued
@@ -51,7 +54,7 @@ func TestOrphanReleasedInBubble(t *testing.T) {
 }
 
 func orphanConfig() *Config {
-	return &Config{ClockDomain: NewClockDomain(timeshim.Real), Liveness: Liveness{KeepAlivePeriod: -1}, MaxIdleTimeout: -1}
+	return &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}, Timeouts: Timeouts{MaxIdleTimeout: -1}}
 }
 
 func TestReleasedStreamsSkipOrphans(t *testing.T) {
@@ -80,7 +83,7 @@ func TestReleasedStreamsSkipOrphans(t *testing.T) {
 			streams[i] = [2]*Stream{cs, ss}
 		}
 		synctest.Wait()
-		first, peer := weak.Make(streams[0][0].h), weak.Make(streams[0][1].h)
+		first, peer := weak.Make(streamref.Get(streams[0][0])), weak.Make(streamref.Get(streams[0][1]))
 		runtime.KeepAlive(streams)
 		checkReleasedHandles(t, client, server)
 		// A pending cleanup would still retain its argument even if the
@@ -112,7 +115,7 @@ func checkReleasedHandles(t *testing.T, conns ...*Conn) {
 func TestReleasedUniStreamsSkipOrphans(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := bubblePair(t, orphanConfig)
-		send, err := client.OpenUniStream()
+		send, err := client.TryOpenUni()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -122,7 +125,7 @@ func TestReleasedUniStreamsSkipOrphans(t *testing.T) {
 		if err := send.Close(); err != nil {
 			t.Fatal(err)
 		}
-		recv, err := server.AcceptUniStream(t.Context())
+		recv, err := server.AcceptUni(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,33 +175,37 @@ func TestOrphanHalfClosed(t *testing.T) {
 	})
 }
 
-func TestSpliceReleasedStreamsSkipOrphans(t *testing.T) {
+// STOP ends the last application direction without another local call.
+// Keep the wrapper alive through shutdown to exclude orphan collection.
+func TestPeerStopRetiresHandle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		client, in := bubblePair(t, orphanConfig)
-		out, server := bubblePair(t, orphanConfig)
-		cs, source := openTestStream(t, client, in)
-		target, err := out.OpenStream()
-		if err != nil {
+		client, server := bubblePair(t, orphanConfig)
+		cs, ss := openTestStream(t, client, server)
+		defer runtime.KeepAlive(cs)
+		if err := cs.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		relay, err := StartSplice(t.Context(), source, target, nil)
-		if err != nil {
+		if err := ss.Close(); err != nil {
 			t.Fatal(err)
 		}
-		defer relay.Abort(0)
-		ss, err := server.AcceptStream(t.Context())
-		if err != nil {
+		if _, err := cs.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Fatal(err)
 		}
-		// Only the relay owns source and target while forwarding.
+		ss.Stop(41)
 		synctest.Wait()
-		runtime.GC()
-		readSpliceTest(t, ss, "a")
-		result := finishSpliceTest(t, cs, ss, relay)
-		if result.AtoB.End.Kind != SpliceFinished || result.BtoA.End.Kind != SpliceFinished {
-			t.Fatalf("splice ended early: %+v", result)
+		if client.handles != 0 || client.streamTimers.Next() != core.Never {
+			t.Fatal("peer STOP left the handle or its timer registered")
 		}
-		synctest.Wait()
-		checkReleasedHandles(t, in, out)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := client.Shutdown(ctx, 0, ""); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			var se *StreamError
+			if err := cs.Close(); !errors.As(err, &se) || se.ErrorCode != 41 || !se.Remote {
+				t.Fatalf("close after STOP: %v", err)
+			}
+		}
 	})
 }

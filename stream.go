@@ -6,37 +6,41 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // handle is the application's side of one core stream. rmu and wmu
 // serialise reads and writes (lock level L0); close, cancel and deadline
 // changes never take them, so they can interrupt a blocked call.
 type handle struct {
-	c       *Conn
-	st      *core.Stream
-	cleanup runtime.Cleanup // registered on the public stream wrapper
+	c            *Conn
+	st           *core.Stream
+	cleanupReady atomic.Bool
+	cleanup      runtime.Cleanup // registered on the public stream wrapper
 	// orphanNext links the handle into Conn.orphans once it was collected
 	// unclosed; written before the push publishes it.
-	orphanNext  *handle
-	dl          atomic.Pointer[deadlines] // nil until a deadline is set
-	rsig        core.Signal               // lazy: its channel is made by the first wait
-	wsig        core.Signal
-	dsig        *core.Signal // session lock, nil until a datagram wait or splice
-	dmu         sync.Mutex   // serialises datagram reads (lock level L0, after rmu)
-	rmu         sync.Mutex
-	wmu         sync.Mutex
-	spliceOwned bool // under spliceOwners
+	orphanNext *handle
+	dl         atomic.Pointer[deadlines] // nil until a deadline is set
+	rsig       core.Signal               // lazy: its channel is made by the first wait
+	wsig       core.Signal
+	dsig       *core.Signal // session lock, nil until a datagram wait or splice
+	dmu        sync.Mutex   // serialises datagram reads (lock level L0, after rmu)
+	rmu        sync.Mutex
+	wmu        writeTurn
+	claim      streamref.Claim
 }
 
 // newHandle makes the handle of st (under the lock).
 func (c *Conn) newHandle(st *core.Stream) *handle {
 	h := &handle{c: c, st: st}
 	c.handles++
+	st.SetObserver(h)
 	st.SetSignals(&h.rsig, &h.wsig, nil)
 	return h
 }
@@ -49,17 +53,21 @@ func (c *Conn) newHandle(st *core.Stream) *handle {
 // section, at the latest at its orphan sweep (Conn.orphanSweepLocked).
 func cleanupHandle(h *handle) { h.c.orphans.push(h) }
 
-// released ends the handle's share of the session once the core released
-// its stream (Session.Release, ReleaseSend, ReleaseRecv, Reject report it),
-// under the lock.
-func (h *handle) released(now bool) {
-	if now {
-		// Stream methods and splices keep the wrapper alive through this
-		// call. For an orphan the cleanup has already run and Stop is inert.
-		h.cleanup.Stop()
+// StreamDirectionsChanged runs under the session lock. A peer can end
+// the stream between acceptance and registration of the wrapper cleanup.
+func (h *handle) StreamDirectionsChanged(read, write bool) {
+	if !read && !write {
 		h.c.handles--
+		h.syncCleanup()
 	}
-	h.cancelReleasedDeadlines()
+	h.cancelReleasedDeadlines(read, write)
+}
+
+// Registration and retirement each arrive once. The second stops the cleanup.
+func (h *handle) syncCleanup() {
+	if h.cleanupReady.Swap(true) {
+		h.cleanup.Stop()
+	}
 }
 
 // ---- waiting ----
@@ -73,9 +81,9 @@ const (
 	waitPacket // bytes or datagrams
 )
 
-// Install the datagram slot under the same lock as the readiness check.
+// DatagramSignalLocked installs the datagram slot under the same lock as the readiness check.
 // Once published it stays with the handle, including after stream release.
-func (h *handle) datagramSignalLocked() *core.Signal {
+func (h *handle) DatagramSignalLocked() *core.Signal {
 	if h.dsig == nil {
 		h.dsig = new(core.Signal)
 		h.st.SetSignals(&h.rsig, &h.wsig, h.dsig)
@@ -88,12 +96,214 @@ func (h *handle) waitSignalsLocked(kind streamWait) (*core.Signal, *core.Signal)
 	case waitWrite:
 		return &h.wsig, nil
 	case waitDatagram:
-		return h.datagramSignalLocked(), nil
+		return h.DatagramSignalLocked(), nil
 	case waitPacket:
-		return &h.rsig, h.datagramSignalLocked()
+		return &h.rsig, h.DatagramSignalLocked()
 	default:
 		return &h.rsig, nil
 	}
+}
+
+// Uncontended writers use one CAS. Once a queue is published the turn
+// stays occupied until the last successor releases it.
+type writeTurn struct{ atomic.Pointer[writerQueue] }
+
+type writerQueue struct {
+	mu      sync.Mutex
+	owner   *core.Signal
+	pending []*core.Signal
+	idle    chan struct{}
+}
+
+var occupied writerQueue
+
+func (t *writeTurn) TryLock() bool { return t.CompareAndSwap(nil, &occupied) }
+
+// queue returns the locked queue for this particular holder.
+func (t *writeTurn) queue() *writerQueue {
+	for {
+		q := t.Load()
+		if q == nil {
+			return nil
+		}
+		if q == &occupied {
+			next := new(writerQueue)
+			next.mu.Lock()
+			if t.CompareAndSwap(q, next) {
+				return next
+			}
+			next.mu.Unlock()
+			continue
+		}
+		q.mu.Lock()
+		if t.Load() == q {
+			return q
+		}
+		q.mu.Unlock()
+	}
+}
+
+func (t *writeTurn) Unlock() {
+	if t.CompareAndSwap(&occupied, nil) {
+		return
+	}
+	q := t.Load()
+	q.mu.Lock()
+	if len(q.pending) == 0 {
+		t.Store(nil)
+		q.mu.Unlock()
+		if q.idle != nil {
+			close(q.idle)
+		}
+		return
+	}
+	next := q.pending[0]
+	q.pending[0] = nil
+	q.pending = q.pending[1:]
+	q.owner = next
+	q.mu.Unlock()
+	next.Fire()
+}
+
+func (h *handle) lockWrite(ctx context.Context) error {
+	if h.wmu.TryLock() {
+		return nil
+	}
+	return h.awaitTurn(ctx)
+}
+
+func (h *handle) awaitTurn(ctx context.Context) error {
+	var sig *core.Signal
+	var q *writerQueue
+	var err error
+	for {
+		acquired := false
+		h.c.locked(func() {
+			err = ctx.Err()
+			if err == nil {
+				err = h.c.s.WriteErrOf(h.st)
+			}
+			if err == nil && h.WriteDeadlinePassed() {
+				err = os.ErrDeadlineExceeded
+			}
+			if q == nil {
+				if err != nil {
+					return
+				}
+				for {
+					q = h.wmu.queue()
+					if q != nil {
+						break
+					}
+					if h.wmu.TryLock() {
+						acquired = true
+						return
+					}
+				}
+				sig = h.st.WatchTurn()
+				q.pending = append(q.pending, sig)
+			} else {
+				q.mu.Lock()
+				acquired = q.owner == sig
+				if acquired {
+					q.owner = nil
+				} else if err != nil {
+					i := slices.Index(q.pending, sig)
+					q.pending = slices.Delete(q.pending, i, i+1)
+				}
+			}
+			q.mu.Unlock()
+			if acquired || err != nil {
+				h.c.s.UnwatchWrite(h.st, sig)
+			}
+		})
+		if err != nil || acquired {
+			if err != nil && acquired {
+				h.wmu.Unlock()
+			}
+			return apiErr(err)
+		}
+		select {
+		case <-sig.C:
+		case <-ctx.Done():
+		}
+	}
+}
+
+// A positive threshold observes peer credit independently of the write
+// turn. A zero threshold observes immediate ordinary copy admission.
+func (h *handle) observeWrite(ctx context.Context, threshold uint64) (uint64, error) {
+	var sig *core.Signal
+	var room uint64
+	var err error
+	for {
+		var idle <-chan struct{}
+		h.c.locked(func() {
+			s := h.c.s
+			if err = ctx.Err(); err != nil {
+				return
+			}
+			if err = s.WriteErrOf(h.st); err != nil {
+				return
+			}
+			var wait core.WriteWait
+			switch {
+			case threshold != 0:
+				if s.CapacityReady(h.st, threshold) {
+					room = s.SendCapacity(h.st)
+					return
+				}
+			default:
+				if q := h.wmu.queue(); q != nil {
+					if q.idle == nil {
+						q.idle = make(chan struct{})
+					}
+					idle = q.idle
+					q.mu.Unlock()
+				} else {
+					room, err = wait.Writable(s, h.st)
+					if room != 0 || err != nil {
+						return
+					}
+				}
+			}
+			if h.WriteDeadlinePassed() {
+				err = os.ErrDeadlineExceeded
+				return
+			}
+			if sig == nil {
+				sig = h.st.WatchWrite()
+			}
+			switch {
+			case threshold != 0:
+				s.WatchSendCredit(h.st, sig, threshold)
+			case idle == nil:
+				sig.Funding = wait.Register(s, h.st, sig.Funding, true)
+			default:
+				sig.Funding.Recycle()
+				sig.Funding = nil
+			}
+		})
+		if room != 0 || err != nil || sig == nil {
+			break
+		}
+		select {
+		case <-idle:
+		case <-sig.C:
+		case <-sig.Funding.Done():
+		case <-ctx.Done():
+		}
+	}
+	if sig != nil {
+		h.c.locked(func() {
+			if threshold != 0 {
+				h.c.s.CancelCapacityWait(sig)
+			}
+			h.c.s.UnwatchWrite(h.st, sig)
+			sig.Funding.Recycle()
+		})
+	}
+	return room, apiErr(err)
 }
 
 // waitOn runs try under the session lock until it reports done or fails,
@@ -104,24 +314,31 @@ func (h *handle) waitSignalsLocked(kind streamWait) (*core.Signal, *core.Signal)
 // slot gets its channel only once a wait needs it. When the critical
 // section panics the session is closed (unlock) and its error returned.
 // It returns the try's error as the API's, or (cut) the end of ctx or the deadline.
-func (h *handle) waitOn(ctx context.Context, kind streamWait, try func() (bool, error), wait func() *core.BudgetWait) (cut bool, err error) {
+func (h *handle) waitOn(ctx context.Context, kind streamWait, try func() (bool, error), wait *core.WriteWait) (cut bool, err error) {
 	c := h.c
 	done := ctx.Done()
 	var released *core.BudgetWait
 	var a, b *core.Signal
-	expired := h.readDeadlinePassed
+	expired := h.ReadDeadlinePassed
 	if kind == waitWrite {
-		expired = h.writeDeadlinePassed
+		expired = h.WriteDeadlinePassed
 	}
 	for {
 		var ok, ran bool
 		c.locked(func() {
-			released.Claim()
-			ok, err = try()
-			// Do not offer this same refund to another waiter until
-			// this attempt spends it or finds it no longer useful.
-			released.Recycle()
-			released = nil
+			if released != nil {
+				h.wsig.Funding = nil
+				released.Claim()
+			}
+			if kind == waitWrite && done != nil && ctx.Err() != nil {
+				cut, err = true, ctx.Err()
+			} else {
+				ok, err = try()
+			}
+			if ok || err != nil || expired() {
+				released.Recycle()
+				released = nil
+			}
 			if !ok && err == nil {
 				if expired() {
 					cut, err = true, os.ErrDeadlineExceeded
@@ -134,7 +351,8 @@ func (h *handle) waitOn(ctx context.Context, kind streamWait, try func() (bool, 
 					b.Arm()
 				}
 				if wait != nil {
-					released = wait()
+					released = wait.Register(c.s, h.st, released, false)
+					a.Funding = released
 				}
 			}
 			ran = true
@@ -162,7 +380,9 @@ func (h *handle) waitOn(ctx context.Context, kind streamWait, try func() (bool, 
 			b.Leave()
 		}
 		if cut {
-			released.Recycle()
+			if released != nil {
+				c.locked(func() { a.Funding = nil; released.Recycle() })
+			}
 			return true, ctx.Err()
 		}
 	}
@@ -177,24 +397,14 @@ func (h *handle) awaitRead(ctx context.Context, kind streamWait, try func() (boo
 	return err
 }
 
-// awaitWrite waits for the sending part as waitOn does, within the write
-// deadline. With room, a try that is not done waits for send-buffer room:
-// the stream counts as a waiting writer (core WaitWrite) until the core
-// ends that wait (the write took its last byte, failed, found room or the
-// part ended), or this does when ctx or the deadline cut it. Every write
-// that waits goes through it; the caller holds wmu, so no other write
-// shares the slot.
-func (h *handle) awaitWrite(ctx context.Context, room bool, buf *core.Buf, try func() (bool, error)) error {
+// The turn owner publishes the dependency returned by its last attempt.
+func (h *handle) awaitWrite(ctx context.Context, wait *core.WriteWait, try func() (bool, error)) error {
 	c := h.c
-	var wait func() *core.BudgetWait
-	if room {
-		wait = func() *core.BudgetWait { return c.s.WaitWriteRoom(h.st, buf) }
-	}
 	cut, err := h.waitOn(ctx, waitWrite, func() (bool, error) {
 		c.s.SetNow(c.clk.now())
 		return try()
 	}, wait)
-	if room && (cut || err != nil) {
+	if wait != nil && (cut || err != nil) {
 		c.locked(func() { c.s.EndWaitWrite(h.st) })
 	}
 	return err
@@ -211,9 +421,6 @@ func (h *handle) read(p []byte) (int, error) {
 		var fin bool
 		var err error
 		n, fin, err = c.s.Read(h.st, p)
-		if fin || err != nil {
-			h.released(c.s.ReleaseRecv(h.st))
-		}
 		eof = fin && n == 0
 		return n > 0 || fin || len(p) == 0, err
 	})
@@ -238,9 +445,6 @@ func (h *handle) tryRead(p []byte) (int, error) {
 	c := h.c
 	return lockedResult(c, func() (int, error) {
 		n, fin, err := c.s.Read(h.st, p)
-		if fin || err != nil {
-			h.released(c.s.ReleaseRecv(h.st))
-		}
 		switch {
 		case n > 0:
 			return n, nil
@@ -250,7 +454,7 @@ func (h *handle) tryRead(p []byte) (int, error) {
 			return 0, apiErr(err)
 		case len(p) == 0:
 			return 0, nil
-		case h.readDeadlinePassed():
+		case h.ReadDeadlinePassed():
 			return 0, os.ErrDeadlineExceeded
 		}
 		return 0, ErrWouldBlock
@@ -283,7 +487,7 @@ func (h *handle) readableNow() bool {
 	ready := false
 	h.c.peek(func() {
 		n, end := h.c.s.ReadReady(h.st)
-		ready = n > 0 || end || h.readDeadlinePassed()
+		ready = n > 0 || end || h.ReadDeadlinePassed()
 	})
 	return ready
 }
@@ -303,7 +507,7 @@ func (h *handle) awaitReadable(ctx context.Context) error {
 	return nil // readable, or the end the next Read returns
 }
 
-func (h *handle) cancelRead(code StreamErrorCode) {
+func (h *handle) StopReading(code StreamErrorCode) {
 	c := h.c
 	c.locked(func() {
 		if code == StreamPacketError {
@@ -311,7 +515,6 @@ func (h *handle) cancelRead(code StreamErrorCode) {
 		} else {
 			c.s.Stop(h.st, uint64(code))
 		}
-		h.released(c.s.ReleaseRecv(h.st))
 	})
 }
 
@@ -320,12 +523,15 @@ func (h *handle) cancelRead(code StreamErrorCode) {
 // write writes all of p (copied), waiting for room until ctx
 // ends or the write deadline passes.
 func (h *handle) write(ctx context.Context, p []byte) (int, error) {
-	h.wmu.Lock()
+	if err := h.lockWrite(ctx); err != nil {
+		return 0, err
+	}
 	defer h.wmu.Unlock()
 	c := h.c
 	total := 0
-	err := h.awaitWrite(ctx, true, nil, func() (bool, error) {
-		n, err := c.s.Write(h.st, p[total:], false)
+	var wait core.WriteWait
+	err := h.awaitWrite(ctx, &wait, func() (bool, error) {
+		n, err := wait.Write(c.s, h.st, p[total:], nil, nil)
 		total += n
 		return total == len(p), err
 	})
@@ -335,37 +541,44 @@ func (h *handle) write(ctx context.Context, p []byte) (int, error) {
 // writeBatch writes a nested session's batch into the stream without
 // copying its payload, waiting for send-buffer room like write.
 func (h *handle) writeBatch(b *core.Batch) (int, error) {
-	h.wmu.Lock()
+	if err := h.lockWrite(context.Background()); err != nil {
+		return 0, err
+	}
 	defer h.wmu.Unlock()
 	c := h.c
-	total := 0
-	err := h.awaitWrite(context.Background(), true, nil, func() (bool, error) {
-		n, err := c.s.WriteBatch(h.st, b, total)
-		total += n
-		return total == b.Len(), err
+	var cur core.BatchCursor
+	var wait core.WriteWait
+	err := h.awaitWrite(context.Background(), &wait, func() (bool, error) {
+		err := c.s.WriteBatch(h.st, b, &cur, &wait)
+		return cur.Written == b.Len(), err
 	})
-	return total, err
+	return cur.Written, err
 }
 
 func (h *handle) close() error {
 	c := h.c
 	return lockedError(c, func() error {
 		err := c.s.Finish(h.st)
-		h.released(c.s.ReleaseSend(h.st))
 		return apiErr(err)
 	})
 }
 
-func (h *handle) cancelWrite(code StreamErrorCode) {
+func (h *handle) ResetSending(code StreamErrorCode) {
 	c := h.c
 	c.locked(func() {
 		c.s.SetNow(c.clk.now())
 		c.s.Reset(h.st, uint64(code))
-		h.released(c.s.ReleaseSend(h.st))
 	})
 }
 
-func (h *handle) streamID() (StreamID, error) {
+func (h *handle) id() (StreamID, bool) {
+	var id uint64
+	var ok bool
+	h.c.peek(func() { id, ok = h.st.ID() })
+	return StreamID(id), ok
+}
+
+func (h *handle) pinID() (StreamID, error) {
 	c := h.c
 	return lockedResult(c, func() (StreamID, error) {
 		if !c.s.Established() {
@@ -379,11 +592,13 @@ func (h *handle) streamID() (StreamID, error) {
 // flush sends the opening frame and the buffered data, waiting until they
 // left or the write deadline passed.
 func (h *handle) flush() error {
-	h.wmu.Lock()
+	if err := h.lockWrite(context.Background()); err != nil {
+		return err
+	}
 	defer h.wmu.Unlock()
 	c := h.c
 	target, flushed := uint64(0), false
-	return h.awaitWrite(context.Background(), false, nil, func() (bool, error) {
+	return h.awaitWrite(context.Background(), nil, func() (bool, error) {
 		if !flushed {
 			t, err := c.s.Flush(h.st)
 			if err != nil {
@@ -404,11 +619,11 @@ type ReceiveStream struct{ h *handle }
 type SendStream struct{ h *handle }
 
 // Stream is a bidirectional stream. Close finishes the sending part only
-// (the quic-go convention); use CancelRead to stop reading.
-type Stream struct{ h *handle }
+// (the quic-go convention); use Stop to stop reading.
+type Stream streamref.Stream[handle]
 
 // ok reports a stream the package made: neither nil nor the zero value.
-func (s *Stream) ok() bool { return s != nil && s.h != nil }
+func (s *Stream) ok() bool { return s != nil && streamref.Get(s) != nil }
 
 // ok reports a sending part the package made.
 func (s *SendStream) ok() bool { return s != nil && s.h != nil }
@@ -430,33 +645,36 @@ const (
 )
 
 func newStream(h *handle) *Stream {
-	s := &Stream{h: h}
+	s := (*Stream)(streamref.New(h))
 	h.cleanup = runtime.AddCleanup(s, cleanupHandle, h)
+	h.syncCleanup()
 	return s
 }
 
 func newSendStream(h *handle) *SendStream {
 	s := &SendStream{h: h}
 	h.cleanup = runtime.AddCleanup(s, cleanupHandle, h)
+	h.syncCleanup()
 	return s
 }
 
 func newReceiveStream(h *handle) *ReceiveStream {
 	s := &ReceiveStream{h: h}
 	h.cleanup = runtime.AddCleanup(s, cleanupHandle, h)
+	h.syncCleanup()
 	return s
 }
 
-// StreamID returns the identifier, pinning it and scheduling the opening
+// PinID returns the identifier, pinning it and scheduling the opening
 // frame on first use. It returns ErrNotEstablished before the parameter
 // exchange commits and *StreamLimitReachedError if a provisional stream
 // still lacks peer credit. Zero is a valid identifier. Flush waits for the frame.
-func (s *Stream) StreamID() (StreamID, error) {
+func (s *Stream) PinID() (StreamID, error) {
 	if !s.ok() {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.streamID()
+	return streamref.Get(s).pinID()
 }
 
 // Flush sends what was written now: the opening frame at once when the
@@ -469,21 +687,21 @@ func (s *Stream) StreamID() (StreamID, error) {
 // sent afterwards (a peer that refuses at once) is reported by the next
 // Write, Read or Flush, not by this one; a stop or reset that came before
 // the data was sent fails it. Stream
-// credit is reserved by OpenStream, so the opening frame never waits for
+// credit is reserved by TryOpenBi, so the opening frame never waits for
 // it. Data written after Flush goes in later frames. Before
 // establishment the opening frame goes as soon as the stream may open (in
 // early data when that is in use); while the first flight is held
 // (EarlyData.HoldFirstFlight) Flush returns at once and the frames leave
 // with the flight. Flush counts as the first frame: preamble settings
 // fail with ErrTooLate after it. It is the explicit way to open a stream
-// on the wire whose peer speaks first; StreamID pins the same way but
+// on the wire whose peer speaks first; PinID pins the same way but
 // does not wait.
 func (s *Stream) Flush() error {
 	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.flush()
+	return streamref.Get(s).flush()
 }
 
 // Read reads stream data; io.EOF only after a FIN that was not reset.
@@ -492,7 +710,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.read(p)
+	return streamref.Get(s).read(p)
 }
 
 // TryRead reads what is readable now, up to len(p) bytes, and never waits.
@@ -510,12 +728,12 @@ func (s *Stream) TryRead(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.tryRead(p)
+	return streamref.Get(s).tryRead(p)
 }
 
 // NotifyReadable arranges for f to be called once a TryRead would return
 // anything but ErrWouldBlock: data arrives, the part ends (FIN, reset,
-// CancelRead, the session's end) or the read deadline passes. It returns
+// Stop, the session's end) or the read deadline passes. It returns
 // stop, which cancels the call as the stop of context.AfterFunc does: true
 // if it kept f from being called, false if f was called or started, or the
 // call was stopped already; it does not wait for f, and calling it again is
@@ -536,11 +754,11 @@ func (s *Stream) NotifyReadable(f func()) (stop func() bool) {
 		return func() bool { return false }
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.notifyReadable(f)
+	return streamref.Get(s).notifyReadable(f)
 }
 
 // WaitReadable waits until a Read would not block: data is readable, or
-// the receiving part ended (FIN, reset, CancelRead or the session's end),
+// the receiving part ended (FIN, reset, Stop or the session's end),
 // so that the next Read returns the data or that end, once, in its own
 // form. It consumes nothing and returns nil in each of these cases; it
 // fails only with its own bound: ctx's error when ctx ends first, and
@@ -551,7 +769,7 @@ func (s *Stream) WaitReadable(ctx context.Context) error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.awaitReadable(ctx)
+	return streamref.Get(s).awaitReadable(ctx)
 }
 
 // Write writes p, waiting for send-buffer space.
@@ -560,35 +778,35 @@ func (s *Stream) Write(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.write(context.Background(), p)
+	return streamref.Get(s).write(context.Background(), p)
 }
 
 // Close finishes the sending part (FIN after the buffered data); it never
-// blocks and does not stop reading (CancelRead does).
+// blocks and does not stop reading (Stop does).
 func (s *Stream) Close() error {
 	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.close()
+	return streamref.Get(s).close()
 }
 
-// CancelWrite resets the sending part with code.
-func (s *Stream) CancelWrite(code StreamErrorCode) {
+// Reset resets the sending part with code.
+func (s *Stream) Reset(code StreamErrorCode) {
 	if !s.ok() {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	s.h.cancelWrite(code)
+	streamref.Get(s).ResetSending(code)
 }
 
-// CancelRead stops reading with code (STOP_SENDING).
-func (s *Stream) CancelRead(code StreamErrorCode) {
+// Stop stops reading with code (STOP_SENDING).
+func (s *Stream) Stop(code StreamErrorCode) {
 	if !s.ok() {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	s.h.cancelRead(code)
+	streamref.Get(s).StopReading(code)
 }
 
 // SetReadDeadline sets the read deadline.
@@ -597,7 +815,7 @@ func (s *Stream) SetReadDeadline(t time.Time) error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	s.h.setDeadline(true, false, t)
+	streamref.Get(s).setDeadline(true, false, t)
 	return nil
 }
 
@@ -607,7 +825,7 @@ func (s *Stream) SetWriteDeadline(t time.Time) error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	s.h.setDeadline(false, true, t)
+	streamref.Get(s).setDeadline(false, true, t)
 	return nil
 }
 
@@ -617,7 +835,7 @@ func (s *Stream) SetDeadline(t time.Time) error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	s.h.setDeadline(true, true, t)
+	streamref.Get(s).setDeadline(true, true, t)
 	return nil
 }
 
@@ -628,16 +846,16 @@ func (s *Stream) Context() context.Context {
 		return closedContext
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.c.ctx
+	return streamref.Get(s).c.ctx
 }
 
-// StreamID returns the identifier as documented on Stream.StreamID.
-func (s *SendStream) StreamID() (StreamID, error) {
+// PinID returns the identifier as documented on Stream.PinID.
+func (s *SendStream) PinID() (StreamID, error) {
 	if !s.ok() {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.streamID()
+	return s.h.pinID()
 }
 
 // Flush sends what was written now (Stream.Flush).
@@ -668,13 +886,13 @@ func (s *SendStream) Close() error {
 	return s.h.close()
 }
 
-// CancelWrite resets the stream.
-func (s *SendStream) CancelWrite(code StreamErrorCode) {
+// Reset resets the stream.
+func (s *SendStream) Reset(code StreamErrorCode) {
 	if !s.ok() {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	s.h.cancelWrite(code)
+	s.h.ResetSending(code)
 }
 
 // SetWriteDeadline sets the write deadline.
@@ -687,13 +905,13 @@ func (s *SendStream) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// StreamID returns the identifier as documented on Stream.StreamID.
-func (s *ReceiveStream) StreamID() (StreamID, error) {
+// PinID returns the identifier as documented on Stream.PinID.
+func (s *ReceiveStream) PinID() (StreamID, error) {
 	if !s.ok() {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.streamID()
+	return s.h.pinID()
 }
 
 // Read reads stream data.
@@ -724,13 +942,13 @@ func (s *ReceiveStream) NotifyReadable(f func()) (stop func() bool) {
 	return s.h.notifyReadable(f)
 }
 
-// CancelRead stops reading.
-func (s *ReceiveStream) CancelRead(code StreamErrorCode) {
+// Stop stops reading.
+func (s *ReceiveStream) Stop(code StreamErrorCode) {
 	if !s.ok() {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	s.h.cancelRead(code)
+	s.h.StopReading(code)
 }
 
 // SetReadDeadline sets the read deadline.
@@ -750,7 +968,7 @@ type streamConn struct {
 }
 
 // StreamConn returns a net.Conn view of s. Unlike Stream.Close, its Close both
-// finishes the stream and stops reading (CancelRead(StreamNoError)), as
+// finishes the stream and stops reading (Stop(StreamNoError)), as
 // net.Conn users expect.
 func StreamConn(s *Stream, local, remote net.Addr) net.Conn {
 	return &streamConn{Stream: s, local: local, remote: remote}
@@ -758,7 +976,7 @@ func StreamConn(s *Stream, local, remote net.Addr) net.Conn {
 
 func (c *streamConn) Close() error {
 	err := c.Stream.Close()
-	c.CancelRead(StreamNoError)
+	c.Stop(StreamNoError)
 	return err
 }
 
@@ -786,7 +1004,7 @@ type StreamStats struct {
 	// it.
 	BytesAcknowledged uint64
 	// BytesReceived counts distinct payload bytes received, read or not;
-	// none before a peer stream's preamble, and after CancelRead every
+	// none before a peer stream's preamble, and after Stop every
 	// byte below the highest offset received. BytesRead counts those
 	// returned to the application.
 	BytesReceived, BytesRead uint64
@@ -825,7 +1043,7 @@ func (s *Stream) Stats() StreamStats {
 		return StreamStats{}
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.stats()
+	return streamref.Get(s).stats()
 }
 
 // Stats returns a snapshot of the stream's statistics; a nil s returns
@@ -846,4 +1064,31 @@ func (s *ReceiveStream) Stats() StreamStats {
 	}
 	defer runtime.KeepAlive(s)
 	return s.h.stats()
+}
+
+// ID reports the assigned identifier without opening the stream.
+func (s *Stream) ID() (StreamID, bool) {
+	if !s.ok() {
+		return 0, false
+	}
+	defer runtime.KeepAlive(s)
+	return streamref.Get(s).id()
+}
+
+// ID reports the assigned identifier without opening the stream.
+func (s *SendStream) ID() (StreamID, bool) {
+	if !s.ok() {
+		return 0, false
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.id()
+}
+
+// ID reports the assigned identifier without opening the stream.
+func (s *ReceiveStream) ID() (StreamID, bool) {
+	if !s.ok() {
+		return 0, false
+	}
+	defer runtime.KeepAlive(s)
+	return s.h.id()
 }

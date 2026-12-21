@@ -34,7 +34,7 @@ func TestReliableDatagramFlowDelay(t *testing.T) {
 	}
 	s.SetPipeShaper(p.id, &delayShaper{delay: 2 * time.Millisecond})
 	for range 2 {
-		if err := s.SendDatagram(nil, 0, make([]byte, 900)); err != nil {
+		if err := s.TrySendDatagram(nil, 0, make([]byte, 900), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -59,7 +59,7 @@ func TestDatagramFlowDelaySurvivesNativeFallback(t *testing.T) {
 		t.Fatal("limits refused")
 	}
 	s.SetPipeShaper(p.id, &fallbackDelayShaper{delayShaper{delay: 2 * time.Millisecond}})
-	if err := s.SendDatagram(nil, 0, []byte("fallback")); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("fallback"), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if out, _ := s.PollChannel(p.id, p.chUse, nil, 0); len(out) != 0 {
@@ -86,7 +86,7 @@ func TestNativeInFlightKeepsDatagramQueueSlot(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.DgramSendQ = 1
 	s, p := channelSessionWithConfig(t, cfg, &testChannel{max: 1200}, true)
-	if err := s.SendDatagram(nil, 0, []byte("first")); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("first"), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	out, _ := s.PollChannel(p.id, p.chUse, nil, 0)
@@ -94,11 +94,11 @@ func TestNativeInFlightKeepsDatagramQueueSlot(t *testing.T) {
 		t.Fatalf("dispatched %d datagrams", len(out))
 	}
 	s.SetPipeShaper(p.id, &delayShaper{})
-	if err := s.SendDatagram(nil, 0, []byte("second")); !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) {
+	if err := s.TrySendDatagram(nil, 0, []byte("second"), DatagramOptions{}, s.Now()); !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) {
 		t.Fatalf("admission with a full queue: %v", err)
 	}
 	s.ChannelDone(out, s.now)
-	if err := s.SendDatagram(nil, 0, []byte("third")); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("third"), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	s.ChannelDone(out, s.now)

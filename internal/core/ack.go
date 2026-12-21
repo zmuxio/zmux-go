@@ -11,22 +11,21 @@ import (
 // pipes and processing for outbound ones, with the per-pipe RTT
 // estimator. Single-pipe sessions keep nothing else (no retention).
 type ackState struct {
-	s             *Session
-	qualityAt     Time
-	qualitySeq    uint64
-	qualitySource carrierstats.Source
-	// qualityLossEnd is the end of the latest carrier interval whose loss
-	// pair was reported, per carrier and counter generation: a later report
-	// never repeats counts below it.
-	qualityLossEnd map[qualityScope]Time
-	ackTime        uint64   // the AckTime of the PIPE_ACK being processed (timed)
-	threshold      uint64   // own zmux_ack_threshold
-	delay          Duration // own zmux_max_ack_delay
-	peerDelay      Duration // peer's zmux_max_ack_delay
-	at             Time
-	positions      bool // a lane advanced after the last discharged snapshot
-	immediate      bool // a PIPE_PING asked for an immediate PIPE_ACK
-	timed          bool // the PIPE_ACK being processed carried ACK Time
+	s          *Session
+	qualityAt  Time
+	qualitySeq uint64
+	// lossBase is, per physical carrier, the counter sample the last
+	// committed loss report ended at. A carrier without one starts at the
+	// sample taken when it was attached.
+	lossBase  map[*carrierstats.Sampler]carrierstats.Observation
+	ackTime   uint64   // the AckTime of the PIPE_ACK being processed (timed)
+	threshold uint64   // own zmux_ack_threshold
+	delay     Duration // own zmux_max_ack_delay
+	peerDelay Duration // peer's zmux_max_ack_delay
+	at        Time
+	positions bool // a lane advanced after the last discharged snapshot
+	immediate bool // a PIPE_PING asked for an immediate PIPE_ACK
+	timed     bool // the PIPE_ACK being processed carried ACK Time
 	// An ack-eliciting record arrived on an inbound pipe without a
 	// PIPE_ACK during the preceding zmux_max_ack_delay: acknowledged at
 	// once, so that a sparse record is not held back by the delay and
@@ -39,6 +38,9 @@ type ackState struct {
 	// (pairless). Either sends the answer to a PIPE_PING on the primary
 	// pipe too.
 	other, pairless bool
+	// lossFirst gives the loss entries of the next quality report its room
+	// first; it flips when a report leaves out a due entry.
+	lossFirst bool
 }
 
 type ackWake uint8
@@ -80,7 +82,11 @@ type pipeSend struct {
 	// windows since the last report; qualityReady is a merged span that
 	// reached the interval bound and waits for the next report.
 	delivery                     deliveryWindow
-	qualityPending, qualityReady *qualityInterval
+	qualityPending, qualityReady *MeasuredDelivery
+	// Carrier loss reports: when newly acknowledged bytes request the next
+	// counter sample, and the publication of the sampler examined last.
+	sampleDue   Time
+	lossChecked uint64
 }
 
 // sendSeg maps lane positions [pos, end) to send order from so; coarse
@@ -119,7 +125,7 @@ type sample struct {
 	// pace (paced).
 	coarse bool // multiple unpriced handoffs, no timing or rate estimate
 	probe  bool
-	stream bool // the sampled batch carried STREAM payload
+	stream bool // the sampled batch carried STREAM payload besides redundant copies, which neither prove nor disprove a backlog
 	merged bool // absorbed earlier batches, which begin before end-lead
 	// sent while an application-limited bubble was in flight
 	bubble bool
@@ -137,6 +143,11 @@ type sample struct {
 	// tailEnd 0 when there is none.
 	tailStart, tailEnd uint64
 	tailSent           Time
+}
+
+// containsTop reports whether byte top-1 belongs to this write itself.
+func (x *sample) containsTop(top uint64) bool {
+	return top+max(x.lead, 1) > x.end && top <= x.end+x.rest
 }
 
 // byteSent returns the send time of the byte before send-order number top
@@ -157,7 +168,7 @@ func byteSent(samples *fifo[sample], top uint64) (Time, bool) {
 			return 0, false
 		}
 		// Byte end-1 is always the batch's own.
-		if top+max(g.lead, 1) > g.end {
+		if g.containsTop(top) {
 			return g.sent, true
 		}
 		if k > 0 {
@@ -501,7 +512,7 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 			limits |= limitRestricted
 		}
 		smp := sample{end: end, lead: end - so, rest: ps.so - end, sent: now, delivered: ps.cum,
-			deliveredAt: ps.deliveredAt, firstSentAt: ps.firstSentAt, epoch: epoch, bubble: bubble, limits: limits, backlog: so - min64(so, ps.cum), ahead: ahead, probe: w.suspPing, stream: w.dataSpent > 0}
+			deliveredAt: ps.deliveredAt, firstSentAt: ps.firstSentAt, epoch: epoch, bubble: bubble, limits: limits, backlog: so - min64(so, ps.cum), ahead: ahead, probe: w.suspPing, stream: w.dataSpent > w.copied}
 		if k := ps.samples.n; k >= ackKeepMany {
 			last := ps.samples.at(k - 1)
 			smp.limits |= last.limits
@@ -676,6 +687,9 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 		ol.answers.drop(k)
 	}
 	ps := &p.out.snd
+	if now >= ps.sampleDue && s.feat.PeerQuality {
+		s.sampleCarrier(p, now)
+	}
 	// The entry's ACK Delay counts from its own lane's newest byte, top-1
 	// in send order: the RTT sample is that byte's. Without lanes it is the last byte below the cumulative point.
 	top, topKnown := laneTop(ol, e.Position)
@@ -718,16 +732,17 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			ps.delivery.carried = ps.delivery.carried || carried
 		}
 		covered := ps.ackedDeliveryRecords(s, cum)
-		if i == 0 && covered != 0 && ps.samples.n != 0 {
-			// A prompt ACK can cover an eliciting record within the write.
-			// Borrow its delivery state, leaving the write in flight.
-			if prefix := ps.samples.at(0); !prefix.coarse && covered > prefix.end-prefix.lead {
-				last = prefix
-			}
-		}
 		if last != nil && last.coarse {
 			ps.prevOK = false
 			last = nil
+		}
+		complete := last
+		if covered != 0 && i < ps.samples.n {
+			// A prompt ACK can cover an eliciting record within the write.
+			// Borrow its delivery state, leaving the write in flight.
+			if prefix := ps.samples.at(i); !prefix.coarse && covered > prefix.end-prefix.lead {
+				last = prefix
+			}
 		}
 		if last != nil {
 			sent, known := byteSent(&ps.samples, top)
@@ -747,7 +762,7 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			// had none for 1 s or has never had one. Under multipath the
 			// attachment's estimator counts: pipe 0 starts it afresh.
 			late := ad > a.peerDelay && r.has && now.Sub(r.latestAt) < Second
-			if i != 0 && known && rtt >= 0 && !late && (p.sampleOK(last.sent) || last.probe && ps.paced(i, now)) {
+			if complete != nil && known && rtt >= 0 && !late && (p.sampleOK(complete.sent) || complete.probe && ps.paced(i, now)) {
 				quiet := p.mp != nil && s.quiet()
 				minBefore, minAtBefore, hadRTT := r.min, r.minAt, r.has
 				ev.rtt = r.update(rtt, minD(ad, a.peerDelay), a.peerDelay, now, quiet)
@@ -756,7 +771,7 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 				}
 				if p.mp != nil {
 					d := &p.mp.health.send
-					if d.running && last.end > d.startPosition {
+					if d.running && complete.end > d.startPosition {
 						p.mp.measuredGen = d.generation
 					}
 				}
@@ -795,7 +810,10 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 			// A zero minimum provides no positive lower bound for the queue proof.
 			if iv > 0 {
 				rate := float64(ps.cum-last.delivered) * 1e9 / float64(iv)
-				ev.rate = ps.re.delivery(s, p, last, now, rate, rtt-minD(ad, a.peerDelay), known, ad <= a.peerDelay, quality)
+				// ACK Delay belongs to top-1. A separately timed tail
+				// can supply RTT but cannot prove this write queued.
+				sameWrite := known && last.containsTop(top)
+				ev.rate = ps.re.delivery(s, p, last, now, rate, rtt-minD(ad, a.peerDelay), sameWrite, ad <= a.peerDelay, quality)
 			}
 		}
 		// Delivery evidence: the window is examined at R_p's round end and
@@ -804,9 +822,11 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 		if (ev.roundEnd || now >= ps.delivery.due) && (s.feat.PeerQuality || s.directionObserver != nil || p.pathQuality() != nil) {
 			a.deliveryAdvance(p, e, now, ev.roundEnd)
 		}
-		if i != 0 && last != nil {
+		if last != nil {
 			ps.firstSentAt = last.sent
-			ps.prevSent, ps.prevAckAt, ps.prevOK = last.sent, now, true
+		}
+		if complete != nil {
+			ps.prevSent, ps.prevAckAt, ps.prevOK = complete.sent, now, true
 		}
 		ps.samples.drop(i)
 		ps.sampleSpace.settle(s, &ps.samples)

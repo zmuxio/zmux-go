@@ -17,14 +17,14 @@ func TestWebTransportFirstStreamDeadline(t *testing.T) {
 	const wait = 5 * time.Second
 	finished := make(chan struct{})
 	l, tr, u := wtSetupConfig(t, &zmux.ListenerConfig{
-		Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}, HandshakeTimeout: time.Second, FirstRecordTimeout: wait,
+		Config: &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}}, Limits: zmux.ListenerLimits{HandshakeTimeout: time.Second, FirstRecordTimeout: wait},
 	}, func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer close(finished)
 			h.ServeHTTP(w, r)
 		})
 	})
-	sess, err := DialSession(ctx, tr, u, nil, nil)
+	sess, err := Dial(ctx, tr, u, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

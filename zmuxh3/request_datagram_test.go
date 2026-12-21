@@ -44,7 +44,7 @@ func testHTTP3DatagramAbort(t *testing.T, method string, serverReceives bool) {
 		}
 		active <- r
 		<-r.Context().Done()
-	}), nil)
+	}))
 	packet, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

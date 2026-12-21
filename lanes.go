@@ -8,8 +8,9 @@ import (
 	"sync"
 
 	"github.com/djylb/timeshim"
-
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
+	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/labels"
 	"github.com/zmuxio/zmux-go/internal/wire"
@@ -45,18 +46,13 @@ func unregisterLaneKey(c *Conn) {
 	laneKeys.mu.Unlock()
 }
 
-// HandleLane routes a stream that the peer opened on a lane-capable
-// carrier connection, on an endpoint without a listener: its
-// first record names the session by Lane Key. A stream that names no pipe
-// is closed, and so is one whose first record, the lane header, does not
-// arrive within DefaultFirstRecordTimeout (the session is not known before
-// the header is read, so a listener's FirstRecordTimeout cannot apply). It
-// blocks until the lane ends.
-func HandleLane(ctx context.Context, p PipeIO) error {
-	return handleLaneOn(ctx, timeshim.Or(nil), p)
+func init() {
+	carrierio.RouteLane = func(ctx context.Context, input any) error {
+		return handleLaneOn(ctx, timeshim.Or(nil), input.(PipeIO))
+	}
 }
 
-// handleLaneOn is HandleLane on clk.
+// handleLaneOn is carrier.HandleLane on clk.
 func handleLaneOn(ctx context.Context, clk timeshim.Clock, p PipeIO) error {
 	p = owned(p)
 	// No listener: a setup that can only close the carrier.
@@ -104,9 +100,9 @@ func handleLane(ctx context.Context, l *Listener, p PipeIO, first wire.Parts, wa
 		}
 		var conn any
 		if !safeLog(c.cfg.Logger, "CarrierConn", func() {
-			if cc, ok := p.R.(CarrierConner); ok {
+			if cc, ok := p.R.(adapter.CarrierConner); ok {
 				conn = cc.CarrierConn()
-			} else if cc, ok := p.W.(CarrierConner); ok {
+			} else if cc, ok := p.W.(adapter.CarrierConner); ok {
 				conn = cc.CarrierConn()
 			}
 		}) {
@@ -171,7 +167,7 @@ func (c *Conn) settleGrace(l *inboundLane) {
 func (l *inboundLane) abort() {
 	l.abortOnce.Do(func() {
 		for _, half := range []io.Closer{l.half, l.unused} {
-			if a, ok := half.(Aborter); ok {
+			if a, ok := half.(adapter.Aborter); ok {
 				safeLog(nil, "lane Abort", func() { a.Abort(net.ErrClosed) })
 			}
 		}
@@ -179,7 +175,7 @@ func (l *inboundLane) abort() {
 }
 
 // acceptLane attaches an inbound lane and starts its reader. The returned
-// function ends the lane for a caller that waits on wait (HandleLane).
+// function ends the lane for a caller that waits on wait (carrier.HandleLane).
 func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane uint64, wait *attachment) (func(), error) {
 	if err := wait.acceptHead(ctx); err != nil {
 		closePipe(p)
@@ -213,9 +209,9 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 				return err
 			}
 		}
-		info := core.CarrierInfo{Framing: core.Framing(p.Framing), Lanes: true, ReceiveCarrier: source.CarrierID}
-		if pd != nil && info.ReceiveCarrier == (CarrierID{}) && pd.hc.io.LanesShareSource {
-			info.ReceiveCarrier = pd.recvCarrier
+		info := core.CarrierInfo{Framing: core.Framing(p.Framing), Lanes: true, ReceiveCarrier: carrierstats.CarrierID(source.CarrierID)}
+		if pd != nil && CarrierID(info.ReceiveCarrier) == (CarrierID{}) && pd.hc.io.LanesShareSource {
+			info.ReceiveCarrier = carrierstats.CarrierID(pd.recvCarrier)
 		}
 		if pd == nil || pd.retiring || c.closing || c.s.Err() != nil || !wait.commitCarrier(ctx, func() bool { return c.s.AcceptLane(conn, pipe, lane, info) }) {
 			if err := ctx.Err(); err != nil {
@@ -237,7 +233,7 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 		} else if p.W != nil {
 			unused = p.W
 		}
-		// The reader, the pipe and a standalone HandleLane share this close.
+		// The reader, the pipe and a standalone carrier.HandleLane share this close.
 		closeLane := sync.OnceFunc(func() {
 			carrierio.CloseHalf(half)
 		})
@@ -291,7 +287,7 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 	return endLane, nil
 }
 
-// waitJoinKeys waits until the join keys exist (Conn.SetJoinSecret) or
+// waitJoinKeys waits until the join keys exist (Conn.Security().SetJoinSecret) or
 // ctx ends.
 func (c *Conn) waitJoinKeys(ctx context.Context) error {
 	sig := core.NewSignal()

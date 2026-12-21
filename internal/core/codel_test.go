@@ -59,8 +59,8 @@ func TestCodel(t *testing.T) {
 // A stream queue read late drops by sojourn, counted, and keeps the
 // datagram that arrived last.
 func TestStreamDatagramSojourn(t *testing.T) {
-	s := &Session{cfg: RuntimeConfig{DgramTarget: 20 * Millisecond, DgramStreamQ: 1000, DgramRecvSize: 1 << 20, Test: &noTestHooks}}
-	st := &Stream{bidi: true}
+	s := &Session{cfg: RuntimeConfig{DgramTarget: 20 * Millisecond, DgramStreamQ: 1000, DgramRecvSize: 1 << 20}}
+	st := s.newStream(true, false)
 	s.now = Time(Second)
 	for range 100 {
 		s.queueDatagram(st, receivedDgram{context: 1, data: []byte{'x'}})

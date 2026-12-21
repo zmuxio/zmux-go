@@ -9,28 +9,28 @@ import (
 )
 
 // CarrierID is an opaque, process-local connection identity. Its zero value is invalid.
-type CarrierID = carrierstats.CarrierID
+type CarrierID carrierstats.CarrierID
 
 // NewCarrierID creates an identity for a physical connection whose adapter
 // supplies its own observation metadata. Share it across that connection's halves.
-func NewCarrierID() CarrierID { return carrierstats.NewCarrierID() }
+func NewCarrierID() CarrierID { return CarrierID(carrierstats.NewCarrierID()) }
 
 // CarrierDirection identifies the sampled sender relative to the local process.
-type CarrierDirection = carrierstats.Direction
+type CarrierDirection carrierstats.Direction
 
 // CarrierOutbound is the local sending direction.
-const CarrierOutbound = carrierstats.Outbound
+const CarrierOutbound = CarrierDirection(carrierstats.Outbound)
 
 // CarrierSource identifies a native provider and its counter semantics.
-type CarrierSource = carrierstats.Source
+type CarrierSource carrierstats.Source
 
 // Native carrier source tags.
 const (
-	CarrierSourceUnknown                 = carrierstats.SourceUnknown
-	CarrierSourceLinuxTCPInfo            = carrierstats.SourceLinuxTCPInfo
-	CarrierSourceDarwinTCPConnectionInfo = carrierstats.SourceDarwinTCPConnectionInfo
-	CarrierSourceWindowsSIOTCPInfo       = carrierstats.SourceWindowsSIOTCPInfo
-	CarrierSourceQUICGo                  = carrierstats.SourceQUICGo
+	CarrierSourceUnknown                 = CarrierSource(carrierstats.SourceUnknown)
+	CarrierSourceLinuxTCPInfo            = CarrierSource(carrierstats.SourceLinuxTCPInfo)
+	CarrierSourceDarwinTCPConnectionInfo = CarrierSource(carrierstats.SourceDarwinTCPConnectionInfo)
+	CarrierSourceWindowsSIOTCPInfo       = CarrierSource(carrierstats.SourceWindowsSIOTCPInfo)
+	CarrierSourceQUICGo                  = CarrierSource(carrierstats.SourceQUICGo)
 )
 
 // CarrierSample reports an observation of the local sender across all pipes
@@ -106,9 +106,9 @@ func carrierObservation(sampler *carrierstats.Sampler, refresh bool) *CarrierSam
 	} else {
 		o = carrierstats.Cached(sampler)
 	}
-	s := &CarrierSample{CarrierID: o.ID, Generation: o.Generation, Direction: CarrierOutbound, Source: o.Source, SampledAt: o.At}
+	s := &CarrierSample{CarrierID: CarrierID(o.ID), Generation: o.Generation, Direction: CarrierOutbound, Source: CarrierSource(o.Source), SampledAt: o.At}
 	if o.Known {
-		switch o.Source {
+		switch CarrierSource(o.Source) {
 		case CarrierSourceLinuxTCPInfo:
 			s.Counts.TCPSegments = &TCPSegmentCounters{o.Sent, o.Lost}
 		case CarrierSourceDarwinTCPConnectionInfo:
@@ -128,7 +128,7 @@ func physicalLoss(o carrierstats.Observation, window time.Duration, now time.Tim
 	if o.Interval <= 0 || !now.Before(expiry) {
 		return nil
 	}
-	return &CarrierLoss{version: o.LossVersion, CarrierID: o.ID, Generation: o.Generation, Source: o.Source, SampledAt: o.At, ValidUntil: expiry, Interval: o.Interval, Sent: o.DeltaSent, Lost: o.DeltaLost}
+	return &CarrierLoss{version: o.LossVersion, CarrierID: CarrierID(o.ID), Generation: o.Generation, Source: CarrierSource(o.Source), SampledAt: o.At, ValidUntil: expiry, Interval: o.Interval, Sent: o.DeltaSent, Lost: o.DeltaLost}
 }
 
 // primeCarrierSample runs before committing an outbound attachment, outside

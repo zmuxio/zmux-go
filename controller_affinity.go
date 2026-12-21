@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/zmuxio/zmux-go/internal/core"
 )
 
 // QuotaAffinity keeps a quota on one carrier candidate at a time.
@@ -202,7 +204,7 @@ func (sc *SessionControl) unavailableLocked(reg *candidateRegistry, q *MemberQuo
 		return errRefusalCooling
 	case now.Before(score.CoolingUntil):
 		return ErrCarrierCooling
-	case !sc.c.s.CandidateAllowed(string(id), dirs):
+	case !sc.c.s.CandidateAllowed(string(id), core.Directions(dirs)):
 		return ErrTopologyExcluded
 	}
 	return nil

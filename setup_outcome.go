@@ -64,29 +64,41 @@ func refuseOutcome(reason *closeReason, err error) setupOutcome {
 	return setupOutcome{kind: setupRefuse, close: reason, err: err}
 }
 
+func connectionRefusal(reason string, err error) setupOutcome {
+	return refuseOutcome(&closeReason{code: wire.ConnectionRefused, reason: reason}, err)
+}
+
 // lapseOutcome ends a carrier whose first read was abandoned: a session
 // handshake expiry is silent; a first-record expiry or a stop
 // closes behind any committed parameters.
-func lapseOutcome(err error) setupOutcome {
+func (bp *bootstrap) lapseOutcome(err error) setupOutcome {
 	if errors.Is(err, ErrHandshakeTimeout) {
 		return silentOutcome(err)
 	}
-	return closeOutcome(nil, err)
+	return bp.failureOutcome(err, err)
 }
 
 // failureOutcome ends a new session that setup could not start: a
 // cancellation closes with NO_ERROR, a panic of a configuration callback
-// with INTERNAL_ERROR, and a session the listener cannot fund is refused
-// after its parameters. Any other failure is CONNECTION_REFUSED behind
-// committed parameters.
-func failureOutcome(err, cancelled error) setupOutcome {
+// with INTERNAL_ERROR, a RefusalError with its application close, and a
+// session the listener cannot fund is refused after its parameters. Any
+// other failure is CONNECTION_REFUSED behind committed parameters.
+func (bp *bootstrap) failureOutcome(err, cancelled error) setupOutcome {
+	refusal := hostRefusal(err)
 	switch {
 	case cancelled != nil:
+		if bp.phase == bootInstalled {
+			if reason, ok := bp.l.shutdownCancellation(cancelled); ok {
+				return connectionRefusal(reason, errRefused)
+			}
+		}
 		return closeOutcome(nil, err)
+	case refusal != nil:
+		return closeOutcome(refusal, err)
 	case errors.Is(err, errConfigPanic):
 		return closeOutcome(&closeReason{code: wire.InternalError}, err)
-	case errors.Is(err, ErrMemoryBudget):
-		return refuseOutcome(&closeReason{code: wire.ConnectionRefused}, err)
+	case errors.Is(err, ErrMemoryBudget), errors.Is(err, errRefused):
+		return connectionRefusal(bp.owner.policy.drainReason, err)
 	}
 	return closeOutcome(&closeReason{code: wire.ConnectionRefused}, err)
 }
@@ -212,7 +224,7 @@ func (bp *bootstrap) closeUnowned(p PipeIO, o setupOutcome, readDone <-chan stru
 		w = bp.closeWriter(p)
 	case bp.offer != nil:
 		w = bp.offer.write
-		if !w.submitted() && (o.kind != setupRefuse || !w.planned()) {
+		if o.kind != setupRefuse && w.withdraw() {
 			closePipe(p)
 			return
 		}
@@ -223,6 +235,17 @@ func (bp *bootstrap) closeUnowned(p PipeIO, o setupOutcome, readDone <-chan stru
 		}
 	default:
 		closePipe(p)
+		return
+	}
+	// A refusal keeps the pending slot until the close and linger finish.
+	// A delayed offer still needs setup's context until submission.
+	if o.kind == setupRefuse && o.close != nil && o.close.code == wire.ConnectionRefused && w.submitted() {
+		a := bp.owner
+		a.reserve()
+		go func() {
+			defer a.release()
+			w.closeAfter(a.listener, p, o.close, readDone)
+		}()
 		return
 	}
 	w.closeAfter(bp.l, p, o.close, readDone)
@@ -266,10 +289,12 @@ func (l *Listener) count(o setupOutcome) {
 // for a refusal, on a carrier that can take one. It reserves nothing: the
 // carrier never reaches a session.
 func (bp *bootstrap) sendStandalone(p PipeIO) *parameterWrite {
-	if bp.l.drainPolicy().draining {
+	if p.R == nil || p.W == nil || bp.cfg.Runtime.Accounting.checkPipe(p) != nil {
 		return nil
 	}
-	if _, secure := secureFirstMode(p); secure || p.R == nil || p.W == nil || bp.cfg.Accounting.checkPipe(p) != nil || !bp.unmanagedAllowed(p) {
+	if mode, secure := secureFirstMode(p); secure {
+		secureFirstConfig(&bp.cc, mode)
+	} else if !bp.unmanagedAllowed(p) {
 		return nil
 	}
 	record, err := paramsRecordBytes(&bp.cc.Local, core.Framing(p.Framing))

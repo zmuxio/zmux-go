@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // DatagramLossDelta describes authoritative finalized outcomes for originals
@@ -35,7 +36,8 @@ var ErrDatagramStaleSource = core.ErrDatagramStaleSource
 // when it registers the first source. If the engine replaces the outgoing
 // attachment or channel, a report using its expired generation returns
 // ErrDatagramStaleSource.
-func (p *Pipe) ReportDatagramLoss(delta DatagramLossDelta) error {
+func (a *PipeAdapter) ReportDatagramLoss(delta DatagramLossDelta) error {
+	p := (*Pipe)(a)
 	if !p.ok() {
 		return net.ErrClosed
 	}
@@ -53,7 +55,8 @@ func (p *Pipe) ReportDatagramLoss(delta DatagramLossDelta) error {
 // generation must be strictly higher than the representation's current
 // generation. This clears its evidence, including when installing generation 1.
 // Use a zero-count report to declare the first source while retaining evidence.
-func (p *Pipe) SetDatagramSourceGeneration(native bool, generation uint64) error {
+func (a *PipeAdapter) SetDatagramSourceGeneration(native bool, generation uint64) error {
+	p := (*Pipe)(a)
 	if !p.ok() {
 		return net.ErrClosed
 	}
@@ -123,12 +126,25 @@ type DatagramSendOptions struct {
 }
 
 func (o DatagramSendOptions) validate() error {
-	if o.Copy > DatagramAdaptive || o.Carrier > DatagramRequireNative ||
-		o.Copy == DatagramDuplicate && o.Copies < 1 || o.Copy != DatagramDuplicate && o.Copies != 0 {
-		return fmt.Errorf("%w: invalid datagram policy, carrier or copy count", ErrInvalidConfig)
+	return o.validateAt("DatagramSendOptions")
+}
+func (o DatagramSendOptions) validateAt(path string) error {
+	if o.Copy > DatagramAdaptive {
+		return configRange(path+".Copy", o.Copy, 0, DatagramAdaptive)
 	}
-	if d, ok := o.Deadline.get(); ok && (d.ttl < 0 || d.ttl == time.Duration(core.Never) || d.mode == core.DatagramDeadlineAt && d.at.IsZero()) {
-		return fmt.Errorf("%w: invalid datagram deadline", ErrInvalidConfig)
+	if o.Carrier > DatagramRequireNative {
+		return configRange(path+".Carrier", o.Carrier, 0, DatagramRequireNative)
+	}
+	if o.Copy == DatagramDuplicate && o.Copies < 1 || o.Copy != DatagramDuplicate && o.Copies != 0 {
+		return fmt.Errorf("%w: %s.Copies=%d, use a positive count for DatagramDuplicate and zero otherwise", ErrInvalidConfig, path, o.Copies)
+	}
+	if d, ok := o.Deadline.get(); ok {
+		if d.ttl < 0 {
+			return configNonnegative(path+".Deadline", d.ttl)
+		}
+		if d.mode == core.DatagramDeadlineAt && d.at.IsZero() {
+			return fmt.Errorf("%w: %s.Deadline is zero, pass a nonzero time to DatagramAt", ErrInvalidConfig, path)
+		}
 	}
 	return nil
 }
@@ -157,7 +173,7 @@ func (s *Stream) SetDatagramDefaults(o DatagramSendOptions) error {
 	if err := o.validate(); err != nil {
 		return err
 	}
-	h := s.h
+	h := streamref.Get(s)
 	return h.do(func(session *core.Session) error {
 		return session.SetDatagramOptions(h.st, h.c.clk.datagramOptions(o))
 	})
@@ -174,34 +190,44 @@ type DatagramPathQuality struct {
 
 // DatagramPath describes the current outgoing payload limits in bytes.
 type DatagramPath struct {
-	MaxPayload, PathPayload, NativePayload int
-	Native                                 bool
+	// MaxPayload is the structural ceiling before scheduling.
+	MaxPayload int
+	// PathPayload includes eligible record and native paths.
+	PathPayload int
+	// NativePayload is the payload limit on eligible native channels.
+	NativePayload int
+	// Native is true even when the only native payload that fits is empty.
+	Native bool
 }
 
 // DatagramDropReason is a local admission refusal.
-type DatagramDropReason = core.DatagramDropReason
+type DatagramDropReason core.DatagramDropReason
 
 // Reasons a datagram can be dropped before carrier handoff.
 const (
-	DatagramDropDeadline     = core.DatagramDropDeadline
-	DatagramDropNoNativePath = core.DatagramDropNoNativePath
+	DatagramDropDeadline     = DatagramDropReason(core.DatagramDropDeadline)
+	DatagramDropNoNativePath = DatagramDropReason(core.DatagramDropNoNativePath)
 	// DatagramDropNoEligiblePath indicates that a packet egress policy has no usable candidate.
-	DatagramDropNoEligiblePath    = core.DatagramDropNoEligiblePath
-	DatagramDropLimiter           = core.DatagramDropLimiter
-	DatagramDropQueueOverflow     = core.DatagramDropQueueOverflow
-	DatagramDropSequenceExhausted = core.DatagramDropSequenceExhausted
+	DatagramDropNoEligiblePath    = DatagramDropReason(core.DatagramDropNoEligiblePath)
+	DatagramDropLimiter           = DatagramDropReason(core.DatagramDropLimiter)
+	DatagramDropQueueOverflow     = DatagramDropReason(core.DatagramDropQueueOverflow)
+	DatagramDropSequenceExhausted = DatagramDropReason(core.DatagramDropSequenceExhausted)
 	// DatagramDropFlowClosed is the drop of a queued packet whose stream
 	// ended its sending part, or whose session closed.
-	DatagramDropFlowClosed = core.DatagramDropFlowClosed
+	DatagramDropFlowClosed = DatagramDropReason(core.DatagramDropFlowClosed)
 	// DatagramDropCoDel is a queued datagram CoDel dropped as it left.
-	DatagramDropCoDel = core.DatagramDropCoDel
+	DatagramDropCoDel = DatagramDropReason(core.DatagramDropCoDel)
 )
 
 // DatagramDrops counts send-side datagram drops by reason.
-type DatagramDrops = core.DatagramDrops
+type DatagramDrops core.DatagramDrops
 
 // CapsuleDrops counts dropped PacketStream capsules by reason.
-type CapsuleDrops = core.CapsuleDrops
+type CapsuleDrops core.CapsuleDrops
 
 // DatagramDroppedError describes a send which did not enter the queue.
-type DatagramDroppedError = core.DatagramDroppedError
+type DatagramDroppedError struct{ Reason DatagramDropReason }
+
+func (e DatagramDroppedError) Error() string {
+	return core.DatagramDroppedError{Reason: core.DatagramDropReason(e.Reason)}.Error()
+}

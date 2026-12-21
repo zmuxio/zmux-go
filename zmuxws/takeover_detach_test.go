@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/zmuxhttp"
 )
 
@@ -47,12 +48,12 @@ func TestTakeoverDetachedWebSocket(t *testing.T) {
 	}))
 	t.Cleanup(func() { _ = l.Close(); srv.Close() })
 
-	cli, err := DialPipe(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/z", nil)
+	cli, err := Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/z", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer zmux.ClosePipeIO(cli)
-	if err := cli.W.(zmux.MessageWriter).WriteMessage(append(bytes.Clone(takeMark), " 1"...)); err != nil {
+	if err := cli.W.(adapter.MessageWriter).WriteMessage(append(bytes.Clone(takeMark), " 1"...)); err != nil {
 		t.Fatal(err)
 	}
 	var tk *zmux.Takeover
@@ -91,7 +92,7 @@ func TestTakeoverDetachedWebSocket(t *testing.T) {
 		}
 		served <- nil
 	}()
-	if err := cli.W.(zmux.MessageWriter).WriteMessage([]byte("second")); err != nil {
+	if err := cli.W.(adapter.MessageWriter).WriteMessage([]byte("second")); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"re:TAKE 1", "re:second"} {

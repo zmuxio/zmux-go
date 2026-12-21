@@ -18,14 +18,14 @@ func BenchmarkBulkTCP(b *testing.B) {
 	a, s := tcpPair(b)
 	c, srv := pair(b, a, s, nil, nil)
 	go func() {
-		st, err := srv.AcceptStream(context.Background())
+		st, err := srv.AcceptBi(context.Background())
 		if err != nil {
 			return
 		}
 		_, _ = io.Copy(io.Discard, st)
 		_ = st.Close()
 	}()
-	st, _ := c.OpenStreamSync(context.Background())
+	st, _ := c.OpenBi(context.Background())
 	buf := make([]byte, 64<<10)
 	b.SetBytes(int64(len(buf)))
 	b.ResetTimer()
@@ -42,7 +42,7 @@ func BenchmarkRRTCP(b *testing.B) {
 	a, s := tcpPair(b)
 	c, srv := pair(b, a, s, nil, nil)
 	go func() {
-		st, err := srv.AcceptStream(context.Background())
+		st, err := srv.AcceptBi(context.Background())
 		if err != nil {
 			return
 		}
@@ -54,7 +54,7 @@ func BenchmarkRRTCP(b *testing.B) {
 			_, _ = st.Write(buf)
 		}
 	}()
-	st, _ := c.OpenStreamSync(context.Background())
+	st, _ := c.OpenBi(context.Background())
 	buf := make([]byte, 64)
 	lat := make([]time.Duration, 0, b.N)
 	b.ReportAllocs()
@@ -70,7 +70,7 @@ func BenchmarkRRTCP(b *testing.B) {
 	b.StopTimer()
 	slices.Sort(lat)
 	b.ReportMetric(float64(lat[(len(lat)*99+99)/100-1])/1e3, "p99-us")
-	b.ReportMetric(float64(c.ConnectionStats().BytesReinjected), "reinjected-B")
+	b.ReportMetric(float64(c.Stats().BytesReinjected), "reinjected-B")
 }
 
 // BenchmarkRRUnderBulk measures 64-byte request-response latency while a
@@ -82,7 +82,7 @@ func BenchmarkRRUnderBulk(b *testing.B) {
 	ctx := context.Background()
 	go func() {
 		for {
-			st, err := srv.AcceptStream(ctx)
+			st, err := srv.AcceptBi(ctx)
 			if err != nil {
 				return
 			}
@@ -106,7 +106,7 @@ func BenchmarkRRUnderBulk(b *testing.B) {
 			}()
 		}
 	}()
-	bulk, _ := c.OpenStreamSync(ctx)
+	bulk, _ := c.OpenBi(ctx)
 	_, _ = bulk.Write([]byte{'b'})
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -126,14 +126,14 @@ func BenchmarkRRUnderBulk(b *testing.B) {
 			}
 		}
 	}()
-	rr, _ := c.OpenStreamSync(ctx)
+	rr, _ := c.OpenBi(ctx)
 	_, _ = rr.Write([]byte{'r'})
 	rr.SetPriority(0, false) // latency-sensitive: ahead of the bulk stream
 	bulk.SetPriority(UrgencyDefault, false)
 	buf := make([]byte, 64)
 	lat := make([]time.Duration, 0, b.N)
 	b.ReportAllocs()
-	b0 := srv.ConnectionStats().BytesRead
+	b0 := srv.Stats().BytesRead
 	b.ResetTimer()
 	t0 := time.Now()
 	for range b.N {
@@ -146,14 +146,14 @@ func BenchmarkRRUnderBulk(b *testing.B) {
 	}
 	el := time.Since(t0)
 	b.StopTimer()
-	received := srv.ConnectionStats().BytesRead - b0
+	received := srv.Stats().BytesRead - b0
 	close(stop)
 	<-done
 	slices.Sort(lat)
 	b.ReportMetric(float64(lat[len(lat)/2].Nanoseconds())/1e3, "p50-us")
 	b.ReportMetric(float64(lat[len(lat)*99/100].Nanoseconds())/1e3, "p99-us")
 	b.ReportMetric(float64(received-min(received, uint64(b.N)*64))/el.Seconds()/1e6, "bulk-MB/s")
-	b.ReportMetric(float64(c.ConnectionStats().BytesReinjected), "reinjected-B")
+	b.ReportMetric(float64(c.Stats().BytesReinjected), "reinjected-B")
 }
 
 // BenchmarkMultipathSpread measures one bulk stream spread over two TCP
@@ -195,8 +195,12 @@ func benchmarkLinks(b *testing.B, fast, slow time.Duration) {
 			return newDelayConn(c, k.d, k.rate, k.cap), nil
 		})
 	env.addPipe(b, PipeOptions{})
-	env.client.SetScheduler(SchedulerSpreadETA())
-	env.server.SetScheduler(SchedulerSpreadETA())
+	if err := env.client.Tuning().SetScheduler(DirectionSendOnly, SchedulerSpreadETA()); err != nil {
+		b.Fatal(err)
+	}
+	if err := env.server.Tuning().SetScheduler(DirectionSendOnly, SchedulerSpreadETA()); err != nil {
+		b.Fatal(err)
+	}
 	benchmarkBulkPair(b, env.client, env.server)
 }
 
@@ -206,14 +210,14 @@ func benchmarkBulkPair(b *testing.B, c, srv *Conn) {
 	got := make(chan struct{})
 	go func() {
 		defer close(got)
-		st, err := srv.AcceptStream(ctx)
+		st, err := srv.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
 		_, _ = io.Copy(io.Discard, st)
 		_ = st.Close()
 	}()
-	st, _ := c.OpenStreamSync(ctx)
+	st, _ := c.OpenBi(ctx)
 	buf := make([]byte, 64<<10)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(buf)))
@@ -234,9 +238,9 @@ func benchmarkBulkPair(b *testing.B, c, srv *Conn) {
 	<-got
 	b.StopTimer()
 	b.ReportMetric(float64(peak)/1e6, "peak-MB")
-	b.ReportMetric(float64(c.ConnectionStats().BytesReinjected), "reinjected-B")
+	b.ReportMetric(float64(c.Stats().BytesReinjected), "reinjected-B")
 	var total float64
-	ps := c.PipeStats()
+	ps := c.Observation().PipeStats()
 	for _, p := range ps {
 		total += float64(p.BytesSent)
 	}
@@ -251,7 +255,7 @@ func BenchmarkMultipathRRTCP(b *testing.B) {
 	c, srv := multipathBenchPair(b, SchedulerSpreadETA())
 	ctx := b.Context()
 	go func() {
-		st, err := srv.AcceptStream(ctx)
+		st, err := srv.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
@@ -265,7 +269,7 @@ func BenchmarkMultipathRRTCP(b *testing.B) {
 			}
 		}
 	}()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -287,15 +291,19 @@ func BenchmarkMultipathRRTCP(b *testing.B) {
 	slices.Sort(lat)
 	b.ReportMetric(float64(lat[(len(lat)-1)/2])/1e3, "p50-us")
 	b.ReportMetric(float64(lat[(len(lat)*99+99)/100-1])/1e3, "p99-us")
-	b.ReportMetric(float64(c.ConnectionStats().BytesReinjected), "reinjected-B")
+	b.ReportMetric(float64(c.Stats().BytesReinjected), "reinjected-B")
 }
 
 func multipathBenchPair(b *testing.B, sched Scheduler) (*Conn, *Conn) {
 	b.Helper()
 	env := newMPEnv(b, mpConfig(), mpConfig())
 	env.addPipe(b, PipeOptions{})
-	env.client.SetScheduler(sched)
-	env.server.SetScheduler(sched)
+	if err := env.client.Tuning().SetScheduler(DirectionSendOnly, sched); err != nil {
+		b.Fatal(err)
+	}
+	if err := env.server.Tuning().SetScheduler(DirectionSendOnly, sched); err != nil {
+		b.Fatal(err)
+	}
 	return env.client, env.server
 }
 
@@ -343,7 +351,7 @@ func BenchmarkPinnedOpenBurst(b *testing.B) {
 			read := make(chan struct{}, burst)
 			go func() {
 				for {
-					st, err := srv.AcceptStream(ctx)
+					st, err := srv.AcceptBi(ctx)
 					if err != nil {
 						return
 					}
@@ -360,11 +368,11 @@ func BenchmarkPinnedOpenBurst(b *testing.B) {
 			b.ResetTimer()
 			for range b.N {
 				for i := range sts {
-					st, err := c.OpenStreamSync(ctx)
+					st, err := c.OpenBi(ctx)
 					if err != nil {
 						b.Fatal(err)
 					}
-					if _, err := st.StreamID(); err != nil {
+					if _, err := st.PinID(); err != nil {
 						b.Fatal(err)
 					}
 					sts[i] = st

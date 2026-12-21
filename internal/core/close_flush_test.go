@@ -14,7 +14,7 @@ func TestFlushableQueuedReset(t *testing.T) {
 	if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: 1, Data: []byte("x")}); err != nil {
 		t.Fatal(err)
 	}
-	st, ok := s.AcceptStream(true)
+	st, ok := s.TryAccept(true)
 	if !ok {
 		t.Fatal("no stream to accept")
 	}

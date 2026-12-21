@@ -18,8 +18,8 @@ import (
 
 // A JoinEarlyHello above what a Hello's ciphertext holds does not fail the join.
 func TestJoinEarlyHelloBeyondCiphertext(t *testing.T) {
-	e := newAtkEnv(t, atkOpts{client: func(c *Config) { c.JoinEarlyHello = 70000 }})
-	st, err := e.c.OpenStreamSync(e.ctx)
+	e := newAtkEnv(t, atkOpts{client: func(c *Config) { c.Multipath.JoinEarlyHello = 70000 }})
+	st, err := e.c.OpenBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestUnusedHalfOutsideLock(t *testing.T) {
 	}()
 	<-g.blocked
 	st := make(chan struct{})
-	go func() { _ = e.c.ConnectionStats(); close(st) }()
+	go func() { _ = e.c.Stats(); close(st) }()
 	select {
 	case <-st:
 	case <-time.After(5 * time.Second):
@@ -241,8 +241,8 @@ func TestJoinPlanCancelIsNoReject(t *testing.T) {
 		gate := make(chan struct{})
 		entered := sync.OnceFunc(func() { close(gate) })
 		scfg := atkConfig()
-		scfg.Shaping = &ShapingPolicy{Budget: func() shaping.Budget { return windowBudget(0, 0, time.Hour) }}
-		scfg.Shaping.Handshake = func(_ *shaping.HandshakeView, p *shaping.UnitPlan) bool {
+		scfg.Shaping.Shaper = &ShapingPolicy{Budget: func() shaping.Budget { return windowBudget(0, 0, time.Hour) }}
+		scfg.Shaping.Shaper.Handshake = func(_ *shaping.HandshakeView, p *shaping.UnitPlan) bool {
 			entered()
 			p.Delay = time.Hour
 			return true
@@ -291,15 +291,15 @@ func TestHookZeroPlanIsPlanned(t *testing.T) {
 		want    uint64
 	}{{true, 0}, {false, 1}} {
 		e := newAtkEnv(t, atkOpts{client: func(cfg *Config) {
-			cfg.Shaping = &ShapingPolicy{}
-			cfg.Shaping.Handshake = func(v *shaping.HandshakeView, _ *shaping.UnitPlan) bool {
+			cfg.Shaping.Shaper = &ShapingPolicy{}
+			cfg.Shaping.Shaper.Handshake = func(v *shaping.HandshakeView, _ *shaping.UnitPlan) bool {
 				return c.planned || v.Message != "hello"
 			}
 		}})
 		if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if got := e.c.ShapingStats().HandshakeUnplanned; got != c.want {
+		if got := e.c.Shaping().Stats().HandshakeUnplanned; got != c.want {
 			t.Fatalf("planned %v: unplanned %d", c.planned, got)
 		}
 	}

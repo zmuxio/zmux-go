@@ -26,11 +26,11 @@ func TestDecodeParamsFamilyMarker(t *testing.T) {
 	}
 }
 
-// The retired IDs 0x0af391ed (once zmux_datagram_flows) and 0x023f6bbd
-// (once zmux_pipe_hold) are unknown parameters: ignored whatever their
-// value, and not zmux evidence.
+// The retired IDs 0x0af391ed (once zmux_datagram_flows), 0x023f6bbd (once
+// zmux_pipe_hold) and 0x0e078660 (another peer quality layout) are unknown
+// parameters: ignored whatever their value, and not zmux evidence.
 func TestDecodeParamsRetiredIgnored(t *testing.T) {
-	for _, retired := range []uint64{0x0af391ed, 0x023f6bbd} {
+	for _, retired := range []uint64{0x0af391ed, 0x023f6bbd, 0x0e078660} {
 		var b []byte
 		b = appendParam(b, ParamFamily, nil)
 		b = appendParam(b, retired, []byte{1})

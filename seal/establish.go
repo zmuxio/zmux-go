@@ -14,6 +14,7 @@ import (
 	"github.com/djylb/timeshim"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/join"
 	"github.com/zmuxio/zmux-go/seal/proto"
@@ -55,7 +56,7 @@ type Peer struct {
 // PeerOf returns the Peer of a carrier Establish returned.
 func PeerOf(p zmux.PipeIO) (*Peer, bool) {
 	for _, x := range []any{p.W, p.R} {
-		if c, ok := x.(zmux.CarrierPeer); ok {
+		if c, ok := x.(adapter.CarrierPeer); ok {
 			if v, ok := c.CarrierPeer().(*Peer); ok {
 				return v, true
 			}
@@ -425,7 +426,7 @@ var errPaddingUnpaid = errors.New("seal: handshake padding unpaid")
 // has an exporter per half.
 func readBinding(ctx context.Context, p zmux.PipeIO, up bool) ([]byte, error) {
 	for _, x := range []any{p.W, p.R} {
-		if h, ok := x.(zmux.Handshaker); ok {
+		if h, ok := x.(adapter.Handshaker); ok {
 			if err := h.HandshakeContext(ctx); err != nil {
 				return nil, fmt.Errorf("seal: carrier handshake: %w", err)
 			}

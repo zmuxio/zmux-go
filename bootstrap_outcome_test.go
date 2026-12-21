@@ -21,9 +21,9 @@ import (
 func TestEstablishStallKeepsArrivalDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := mustNewListener(&ListenerConfig{
-			HandshakeTimeout: 10 * time.Second,
-			Config:           &Config{ClockDomain: NewClockDomain(timeshim.Real)},
-			OnReject:         func(RejectInfo) RejectAction { return RejectStall },
+			Limits:   ListenerLimits{HandshakeTimeout: 10 * time.Second},
+			Config:   &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}},
+			OnReject: func(RejectInfo) RejectAction { return RejectStall },
 			WrapPipe: WrapPipeFunc(func(ctx context.Context, _ PipeIO, h PipeHint) (PipeIO, error) {
 				h.Setup.BeginHandshake()
 				time.Sleep(9 * time.Second)
@@ -61,7 +61,7 @@ func checkDispatchClock(t *testing.T, start time.Time, classificationDelay time.
 		const floor = 4096
 		clk := timeshim.NewFake(start)
 		var planned atomic.Bool
-		cfg := &Config{ClockDomain: NewClockDomain(clk), Shaping: &ShapingPolicy{
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}, Shaping: ShapingConfig{Shaper: &ShapingPolicy{
 			Budget: func() shaping.Budget { return windowBudget(50000, floor, time.Second) },
 			Factory: func(ShapedPipe) shaping.Shaper {
 				return &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, p *shaping.RecordPlan) {
@@ -70,8 +70,8 @@ func checkDispatchClock(t *testing.T, start time.Time, classificationDelay time.
 					}
 				}}
 			},
-		}}
-		l := mustNewListener(&ListenerConfig{HandshakeTimeout: 30 * time.Second, Config: cfg})
+		}}}
+		l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: 30 * time.Second}, Config: cfg})
 		defer func() { _ = l.Close() }()
 		x, y := net.Pipe()
 		defer func() { _ = x.Close() }()
@@ -109,7 +109,7 @@ func checkDispatchClock(t *testing.T, start time.Time, classificationDelay time.
 			t.Fatal(err)
 		}
 		defer c.Abort(0, "")
-		if m := c.ShapingReadings().Accounts["ongoing"]; m.Left != floor || m.ConsumedBytes == 0 || m.ReservedBytes != 0 {
+		if m := c.Shaping().Readings().Accounts["ongoing"]; m.Left != floor || m.ConsumedBytes == 0 || m.ReservedBytes != 0 {
 			t.Errorf("offer charged at completion: %+v", m)
 		}
 		_ = x.Close()
@@ -133,7 +133,7 @@ func (w *failingOffer) Write(p []byte) (int, error) {
 func TestJoinRetainsSharedWriteFailure(t *testing.T) {
 	for _, failure := range []error{nil, io.ErrClosedPipe, context.Canceled} {
 		synctest.Test(t, func(t *testing.T) {
-			l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}})
+			l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}})
 			defer func() { _ = l.Close() }()
 			raw := &failingOffer{newCountingCarrier(), failure}
 			p := PipeIO{R: io.NopCloser(bytes.NewReader([]byte{2, 1, 0xff, 0})), W: raw}
@@ -155,7 +155,7 @@ func TestJoinRetainsSharedWriteFailure(t *testing.T) {
 func TestClassifiedCancellationCountedOnce(t *testing.T) {
 	for _, first := range [][]byte{{2, 1, 0xff, 0}, append([]byte{22, 0xba, 5, 0xa1, 0xc9}, make([]byte, 18)...)} {
 		synctest.Test(t, func(t *testing.T) {
-			l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}, WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, h PipeHint) (PipeIO, error) {
+			l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}, WrapPipe: WrapPipeFunc(func(_ context.Context, p PipeIO, h PipeHint) (PipeIO, error) {
 				h.Setup.Existing()
 				return p, nil
 			})})
@@ -188,7 +188,7 @@ func TestListenerRejectsUnrepresentableBacklog(t *testing.T) {
 // with the identity SessionConfig saw; an accepted one never is.
 func TestListenerCloseAbandonsBacklog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		type call struct {
 			src netip.AddrPort
 			err error
@@ -209,7 +209,7 @@ func TestListenerCloseAbandonsBacklog(t *testing.T) {
 			x, y := net.Pipe()
 			done := make(chan error, 1)
 			go func() { done <- l.HandlePipe(t.Context(), NetPipe(y), PipeHint{Source: src}) }()
-			c, err := Client(t.Context(), x, cfg)
+			c, err := Start(t.Context(), NetPipe(x), RoleClient, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}

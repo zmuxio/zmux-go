@@ -7,7 +7,7 @@ import (
 )
 
 func TestCandidateKind(t *testing.T) {
-	if c := Candidate("ws://127.0.0.1:1/", nil); c.Kind != zmux.CarrierWebSocket || !c.CanStart || c.Open == nil {
+	if c := Candidate("ws://127.0.0.1:1/", nil); c.Kind != zmux.CarrierWebSocket || !c.CanStart || c.Opener == nil {
 		t.Fatalf("candidate %+v", c)
 	}
 }

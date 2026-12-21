@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"sync"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
@@ -32,7 +33,7 @@ type bootstrap struct {
 	cc       core.Config
 	mu       sync.Mutex // outcome and finished: a first read's interrupt decides concurrently
 	phase    bootPhase
-	proposed bool // a layer asked for the Reply's offer (one per carrier)
+	proposed bool // the carrier has already requested its offer configuration
 	finished bool
 }
 
@@ -47,7 +48,7 @@ const (
 // An offer exists only once a standalone writer owns the record, or seal
 // has delivered its entire Reply. An uncommitted proposal owns neither.
 type parameterOffer struct {
-	channel DatagramChannel
+	channel adapter.DatagramChannel
 	write   *parameterWrite // offerStandalone only
 	record  []byte
 	mode    RecordMode
@@ -82,6 +83,20 @@ func (l *Listener) drainPolicy() drainPolicy {
 func (bp *bootstrap) prepare(ctx context.Context, id CarrierIdentity) error {
 	if bp.offer == nil {
 		bp.dropCandidate()
+	}
+	if bp.owner.policy.draining {
+		// Resolve only the standalone record. An offer already owns its settings.
+		if bp.offer == nil {
+			cc, err := bp.cfg.coreSettings(core.RoleResponder, core.RoleResponder)
+			if err != nil {
+				return err
+			}
+			bp.cc = cc
+			randomizeParams(&bp.cc.Local)
+			bp.setLocator()
+		}
+		bp.phase = bootSelected
+		return errRefused
 	}
 	cfg, err := bp.l.sessionConfig(ctx, id, bp)
 	if err != nil {
@@ -125,9 +140,7 @@ func (bp *bootstrap) dropCandidate() {
 	bp.offer = nil
 }
 
-// reserve fixes the locator and funds the receive grant before publication.
-// Settings are complete, funded or not, once Budget is bound.
-func (bp *bootstrap) reserve() error {
+func (bp *bootstrap) setLocator() {
 	cc := &bp.cc
 	if cc.Local.Has&wire.HasMultipath != 0 {
 		loc := make([]byte, 16)
@@ -136,6 +149,12 @@ func (bp *bootstrap) reserve() error {
 		cc.Local.Locator = loc
 		cc.LocatorPrefix = loc[:n]
 	}
+}
+
+// reserve fixes the locator and funds the receive grant before publication.
+func (bp *bootstrap) reserve() error {
+	bp.setLocator()
+	cc := &bp.cc
 	cc.Budget = bp.l.budget
 	if a := bp.owner; a != nil && a.classification != nil && !a.classification.Bootstrap(bp.l.budget, receiveFlightSize(a.pipe.R)) {
 		return ErrMemoryBudget
@@ -160,15 +179,18 @@ func (bp *bootstrap) establish(ctx context.Context, wait *attachment, id Carrier
 	if err == nil {
 		err = bp.prepare(ctx, id)
 	}
-	if err == nil {
-		err = wait.acceptHead(ctx)
+	if err == nil || bp.phase == bootSelected {
+		// A standalone refusal also needs the adapter's success head.
+		if headErr := wait.acceptHead(ctx); headErr != nil {
+			err = headErr
+		}
 		if wait.clock.expired(bp.l.clk.Now()) != boundNone {
 			err = &HandshakeTimeoutError{}
 			bp.finish(p, silentOutcome(err), nil)
 			return err
 		}
 	}
-	if err == nil && (!wait.policy.draining || bp.offer != nil) {
+	if err == nil {
 		err = bp.present(p)
 	}
 	cancelled := wait.cancellation(ctx)
@@ -176,9 +198,11 @@ func (bp *bootstrap) establish(ctx context.Context, wait *attachment, id Carrier
 		err = cancelled
 	}
 	if err != nil {
-		bp.finish(p, failureOutcome(err, cancelled), nil)
+		o := bp.failureOutcome(err, cancelled)
+		bp.finish(p, o, nil)
+		return o.err
 	}
-	return err
+	return nil
 }
 
 // identified marks the carrier as a new session the listener took on.
@@ -250,7 +274,7 @@ func (offer *parameterOffer) settings(cfg *Config) (core.Config, error) {
 // The transform commits the record only after the whole message holding
 // it was written. An unused proposal fixes no settings. facts is what the
 // transform knows of the client (OfferRequest.Layer).
-func (bp *bootstrap) replyOffer(ctx context.Context, ch DatagramChannel, mode RecordMode, framing Framing, facts any, s *SetupControl) (*ParameterOffer, error) {
+func (bp *bootstrap) replyOffer(ctx context.Context, ch adapter.DatagramChannel, mode RecordMode, framing Framing, facts any, s *SetupControl) (*ParameterOffer, error) {
 	offer := &parameterOffer{channel: ch, mode: mode, framing: framing, kind: offerReply}
 	if ok, err := bp.planRecord(ctx, offer, facts); err != nil {
 		return nil, err
@@ -268,11 +292,11 @@ func (bp *bootstrap) replied() bool { return bp.offer != nil && bp.offer.kind ==
 // grant without drawing a direction budget. A failed candidate is separate
 // from the final session decision; only an invalid selection is an error.
 func (bp *bootstrap) planRecord(ctx context.Context, offer *parameterOffer, hello any) (bool, error) {
-	if bp.l.drainPolicy().draining {
-		return false, nil
-	}
-	if err := bp.selectOffer(ctx, hello); err != nil {
-		return false, err
+	if !bp.proposed {
+		bp.proposed = true
+		if err := bp.selectOffer(ctx, hello); err != nil {
+			return false, err
+		}
 	}
 	if !bp.cfg.EnableDatagrams || offer.mode == RecordSealed {
 		offer.channel = nil
@@ -289,7 +313,7 @@ func (bp *bootstrap) planRecord(ctx context.Context, offer *parameterOffer, hell
 func (bp *bootstrap) planGrant(offer *parameterOffer) bool {
 	// Classification may still identify a Join, a lane, or a new session
 	// for which SessionConfig selects a different source.
-	if bp.cfg.Accounting.checkPipe(bp.owner.pipe) != nil || offer.kind == offerStandalone && !bp.unmanagedAllowed(bp.owner.pipe) {
+	if bp.cfg.Runtime.Accounting.checkPipe(bp.owner.pipe) != nil || offer.kind == offerStandalone && !bp.unmanagedAllowed(bp.owner.pipe) {
 		return false
 	}
 	randomizeParams(&bp.cc.Local)
@@ -342,7 +366,7 @@ func (bp *bootstrap) selectOffer(ctx context.Context, hello any) error {
 // unmanagedAllowed reports whether p can carry this listener's parameters
 // as a standalone record under the current settings.
 func (bp *bootstrap) unmanagedAllowed(p PipeIO) bool {
-	auth := &bp.cfg.PipeAuth
+	auth := &bp.cfg.Multipath.PipeAuth
 	return auth.validateUnmanaged(&bp.cc, auth.Exporter && bootExporters(p, false) != nil) == nil
 }
 
@@ -393,7 +417,7 @@ func (bp *bootstrap) configureShaping() error {
 	err := bp.cfg.configureShaping(&bp.cc)
 	if err != nil {
 		bp.cfg = bp.cfg.Clone()
-		bp.cfg.Shaping = nil
+		bp.cfg.Shaping.Shaper = nil
 	}
 	return err
 }
@@ -423,10 +447,6 @@ func (bp *bootstrap) locatorDone() {
 //goland:noinspection GoResourceLeak
 func (l *Listener) startSession(ctx context.Context, p PipeIO, admitted, entry any, wait *attachment) error {
 	bp := wait.boot
-	refuse, reason := wait.policy.draining, wait.policy.drainReason
-	if !refuse {
-		wait.stopHandshake = l.drain
-	}
 	cfg, cc := bp.cfg, bp.sessionCore(false)
 	bp.cc = core.Config{} // startCore now owns any unconsumed reservation
 	if bp.phase != bootInstalled {
@@ -439,9 +459,9 @@ func (l *Listener) startSession(ctx context.Context, p PipeIO, admitted, entry a
 		bp.finish(p, closeOutcome(nil, err), nil)
 		return err
 	}
-	refuse, err = l.publishBootstrap(ctx, c, wait, refuse, reason)
+	refuse, err := l.publishBootstrap(ctx, c, wait)
 	if err != nil {
-		c.cancelSetup()
+		err = c.endBootstrap(l, err)
 		bp.finish(p, closeOutcome(nil, err), nil)
 		return err
 	}
@@ -464,7 +484,7 @@ func (l *Listener) startSession(ctx context.Context, p PipeIO, admitted, entry a
 // the session. Accept therefore returns a session only after its slots are
 // free. A Close or Shutdown in between returns the reservation and aborts
 // the session, which is already registered and so was or will be closed.
-func (l *Listener) publishBootstrap(ctx context.Context, c *Conn, wait *attachment, refuse bool, reason string) (bool, error) {
+func (l *Listener) publishBootstrap(ctx context.Context, c *Conn, wait *attachment) (bool, error) {
 	queued := false
 	refuse, err := lockedResult(c, func() (bool, error) {
 		if c.closing || c.s.State() >= core.StateClosing {
@@ -482,8 +502,9 @@ func (l *Listener) publishBootstrap(ctx context.Context, c *Conn, wait *attachme
 			return false, net.ErrClosed
 		}
 		state := setupAttached
+		var reason string
+		var refuse bool
 		switch {
-		case refuse:
 		case l.shuttingDown:
 			refuse, reason = true, l.drainReason
 		case len(l.accept)+l.queueHeld >= l.cfg.Backlog:
@@ -498,11 +519,7 @@ func (l *Listener) publishBootstrap(ctx context.Context, c *Conn, wait *attachme
 			}
 		}
 		if refuse {
-			c.s.SetNow(c.clk.now())
-			// BeforeActive never starts: the presenting bootstrap writes
-			// the refusal after its parameters.
-			c.setup.releaseHold()
-			c.s.Refuse(reason)
+			c.refuseLocked(reason)
 		} else {
 			if !l.registry.publish(c) {
 				return false, net.ErrClosed
@@ -522,6 +539,21 @@ func (l *Listener) publishBootstrap(ctx context.Context, c *Conn, wait *attachme
 		l.enqueue(c, wait, err == nil)
 	}
 	return refuse, err
+}
+
+func (c *Conn) endBootstrap(l *Listener, err error) error {
+	if reason, ok := l.shutdownCancellation(err); ok {
+		c.locked(func() { c.refuseLocked(reason) })
+		return errRefused
+	}
+	c.cancelSetup()
+	return err
+}
+
+func (c *Conn) refuseLocked(reason string) {
+	c.s.SetNow(c.clk.now())
+	c.setup.releaseHold()
+	c.s.Refuse(reason)
 }
 
 // enqueue completes a publication with no lock held: the slots go back
@@ -544,13 +576,31 @@ func (l *Listener) enqueue(c *Conn, wait *attachment, ok bool) {
 	}
 	l.mu.Unlock()
 	if ok && stopped {
-		c.abandon()
+		l.abandon(c)
 	}
 }
 
-// abandon aborts a published session that Accept never returned.
-func (c *Conn) abandon() {
-	c.Abort(0, "")
+func (l *Listener) shutdownCancellation(err error) (string, bool) {
+	if l == nil || !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
+		return "", false
+	}
+	return l.shutdownReason()
+}
+
+// shutdownReason remains available after Shutdown's final Close.
+func (l *Listener) shutdownReason() (string, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.drainReason, l.shuttingDown
+}
+
+// abandon ends a published session that Accept never returned.
+func (l *Listener) abandon(c *Conn) {
+	if reason, ok := l.shutdownReason(); ok {
+		c.locked(func() { c.refuseLocked(reason) })
+	} else {
+		c.Abort(0, "")
+	}
 	if f := c.onAbandon; f != nil {
 		c.onAbandon = nil
 		f(net.ErrClosed)
@@ -603,7 +653,7 @@ func (l *Listener) carrierInfo(p PipeIO, src netip.AddrPort) *CarrierInfo {
 // process runs and that has not completed yet.
 func runningTLS(p PipeIO) (tls.ConnectionState, bool) {
 	for _, hc := range pendingHandshakes(p) {
-		if s, ok := hc.(ConnectionStater); ok {
+		if s, ok := hc.(adapter.ConnectionStater); ok {
 			return s.ConnectionState(), true
 		}
 	}
@@ -645,16 +695,16 @@ func (l *Listener) sessionConfig(ctx context.Context, id CarrierIdentity, bp *bo
 
 // copySessionConfig takes a selected configuration. The clock and the
 // inbound setup bounds stay the listener's: the ClockDomain must be unset
-// or the listener's, and HandshakeTimeout unset (ListenerConfig.HandshakeTimeout).
+// or the listener's, and HandshakeTimeout unset (ListenerConfig.Limits.HandshakeTimeout).
 func (l *Listener) copySessionConfig(cfg *Config) (*Config, error) {
-	if cfg.HandshakeTimeout != 0 {
-		return nil, errInboundHandshakeTimeout
+	if err := cfg.checkInbound(); err != nil {
+		return nil, err
 	}
 	resolved := cfg.Clone()
-	if resolved.ClockDomain == nil {
-		resolved.ClockDomain = l.cfg.Config.ClockDomain
-	} else if resolved.ClockDomain.resolved() != l.cfg.Config.ClockDomain.resolved() {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, ErrClockDomainMismatch)
+	if resolved.Runtime.ClockDomain == nil {
+		resolved.Runtime.ClockDomain = l.cfg.Config.Runtime.ClockDomain
+	} else if resolved.Runtime.ClockDomain.resolved() != l.cfg.Config.Runtime.ClockDomain.resolved() {
+		return nil, fmt.Errorf("%w: Config.Runtime.ClockDomain differs, use nil or the listener clock: %w", ErrInvalidConfig, ErrClockDomainMismatch)
 	}
 	return resolved, nil
 }

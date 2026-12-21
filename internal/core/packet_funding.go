@@ -32,33 +32,34 @@ func (s *Session) fixedBeside(a *budgetAllowance) uint64 {
 	return fixed
 }
 
-func (s *Session) packetBacking(r DatagramRequest, a *budgetAllowance, n int, capsule bool) *Buf {
-	meta := originalCost
-	if capsule {
-		meta = capsuleCost
+func (r *DatagramRequest) fundingSignal() *Signal {
+	if r.Wait != nil || r.Stream == nil {
+		return r.Wait
 	}
-	need := int64(n) + meta
-	if !s.fundPacket(r, a, need, capsule, meta) {
-		return nil
-	}
-	b := reservedBacking(a, n)
-	b.capsule, b.descriptor = capsule, uint16(meta)
-	return b
+	return r.Stream.wsig
 }
 
-func (s *Session) fundPacket(r DatagramRequest, a *budgetAllowance, need int64, capsule bool, meta int64) bool {
-	if a.adjustBacking(need, capsule, meta) {
-		return true
-	}
+// BeginFunding and EndFunding bracket one attempt under the session lock.
+func (r *DatagramRequest) BeginFunding() {
 	if r.Funding != nil {
-		fixed := s.fixedBeside(a)
-		if !impossible(uint64(need), fixed, a.b.Limit()) {
-			*r.Funding = a.subscribe(uint64(need), fixed)
-			return false
+		r.prior, *r.Funding = *r.Funding, nil
+		if sig := r.fundingSignal(); sig != nil {
+			sig.Funding = nil
 		}
+		r.prior.Claim()
 	}
-	s.packetStats().PacketResourceRefusals++
-	return false
+}
+func (r *DatagramRequest) EndFunding() {
+	if r.Funding == nil {
+		return
+	}
+	if sig := r.fundingSignal(); sig != nil {
+		sig.Funding = *r.Funding
+	}
+	if r.prior != nil && *r.Funding != r.prior {
+		r.prior.Recycle()
+	}
+	r.prior = nil
 }
 
 // A waiting original cannot buy room by evicting a queued original.

@@ -15,8 +15,8 @@ func TestSinceLastTraffic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := func() *Config {
 			c := mpConfig()
-			c.Liveness.ProbeInterval = time.Second
-			c.Liveness.ProbeJitter = -1
+			c.Scheduling.Liveness.ProbeInterval = time.Second
+			c.Scheduling.Liveness.ProbeJitter = -1
 			return c
 		}
 		e := newMemMPEnv(t, cfg(), cfg())
@@ -39,13 +39,13 @@ func TestSinceLastTraffic(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		go func() {
-			s, err := e.server.AcceptStream(ctx)
+			s, err := e.server.AcceptBi(ctx)
 			if err == nil {
 				_, _ = io.Copy(s, s)
 				_ = s.Close()
 			}
 		}()
-		s, err := e.client.OpenStreamSync(ctx)
+		s, err := e.client.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}

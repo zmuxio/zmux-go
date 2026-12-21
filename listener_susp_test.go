@@ -51,7 +51,7 @@ func BenchmarkListenerSuspendResume(b *testing.B) {
 func TestSuspensionSnapshotCannotEvictRecoveredSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
-		cfg.ResumeTimeout = time.Minute
+		cfg.Multipath.ResumeTimeout = time.Minute
 		e := newMemMPEnv(t, cfg, cfg)
 		p, _ := e.client.Pipe(0)
 		_ = p.Abort()
@@ -79,8 +79,8 @@ func TestSharedBudgetEvictsLargestAcrossListeners(t *testing.T) {
 		b := NewMemoryBudget(32 << 20)
 		env := func(window int64) *mpEnv {
 			cfg := mpConfig()
-			cfg.ResumeTimeout = time.Minute
-			cfg.InitialConnectionReceiveWindow = window
+			cfg.Multipath.ResumeTimeout = time.Minute
+			cfg.Windows.InitialConnectionReceiveWindow = window
 			e := newMemMPEnvOn(t, cfg, &ListenerConfig{Config: cfg, MemoryBudget: b})
 			p, _ := e.client.Pipe(0)
 			_ = p.Abort()

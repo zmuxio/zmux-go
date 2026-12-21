@@ -1,8 +1,12 @@
 package zmux
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"time"
 
 	"github.com/zmuxio/zmux-go/internal/core"
 )
@@ -31,9 +35,22 @@ func (l CapacityLimits) resolve() (core.CapacityLimits, error) {
 	}
 	r, ok := r.Resolve()
 	if !ok {
-		return r, fmt.Errorf("%w: invalid CapacityLimits", ErrInvalidConfig)
+		return r, l.invalidLimit(r)
 	}
 	return r, nil
+}
+
+func (l CapacityLimits) invalidLimit(r core.CapacityLimits) error {
+	switch {
+	case l.SteadyAttachments < 0 || l.SteadyAttachments > core.MaxAttachmentEnvelope:
+		return configRange("SteadyAttachments", l.SteadyAttachments, 0, core.MaxAttachmentEnvelope)
+	case r.JoinHeadroom < 0 || r.JoinHeadroom > core.MaxAttachmentEnvelope-r.SteadyAttachments:
+		return configRange("JoinHeadroom", r.JoinHeadroom, 0, core.MaxAttachmentEnvelope-r.SteadyAttachments)
+	case l.LocalCarriers < 0:
+		return configNonnegative("LocalCarriers", l.LocalCarriers)
+	default:
+		return configNonnegative("PendingPeerJoins", l.PendingPeerJoins)
+	}
 }
 
 // CandidateRule constrains the local directions of a registered candidate.
@@ -54,15 +71,18 @@ type SessionPolicy struct {
 	RevokeJoinAuthorization bool
 }
 
-func (p SessionPolicy) resolve() (core.SessionPolicy, error) {
+func (p SessionPolicy) resolve(path string) (core.SessionPolicy, error) {
 	limits, err := p.Limits.resolve()
 	r := core.SessionPolicy{Revision: p.Revision, Limits: limits}
 	if err != nil {
-		return r, err
+		if path == "SessionPolicy" {
+			path += ".Limits"
+		}
+		return r, fmt.Errorf("%s.%w", path, err)
 	}
 	hold, set := p.StabilityPolicy.HoldFor.get()
 	if hold < 0 {
-		return r, fmt.Errorf("%w: negative StabilityPolicy.HoldFor", ErrInvalidConfig)
+		return r, configNonnegative(path+".StabilityPolicy.HoldFor", hold)
 	}
 	r.StabilityHold = core.Duration(hold)
 	if set && hold == 0 {
@@ -71,12 +91,12 @@ func (p SessionPolicy) resolve() (core.SessionPolicy, error) {
 	if len(p.Topology) > 0 {
 		r.Topology = make(map[string]core.Directions, len(p.Topology))
 	}
-	for _, rule := range p.Topology {
+	for i, rule := range p.Topology {
 		_, duplicate := r.Topology[string(rule.ID)]
 		if rule.ID == "" || duplicate || rule.Allow&^Both != 0 {
-			return r, fmt.Errorf("%w: invalid candidate topology", ErrInvalidConfig)
+			return r, fmt.Errorf("%w: %s.Topology[%d]: use a unique nonempty ID and Allow in [0, %d] (got %d)", ErrInvalidConfig, path, i, Both, rule.Allow)
 		}
-		r.Topology[string(rule.ID)] = rule.Allow
+		r.Topology[string(rule.ID)] = core.Directions(rule.Allow)
 	}
 	return r, nil
 }
@@ -84,11 +104,12 @@ func (p SessionPolicy) resolve() (core.SessionPolicy, error) {
 // SetSessionPolicy applies a newer local policy revision. The authorizer
 // applies to subsequent Joins. RevokeJoinAuthorization also invalidates
 // earlier authorizations at Claim and confirmation.
-func (c *Conn) SetSessionPolicy(policy SessionPolicy) error {
+func (view Membership) SetSessionPolicy(policy SessionPolicy) error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
-	next, err := policy.resolve()
+	next, err := policy.resolve("SessionPolicy")
 	if err != nil {
 		return err
 	}
@@ -98,6 +119,10 @@ func (c *Conn) SetSessionPolicy(policy SessionPolicy) error {
 		}
 		c.s.SetNow(c.clk.now())
 		if err := c.s.SetSessionPolicy(next, policy.RevokeJoinAuthorization); err != nil {
+			if errors.Is(err, core.ErrInvalid) {
+				_, _, _, envelope := c.s.ProtocolCapacity()
+				return configRange("SessionPolicy.Limits.SteadyAttachments + SessionPolicy.Limits.JoinHeadroom", next.Limits.Envelope(), 1, envelope)
+			}
 			return apiErr(err)
 		}
 		c.authorizeJoin = policy.AuthorizeJoin
@@ -109,5 +134,31 @@ func (c *Conn) SetSessionPolicy(policy SessionPolicy) error {
 			c.activeChanges()[0].cancelWithCauseLocked(cause)
 		}
 		return nil
+	})
+}
+
+func (m *MultipathConfig) policy() SessionPolicy {
+	return SessionPolicy{StabilityPolicy: m.StabilityPolicy, AuthorizeJoin: m.AuthorizeJoin, Topology: m.Topology, Revision: m.Revision,
+		Limits: CapacityLimits{JoinHeadroom: m.JoinHeadroom, SteadyAttachments: m.SteadyAttachments, LocalCarriers: m.LocalCarriers, PendingPeerJoins: m.PendingPeerJoins}}
+}
+
+// SessionPolicy returns the active revision. Revocation is a one-time action.
+func (view Membership) SessionPolicy() SessionPolicy {
+	c := view.c
+	if !c.ok() {
+		return SessionPolicy{}
+	}
+	return lockedValue(c, func() SessionPolicy {
+		p := c.s.SessionPolicy()
+		l := p.Limits
+		out := SessionPolicy{Revision: p.Revision, AuthorizeJoin: c.authorizeJoin, Limits: CapacityLimits{SteadyAttachments: l.SteadyAttachments, JoinHeadroom: &l.JoinHeadroom, LocalCarriers: l.LocalCarriers, PendingPeerJoins: l.PendingPeerJoins}}
+		if p.StabilityHold != 0 {
+			out.StabilityPolicy.HoldFor = Set(max(0, time.Duration(p.StabilityHold)))
+		}
+		for id, allow := range p.Topology {
+			out.Topology = append(out.Topology, CandidateRule{ID: CandidateID(id), Allow: Directions(allow)})
+		}
+		slices.SortFunc(out.Topology, func(a, b CandidateRule) int { return cmp.Compare(a.ID, b.ID) })
+		return out
 	})
 }

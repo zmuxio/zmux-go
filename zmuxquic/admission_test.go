@@ -50,8 +50,8 @@ func TestServeAdmission(t *testing.T) {
 
 	// A valid carrier: Dial presents the credential on its first stream.
 	cfg := mpConfig()
-	cfg.CarrierCredential = auth
-	c, err := Dial(ctx, addr, cli, nil, cfg)
+
+	c, err := Connect(ctx, addr, cli, nil, zmux.DialOptions{Credential: auth}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestServeAdmission(t *testing.T) {
 		}
 	}
 	echo(t, c, s, 1<<16)
-	if n := len(c.PipeStats()); n != 3 {
+	if n := len(c.Observation().PipeStats()); n != 3 {
 		t.Fatalf("%d pipes", n)
 	}
 	_ = c.Close()
@@ -106,7 +106,7 @@ func TestServeAdmissionInvalidTokenStalls(t *testing.T) {
 	_, v, _ := prefixtest.New(t, admit.PrefixCarrierOptions{BindTLS: true}, zmux.VerdictStall)
 	clk := timeshim.NewFake(time.Now())
 	conf := mpConfig()
-	conf.ClockDomain = zmux.NewClockDomain(clk)
+	conf.Runtime.ClockDomain = zmux.NewClockDomain(clk)
 	const stall = 20 * time.Millisecond
 	adm := v.Admission()
 	adm.PeekTimeout, adm.StallMin, adm.StallMax = -1, stall, stall
@@ -117,7 +117,7 @@ func TestServeAdmissionInvalidTokenStalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	p, err := ConnPipe(ctx, qc)
+	p, err := OpenPipe(ctx, qc, zmux.OpenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestServeAdmissionMore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	p, err := ConnPipe(ctx, qc)
+	p, err := OpenPipe(ctx, qc, zmux.OpenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestQUICFirstStreamPeekDeadline(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			clk := timeshim.NewFake(time.Unix(1, 0))
-			cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)} // the default 10s handshake
+			cfg := &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}} // the default 10s handshake
 			entered := make(chan time.Time, 1)
 			adm := &zmux.Admission{Peek: 1, PeekTimeout: 2 * time.Second, Decide: func(ctx context.Context, _ zmux.CarrierInfo, _ []byte) zmux.Decision {
 				dl, _ := ctx.Deadline()

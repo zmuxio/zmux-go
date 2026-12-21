@@ -27,7 +27,7 @@ const closeExitEnv = "ZMUX_TEST_CLOSE_EXIT_ADDR"
 
 func closeExitConfig() *Config {
 	cfg := mpConfig()
-	cfg.ResumeTimeout = 30 * time.Second // a lost CONNECTION_CLOSE would hold the peer
+	cfg.Multipath.ResumeTimeout = 30 * time.Second // a lost CONNECTION_CLOSE would hold the peer
 	return cfg
 }
 
@@ -156,7 +156,7 @@ func closeExitChild(addr string) error {
 	if err != nil {
 		return fmt.Errorf("child dial: %w", err)
 	}
-	c, err := Client(ctx, nc, closeExitConfig())
+	c, err := Start(ctx, NetPipe(nc), RoleClient, closeExitConfig())
 	if err != nil {
 		return fmt.Errorf("child session: %w", err)
 	}
@@ -167,7 +167,7 @@ func closeExitChild(addr string) error {
 // the session lock. A close at that point reaches HandlePipe instead of
 // Wait. Only the application that returned from Accept sends this byte.
 func signalAccepted(ctx context.Context, server *Conn) error {
-	st, err := server.OpenUniStreamSync(ctx)
+	st, err := server.OpenUni(ctx)
 	if err != nil {
 		return err
 	}
@@ -178,10 +178,10 @@ func signalAccepted(ctx context.Context, server *Conn) error {
 }
 
 func closeAfterAccept(ctx context.Context, c *Conn) error {
-	if _, err := c.Ping(ctx); err != nil {
+	if _, err := c.Observation().Ping(ctx); err != nil {
 		return fmt.Errorf("child ping: %w", err)
 	}
-	st, err := c.AcceptUniStream(ctx)
+	st, err := c.AcceptUni(ctx)
 	if err != nil {
 		return fmt.Errorf("child accept signal: %w", err)
 	}
@@ -205,7 +205,7 @@ func TestCloseThenExitBeforePublication(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
 		cfg := closeExitConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		l := mustNewListener(&ListenerConfig{Config: cfg, InstanceID: []byte("instance")})
 		defer func() { _ = l.Close() }()
 		cc, err := cfg.coreConfig(core.RoleResponder, core.RoleResponder)
@@ -217,7 +217,7 @@ func TestCloseThenExitBeforePublication(t *testing.T) {
 		defer func() { _ = a.Close(); _ = b.Close() }()
 		done := make(chan error, 1)
 		go func() {
-			c, err := Client(ctx, a, cfg)
+			c, err := Start(ctx, NetPipe(a), RoleClient, cfg)
 			if err == nil {
 				defer c.Abort(0, "")
 				err = closeAfterAccept(ctx, c)
@@ -233,7 +233,7 @@ func TestCloseThenExitBeforePublication(t *testing.T) {
 		}
 		defer server.Abort(0, "")
 		synctest.Wait()
-		if refused, err := l.publishBootstrap(ctx, server, owner, false, ""); refused || err != nil {
+		if refused, err := l.publishBootstrap(ctx, server, owner); refused || err != nil {
 			t.Fatalf("publication after ping: refused=%v err=%v", refused, err)
 		}
 		accepted, err := l.Accept(ctx)
@@ -274,10 +274,6 @@ func (s *stallConn) Close() error {
 	return s.Conn.Close()
 }
 
-func closeTestConfig() *Config {
-	return &Config{ClockDomain: NewClockDomain(timeshim.Real)}
-}
-
 // Close enforces its I/O limit even while the session clock is frozen.
 func TestCloseHandOffLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -286,7 +282,7 @@ func TestCloseHandOffLimit(t *testing.T) {
 		a, b := net.Pipe()
 		sc := &stallConn{Conn: a, closed: make(chan struct{})}
 		client, _ := closeWithFrozenClock(t, sc, b)
-		if _, err := client.Ping(ctx); err != nil {
+		if _, err := client.Observation().Ping(ctx); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -322,8 +318,8 @@ func TestCloseAfterAbortReturnsAtOnce(t *testing.T) {
 		defer cancel()
 		a, b := net.Pipe()
 		sc := &stallConn{Conn: a, closed: make(chan struct{})}
-		client, _ := bubblePairOn(t, sc, b, closeTestConfig)
-		if _, err := client.Ping(ctx); err != nil {
+		client, _ := bubblePairOn(t, sc, b, bubbleConfig)
+		if _, err := client.Observation().Ping(ctx); err != nil {
 			t.Fatal(err)
 		}
 		sc.stall.Store(true)
@@ -345,8 +341,7 @@ func TestIdleCloseStalledCarrierEnds(t *testing.T) {
 		a, b := net.Pipe()
 		sc := &stallConn{Conn: a, closed: make(chan struct{})}
 		cfg := func() *Config {
-			return &Config{ClockDomain: NewClockDomain(timeshim.Real), MaxIdleTimeout: 3 * time.Second,
-				Liveness: Liveness{KeepAlivePeriod: -1}}
+			return &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Timeouts: Timeouts{MaxIdleTimeout: 3 * time.Second}, Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}}
 		}
 		client, _ := bubblePairOn(t, sc, b, cfg)
 		sc.stall.Store(true)
@@ -365,8 +360,8 @@ func TestCloseHandOffSyncCarrier(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		client, server := bubblePair(t, closeTestConfig)
-		if _, err := client.Ping(ctx); err != nil {
+		client, server := bubblePair(t, bubbleConfig)
+		if _, err := client.Observation().Ping(ctx); err != nil {
 			t.Fatal(err)
 		}
 		t0 := time.Now()
@@ -423,7 +418,7 @@ func closeUnderPeerWrites(t *testing.T, round int) {
 		_ = b.Close()
 		wg.Wait()
 	})
-	st, err := client.OpenStreamSync(ctx)
+	st, err := client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +430,7 @@ func closeUnderPeerWrites(t *testing.T, round int) {
 			}
 		}
 	})
-	in, err := server.AcceptStream(ctx)
+	in, err := server.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

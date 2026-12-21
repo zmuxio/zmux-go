@@ -36,16 +36,16 @@ func echo(t *testing.T, c, s *zmux.Conn) {
 	t.Helper()
 	msg := make([]byte, 512<<10)
 	_, _ = rand.Read(msg)
-	teststream.Echo(t, t.Context(), c.OpenStreamSync, s.AcceptStream, msg)
+	teststream.Echo(t, t.Context(), c.OpenBi, s.AcceptBi, msg)
 }
 
 func cfg() *zmux.Config {
-	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{Exporter: true, EndToEnd: true}}
+	return &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{Exporter: true, EndToEnd: true}}}
 }
 
 // pskCfg: HTTP request carriers expose no TLS exporter to the session.
 func pskCfg() *zmux.Config {
-	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{9}, 32), EndToEnd: true}}
+	return &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{9}, 32), EndToEnd: true}}}
 }
 
 func TestHTTP3RequestStream(t *testing.T) {
@@ -61,7 +61,7 @@ func TestHTTP3RequestStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer("", srvTLS, nil, hh, nil)
+	srv := NewServer("", srvTLS, nil, hh)
 	served := make(chan h3ResponseOwnership, 1)
 	handler := srv.Handler
 	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,11 +76,11 @@ func TestHTTP3RequestStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	url := "https://" + pc.LocalAddr().String() + "/"
-	p, err := zmuxhttp.Streaming{Client: client, URL: url}.Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := zmuxhttp.Streaming{Client: client, URL: url}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Carrier = zmux.CarrierHTTP3 // zmuxhttp.Streaming.Pipe cannot know the protocol yet
+	p.Carrier = zmux.CarrierHTTP3 // zmuxhttp.Streaming.Dial cannot know the protocol yet
 	c, err := zmux.Start(ctx, p, zmux.RoleClient, pskCfg())
 	if err != nil {
 		t.Fatal(err)
@@ -120,13 +120,13 @@ func TestWebTransport(t *testing.T) {
 	tr, url := startWTFixture(t, lst, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	_, err := DialSession(ctx, tr, url, nil, nil)
+	_, err := Dial(ctx, tr, url, nil, nil)
 	if e, ok := errors.AsType[*ConnectError](err); !ok || e.StatusCode != http.StatusNotFound {
 		t.Fatalf("CONNECT without a credential: %v", err)
 	}
 	ccfg := cfg()
-	ccfg.CarrierCredential = auth
-	c, sess, err := Dial(ctx, tr, url, nil, ccfg)
+
+	c, sess, err := Connect(ctx, tr, url, DialOptions{Credential: auth}, ccfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestWebTransport(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, st := range c.PipeStats() {
+	for _, st := range c.Observation().PipeStats() {
 		if st.Outbound != zmux.OutboundActive {
 			t.Fatalf("pipe %d %v after its dial's context ended", st.PipeID, st.Outbound)
 		}
@@ -173,7 +173,7 @@ func TestWebTransport(t *testing.T) {
 	}
 	echo(t, c, s)
 	// A second pipe joined over another stream of the session.
-	p2, err := SessionPipe(ctx, sess)
+	p2, err := OpenPipe(ctx, sess, zmux.OpenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestWebTransport(t *testing.T) {
 func checkQUICCarrierSamples(t *testing.T, endpoints ...*zmux.Conn) {
 	t.Helper()
 	for _, endpoint := range endpoints {
-		for _, st := range endpoint.PipeStats() {
+		for _, st := range endpoint.Observation().PipeStats() {
 			sample := st.CarrierSample
 			if sample == nil || sample.Source != zmux.CarrierSourceQUICGo || sample.Counts.QUIC == nil ||
 				sample.SampledAt.IsZero() || sample.Generation != 0 {
@@ -219,7 +219,7 @@ func checkQUICCarrierSamples(t *testing.T, endpoints ...*zmux.Conn) {
 func checkKind(t *testing.T, k zmux.CarrierKind, cs ...*zmux.Conn) {
 	t.Helper()
 	for _, c := range cs {
-		st := c.PipeStats()
+		st := c.Observation().PipeStats()
 		if len(st) == 0 {
 			t.Fatal("no pipes")
 		}
@@ -294,7 +294,7 @@ func TestServe(t *testing.T) {
 	defer func() { _ = ws.Close() }()
 	tr := &Transport{TLSClientConfig: cliTLS}
 	defer func() { _ = tr.Close() }()
-	c, sess, err := Dial(ctx, tr, "https://"+pc.LocalAddr().String()+"/zmux", nil, cfg())
+	c, sess, err := Connect(ctx, tr, "https://"+pc.LocalAddr().String()+"/zmux", DialOptions{Header: nil}, cfg())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +323,7 @@ func TestServe(t *testing.T) {
 func TestBoundOverHTTP3(t *testing.T) {
 	srvTLS, cliTLS := tlsConfigs(t)
 	scfg := pskCfg()
-	scfg.AllowRecordMode = func(c zmux.RecordPolicyInput, _ zmux.RecordMode, _ any) bool { return c.Secure && c.HasExporter }
+	scfg.Security.AllowRecordMode = func(c zmux.RecordPolicyInput, _ zmux.RecordMode, _ any) bool { return c.Secure && c.HasExporter }
 	lst := mustNewListener(&zmux.ListenerConfig{Config: scfg})
 	defer func() { _ = lst.Close() }()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -335,7 +335,7 @@ func TestBoundOverHTTP3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer("", srvTLS, nil, hh, nil)
+	srv := NewServer("", srvTLS, nil, hh)
 	go func() { _ = srv.Serve(pc) }()
 	defer func() { _ = srv.Close() }()
 	client, tr := HTTPClient(cliTLS, nil)
@@ -343,7 +343,7 @@ func TestBoundOverHTTP3(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	url := "https://" + pc.LocalAddr().String() + "/"
-	p, err := zmuxhttp.Streaming{Client: client, URL: url}.Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := zmuxhttp.Streaming{Client: client, URL: url}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestBoundOverHTTP3(t *testing.T) {
 	}
 	defer func() { _ = s.Close(); _ = s.Wait() }()
 	echo(t, c, s)
-	q, err := zmuxhttp.Streaming{Client: client, URL: url}.Pipe(ctx, zmux.DirectionBidirectional)
+	q, err := zmuxhttp.Streaming{Client: client, URL: url}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +413,7 @@ func testHTTP3FallbackAndTakeover(t *testing.T, withNext bool) {
 		t.Fatal(err)
 	}
 	defer func() { _ = pc.Close() }()
-	srv := NewServer("", srvTLS, nil, h, opts)
+	srv := NewServer("", srvTLS, nil, h)
 	go func() { _ = srv.Serve(pc) }()
 	defer func() { _ = srv.Close() }()
 	client, tr := HTTPClient(cliTLS, nil)

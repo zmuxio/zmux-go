@@ -88,9 +88,9 @@ func (c *slowAckConn) unstall() { c.once.Do(func() { close(c.resume) }) }
 func TestCloseLaneWaitHandsOverWithinBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		scfg := mpConfig()
-		scfg.ClockDomain = cfg.ClockDomain
+		scfg.Runtime.ClockDomain = cfg.Runtime.ClockDomain
 		ln := netx.NewChanListener(nil, 0)
 		var slow *slowAckConn
 		e := startMPEnv(t, cfg, &ListenerConfig{Config: scfg, InstanceID: []byte("instance")}, ln,
@@ -106,7 +106,7 @@ func TestCloseLaneWaitHandsOverWithinBound(t *testing.T) {
 		// Round trips over the slow path: the linger timeout reaches past
 		// closeLimit.
 		for range 4 {
-			st, err := e.server.OpenStream()
+			st, err := e.server.TryOpenBi()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -115,7 +115,7 @@ func TestCloseLaneWaitHandsOverWithinBound(t *testing.T) {
 			time.Sleep(time.Second)
 		}
 		close(slow.stall) // the client's acknowledgements stop
-		st, err := e.server.OpenStream()
+		st, err := e.server.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}

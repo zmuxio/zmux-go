@@ -32,8 +32,8 @@ func (c *countConn) Write(b []byte) (int, error) {
 // is ErrInvalidConfig with nothing changed.
 func TestSetLivenessValidation(t *testing.T) {
 	a, b := tcpPair(t)
-	c, _ := pair(t, a, b, &Config{Liveness: Liveness{KeepAlivePeriod: 5 * time.Second}}, nil)
-	l := c.Liveness()
+	c, _ := pair(t, a, b, &Config{Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: 5 * time.Second}}}, nil)
+	l := c.Tuning().Liveness()
 	if l.KeepAlivePeriod != 5*time.Second || l.SuspectFloor != 250*time.Millisecond || l.DeadTimeout != 0 ||
 		l.ProbeInterval != 15*time.Second || l.StandbyProbe != time.Second || l.ProbeJitter != DefaultProbeJitter {
 		t.Fatalf("initial %+v", l)
@@ -43,35 +43,35 @@ func TestSetLivenessValidation(t *testing.T) {
 		{DeadTimeout: 500 * time.Millisecond}, {ProbeInterval: time.Millisecond},
 		{StandbyProbe: time.Millisecond}, {ProbeJitter: 1},
 	} {
-		if err := c.SetLiveness(bad); !errors.Is(err, ErrInvalidConfig) {
+		if err := c.Tuning().SetLiveness(bad); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("%+v: %v", bad, err)
 		}
-		if got := c.Liveness(); got != l {
+		if got := c.Tuning().Liveness(); got != l {
 			t.Fatalf("%+v changed the settings to %+v", bad, got)
 		}
 	}
-	if err := c.SetLiveness(l); err != nil || c.Liveness() != l {
-		t.Fatalf("round trip: %v, %+v", err, c.Liveness())
+	if err := c.Tuning().SetLiveness(l); err != nil || c.Tuning().Liveness() != l {
+		t.Fatalf("round trip: %v, %+v", err, c.Tuning().Liveness())
 	}
-	if err := c.SetLiveness(Liveness{}); err != nil {
+	if err := c.Tuning().SetLiveness(Liveness{}); err != nil {
 		t.Fatal(err)
 	}
 	want := Liveness{KeepAlivePeriod: DefaultKeepAlivePeriod, SuspectFloor: 250 * time.Millisecond,
 		StandbyProbe: time.Second, ProbeInterval: 15 * time.Second, ProbeJitter: DefaultProbeJitter}
-	if got := c.Liveness(); got != want {
+	if got := c.Tuning().Liveness(); got != want {
 		t.Fatalf("zero value: %+v", got)
 	}
 	off := Liveness{KeepAlivePeriod: -1, StandbyProbe: -1, ProbeInterval: -1, ProbeJitter: -1, DeadTimeout: 3 * time.Second}
-	if err := c.SetLiveness(off); err != nil {
+	if err := c.Tuning().SetLiveness(off); err != nil {
 		t.Fatal(err)
 	}
-	if got := c.Liveness(); got.KeepAlivePeriod != -1 || got.StandbyProbe != -1 || got.ProbeInterval != -1 ||
+	if got := c.Tuning().Liveness(); got.KeepAlivePeriod != -1 || got.StandbyProbe != -1 || got.ProbeInterval != -1 ||
 		got.ProbeJitter != -1 || got.DeadTimeout != 3*time.Second {
 		t.Fatalf("off: %+v", got)
 	}
 	off.DeadTimeout = -time.Minute
-	if err := c.SetLiveness(off); err != nil || c.Liveness().DeadTimeout != -1 {
-		t.Fatalf("DeadTimeout off: %v, %+v", err, c.Liveness())
+	if err := c.Tuning().SetLiveness(off); err != nil || c.Tuning().Liveness().DeadTimeout != -1 {
+		t.Fatalf("DeadTimeout off: %v, %+v", err, c.Tuning().Liveness())
 	}
 }
 
@@ -81,14 +81,14 @@ func TestSetLivenessKeepAliveRuns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
 		cc := &countConn{Conn: a}
-		c, _ := pair(t, cc, b, &Config{Liveness: Liveness{KeepAlivePeriod: -1}, ClockDomain: NewClockDomain(timeshim.Real)}, &Config{Liveness: Liveness{KeepAlivePeriod: -1}, ClockDomain: NewClockDomain(timeshim.Real)})
+		c, _ := pair(t, cc, b, &Config{Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}, Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}, &Config{Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}, Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}})
 		synctest.Sleep(200 * time.Millisecond)
 		cc.n.Store(0)
 		synctest.Sleep(1200 * time.Millisecond)
 		if n := cc.n.Load(); n != 0 {
 			t.Fatalf("%d writes with keep-alive off", n)
 		}
-		if err := c.SetLiveness(Liveness{KeepAlivePeriod: time.Second, ProbeJitter: -1}); err != nil {
+		if err := c.Tuning().SetLiveness(Liveness{KeepAlivePeriod: time.Second, ProbeJitter: -1}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Sleep(2500 * time.Millisecond)
@@ -113,13 +113,13 @@ func TestPipeSetLiveness(t *testing.T) {
 	defer cancel()
 	received := make(chan error, 1)
 	go func() {
-		st, err := e.server.AcceptStream(ctx)
+		st, err := e.server.AcceptBi(ctx)
 		if err == nil {
 			_, err = io.Copy(io.Discard, st)
 		}
 		received <- err
 	}()
-	st, err := e.client.OpenStreamSync(ctx)
+	st, err := e.client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,11 +139,11 @@ func TestPipeSetLiveness(t *testing.T) {
 		<-start
 		for i := range 200 {
 			l := Liveness{ProbeInterval: time.Duration(1+i%5) * time.Second, DeadTimeout: time.Duration(1+i%3) * time.Second}
-			if err := e.client.SetLiveness(l); err != nil {
+			if err := e.client.Tuning().SetLiveness(l); err != nil {
 				t.Error(err)
 				return
 			}
-			_ = e.client.Liveness()
+			_ = e.client.Tuning().Liveness()
 		}
 	})
 	wg.Go(func() {
@@ -159,7 +159,7 @@ func TestPipeSetLiveness(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			_ = e.server.RaiseIncomingStreams(int64(300+i), 0)
+			_ = e.server.Tuning().RaiseIncomingStreams(int64(300+i), 0)
 		}
 	})
 	close(start)
@@ -190,11 +190,11 @@ func TestRaiseIncomingStreams(t *testing.T) {
 		a, b := net.Pipe()
 		domain := NewClockDomain(timeshim.Real)
 		budget := NewMemoryBudget(1 << 30)
-		c, s := pair(t, a, b, &Config{ClockDomain: domain}, &Config{ClockDomain: domain, MaxIncomingStreams: 8, MemoryBudget: budget})
+		c, s := pair(t, a, b, &Config{Runtime: RuntimeConfig{ClockDomain: domain}}, &Config{Runtime: RuntimeConfig{ClockDomain: domain}, MaxIncomingStreams: 8, MemoryBudget: budget})
 		ctx := t.Context()
 		var streams [8]*Stream
 		for i := range streams {
-			st, err := c.OpenStreamSync(ctx)
+			st, err := c.OpenBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -204,7 +204,7 @@ func TestRaiseIncomingStreams(t *testing.T) {
 			streams[i] = st
 		}
 		opened := make(chan error, 1)
-		go func() { _, err := c.OpenStreamSync(ctx); opened <- err }()
+		go func() { _, err := c.OpenBi(ctx); opened <- err }()
 		synctest.Wait()
 		select {
 		case err := <-opened:
@@ -212,14 +212,14 @@ func TestRaiseIncomingStreams(t *testing.T) {
 		default:
 		}
 		for _, bad := range [][2]int64{{-1, 0}, {0, -1}, {MaxStreamCredit + 1, 0}, {0, MaxStreamCredit + 1}} {
-			if err := s.RaiseIncomingStreams(bad[0], bad[1]); !errors.Is(err, ErrInvalidConfig) {
+			if err := s.Tuning().RaiseIncomingStreams(bad[0], bad[1]); !errors.Is(err, ErrInvalidConfig) {
 				t.Fatalf("%v: %v", bad, err)
 			}
 		}
-		if err := s.RaiseIncomingStreams(4, 0); err != nil { // below: no-op
+		if err := s.Tuning().RaiseIncomingStreams(4, 0); err != nil { // below: no-op
 			t.Fatal(err)
 		}
-		if err := s.RaiseIncomingStreams(16, 0); err != nil {
+		if err := s.Tuning().RaiseIncomingStreams(16, 0); err != nil {
 			t.Fatal(err)
 		}
 		if err := <-opened; err != nil {
@@ -227,13 +227,13 @@ func TestRaiseIncomingStreams(t *testing.T) {
 		}
 		// Keep the original streams alive until the ninth opens.
 		runtime.KeepAlive(streams)
-		if err := s.RaiseIncomingStreams(MaxStreamCredit, MaxStreamCredit); !errors.Is(err, ErrInvalidConfig) {
+		if err := s.Tuning().RaiseIncomingStreams(MaxStreamCredit, MaxStreamCredit); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("unfunded stream grant: %v", err)
 		}
 		if err := budget.SetLimit(-1); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.RaiseIncomingStreams(MaxStreamCredit, MaxStreamCredit); err != nil {
+		if err := s.Tuning().RaiseIncomingStreams(MaxStreamCredit, MaxStreamCredit); err != nil {
 			t.Fatalf("a raise to MaxStreamCredit: %v", err)
 		}
 	})
@@ -247,7 +247,7 @@ var _ = [1]struct{}{}[MaxStreamCredit-1<<60]
 func TestMaxStreamCredit(t *testing.T) {
 	for _, cfg := range []*Config{{MaxIncomingStreams: MaxStreamCredit + 1}, {MaxIncomingUniStreams: MaxStreamCredit + 1}} {
 		a, b := net.Pipe()
-		_, err := Client(context.Background(), a, cfg)
+		_, err := Start(context.Background(), NetPipe(a), RoleClient, cfg)
 		_ = a.Close()
 		_ = b.Close()
 		if !errors.Is(err, ErrInvalidConfig) {

@@ -1,7 +1,9 @@
 package core
 
 import (
+	"errors"
 	"math/bits"
+	"sync"
 	"testing"
 	"testing/synctest"
 )
@@ -97,7 +99,7 @@ func TestWriteLocalWaitCounts(t *testing.T) {
 	s.syncUnsent(st)
 	allocs := testing.AllocsPerRun(64, func() {
 		b.TryCharge(1)
-		if w := s.WaitWriteRoom(st, nil); w != nil || b.waiters != nil {
+		if w := waitCopy(s, st); w != nil || b.waiters != nil {
 			t.Fatal("local wait subscribed to the ledger")
 		}
 		b.Release(1)
@@ -118,14 +120,15 @@ func TestWriteLocalWaitCounts(t *testing.T) {
 	s.syncUnsent(other)
 	sig := NewSignal()
 	st.SetSignals(nil, sig, nil)
-	if s.WaitWriteRoom(st, nil) != nil {
+	if waitCopy(s, st) != nil {
 		t.Fatal("share wait subscribed to the ledger")
 	}
 	s.EndWaitWrite(st)
-	if len(s.roomWaiters) != 0 {
-		t.Fatal("cancelled share wait was retained")
+	waitCopy(s, st)
+	// A plain write needs one byte: it never queues for a turn.
+	if s.streamQueues != nil && len(s.roomWaiters) != 0 {
+		t.Fatal("a plain write queued for room")
 	}
-	s.WaitWriteRoom(st, nil)
 	other.snd.sent = smallHeld - 1
 	s.syncUnsent(other)
 	if sig.queued {
@@ -133,7 +136,7 @@ func TestWriteLocalWaitCounts(t *testing.T) {
 	}
 	other.snd.sent++
 	s.syncUnsent(other)
-	if !sig.queued || s.SendRoom(st) == 0 || len(s.roomWaiters) != 0 {
+	if !sig.queued || s.SendRoom(st) == 0 {
 		t.Fatal("transfer did not wake the other stream")
 	}
 	s.EndWaitWrite(st)
@@ -158,7 +161,7 @@ func TestBudgetWaitSequentialDepth(t *testing.T) {
 		}
 		return 1 + max(depth(w.left), depth(w.right))
 	}
-	got, limit := depth(b.waiters), 4*bits.Len(count)
+	got, limit := depth(b.observers), 4*bits.Len(count)
 	t.Logf("%d sequential waits: depth %d (limit %d)", count, got, limit)
 	if got > limit {
 		t.Fatalf("sequential insertion depth %d exceeds %d", got, limit)
@@ -178,12 +181,19 @@ func TestBudgetOldestFitting(t *testing.T) {
 	}
 	defer b.Release(held - sendBlockCharge)
 	st, other := s.newStream(true, true), peer.newStream(true, true)
-	wait := s.WaitWriteRoom(st, nil)
-	also := peer.WaitWriteRoom(other, nil)
-	open := s.WaitOpenMemory()
-	cancelled := s.WaitOpenMemory()
+	wait := waitCopy(s, st)
+	also := waitCopy(peer, other)
+	open := waitOpen(t, s)
+	cancelled := waitOpen(t, s)
 	cancelled.Cancel()
-	larger := peer.WaitWriteRoom(peer.newStream(true, true), &Buf{B: make([]byte, sendBlockCharge+1)})
+	root := NewBuf(make([]byte, sendBlockCharge+1))
+	defer root.Unref()
+	target := peer.newStream(true, true)
+	var pending WriteWait
+	if n, err := pending.Write(peer, target, root.B[:1], root, nil); n != 0 || err != nil || pending.need != sendBlockCharge {
+		t.Fatalf("one byte copy fallback: wrote %d, need %d, err %v", n, pending.need, err)
+	}
+	larger := pending.Register(peer, target, nil, false)
 	defer larger.Cancel()
 	wakes := 0
 	const installment = sendBlockCharge / 64
@@ -223,7 +233,7 @@ func TestBudgetOldestFitting(t *testing.T) {
 	larger.Cancel()
 	allocs := testing.AllocsPerRun(64, func() {
 		b.TryCharge(sendBlockCharge)
-		w := s.WaitWriteRoom(st, nil)
+		w := waitCopy(s, st)
 		for range 64 {
 			b.Release(sendBlockCharge / 64)
 		}
@@ -247,7 +257,8 @@ func TestBudgetRegistrationRefund(t *testing.T) {
 		a := s.sendMemory
 		st := s.newStream(true, true)
 		for _, order := range []string{"before", "during", "after"} {
-			if n, _ := s.WritableRoom(st); n != 0 {
+			var wait WriteWait
+			if n, _ := wait.Write(s, st, []byte{1}, nil, nil); n != 0 {
 				t.Fatal("writer was not blocked")
 			}
 			start, done := make(chan struct{}), make(chan struct{})
@@ -258,7 +269,7 @@ func TestBudgetRegistrationRefund(t *testing.T) {
 			if order == "before" {
 				<-done
 			}
-			w := s.WaitWriteRoom(st, nil)
+			w := wait.Register(s, st, nil, false)
 			if order == "after" {
 				close(start)
 			}
@@ -275,7 +286,7 @@ func TestBudgetRegistrationRefund(t *testing.T) {
 		// Hold the workspace frozen across a shared refund that only
 		// suffices when combined with the private reservation.
 		a.adjust(-1)
-		w := s.WaitWriteRoom(st, nil)
+		w := waitCopy(s, st)
 		a.mu.Lock()
 		b.Release(sendBlockCharge - 1)
 		a.mu.Unlock()
@@ -425,4 +436,252 @@ func TestGrantCancellationRace(t *testing.T) {
 			}
 		}
 	})
+}
+
+func waitCopy(s *Session, st *Stream) *BudgetWait {
+	var w WriteWait
+	if _, err := w.Writable(s, st); err != nil {
+		return nil
+	}
+	return w.Register(s, st, nil, false)
+}
+
+func TestMixedProtectionAndLimit(t *testing.T) {
+	s, b := openFundingSession(t, 16<<20)
+	a := s.sendMemory
+	spare := b.room()
+	if !b.TryCharge(spare) {
+		t.Fatal("hold")
+	}
+	defer b.Release(spare - 2)
+	head := a.waitFor(4)
+	defer head.Cancel()
+	other := a.waitFor(1)
+	a.adjust(-1)
+	if !other.Claim() || !a.adjust(1) {
+		t.Fatal("private bypass")
+	}
+	other.Recycle()
+	a.adjust(-2)
+	defer a.adjust(2)
+	b.Release(1)
+	if v := b.Snapshot(); v.ProtectedBytes != 1 || v.OfferedBytes != 0 || b.Used() != b.Limit()-1 || a.adjust(1) || b.TryCharge(1) {
+		t.Fatal("protected portions spent or charged", v)
+	}
+	if !head.reprice(&WriteWait{need: 4, minimum: 4}) || head.Ready() {
+		t.Fatal("lost queue position")
+	}
+	b.Release(1)
+	if !head.Ready() || head.private != 2 || head.offer != 2 || b.SetLimit(b.Used()-1) || !b.SetLimit(b.Used()) {
+		t.Fatal("split grant", b.Snapshot())
+	}
+	head.Cancel()
+	if a.held != 0 || b.offered != 0 || b.room() != 2 {
+		t.Fatal("cancelled grant", b.Snapshot())
+	}
+}
+
+func TestUnlimitedOfferedMinimum(t *testing.T) {
+	b := NewBudget(8)
+	b.TryCharge(8)
+	a := newBudgetAllowance(b, 0)
+	w := a.waitFor(7)
+	if !b.SetLimit(UnlimitedBudget) || !w.Ready() || b.SetLimit(14) || !b.SetLimit(15) || !w.Claim() || !a.adjust(7) {
+		t.Fatal(b.Snapshot())
+	}
+	w.Recycle()
+	a.adjust(-7)
+	b.Release(8)
+	if b.Used() != 0 {
+		t.Fatal("unsettled offer")
+	}
+}
+
+func TestPrivateRefundAfterBypass(t *testing.T) {
+	s, b := openFundingSession(t, 16<<20)
+	a := s.sendMemory
+	held := b.room()
+	b.TryCharge(held)
+	defer b.Release(held - 1)
+	old, young := a.waitFor(4), a.waitFor(1)
+	defer old.Cancel()
+	defer young.Cancel()
+	b.Release(1)
+	a.adjust(-1)
+	if !young.Claim() || !a.adjust(1) {
+		t.Fatal("a private refund invalidated an existing offer")
+	}
+	if v := b.Snapshot(); v.ProtectedBytes != 1 || v.OfferedBytes != 0 || b.TryCharge(1) {
+		t.Fatal("overlap was not returned to the protected head", v)
+	}
+}
+
+func TestFixedCommitmentDoesNotFreezeRefunds(t *testing.T) {
+	cfg := DefaultConfig()
+	b := NewBudget(32 << 20)
+	cfg.Budget = b
+	peer := admitBudgetSession(t, cfg)
+	if !b.SetLimit(b.Used()+2) || !b.TryCharge(2) {
+		t.Fatal("hold")
+	}
+	w := newBudgetAllowance(b, 0).waitFor(4)
+	defer w.Cancel()
+	b.Release(1)
+	if !b.TryCharge(1) {
+		t.Fatal("first bypass")
+	}
+	b.Release(2)
+	if v := b.Snapshot(); v.ProtectedBytes != 0 || !b.TryCharge(2) {
+		t.Fatal("idle peer froze budget", v)
+	}
+	b.Release(2)
+	peer.finishClose()
+	if !w.Ready() {
+		t.Fatal("fixed commitment release")
+	}
+}
+
+func TestWaitDeliveryGeneration(t *testing.T) {
+	b := NewBudget(1)
+	a := newBudgetAllowance(b, 0)
+	b.TryCharge(1)
+	old := a.waitFor(1)
+	b.mu.Lock()
+	b.releaseLocked(1)
+	// Pause the detached batch after selection and before delivery.
+	batch := b.dispatch
+	b.dispatch = nil
+	b.mu.Unlock()
+	old.Recycle()
+	if !b.TryCharge(1) {
+		t.Fatal("offer survived cancellation")
+	}
+	next := a.waitFor(1)
+	if next == old {
+		t.Fatal("reused an in-flight token")
+	}
+	b.mu.Lock()
+	b.dispatch = batch
+	b.unlock()
+	if budgetReleased(next.Done()) || next.Claim() {
+		t.Fatal("stale delivery")
+	}
+	b.Release(1)
+	if !budgetReleased(next.Done()) || !next.Claim() {
+		t.Fatal("lost next delivery")
+	}
+	next.Recycle()
+	if b.Used() != 0 {
+		t.Fatal("leaked grant")
+	}
+}
+
+func TestWriteObserverClose(t *testing.T) {
+	s, b := openFundingSession(t, 16<<20)
+	st, err := s.TryOpen(true, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetSignals(nil, NewSignal(), nil)
+	held := b.room()
+	b.TryCharge(held)
+	defer b.Release(held - sendBlockCharge)
+	observer := st.WatchWrite()
+	var wait WriteWait
+	if n, err := wait.Writable(s, st); n != 0 || err != nil {
+		t.Fatal(n, err)
+	}
+	observer.Funding = wait.Register(s, st, nil, true)
+	st.wsig.Funding = wait.Register(s, st, nil, false)
+	b.Release(sendBlockCharge)
+	if b.offered == 0 || observer.Funding.Ready() {
+		t.Fatal("wrong offer")
+	}
+	if err := s.Finish(st); err != nil {
+		t.Fatal(err)
+	}
+	if b.offered != 0 || b.observers != nil || b.waiters != nil || st.wsig.Funding.Claim() || !observer.queued {
+		t.Fatal("terminal wait", b.Snapshot())
+	}
+	s.UnwatchWrite(st, observer)
+	observer.Funding.Recycle()
+	st.wsig.Funding.Recycle()
+	st.wsig.Funding = nil
+}
+
+func TestPressureReentry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, b := openFundingSession(t, 16<<20)
+		old := b.Limit()
+		var owner sync.Mutex
+		result := make(chan bool, 2)
+		b.OnPressure(func(ev PressureEvent) {
+			free := owner.TryLock()
+			if free {
+				owner.Unlock()
+			}
+			v := b.Snapshot()
+			if ev.Pressure {
+				b.SetLimit(old)
+			}
+			result <- free && v.Sequence == ev.Sequence
+		})
+		owner.Lock()
+		s.BeginMemory()
+		b.SetLimit(b.Used())
+		s.CommitMemory(&owner)
+		for range 2 {
+			if !<-result {
+				t.Fatal("hook crossed the wrong cut")
+			}
+		}
+		synctest.Wait()
+		b.OnPressure(nil)
+	})
+}
+
+func (a *budgetAllowance) waitFor(need uint64) *BudgetWait { return a.register(need, need, 0, false) }
+func waitOpen(t *testing.T, s *Session) *BudgetWait {
+	t.Helper()
+	var w *BudgetWait
+	if st, err := s.TryOpen(true, nil, &w); !errors.Is(err, ErrMemoryBudget) || st != nil || w == nil {
+		t.Fatal(st, err, w)
+	}
+	return w
+}
+
+func TestCreditThresholdWakes(t *testing.T) {
+	s := capacitySession()
+	st := s.newStream(true, true)
+	st.idSet = true
+	st.snd.maxData = 128
+	st.snd.q.end = 1
+	st.SetSignals(nil, NewSignal(), nil)
+	a, z := st.WatchWrite(), st.WatchWrite()
+	s.WatchSendCredit(st, a, 10)
+	s.WatchSendCredit(st, z, 50)
+	s.conn.sendMax = 10
+	s.wakeCapacityWaiters()
+	s.sendChanged(st)
+	if a.queued || z.queued {
+		t.Fatal("early wake")
+	}
+	s.conn.sendMax = 11
+	s.wakeCapacityWaiters()
+	if !a.queued || z.queued {
+		t.Fatal("threshold wake")
+	}
+	s.CancelCapacityWait(a)
+	s.UnwatchWrite(st, a)
+	s.TakeWakes(nil)
+	st.snd.sent = 1
+	s.sendChanged(st)
+	if !z.queued || a.queued {
+		t.Fatal("empty queue wake")
+	}
+	s.CancelCapacityWait(z)
+	s.UnwatchWrite(st, z)
+	if len(s.capWaiters) != 0 || st.observed() {
+		t.Fatal("stale credit observer")
+	}
 }

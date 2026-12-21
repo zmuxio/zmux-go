@@ -4,7 +4,7 @@ import (
 	"crypto/tls"
 	"testing"
 
-	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 )
 
 type stater struct{ alpn string }
@@ -29,7 +29,7 @@ func TestCarrierSocketShared(t *testing.T) {
 	}{{"h2", true}, {"http/1.1", false}} {
 		w := &httpReqWriter{call: &httpCall{}}
 		b := &httpUpBody{}
-		var cs zmux.ConnectionStater = stater{c.alpn}
+		var cs adapter.ConnectionStater = stater{c.alpn}
 		b.conn.Store(&cs)
 		w.call.cur.Store(b)
 		if got := w.CarrierSocketShared(); got != c.shared {

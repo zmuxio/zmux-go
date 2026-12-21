@@ -109,7 +109,7 @@ func TestCarriedLocatorHiddenUntilAuthenticated(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	committed := make(chan []byte, 1)
-	mp := &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}}
+	mp := &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4}}
 	l, addr := serveToy(t, ctx, &zmux.ListenerConfig{Config: mp, WrapPipe: &toyLayer{committed: committed}})
 	nc, err := net.Dial("tcp", addr)
 	if err != nil {

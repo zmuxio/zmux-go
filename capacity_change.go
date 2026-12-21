@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -20,7 +19,7 @@ import (
 type CandidateID string
 
 // MemberID identifies a group of attachments within a session.
-type MemberID = core.MemberID
+type MemberID core.MemberID
 
 // AttemptID identifies an actual opener invocation.
 type AttemptID uint64
@@ -77,6 +76,8 @@ type MemberSpec struct {
 
 // ChangeRequest plans a batch against a session capacity observation.
 type ChangeRequest struct {
+	// Credential supplies the default for carriers opened by this change.
+	Credential     CarrierCredential
 	Add            []MemberSpec
 	Drain          []MemberID
 	PolicyRevision uint64
@@ -108,6 +109,7 @@ var (
 
 // CapacityChange owns a batch until it commits, expires or is canceled.
 type CapacityChange struct {
+	credential     CarrierCredential
 	deadline       time.Time
 	trialTimeout   time.Duration
 	owner          *SessionControl
@@ -137,7 +139,7 @@ func (m MemberSpec) corePlan() (core.ChangeMember, error) {
 		if _, err := a.Options.join(attachmentDirection(a.Directions)); err != nil {
 			return plan, err
 		}
-		plan.Directions |= a.Directions
+		plan.Directions |= core.Directions(a.Directions)
 	}
 	return plan, nil
 }
@@ -154,7 +156,8 @@ func attachmentDirection(mask Directions) Direction {
 }
 
 // BeginChange reserves the complete layout and claims the affected drain set.
-func (c *Conn) BeginChange(ctx context.Context, req ChangeRequest) (*CapacityChange, error) {
+func (view Membership) BeginChange(ctx context.Context, req ChangeRequest) (*CapacityChange, error) {
+	c := view.c
 	if !c.ok() {
 		return nil, net.ErrClosed
 	}
@@ -216,7 +219,7 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 			}
 			b, err = c.s.BeginRecoveryBatch(req.PolicyRevision)
 		} else {
-			b, err = c.s.BeginCapacityBatch(req.PolicyRevision, req.MinEpoch, end, ready, req.Drain)
+			b, err = c.s.BeginCapacityBatch(req.PolicyRevision, req.MinEpoch, end, ready, memberIDs[core.MemberID](req.Drain))
 		}
 		if err != nil {
 			return nil, apiErr(err)
@@ -230,10 +233,11 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 		// received, and context.Cause reports DeadlineExceeded once it
 		// rolled the batch back.
 		setup, cancel := context.WithCancelCause(ctx)
-		tx := &CapacityChange{c: c, batch: b, plans: plans, attempts: make([]*Attempt, len(plans)),
+		tx := &CapacityChange{c: c, credential: req.Credential, batch: b, plans: plans, attempts: make([]*Attempt, len(plans)),
 			ctx: setup, cancel: cancel, deadline: deadline, trialTimeout: timeout, cause: cause}
 		if owner != nil {
 			owner.batch = tx
+			tx.credential = owner.target.Credential
 		}
 		c.nextCapacityBatch++
 		tx.id = c.nextCapacityBatch
@@ -299,15 +303,15 @@ func (tx *CapacityChange) commitLocked(admitRetirement func([]uint64) error) (Ch
 		return ChangeResult{Capacity: c.capacityLocked()}, apiErr(err)
 	}
 	for _, id := range ids {
-		c.events.push(Event{Kind: EventDrainCommitted, BindingGeneration: tx.generation, Batch: tx.id, Member: id})
-		if sc := tx.owner; sc != nil && intentsName(sc.target.Replace, id) {
+		c.events.push(Event{Kind: EventDrainCommitted, BindingGeneration: tx.generation, Batch: tx.id, Member: MemberID(id)})
+		if sc := tx.owner; sc != nil && intentsName(sc.target.Replace, MemberID(id)) {
 			if sc.replaced == nil {
 				sc.replaced = make(map[MemberID]bool)
 			}
-			sc.replaced[id] = true
+			sc.replaced[MemberID(id)] = true
 		}
 	}
-	r := ChangeResult{Capacity: c.capacityLocked(), Draining: ids}
+	r := ChangeResult{Capacity: c.capacityLocked(), Draining: memberIDs[MemberID](ids)}
 	tx.result = &r
 	tx.finishLocked()
 	return r, nil
@@ -602,7 +606,7 @@ func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMem
 	life, endLife := context.WithCancel(c.ctx)
 	a := &Attempt{tx: tx, member: m, reserve: r, work: work, ctx: newAttemptDeadline(tx.ctx, deadline), life: life, endLife: endLife,
 		ready: make(chan struct{}), doneCh: make(chan struct{}), closedWork: make(chan struct{}), live: 1}
-	a.view = AttemptSnapshot{BindingGeneration: tx.generation, Cause: tx.cause, Need: needed, Candidate: CandidateID(m.Candidate), Member: m.ID,
+	a.view = AttemptSnapshot{BindingGeneration: tx.generation, Cause: tx.cause, Need: needed, Candidate: CandidateID(m.Candidate), Member: MemberID(m.ID),
 		Attachments: make([]AttemptAttachment, attachments)}
 	for i := range a.view.Attachments {
 		a.view.Attachments[i].Pipe = UnassignedPipeID
@@ -624,22 +628,20 @@ func (tx *CapacityChange) reserveMember(index int, alt core.ChangeMember) (*core
 			return nil, nil, 0, errRecoveryNoLongerNeeded
 		}
 		m, r, err := tx.batch.StartAlternative(alt)
-		return m, r, need, err
+		return m, r, Directions(need), err
 	}
 	m, r, err := tx.batch.StartMember(index)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	return m, r, m.Expected, nil
+	return m, r, Directions(m.Expected), nil
 }
 
 func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expired bool) error) {
 	c := a.tx.c
 	if beforeStart != nil {
 		controllerOpenerBarrier(c)
-		if h := testHookOpenerEntry.Load(); h != nil {
-			(*h)(c)
-		}
+		interopOpenerEntry(c)
 	}
 	var request OpenRequest
 	c.locked(func() {
@@ -650,7 +652,7 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expi
 		c.s.SetNow(c.clk.now())
 		need := a.view.Need
 		if a.tx.cause == AttemptRecovery {
-			need = a.member.Expected & a.tx.batch.RecoveryNeed()
+			need = Directions(a.member.Expected & a.tx.batch.RecoveryNeed())
 		}
 		switch {
 		case !a.tx.currentLocked() || a.tx.ctx.Err() != nil:
@@ -691,9 +693,9 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expi
 			c.nextAttempt++
 			a.observer = a.tx.owner
 			a.view.ID, a.view.Started, a.view.Need = c.nextAttempt, c.clk.source().Now(), need
-			c.events.push(Event{Kind: EventRedialCalled, BindingGeneration: a.tx.generation, Batch: a.tx.id, Attempt: a.view.ID, Member: a.member.ID})
+			c.events.push(Event{Kind: EventRedialCalled, BindingGeneration: a.tx.generation, Batch: a.tx.id, Attempt: a.view.ID, Member: MemberID(a.member.ID)})
 			request = OpenRequest{Attempt: a.view.ID, Cause: a.view.Cause, Need: a.view.Need, Stage: OpenJoin,
-				Layout: slices.Clone(plan.Attachments), Credential: c.cfg.CarrierCredential, Lifetime: a.life}
+				Layout: slices.Clone(plan.Attachments), Credential: a.tx.credential, Lifetime: a.life}
 		}
 	})
 	if request.Attempt == 0 {
@@ -720,9 +722,7 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expi
 			a.finishLocked(reason, err, peerRetryDelay(err))
 		}
 	})
-	if h := testHookOpenerHandedOver.Load(); h != nil {
-		(*h)(c)
-	}
+	interopOpenerHandedOver(c)
 	if err == nil {
 		if err = a.reservePhysical(ps); err != nil {
 			c.locked(func() { a.finishLocked(ReasonDialFailed, err, 0) })
@@ -741,14 +741,6 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expi
 		<-a.closedWork
 	}
 }
-
-// testHookOpenerEntry, when set, runs as a controller attempt reaches
-// opener entry, before its gates are checked.
-var testHookOpenerEntry atomic.Pointer[func(*Conn)]
-
-// testHookOpenerHandedOver, when set, runs after an attempt handed over
-// its opener's result.
-var testHookOpenerHandedOver atomic.Pointer[func(*Conn)]
 
 func invokeOpener(ctx context.Context, logger *slog.Logger, open CarrierOpener, request OpenRequest) (ps []PipeIO, panicked bool, err error) {
 	panicked = !safeLog(logger, "CarrierOpener", func() { ps, err = open(ctx, request) })
@@ -786,14 +778,7 @@ func (a *Attempt) join(index int, p PipeIO, spec AttachmentSpec) {
 	out.attempt, out.index = a, index
 	opts := spec.Options
 	opts.Direction, opts.ReturnOnReply = attachmentDirection(spec.Directions), false
-	err := hostCall(c.cfg.Logger, "Join member", func() error {
-		_, err := c.addPipeCall(a.ctx, p, opts, out)
-		return err
-	})
-	if err != nil {
-		c.locked(func() { _ = out.settleLocked(err) })
-		p.own.CloseUnreleased()
-	}
+	_, _ = c.joinOwned(a.ctx, p, opts, out)
 }
 
 func (a *Attempt) releaseWorkLocked() {
@@ -860,7 +845,7 @@ func (tx *CapacityChange) confirmAlternativeLocked(winner *Attempt) {
 		if a.done {
 			continue
 		}
-		if a.canSupply(need) {
+		if a.canSupply(Directions(need)) {
 			pending = true
 		} else {
 			a.finishLocked(ReasonNoLongerNeeded, nil, 0)
@@ -872,10 +857,10 @@ func (tx *CapacityChange) confirmAlternativeLocked(winner *Attempt) {
 	}
 }
 
-func (a *Attempt) canSupply(need Directions) bool { return a.member.Expected&need != 0 }
+func (a *Attempt) canSupply(need Directions) bool { return Directions(a.member.Expected)&need != 0 }
 
 func (a *Attempt) stillNeededLocked() bool {
-	return a.tx.cause != AttemptRecovery || a.canSupply(a.tx.batch.RecoveryNeed())
+	return a.tx.cause != AttemptRecovery || a.canSupply(Directions(a.tx.batch.RecoveryNeed()))
 }
 
 func (a *Attempt) cancellation() AttemptReason {
@@ -947,7 +932,7 @@ func (a *Attempt) finishLocked(reason AttemptReason, err error, peerRetry time.D
 		}
 	}
 	if _, ok := c.s.MemberPipes(a.member.ID, nil); ok {
-		r.Member = a.member.ID
+		r.Member = MemberID(a.member.ID)
 	}
 	c.s.ReleaseJoins(a.reserve)
 	a.view.Finished, a.view.Result = c.clk.source().Now(), r
@@ -1041,15 +1026,8 @@ func (a *Attempt) reservePhysical(ps []PipeIO) error {
 			err = errRecoveryNoLongerNeeded
 			return
 		}
-		for i, k := range keys {
-			if !c.s.CanAcquireCarriers(k) {
-				for _, acquired := range keys[:i] {
-					c.s.ReleaseCarriers(acquired)
-				}
-				err = ErrCarrierCapacity
-				return
-			}
-			c.s.AcquireCarriers(k)
+		if err = c.reserveCarriersLocked(keys); err != nil {
+			return
 		}
 		a.physical = keys
 	})
@@ -1104,4 +1082,15 @@ func (a *Attempt) observeHandshakeLocked() {
 	if key, ok := attributionKey(a.member); ok && ctl.candidates().registered(a.view.Candidate) {
 		_ = ctl.cache.update(key, CacheUsable, CarrierObservation{At: a.tx.c.clk.source().Now()})
 	}
+}
+
+func memberIDs[T, U ~uint64](src []U) []T {
+	if src == nil {
+		return nil
+	}
+	out := make([]T, len(src))
+	for i, id := range src {
+		out[i] = T(id)
+	}
+	return out
 }

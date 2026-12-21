@@ -81,7 +81,7 @@ func TestWriterWakeFollowingDatagram(t *testing.T) {
 	st.snd.mps.openPipe = b.id
 	s.ensureStreamIndex()
 	s.streams[st.id] = st
-	if err := s.SendDatagram(st, 0, []byte{9}); err != nil {
+	if err := s.TrySendDatagram(st, 0, []byte{9}, DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if a.out.sig.Ready.Load() {
@@ -103,7 +103,7 @@ func TestWriterWakeExhaustedCredit(t *testing.T) {
 		} else {
 			s.peer.MaxStreamDataBidiRem = 1
 		}
-		st, err := s.OpenStream(true)
+		st, err := s.TryOpen(true, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,7 +141,7 @@ func TestUnwritableLaneGetsOnePermitOnRelease(t *testing.T) {
 	p.out.sig = &WriteSignal{}
 	s.loc[0].limit = 1
 	s.peer.MaxStreamDataBidiRem, s.conn.sendMax = 8, 8
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestUnwritableLaneGetsOnePermitOnRelease(t *testing.T) {
 func TestCrossPathPlacementWaitsForCurrentCompletion(t *testing.T) {
 	s, a, b := quietWriterPipes()
 	s.loc[0].limit, s.peer.MaxStreamDataBidiRem, s.conn.sendMax = 1, 8, 8
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

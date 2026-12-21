@@ -14,7 +14,7 @@ import (
 func TestDatagramCopiesShareSendBytes(t *testing.T) {
 	s, a, _, _ := adaptiveDatagramPaths(t)
 	s.cfg.DatagramCopyLimit = 3
-	err := s.SendDatagramWith(nil, 0, []byte("shared bound"), DatagramOptions{Copy: DatagramDuplicate, Copies: 3}, s.now)
+	err := s.TrySendDatagram(nil, 0, []byte("shared bound"), DatagramOptions{Copy: DatagramDuplicate, Copies: 3}, s.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestDatagramCopyIndependenceDropped(t *testing.T) {
 		p.out.lanes[0].info.FateDomain = a.out.lanes[0].info.FateDomain
 	}
 	s.cfg.DatagramCopyLimit = 3
-	err := s.SendDatagramWith(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramDuplicate, Copies: 3, Independent: true, HasIndependent: true}, s.now)
+	err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramDuplicate, Copies: 3, Independent: true, HasIndependent: true}, s.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestDatagramCopyIndependenceDropped(t *testing.T) {
 func TestDatagramSendBytesCountsPayload(t *testing.T) {
 	s, _ := channelSession(t, nil, false)
 	for range 5 {
-		if err := s.SendDatagram(nil, 0, make([]byte, 100)); err != nil {
+		if err := s.TrySendDatagram(nil, 0, make([]byte, 100), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -76,7 +76,7 @@ func TestDatagramSendBytesCountsPayload(t *testing.T) {
 func TestDatagramCopiesShareSendQueue(t *testing.T) {
 	s, a, b, _ := adaptiveDatagramPaths(t)
 	s.cfg.DgramSendQ = 2
-	err := s.SendDatagramWith(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramDuplicate, Copies: 2}, s.now)
+	err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramDuplicate, Copies: 2}, s.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestDatagramCopiesShareSendQueue(t *testing.T) {
 	}
 	s.ChannelDone(out, s.now)
 	s.cfg.DgramSendQ = 1
-	err = s.SendDatagramWith(nil, 0, []byte("y"), DatagramOptions{Copy: DatagramDuplicate, Copies: 2}, s.now)
+	err = s.TrySendDatagram(nil, 0, []byte("y"), DatagramOptions{Copy: DatagramDuplicate, Copies: 2}, s.now)
 	if !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) {
 		t.Fatalf("original beside a full queue of copies: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestDatagramDuplicateSinglePathCountsPath(t *testing.T) {
 	s.cfg.DatagramCopyLimit = 3
 	send := func(o DatagramOptions) {
 		t.Helper()
-		if err := s.SendDatagramWith(nil, 0, []byte("x"), o, s.now); err != nil {
+		if err := s.TrySendDatagram(nil, 0, []byte("x"), o, s.now); err != nil {
 			t.Fatal(err)
 		}
 		out, _ := s.PollChannel(p.id, p.chUse, nil, s.now)
@@ -132,14 +132,14 @@ func TestDatagramDuplicateSinglePathCountsPath(t *testing.T) {
 func TestDatagramOversizedAloneOnlyWhenNothingHeld(t *testing.T) {
 	s, p := channelSession(t, &testChannel{max: 1200}, true)
 	s.cfg.DatagramSendBytes = 100
-	if err := s.SendDatagram(nil, 0, make([]byte, 150)); err != nil || s.dg.sendCount != 1 {
+	if err := s.TrySendDatagram(nil, 0, make([]byte, 150), DatagramOptions{}, s.Now()); err != nil || s.dg.sendCount != 1 {
 		t.Fatalf("lone oversized datagram: %v, queued %d", err, s.dg.sendCount)
 	}
 	out, _ := s.PollChannel(p.id, p.chUse, nil, s.now)
 	if len(out) != 1 || s.dg.nativeBytes != 150 {
 		t.Fatalf("%d sent, native bytes %d", len(out), s.dg.nativeBytes)
 	}
-	if err := s.SendDatagram(nil, 0, make([]byte, 150)); err == nil || s.dg.sendCount != 0 ||
+	if err := s.TrySendDatagram(nil, 0, make([]byte, 150), DatagramOptions{}, s.Now()); err == nil || s.dg.sendCount != 0 ||
 		s.stats.DatagramSendDrops.QueueOverflow != 1 {
 		t.Fatalf("oversized beside a native submission: %v, queued %d", err, s.dg.sendCount)
 	}
@@ -154,7 +154,7 @@ func TestDatagramWrittenRecordOriginalNotHeld(t *testing.T) {
 	s.feat.Family = true
 	second.out.lanes[0].writing = true // keep the copy queued
 	options := DatagramOptions{Copy: DatagramDuplicate, Copies: 2}
-	if err := s.SendDatagramWith(nil, 0, []byte("payload"), options, s.now); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("payload"), options, s.now); err != nil {
 		t.Fatal(err)
 	}
 	s.cfg.DatagramSendBytes = s.dg.sendBytes
@@ -171,7 +171,7 @@ func TestDatagramWrittenRecordOriginalNotHeld(t *testing.T) {
 func TestDatagramOversizedRefusedWithoutEviction(t *testing.T) {
 	s, p := channelSession(t, &testChannel{max: 1200}, true)
 	s.cfg.DatagramSendBytes = 100
-	if err := s.SendDatagram(nil, 0, make([]byte, 40)); err != nil {
+	if err := s.TrySendDatagram(nil, 0, make([]byte, 40), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	out, _ := s.PollChannel(p.id, p.chUse, nil, s.now)
@@ -179,10 +179,10 @@ func TestDatagramOversizedRefusedWithoutEviction(t *testing.T) {
 		t.Fatalf("%d sent, native bytes %d", len(out), s.dg.nativeBytes)
 	}
 	s.SetWritable(p.id, 0, false, 0)
-	if err := s.SendDatagram(nil, 0, make([]byte, 30)); err != nil {
+	if err := s.TrySendDatagram(nil, 0, make([]byte, 30), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
-	err := s.SendDatagram(nil, 0, make([]byte, 70))
+	err := s.TrySendDatagram(nil, 0, make([]byte, 70), DatagramOptions{}, s.Now())
 	if !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) {
 		t.Fatalf("datagram larger than the room left: %v", err)
 	}

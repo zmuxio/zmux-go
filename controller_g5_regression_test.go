@@ -14,16 +14,16 @@ func TestControllerManualBatchCannotSettleAcrossBindingCut(t *testing.T) {
 	for _, takeover := range []bool{false, true} {
 		t.Run(map[bool]string{false: "target-revision", true: "takeover"}[takeover], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				clk, client, server := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+				clk, client, server := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 				env := newMemMPEnv(t, client, server)
 				cleanupFakeMPEnv(t, env, clk)
 				old := installTestController(t, "manual-predecessor", env, nil)
 				candidate := old.ctl.candidates().list[0]
-				capacity, err := env.client.Capacity()
+				capacity, err := env.client.Membership().Capacity()
 				if err != nil {
 					t.Fatal(err)
 				}
-				tx, err := env.client.BeginChange(t.Context(), ChangeRequest{
+				tx, err := env.client.Membership().BeginChange(t.Context(), ChangeRequest{
 					PolicyRevision: capacity.PolicyRevision,
 					Add:            []MemberSpec{{Candidate: candidate.ID, Attachments: []AttachmentSpec{{Directions: Both}}}},
 				})
@@ -43,14 +43,14 @@ func TestControllerManualBatchCannotSettleAcrossBindingCut(t *testing.T) {
 				<-entered
 				if takeover {
 					next, err := NewSessionController(ControllerOptions{
-						Domain: "manual-successor", ClockDomain: client.ClockDomain, Cache: old.ctl.cache,
+						Domain: "manual-successor", ClockDomain: client.Runtime.ClockDomain, Cache: old.ctl.cache,
 						Candidates: []Candidate{candidate},
 					})
 					if err != nil {
 						t.Fatal(err)
 					}
 					t.Cleanup(func() { _ = next.Close(); <-next.Done() })
-					if _, err := next.TakeOver(old, SessionTarget{Revision: 1}); err != nil {
+					if _, err := next.TakeOver(old, SessionTarget{Revision: 1}, ManageOptions{}); err != nil {
 						t.Fatal(err)
 					}
 				} else if err := old.SetTarget(SessionTarget{Revision: 2}); err != nil {
@@ -127,9 +127,9 @@ func TestControllerLossReferenceDoesNotReviveAfterWithdrawal(t *testing.T) {
 func TestControllerOpenSkipsIncompatibleBootstrapLayout(t *testing.T) {
 	opener := func(context.Context, OpenRequest) ([]PipeIO, error) { panic("test orders candidates without dialing") }
 	ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), Candidates: []Candidate{
-		{ID: "split", CacheKey: "split", Kind: CarrierRaw, CanStart: true, Open: opener,
-			Attachments: []AttachmentSpec{{Directions: Send}, {Directions: Receive}}},
-		{ID: "duplex", CacheKey: "duplex", Kind: CarrierRaw, CanStart: true, Open: opener},
+		{ID: "split", CacheKey: "split", Kind: CarrierRaw, CanStart: true, Opener: opener,
+			Layout: []AttachmentSpec{{Directions: Send}, {Directions: Receive}}},
+		{ID: "duplex", CacheKey: "duplex", Kind: CarrierRaw, CanStart: true, Opener: opener},
 	}})
 	if err != nil {
 		t.Fatal(err)

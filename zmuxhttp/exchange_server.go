@@ -109,7 +109,7 @@ func (h *ExchangeHandler) Close() error {
 }
 
 // ServeHTTP answers one exchange request. Every request holds a slot of
-// its source and of the listener (zmux.ListenerConfig.MaxPendingPerSource,
+// its source and of the listener (zmux.ListenerConfig.Limits.MaxPendingPerSource,
 // MaxPending) from its arrival until its authentication header has been
 // authenticated (one that creates a carrier keeps them until the carrier
 // enters a session); a request without a free slot is answered 503. The
@@ -123,8 +123,12 @@ func (h *ExchangeHandler) Close() error {
 // early, arrives late or does not verify is answered 400 and changes
 // nothing.
 func (h *ExchangeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.o.Classify(r) != ClassExchange {
-		h.o.Fallback(w, r)
+	h.serveClass(w, r, h.o.Classify(r), &h.o)
+}
+
+func (h *ExchangeHandler) serveClass(w http.ResponseWriter, r *http.Request, class Class, o *Options) {
+	if class != ClassExchange {
+		o.Fallback(w, r)
 		return
 	}
 	if zmux.EarlyRequest(r) {
@@ -133,7 +137,7 @@ func (h *ExchangeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	arrived := h.l.Adapter().Clock().Now()
-	a, err := h.l.Adapter().Arrive(h.o.Trusted.RequestSource(r))
+	a, err := h.l.Adapter().Arrive(o.Trusted.RequestSource(r))
 	switch {
 	case errors.Is(err, net.ErrClosed):
 		// A closed listener takes no carrier and holds nothing: its
@@ -150,7 +154,7 @@ func (h *ExchangeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.ContentLength < int64(minLen) || r.ContentLength > int64(limit) {
 		a.Release()
-		h.o.Fallback(w, r)
+		o.Fallback(w, r)
 		return
 	}
 	cl := int(r.ContentLength)
@@ -162,14 +166,14 @@ func (h *ExchangeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The body ended early or late: the fallback gets what arrived and
 		// then the same error, as it would have read it.
 		r.Body = httpx.ReplayBody(bytes.Clone(raw[:n]), httpx.ErrReader(err), r.Body)
-		h.o.Fallback(w, r)
+		o.Fallback(w, r)
 		return
 	}
 	var bin [exAuthLen]byte
 	if h.p.b64 {
 		if m, err := base64.StdEncoding.Strict().Decode(bin[:], raw[:authLen]); err != nil || m != exAuthLen {
 			a.Release()
-			h.fallback(w, r, bytes.Clone(raw[:authLen]))
+			o.exchangeFallback(w, r, bytes.Clone(raw[:authLen]))
 			return
 		}
 	} else {
@@ -182,13 +186,13 @@ func (h *ExchangeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if body != cl || int(q.dlen) > exDataLimit(q.kind, h.p.upLimit) {
 		a.Release()
-		h.fallback(w, r, bytes.Clone(raw[:authLen]))
+		o.exchangeFallback(w, r, bytes.Clone(raw[:authLen]))
 		return
 	}
 	c, key, gone := h.authenticate(&q, bin[:exFieldsLen])
 	if key == nil {
 		a.Release()
-		h.fallback(w, r, bytes.Clone(raw[:authLen]))
+		o.exchangeFallback(w, r, bytes.Clone(raw[:authLen]))
 		return
 	}
 	if c != nil || gone {
@@ -224,7 +228,7 @@ func (h *ExchangeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case gone:
 		h.respond(w, key, &q, exFlagGone, nil)
 	default:
-		c, flags := h.create(w, r, a, &q, key, raw, authLen, rest, buf)
+		c, flags := h.create(o, w, r, a, &q, key, raw, authLen, rest, buf)
 		if flags == exAnswered {
 			return
 		}
@@ -320,11 +324,11 @@ const exAnswered = 0xff
 
 // fallback serves a request that is not authenticated with the fallback,
 // the bytes read from its body put back in front of the rest.
-func (h *ExchangeHandler) fallback(w http.ResponseWriter, r *http.Request, read []byte) {
+func (o *Options) exchangeFallback(w http.ResponseWriter, r *http.Request, read []byte) {
 	if len(read) > 0 {
 		r.Body = httpx.ReplayBody(read, r.Body, r.Body)
 	}
-	h.o.Fallback(w, r)
+	o.Fallback(w, r)
 }
 
 // replayed is the body of an authenticated request as it was read: the
@@ -378,7 +382,7 @@ func (h *ExchangeHandler) authenticate(q *exReq, fields []byte) (c *exServer, ke
 // Carrier ID. Without a carrier, flags is the answer: GONE when the
 // handler or its listener is closed, BUSY under memory pressure or when the
 // listener refuses the carrier (its source holds its share of pending
-// carriers, zmux.ListenerConfig.MaxPendingPerSource), processed
+// carriers, zmux.ListenerConfig.Limits.MaxPendingPerSource), processed
 // for a CLOSE (which creates none and remembers the carrier as gone).
 //
 // The request that creates a carrier keeps the slots of its arrival a and
@@ -387,7 +391,7 @@ func (h *ExchangeHandler) authenticate(q *exReq, fields []byte) (c *exServer, ke
 // create returns exAnswered. The fallback gets the request with its body
 // as it arrived: raw[:authLen], the authentication header as read, and
 // rest, the decoded Data and Data MAC, encoded back as they were read.
-func (h *ExchangeHandler) create(w http.ResponseWriter, r *http.Request, a *zmux.Arrival, q *exReq, key *exKey, raw [b64AuthLen]byte, authLen int, rest []byte, buf *exBuf) (*exServer, byte) {
+func (h *ExchangeHandler) create(o *Options, w http.ResponseWriter, r *http.Request, a *zmux.Arrival, q *exReq, key *exKey, raw [b64AuthLen]byte, authLen int, rest []byte, buf *exBuf) (*exServer, byte) {
 	if q.kind == exKindClose {
 		h.mu.Lock()
 		h.forgetLocked(q.cid, key)
@@ -404,7 +408,7 @@ func (h *ExchangeHandler) create(w http.ResponseWriter, r *http.Request, a *zmux
 		return nil, exFlagBusy
 	}
 	fallback := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h.fallback(w, r, h.replayed(raw[:authLen], rest))
+		o.exchangeFallback(w, r, h.replayed(raw[:authLen], rest))
 	})
 	if len(h.p.psk) != 0 {
 		r = httpx.WithAuthenticatedEnvelope(r)

@@ -16,22 +16,22 @@ import (
 func TestCloseSendsQueuedReset(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		c, s := pair(t, a, b, cfg, cfg)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		st, err := c.OpenStreamSync(ctx)
+		st, err := c.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := st.Write([]byte{7}); err != nil {
 			t.Fatal(err)
 		}
-		r, err := s.AcceptStream(ctx)
+		r, err := s.AcceptBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.CancelWrite(9)
+		r.Reset(9)
 		start := time.Now()
 		_ = s.CloseWithError(0, "")
 		if d := time.Since(start); d != 0 {

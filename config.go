@@ -22,24 +22,24 @@ import (
 const (
 	// DefaultKeepAlivePeriod is the default Liveness.KeepAlivePeriod.
 	DefaultKeepAlivePeriod = time.Duration(core.DefaultKeepAlive)
-	// DefaultMaxIdleTimeout is the default Config.MaxIdleTimeout.
+	// DefaultMaxIdleTimeout is the default Config.Timeouts.MaxIdleTimeout.
 	DefaultMaxIdleTimeout = time.Duration(core.DefaultIdleTimeout)
 	// DefaultProbeJitter is the default Liveness.ProbeJitter.
 	DefaultProbeJitter = core.DefaultProbeJitter
-	// DefaultMaxLanes is the default Config.MaxLanes, the lanes accepted
+	// DefaultMaxLanes is the default Config.Multipath.MaxLanes, the lanes accepted
 	// per inbound pipe.
 	DefaultMaxLanes = core.DefaultMaxLanes
 	// DefaultRecoveryRatio is the default CapacityFloor.RecoveryRatio.
 	DefaultRecoveryRatio = core.DefaultRecoveryRatio
 	// DefaultMinInterval is the default QualityBand.MinInterval.
 	DefaultMinInterval = time.Duration(core.DefaultMinInterval)
-	// DefaultFirstRecordTimeout is the default ListenerConfig.FirstRecordTimeout,
-	// and the time HandleLane waits for a lane's header.
+	// DefaultFirstRecordTimeout is the default ListenerConfig.Limits.FirstRecordTimeout,
+	// and the time carrier.HandleLane waits for a lane's header.
 	DefaultFirstRecordTimeout = time.Duration(core.DefaultFirstRecordTimeout)
-	// DefaultJoinTimeout is the default Config.JoinTimeout and
+	// DefaultJoinTimeout is the default Config.Timeouts.JoinTimeout and
 	// ListenerLimits.PendingJoinTimeout.
 	DefaultJoinTimeout = time.Duration(core.DefaultHandshakeTimeout)
-	// MaxJoinTimeout is the longest Config.JoinTimeout,
+	// MaxJoinTimeout is the longest Config.Timeouts.JoinTimeout,
 	// ListenerLimits.PendingJoinTimeout, ChangeRequest.Timeout and
 	// ControllerLimits.AttemptTimeout. An endpoint keeps accepting the previous
 	// epoch for three of these after it moves to a new one, so a join that
@@ -56,10 +56,10 @@ const (
 )
 
 // MaxStreamCredit is the largest stream count credit the encoding allows,
-// 2^60 (RFC 9000 Section 4.6): the value that grants the peer as many
+// 2^60 (RFC 9000): the value that grants the peer as many
 // streams as the protocol can count, in effect no limit. It is the upper
 // end of the range of Config.MaxIncomingStreams and MaxIncomingUniStreams
-// and of Conn.RaiseIncomingStreams; those settings have no unlimited
+// and of Conn.Tuning().RaiseIncomingStreams; those settings have no unlimited
 // setting of their own, and their negative value stays "none".
 const MaxStreamCredit int64 = 1 << 60
 
@@ -68,7 +68,7 @@ const MaxStreamCredit int64 = 1 << 60
 // peer's parameters arrive, and always on a TLS carrier.
 const DefaultMaxRecordSize = wire.DefaultMaxRecordSize
 
-// DefaultDatagramStreamBytes is the default Config.DatagramStreamBytes,
+// DefaultDatagramStreamBytes is the default Config.Datagram.StreamReceiveBytes,
 // the per-stream, per-direction datagram and packet budget.
 const DefaultDatagramStreamBytes = core.DefaultDatagramStreamBytes
 
@@ -79,6 +79,36 @@ const DefaultDatagramStreamBytes = core.DefaultDatagramStreamBytes
 // (ErrInvalidConfig) otherwise, and a Switch turns off a feature that is on
 // by default. A value out of range is an error, never corrected.
 type Config struct {
+	// MemoryBudget shares memory commitments with other sessions and listeners.
+	// Nil gives each standalone session its own 1 GiB budget. Leave nil on
+	// inbound sessions and set ListenerConfig.MemoryBudget instead.
+	MemoryBudget *MemoryBudget
+	// MaxIncomingStreams bounds concurrent peer bidirectional streams.
+	// Zero is 256; a negative value
+	// grants none; otherwise at most MaxStreamCredit.
+	// A finite memory budget grants them in funded batches.
+	MaxIncomingStreams int64
+	// MaxIncomingUniStreams bounds concurrent peer unidirectional streams.
+	// Zero stages the credit: 16 at first, with up to 256 granted from the
+	// first AcceptUni or HandleUniStreams. A negative value grants
+	// none; otherwise at most MaxStreamCredit. A finite memory
+	// budget grants them in funded batches.
+	MaxIncomingUniStreams int64
+	// EnableDatagrams announces max_datagram_frame_size for incoming datagrams.
+	EnableDatagrams bool
+	Scheduling      Scheduling
+	Datagram        DatagramConfig
+	Shaping         ShapingConfig
+	Security        SecurityConfig
+	Hooks           Hooks
+	Runtime         RuntimeConfig
+	Multipath       MultipathConfig
+	Timeouts        Timeouts
+	Windows         Windows
+}
+
+// Scheduling controls stream placement and path monitoring.
+type Scheduling struct {
 	// RTTEvidenceValidity and MinRTTEvidenceValidity are the lifetimes of
 	// current and minimum protocol RTT evidence. Zero uses 30 s and 300 s
 	// respectively. Negative durations are invalid.
@@ -87,29 +117,132 @@ type Config struct {
 	// QueueDelayWindow is the sliding ACK Time window. Zero uses 30 s.
 	// Negative durations are invalid.
 	QueueDelayWindow time.Duration
-	// DatagramLimiter polices datagrams in each direction: a datagram
-	// passes when TryAcquire(n, n) grants its payload of n bytes (refunded
-	// when it is then not queued); otherwise it is dropped and counted.
-	DatagramLimiter DatagramLimiter
 	// Scheduler is the session's send policy (nil: SchedulerAffinity).
 	Scheduler Scheduler
 	// ReceiveScheduler is a local preference for the receive direction
 	// (nil: SchedulerAffinity). The peer chooses how it sends.
 	ReceiveScheduler Scheduler
-	// CarrierCredential is presented on the carrier of a client session by the
-	// functions that open one with this Config: Client, Dial and DialTLS
-	// and the dialers of zmuxquic, zmuxws and zmuxh3 (nil: none). Pipes
-	// opened otherwise, for explicit Join, present theirs where they
-	// are dialed (PresentPipe, the adapters' options).
-	CarrierCredential CarrierCredential
-	// Shaping is the initial direction policy. Nil uses shaping.Lightweight
-	// without machines. Conn.SetShaper(nil) disables shaping.
-	Shaping *ShapingPolicy
+	// Liveness are the keep-alive, failure detection and probe settings
+	// of the session and the defaults of its pipes; Conn.Tuning().SetLiveness
+	// replaces them while the session runs.
+	Liveness Liveness
+	// PeerQuality negotiates peer reports of receive-direction quality: the
+	// peer's delivery windows and the loss its carrier counters show. While
+	// this endpoint delivers data it samples the counters of its own carriers
+	// for its reports, at most once a second and in the background, whether or
+	// not the host reads statistics.
+	PeerQuality bool
+
+	// Probation is the base of a pipe's probation. Zero is the default
+	// (from the RTT and the pipe's history); a negative value turns
+	// probation off. PipeOptions.Probation overrides it per pipe.
+	Probation time.Duration
+	// OverflowDelay is how long higher tiers stay saturated before a
+	// lower tier takes data. Zero is 1 s; a negative value is invalid.
+	OverflowDelay time.Duration
+	// SpreadChunk is the unit the spreading policies split data into, in
+	// bytes. Zero is 16 KiB; explicit sizes are from 1 to 2^31 - 1.
+	SpreadChunk int64
+	// Redundancy sends the data of urgent stream directions (urgency 0
+	// to 2) and the first chunk after an idle period redundantly on a
+	// second pipe. It is on by default; SwitchOff turns it off.
+	Redundancy Switch
+}
+
+// DatagramConfig configures session datagram settings.
+type DatagramConfig struct {
+	// Limiter polices datagrams in each direction: a datagram
+	// passes when TryAcquire(n, n) grants its payload of n bytes (refunded
+	// when it is then not queued); otherwise it is dropped and counted.
+	Limiter DatagramLimiter
+	// Defaults are the outgoing session defaults for each Flow.
+	Defaults DatagramSendOptions
+	// SendQueue, ReceiveQueue, StreamQueue (per
+	// stream) and ReceiveBytes size the datagram queues. Zero is
+	// 64, 128, 32 and 1 MiB (an empty queue would drop every datagram). A
+	// negative StreamQueue sets no per-stream count, leaving the
+	// session bounds; a negative value of the others is invalid.
+	// ReceiveBytes bounds payload across the session queue, all
+	// streams, unopened streams and datagrams awaiting a limiter decision.
+	// SendQueue counts queued originals, committed unsent capsules,
+	// pending copies and unsettled native submissions. The eviction rules
+	// for SendBytes also apply to the count. StreamQueue
+	// counts a stream's datagrams and capsules together, one entry each.
+	SendQueue int
+	// FrameSize caps the encoded incoming DATAGRAM frame. Zero
+	// uses the default. It applies when EnableDatagrams is set.
+	FrameSize int
+	// DedupWindow is the receive deduplication window. Zero selects 1024.
+	DedupWindow int
+	// CopyLimit caps the total sends of an original datagram, including
+	// replicas. Zero uses the configured default of two. One disables replicas.
+	CopyLimit int
+	// CopyBudgetPercent sets the outgoing discretionary replica budget rate.
+	// The default is 20. Explicit zero disables extra copies.
+	CopyBudgetPercent Change[int]
+	ReceiveQueue      int
+	StreamQueue       int
+	ReceiveBytes      int64
+	// SendBytes limits payload across session and stream queues,
+	// including unsent capsules, pending replicas and native submissions.
+	// The oldest eligible originals leave first. When protected entries
+	// prevent admission, ordinary datagrams are refused without eviction.
+	// Packet streams instead evict all eligible entries and keep the new
+	// packet even if protected entries put the session over its limits.
+	// An oversized datagram may occupy the queue alone. Replicas never
+	// displace originals. Zero selects 1 MiB. Negative values are invalid.
+	SendBytes int64
+	// StreamReceiveBytes bounds the payload bytes each stream holds per
+	// direction: its received datagram queue, and on the send side its
+	// queued and in-flight datagrams together with its PacketStream
+	// capsules not yet written. A packet that would exceed it drops the
+	// oldest droppable entries until it fits, each counted as dropped; a
+	// single packet larger than it is kept alone. Zero is
+	// DefaultDatagramStreamBytes (512 KiB); a negative value is unlimited,
+	// leaving the counts and the session limits as the bounds.
+	StreamReceiveBytes int64
+	// QueueDelay is the target queueing delay of every datagram
+	// queue (the send queue, the session receive queue and each stream's):
+	// once the datagrams leaving a queue have waited longer than it for
+	// 100 ms, CoDel (RFC 8289) drops some as they leave, more the longer
+	// the standing delay lasts, each counted as dropped; a datagram alone
+	// in its queue is never dropped for its delay. The count and byte
+	// bounds stay as memory bounds. Zero is 20 ms; a negative value turns
+	// the delay bound off.
+	QueueDelay time.Duration
+}
+
+// ShapingConfig configures session shaping settings.
+type ShapingConfig struct {
+	// Shaper is the initial direction policy. Nil uses shaping.Lightweight
+	// without machines. Conn.Shaping().SetShaper(nil) disables shaping.
+	Shaper *ShapingPolicy
+	// Limits are the application's bounds on shaping: they only
+	// tighten what the Shaping budget allows (shaping.Limits).
+	Limits shaping.Limits
+	// PreciseTimer meets shaping deadlines in place: the session's
+	// timer is armed ahead by the host timer's observed lateness, at most
+	// 2 ms, and its callback yields in a loop until the deadline, which costs
+	// CPU time up to that lead on one goroutine per deadline. Off: deadlines
+	// are met as the host timer allows.
+	PreciseTimer bool
+}
+
+// SecurityConfig configures session security settings.
+type SecurityConfig struct {
 	// RecordPolicy chooses the record mode of each carrier this endpoint joins; nil is
 	// always Sealed. PipeOptions.RecordMode wins over it.
 	RecordPolicy RecordPolicy
 	// AllowRecordMode is the acceptor's check of a Hello's mode; nil passes only Sealed.
 	AllowRecordMode AllowRecordMode
+	// EarlyData enables early data: stream data before the peer's
+	// transport parameters arrive.
+	EarlyData   EarlyData
+	EpochPolicy EpochPolicy
+}
+
+// Hooks collects session callbacks and logging.
+type Hooks struct {
 	// JoinReport reports each authorized incoming join and each outgoing
 	// carrier exactly once, failures between authorization and attachment
 	// included. A nil error means peer attachment; for an incoming join it
@@ -154,12 +287,18 @@ type Config struct {
 	Logger *slog.Logger
 	// AllowConnectionWindowIncrease approves session window growth.
 	AllowConnectionWindowIncrease func(delta uint64) bool
+}
+
+// RuntimeConfig configures session runtime settings.
+type RuntimeConfig struct {
 	// ClockDomain selects the session clock and its sharing identity. The
 	// process default uses the host's monotonic clock.
 	ClockDomain *ClockDomain
-	// ShapingLimits are the application's bounds on shaping: they only
-	// tighten what the Shaping budget allows (shaping.Limits).
-	ShapingLimits shaping.Limits
+	Accounting  AccountingPolicy
+}
+
+// MultipathConfig configures session multipath settings.
+type MultipathConfig struct {
 	// PipeAuth configures the source of the session secret. Multipath
 	// (SteadyAttachments above one) and resume need one: a PSK, a deferred PSK or the
 	// exporter; on a secure first pipe the secure carrier is the source and
@@ -168,25 +307,40 @@ type Config struct {
 	// because the peer did not offer it: flags that differ close the
 	// session.
 	PipeAuth PipeAuth
-	// EarlyData enables early data: stream data before the peer's
-	// transport parameters arrive.
-	EarlyData EarlyData
-	// DatagramDefaults are the outgoing session defaults for each Flow.
-	DatagramDefaults DatagramSendOptions
-	// SessionPolicy is the initial capacity and authorization policy.
-	SessionPolicy SessionPolicy
-	// Liveness are the keep-alive, failure detection and probe settings
-	// of the session and the defaults of its pipes; Conn.SetLiveness
-	// replaces them while the session runs.
-	Liveness Liveness
-	// SchedulerParams tune the scheduler and failure detection.
-	SchedulerParams SchedulerParams
-	Accounting      AccountingPolicy
-	// HandshakeTimeout bounds the handshake of an outgoing session (Dial,
-	// Client, Start), which completes only once the local transport
+	// MaxLanes is the lanes accepted per inbound pipe. Zero is
+	// DefaultMaxLanes (258); 1
+	// accepts the stream lane only.
+	MaxLanes int
+	// ResumeTimeout enables resume with this grace period, at least 1 ms
+	// (a fraction of a millisecond is rounded up). Zero is no resume; a
+	// negative value is invalid. Resume needs a secret source (PipeAuth),
+	// and a server session a Listener. The client can restore coverage with
+	// a session controller or an explicit capacity change.
+	ResumeTimeout time.Duration
+	// JoinEarlyHello is the size of a Hello's first batch in bytes: 0 takes
+	// 8 KiB; a negative value sends no first batch. Larger batches outgrow
+	// the first congestion window and delay both the Hello and the Reply.
+	JoinEarlyHello int
+	// SteadyAttachments defaults to one. Larger values offer multipath.
+	SteadyAttachments int
+	// JoinHeadroom defaults to eight. A pointer to zero disables headroom.
+	JoinHeadroom *int
+	// LocalCarriers defaults to twice the initial attachment envelope.
+	LocalCarriers int
+	// PendingPeerJoins defaults to four.
+	PendingPeerJoins int
+	StabilityPolicy  StabilityPolicy
+	AuthorizeJoin    JoinAuthorizer
+	Topology         []CandidateRule
+	Revision         uint64
+}
+
+// Timeouts bounds session setup, joins and inactivity.
+type Timeouts struct {
+	// HandshakeTimeout bounds the handshake of an outgoing session (Start), which completes only once the local transport
 	// parameters are written and the peer's are processed. Zero selects
 	// 10 s. A negative value disables the timeout. JoinTimeout bounds joins
-	// separately. Inbound sessions take ListenerConfig.HandshakeTimeout; a
+	// separately. Inbound sessions take ListenerConfig.Limits.HandshakeTimeout; a
 	// listener's Config and a SessionConfig result leave this zero.
 	HandshakeTimeout time.Duration
 	// JoinTimeout is the deadline of every join: a pipe this endpoint adds
@@ -197,21 +351,31 @@ type Config struct {
 	// value is invalid, and so is one above the maximum join deadline of 60 s,
 	// on which epoch retention rests. It is independent of HandshakeTimeout.
 	JoinTimeout time.Duration
-	// EpochPeriod, EpochJoins, EpochAfterFirstPipe and EpochAfterResume
-	// are the policy of session epochs, the key exchanges that evolve the
-	// session secret. A multipath session advances its epoch after EpochPeriod
-	// in one epoch, after EpochJoins joins in it, once when its first Sealed or
-	// Bound pipe exists if its secret comes from a TLS exporter or a pre-shared
-	// key (EpochAfterFirstPipe), and once after a suspension ends
-	// (EpochAfterResume). Zero EpochPeriod and EpochJoins are the defaults,
-	// every hour and every 65536 joins; a negative one turns that trigger
-	// off. The two switches are on by default; SwitchOff turns theirs off.
-	EpochPeriod time.Duration
-	EpochJoins  int
 	// MaxIdleTimeout is max_idle_timeout, the time without inbound
 	// activity after which the session closes. Zero is 30 s; a negative
 	// value announces no idle timeout; a positive one is at least 1 ms.
 	MaxIdleTimeout time.Duration
+}
+
+// EpochPolicy controls session key rotation.
+type EpochPolicy struct {
+	// Period, Joins, AfterFirstPipe and AfterResume
+	// are the policy of session epochs, the key exchanges that evolve the
+	// session secret. A multipath session advances its epoch after Period
+	// in one epoch, after Joins joins in it, once when its first Sealed or
+	// Bound pipe exists if its secret comes from a TLS exporter or a pre-shared
+	// key (AfterFirstPipe), and once after a suspension ends
+	// (AfterResume). Zero Period and Joins are the defaults,
+	// every hour and every 65536 joins; a negative one turns that trigger
+	// off. The two switches are on by default; SwitchOff turns theirs off.
+	Period         time.Duration
+	Joins          int
+	AfterFirstPipe Switch
+	AfterResume    Switch
+}
+
+// Windows sizes flow control and buffering.
+type Windows struct {
 	// InitialStreamReceiveWindow is the initial receive window of a
 	// stream, in bytes. Zero is 256 KiB; a negative value is invalid.
 	InitialStreamReceiveWindow int64
@@ -228,131 +392,17 @@ type Config struct {
 	// MaxConnectionReceiveWindow caps the session window, in bytes. Zero
 	// is automatic: a 96 MiB floor; a negative value is invalid.
 	MaxConnectionReceiveWindow int64
-	// MemoryBudget shares memory commitments with other sessions and listeners.
-	// Nil gives each standalone session its own 1 GiB budget.
-	MemoryBudget *MemoryBudget
-	// MaxIncomingStreams bounds concurrent peer bidirectional streams.
-	// Zero is 256; a negative value
-	// grants none; otherwise at most MaxStreamCredit.
-	// A finite memory budget grants them in funded batches.
-	MaxIncomingStreams int64
-	// MaxIncomingUniStreams bounds concurrent peer unidirectional streams.
-	// Zero stages the credit: 16 at first, with up to 256 granted from the
-	// first AcceptUniStream or HandleUniStreams. A negative value grants
-	// none; otherwise at most MaxStreamCredit. A finite memory
-	// budget grants them in funded batches.
-	MaxIncomingUniStreams int64
-	// DatagramSendQueue, DatagramReceiveQueue, DatagramStreamQueue (per
-	// stream) and DatagramReceiveBytes size the datagram queues. Zero is
-	// 64, 128, 32 and 1 MiB (an empty queue would drop every datagram). A
-	// negative DatagramStreamQueue sets no per-stream count, leaving the
-	// session bounds; a negative value of the others is invalid.
-	// DatagramReceiveBytes bounds payload across the session queue, all
-	// streams, unopened streams and datagrams awaiting a limiter decision.
-	// DatagramSendQueue counts queued originals, committed unsent capsules,
-	// pending copies and unsettled native submissions. The eviction rules
-	// for DatagramSendBytes also apply to the count. DatagramStreamQueue
-	// counts a stream's datagrams and capsules together, one entry each.
-	DatagramSendQueue int
-	// DatagramFrameSize caps the encoded incoming DATAGRAM frame. Zero
-	// uses the default. It applies when EnableDatagrams is set.
-	DatagramFrameSize int
-	// DatagramWindow is the receive deduplication window. Zero selects 1024.
-	DatagramWindow int
-	// DatagramCopyLimit caps the total sends of an original datagram, including
-	// replicas. Zero uses the configured default of two. One disables replicas.
-	DatagramCopyLimit int
-	// CopyBudgetPercent sets the outgoing discretionary replica budget rate.
-	// The default is 20. Explicit zero disables extra copies.
-	CopyBudgetPercent    Change[int]
-	DatagramReceiveQueue int
-	DatagramStreamQueue  int
-	DatagramReceiveBytes int64
-	// DatagramSendBytes limits payload across session and stream queues,
-	// including unsent capsules, pending replicas and native submissions.
-	// The oldest eligible originals leave first. When protected entries
-	// prevent admission, ordinary datagrams are refused without eviction.
-	// Packet streams instead evict all eligible entries and keep the new
-	// packet even if protected entries put the session over its limits.
-	// An oversized datagram may occupy the queue alone. Replicas never
-	// displace originals. Zero selects 1 MiB. Negative values are invalid.
-	DatagramSendBytes int64
-	// DatagramStreamBytes bounds the payload bytes each stream holds per
-	// direction: its received datagram queue, and on the send side its
-	// queued and in-flight datagrams together with its PacketStream
-	// capsules not yet written. A packet that would exceed it drops the
-	// oldest droppable entries until it fits, each counted as dropped; a
-	// single packet larger than it is kept alone. Zero is
-	// DefaultDatagramStreamBytes (512 KiB); a negative value is unlimited,
-	// leaving the counts and the session limits as the bounds.
-	DatagramStreamBytes int64
-	// DatagramQueueDelay is the target queueing delay of every datagram
-	// queue (the send queue, the session receive queue and each stream's):
-	// once the datagrams leaving a queue have waited longer than it for
-	// 100 ms, CoDel (RFC 8289) drops some as they leave, more the longer
-	// the standing delay lasts, each counted as dropped; a datagram alone
-	// in its queue is never dropped for its delay. The count and byte
-	// bounds stay as memory bounds. Zero is 20 ms; a negative value turns
-	// the delay bound off.
-	DatagramQueueDelay time.Duration
 	// ReceiveLoanBudget bounds backing bytes retained by ReadChunk and
 	// writes forwarded from it. Zero uses 8 MiB. Ordinary Read does not
 	// reserve loan budget.
 	ReceiveLoanBudget int64
 	// SendBuffer bounds unsent stream bytes across the session. Zero selects 4 MiB.
 	SendBuffer int64
-	// MaxLanes is the lanes accepted per inbound pipe. Zero is
-	// DefaultMaxLanes (258); 1
-	// accepts the stream lane only.
-	MaxLanes int
-	// ResumeTimeout enables resume with this grace period, at least 1 ms
-	// (a fraction of a millisecond is rounded up). Zero is no resume; a
-	// negative value is invalid. Resume needs a secret source (PipeAuth),
-	// and a server session a Listener. The client can restore coverage with
-	// a session controller or an explicit capacity change.
-	ResumeTimeout time.Duration
-	// JoinEarlyHello is the size of a Hello's first batch in bytes: 0 takes
-	// 8 KiB; a negative value sends no first batch. Larger batches outgrow
-	// the first congestion window and delay both the Hello and the Reply.
-	JoinEarlyHello int
-	// PeerQuality negotiates peer reports of receive-direction quality.
-	PeerQuality bool
-	// ReturnBeforeEstablished allows Start to return during the parameter
-	// exchange. A listener always waits for both directions before publication.
-	ReturnBeforeEstablished bool
-	EpochAfterFirstPipe     Switch
-	EpochAfterResume        Switch
-	// EnableDatagrams announces max_datagram_frame_size for incoming datagrams.
-	EnableDatagrams bool
-	// ShapingPreciseTimer meets shaping deadlines in place: the session's
-	// timer is armed ahead by the host timer's observed lateness, at most
-	// 2 ms, and its callback yields in a loop until the deadline, which costs
-	// CPU time up to that lead on one goroutine per deadline. Off: deadlines
-	// are met as the host timer allows.
-	ShapingPreciseTimer bool
 }
 
 // DatagramLimiter holds the limiters of the two datagram directions.
 type DatagramLimiter struct {
 	Send, Receive Limiter
-}
-
-// SchedulerParams tune multipath scheduling, under the rules of Config.
-type SchedulerParams struct {
-	// Probation is the base of a pipe's probation. Zero is the default
-	// (from the RTT and the pipe's history); a negative value turns
-	// probation off. PipeOptions.Probation overrides it per pipe.
-	Probation time.Duration
-	// OverflowDelay is how long higher tiers stay saturated before a
-	// lower tier takes data. Zero is 1 s; a negative value is invalid.
-	OverflowDelay time.Duration
-	// SpreadChunk is the unit the spreading policies split data into, in
-	// bytes. Zero is 16 KiB; explicit sizes are from 1 to 2^31 - 1.
-	SpreadChunk int64
-	// Redundancy sends the data of urgent stream directions (urgency 0
-	// to 2) and the first chunk after an idle period redundantly on a
-	// second pipe. It is on by default; SwitchOff turns it off.
-	Redundancy Switch
 }
 
 // EarlyData permits STREAM frames in a carrier's plain QMux-02 resumption
@@ -361,11 +411,15 @@ type EarlyData struct {
 	// Remembered are parameters for this specific plain QMux resumption
 	// context. A remembered zmux block cannot authorize early data.
 	Remembered []byte
+
+	// ReturnBeforeEstablished allows Start to return during the parameter
+	// exchange. A listener always waits for both directions before publication.
+	ReturnBeforeEstablished bool
 	// PlainQMux declares that the carrier's resumption context is bound to
 	// plain QMux. Set it only when the carrier can prove that binding. On a
 	// client it authorizes sending early data with Remembered; on a server
 	// it is the evidence for early data the carrier accepted
-	// (EarlyServerCarrier): without it every application frame of that
+	// (adapter.EarlyServerCarrier): without it every application frame of that
 	// early data closes the session with PROTOCOL_VIOLATION, and with it
 	// only STREAM frames of a plain QMux peer are taken.
 	PlainQMux bool
@@ -384,7 +438,7 @@ type PipeAuth struct {
 	PSK []byte
 	// Exporter derives the join secret from the exporter of the innermost
 	// end-to-end handshake on pipe 0 (Exporter: a half implementing
-	// KeyingMaterialExporter, or TLS/QUIC this process terminates), read
+	// adapter.KeyingMaterialExporter, or TLS/QUIC this process terminates), read
 	// when the peer's parameters arrive; a failed read closes the session
 	// with INTERNAL_ERROR. A carrier without an exporter (no TLS, or TLS
 	// ended at a proxy, and no transform of its own) makes Start fail with
@@ -394,16 +448,16 @@ type PipeAuth struct {
 	// proves the handshake end to end, not the presence of TLS.
 	Exporter bool
 	// DeferredPSK offers a PSK (the P flag) that the application supplies
-	// after establishment with Conn.SetJoinSecret, for example once it
+	// after establishment with Conn.Security().SetJoinSecret, for example once it
 	// authenticated the peer over the session. Until then no join key
 	// exists: local joins fail with ErrJoinPending and the peer's
-	// joins are held (ConnectionStats.JoinPending) for at most
+	// joins are held (SessionStats.JoinPending) for at most
 	// JoinTimeout, then closed silently; a session that loses its
 	// pipes before the secret cannot resume. It combines with Exporter
 	// as a static PSK does, and the peer may have the same bytes as a
 	// static PSK. It must not be combined with PSK.
 	DeferredPSK bool
-	// EndToEnd declares in advance what Conn.DeclareEndToEnd declares: the
+	// EndToEnd declares in advance what Conn.Security().DeclareEndToEnd declares: the
 	// host knows pipe 0 ends at the peer before the session starts, such as
 	// on a pinned connection. Without it, and without the secure carrier,
 	// there are no join keys. It is no secret source of its own, and on a
@@ -419,11 +473,11 @@ func (c *Config) Clone() *Config {
 		return &Config{}
 	}
 	cp := *c
-	if c.Shaping != nil {
-		p := *c.Shaping
-		cp.Shaping = &p
+	if c.Shaping.Shaper != nil {
+		p := *c.Shaping.Shaper
+		cp.Shaping.Shaper = &p
 	}
-	cp.ShapingLimits = c.ShapingLimits.Clone()
+	cp.Shaping.Limits = c.Shaping.Limits.Clone()
 	return &cp
 }
 
@@ -432,16 +486,16 @@ func (c *Config) handshakeTimeout() time.Duration {
 	if c == nil {
 		return time.Duration(core.DefaultHandshakeTimeout)
 	}
-	return setting.Timeout(c.HandshakeTimeout, time.Duration(core.DefaultHandshakeTimeout))
+	return setting.Timeout(c.Timeouts.HandshakeTimeout, time.Duration(core.DefaultHandshakeTimeout))
 }
 
 // joinTimeout is the effective JoinTimeout; c may be nil (a negative
 // value does not pass coreConfig).
 func (c *Config) joinTimeout() time.Duration {
-	if c == nil || c.JoinTimeout <= 0 {
+	if c == nil || c.Timeouts.JoinTimeout <= 0 {
 		return DefaultJoinTimeout
 	}
-	return c.JoinTimeout
+	return c.Timeouts.JoinTimeout
 }
 
 func dur(d, def time.Duration) core.Duration {
@@ -469,7 +523,7 @@ func (x Switch) On() bool { return x >= 0 }
 // default), negative (off) nor at least 1 s.
 func checkProbeInterval(v time.Duration, what string) error {
 	if v > 0 && v < time.Second {
-		return fmt.Errorf("%w: %s %v neither 0 nor at least 1 s", ErrInvalidConfig, what, v)
+		return fmt.Errorf("%w: %s=%v, use zero, a negative duration or at least 1 s", ErrInvalidConfig, what, v)
 	}
 	return nil
 }
@@ -478,7 +532,7 @@ func checkProbeInterval(v time.Duration, what string) error {
 // jitter is 0).
 func checkProbeJitter(v float64, what string) error {
 	if !(v < 1) { // NaN included
-		return fmt.Errorf("%w: %s %v not below 1", ErrInvalidConfig, what, v)
+		return fmt.Errorf("%w: %s=%v, use a number below 1", ErrInvalidConfig, what, v)
 	}
 	return nil
 }
@@ -486,7 +540,7 @@ func checkProbeJitter(v float64, what string) error {
 // checkLimits reports shaping limits outside their ranges.
 func checkLimits(l *shaping.Limits) error {
 	if err := l.Validate(); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		return fmt.Errorf("%w: Config.Shaping.Limits: %w", ErrInvalidConfig, err)
 	}
 	return nil
 }
@@ -508,14 +562,14 @@ func (p *ShapingPolicy) resolve(l *slog.Logger, transport core.Role) (shaping.Bu
 		case core.RoleAuto: // the direction is not known yet
 		}
 		if role != 0 && !safeLog(l, "ShapingPolicy.DirectionBudget", func() { draw = p.DirectionBudget(role) }) {
-			return b, fmt.Errorf("%w: shaping direction budget callback failed: %w", ErrInvalidConfig, errConfigPanic)
+			return b, fmt.Errorf("%w: Config.Shaping.Shaper.DirectionBudget: direction budget callback panicked, return a valid budget: %w", ErrInvalidConfig, errConfigPanic)
 		}
 	}
 	if draw != nil && !safeLog(l, "ShapingPolicy.Budget", func() { b = draw() }) {
-		return b, fmt.Errorf("%w: shaping budget callback failed: %w", ErrInvalidConfig, errConfigPanic)
+		return b, fmt.Errorf("%w: Config.Shaping.Shaper.Budget: budget callback panicked, return a valid budget: %w", ErrInvalidConfig, errConfigPanic)
 	}
 	if err := b.Validate(); err != nil {
-		return b, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		return b, fmt.Errorf("%w: Config.Shaping.Shaper budget: %w", ErrInvalidConfig, err)
 	}
 	return b.Resolved().Clone(), nil
 }
@@ -534,89 +588,133 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	return cc, err
 }
 
+func configRange(path string, value, low, high any) error {
+	return fmt.Errorf("%s=%v: use a value in [%v, %v]: %w", path, value, low, high, ErrInvalidConfig)
+}
+
+func configNonnegative(path string, value any) error {
+	return fmt.Errorf("%s=%v: use zero or a positive value: %w", path, value, ErrInvalidConfig)
+}
+
 // coreSettings resolves the static session settings, including local limits.
 // The listener can offer them before the session's shaping policy is known.
 func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	cc := core.DefaultConfig()
 	cc.Role, cc.TransportRole = role, transport
-	if c.RTTEvidenceValidity < 0 || c.MinRTTEvidenceValidity < 0 {
-		return cc, fmt.Errorf("%w: negative RTT evidence validity", ErrInvalidConfig)
+	if c.Scheduling.RTTEvidenceValidity != 0 {
+		cc.RTTEvidenceValidity = core.Duration(c.Scheduling.RTTEvidenceValidity)
 	}
-	if c.RTTEvidenceValidity != 0 {
-		cc.RTTEvidenceValidity = core.Duration(c.RTTEvidenceValidity)
+	if c.Scheduling.MinRTTEvidenceValidity != 0 {
+		cc.MinRTTEvidenceValidity = core.Duration(c.Scheduling.MinRTTEvidenceValidity)
 	}
-	if c.MinRTTEvidenceValidity != 0 {
-		cc.MinRTTEvidenceValidity = core.Duration(c.MinRTTEvidenceValidity)
-	}
-	cc.PathAdvice = c.Tracer != nil && c.Tracer.Event != nil
-	cc.TraceStreams = c.Tracer != nil && c.Tracer.Event != nil && c.Tracer.StreamEvents
+	cc.PathAdvice = c.Hooks.Tracer != nil && c.Hooks.Tracer.Event != nil
+	cc.TraceStreams = c.Hooks.Tracer != nil && c.Hooks.Tracer.Event != nil && c.Hooks.Tracer.StreamEvents
 	l := &cc.Local
-	if c.PeerQuality {
+	if c.Scheduling.PeerQuality {
 		l.Has |= wire.HasPeerQuality
 	}
-	if c.QueueDelayWindow < 0 {
-		return cc, fmt.Errorf("%w: negative QueueDelayWindow", ErrInvalidConfig)
+	p := &c.Scheduling
+	cc.QueueDelayWindow = core.Duration(p.QueueDelayWindow)
+	if c.Scheduling.RTTEvidenceValidity < 0 {
+		return cc, configNonnegative("Config.Scheduling.RTTEvidenceValidity", c.Scheduling.RTTEvidenceValidity)
 	}
-	cc.QueueDelayWindow = core.Duration(c.QueueDelayWindow)
-	p := &c.SchedulerParams
-	if c.LatencyBudget < 0 || c.InitialStreamReceiveWindow < 0 || c.MaxStreamReceiveWindow < 0 ||
-		c.InitialConnectionReceiveWindow < 0 || c.MaxConnectionReceiveWindow < 0 || c.ReceiveLoanBudget < 0 || c.SendBuffer < 0 ||
-		c.DatagramSendQueue < 0 || c.DatagramReceiveQueue < 0 || c.DatagramReceiveBytes < 0 || c.DatagramSendBytes < 0 ||
-		c.MaxLanes < 0 || c.ResumeTimeout < 0 ||
-		c.JoinTimeout < 0 ||
-		p.OverflowDelay < 0 ||
-		p.SpreadChunk < 0 {
-		return cc, fmt.Errorf("%w: negative Config count, size or duration", ErrInvalidConfig)
+	if c.Scheduling.MinRTTEvidenceValidity < 0 {
+		return cc, configNonnegative("Config.Scheduling.MinRTTEvidenceValidity", c.Scheduling.MinRTTEvidenceValidity)
 	}
-	if uint64(c.MaxLanes) > varint.MaxVarint || c.InitialStreamReceiveWindow > varint.MaxVarint || c.InitialConnectionReceiveWindow > varint.MaxVarint {
-		return cc, fmt.Errorf("%w: lane count or initial receive window exceeds the wire limit", ErrInvalidConfig)
+	if c.Scheduling.QueueDelayWindow < 0 {
+		return cc, configNonnegative("Config.Scheduling.QueueDelayWindow", c.Scheduling.QueueDelayWindow)
 	}
-	if !validScheduler(c.Scheduler) || !validScheduler(c.ReceiveScheduler) {
-		return cc, fmt.Errorf("%w: unsupported scheduler", ErrInvalidConfig)
+	if c.Windows.LatencyBudget < 0 {
+		return cc, configNonnegative("Config.Windows.LatencyBudget", c.Windows.LatencyBudget)
 	}
-	if p.SpreadChunk > math.MaxInt32 {
-		return cc, fmt.Errorf("%w: SpreadChunk %d above %d", ErrInvalidConfig, p.SpreadChunk, math.MaxInt32)
+	if c.Windows.InitialStreamReceiveWindow < 0 || c.Windows.InitialStreamReceiveWindow > varint.MaxVarint {
+		return cc, configRange("Config.Windows.InitialStreamReceiveWindow", c.Windows.InitialStreamReceiveWindow, 0, int64(varint.MaxVarint))
 	}
-	if c.ResumeTimeout > 0 && c.ResumeTimeout < time.Millisecond {
-		return cc, fmt.Errorf("%w: ResumeTimeout %v below 1 ms", ErrInvalidConfig, c.ResumeTimeout)
+	if c.Windows.MaxStreamReceiveWindow < 0 {
+		return cc, configNonnegative("Config.Windows.MaxStreamReceiveWindow", c.Windows.MaxStreamReceiveWindow)
 	}
-	if c.JoinTimeout > MaxJoinTimeout {
-		return cc, fmt.Errorf("%w: JoinTimeout %v above the maximum join deadline %v", ErrInvalidConfig, c.JoinTimeout, MaxJoinTimeout)
+	if c.Windows.InitialConnectionReceiveWindow < 0 || c.Windows.InitialConnectionReceiveWindow > varint.MaxVarint {
+		return cc, configRange("Config.Windows.InitialConnectionReceiveWindow", c.Windows.InitialConnectionReceiveWindow, 0, int64(varint.MaxVarint))
 	}
-	if c.Accounting.SourceLimit < 0 {
-		return cc, fmt.Errorf("%w: negative AccountingPolicy.SourceLimit", ErrInvalidConfig)
+	if c.Windows.MaxConnectionReceiveWindow < 0 {
+		return cc, configNonnegative("Config.Windows.MaxConnectionReceiveWindow", c.Windows.MaxConnectionReceiveWindow)
+	}
+	if c.Windows.ReceiveLoanBudget < 0 {
+		return cc, configNonnegative("Config.Windows.ReceiveLoanBudget", c.Windows.ReceiveLoanBudget)
+	}
+	if c.Windows.SendBuffer < 0 {
+		return cc, configNonnegative("Config.Windows.SendBuffer", c.Windows.SendBuffer)
+	}
+	if c.Datagram.SendQueue < 0 {
+		return cc, configNonnegative("Config.Datagram.SendQueue", c.Datagram.SendQueue)
+	}
+	if c.Datagram.ReceiveQueue < 0 {
+		return cc, configNonnegative("Config.Datagram.ReceiveQueue", c.Datagram.ReceiveQueue)
+	}
+	if c.Datagram.ReceiveBytes < 0 {
+		return cc, configNonnegative("Config.Datagram.ReceiveBytes", c.Datagram.ReceiveBytes)
+	}
+	if c.Datagram.SendBytes < 0 {
+		return cc, configNonnegative("Config.Datagram.SendBytes", c.Datagram.SendBytes)
+	}
+	if c.Multipath.MaxLanes < 0 || uint64(c.Multipath.MaxLanes) > varint.MaxVarint {
+		return cc, configRange("Config.Multipath.MaxLanes", c.Multipath.MaxLanes, 0, int64(varint.MaxVarint))
+	}
+	if c.Multipath.ResumeTimeout < 0 {
+		return cc, configNonnegative("Config.Multipath.ResumeTimeout", c.Multipath.ResumeTimeout)
+	}
+	if c.Timeouts.JoinTimeout < 0 || c.Timeouts.JoinTimeout > MaxJoinTimeout {
+		return cc, configRange("Config.Timeouts.JoinTimeout", c.Timeouts.JoinTimeout, 0, MaxJoinTimeout)
+	}
+	if c.Scheduling.OverflowDelay < 0 {
+		return cc, configNonnegative("Config.Scheduling.OverflowDelay", c.Scheduling.OverflowDelay)
+	}
+	if c.Scheduling.SpreadChunk < 0 || c.Scheduling.SpreadChunk > math.MaxInt32 {
+		return cc, configRange("Config.Scheduling.SpreadChunk", c.Scheduling.SpreadChunk, 0, math.MaxInt32)
+	}
+	if c.Runtime.Accounting.SourceLimit < 0 {
+		return cc, configNonnegative("Config.Runtime.Accounting.SourceLimit", c.Runtime.Accounting.SourceLimit)
+	}
+	if !validScheduler(p.Scheduler) {
+		return cc, fmt.Errorf("%w: Config.Scheduling.Scheduler=%T, use nil or a scheduler constructor", ErrInvalidConfig, p.Scheduler)
+	}
+	if !validScheduler(p.ReceiveScheduler) {
+		return cc, fmt.Errorf("%w: Config.Scheduling.ReceiveScheduler=%T, use nil or a scheduler constructor", ErrInvalidConfig, p.ReceiveScheduler)
+	}
+	if c.Multipath.ResumeTimeout > 0 && c.Multipath.ResumeTimeout < time.Millisecond {
+		return cc, fmt.Errorf("%w: Config.Multipath.ResumeTimeout=%v, use zero or at least 1 ms", ErrInvalidConfig, c.Multipath.ResumeTimeout)
 	}
 	cc.HandshakeTimeout = core.Duration(c.handshakeTimeout())
 	cc.JoinTimeout = core.Duration(c.joinTimeout())
-	cc.EpochPeriod, cc.EpochJoins = core.Duration(c.EpochPeriod), int64(c.EpochJoins)
-	cc.NoEpochAfterFirstPipe, cc.NoEpochAfterResume = !c.EpochAfterFirstPipe.On(), !c.EpochAfterResume.On()
+	cc.EpochPeriod, cc.EpochJoins = core.Duration(c.Security.EpochPolicy.Period), int64(c.Security.EpochPolicy.Joins)
+	cc.NoEpochAfterFirstPipe, cc.NoEpochAfterResume = !c.Security.EpochPolicy.AfterFirstPipe.On(), !c.Security.EpochPolicy.AfterResume.On()
 	switch {
-	case c.MaxIdleTimeout < 0:
+	case c.Timeouts.MaxIdleTimeout < 0:
 		// No idle timeout: neither sent nor applied locally.
 		l.Has &^= wire.HasIdle
 		l.MaxIdleTimeout = 0
-	case c.MaxIdleTimeout > 0 && c.MaxIdleTimeout < time.Millisecond:
+	case c.Timeouts.MaxIdleTimeout > 0 && c.Timeouts.MaxIdleTimeout < time.Millisecond:
 		// The parameter is in milliseconds and its 0 means none.
-		return cc, fmt.Errorf("%w: MaxIdleTimeout %v below 1 ms", ErrInvalidConfig, c.MaxIdleTimeout)
-	case c.MaxIdleTimeout > 0:
-		cc.IdleTimeout = core.Duration(c.MaxIdleTimeout)
-		l.MaxIdleTimeout = wireMilliseconds(c.MaxIdleTimeout)
+		return cc, fmt.Errorf("%w: Config.Timeouts.MaxIdleTimeout=%v, use zero or at least 1 ms", ErrInvalidConfig, c.Timeouts.MaxIdleTimeout)
+	case c.Timeouts.MaxIdleTimeout > 0:
+		cc.IdleTimeout = core.Duration(c.Timeouts.MaxIdleTimeout)
+		l.MaxIdleTimeout = wireMilliseconds(c.Timeouts.MaxIdleTimeout)
 	}
-	clv, err := c.Liveness.core()
+	clv, err := c.Scheduling.Liveness.coreAt("Config.Scheduling.Liveness")
 	if err != nil {
 		return cc, err
 	}
 	cc.SetLiveness(clv)
-	if v := uint64(c.InitialStreamReceiveWindow); v != 0 {
+	if v := uint64(c.Windows.InitialStreamReceiveWindow); v != 0 {
 		l.MaxStreamDataBidiLoc, l.MaxStreamDataBidiRem, l.MaxStreamDataUni = v, v, v
 	}
-	if v := uint64(c.InitialConnectionReceiveWindow); v != 0 {
+	if v := uint64(c.Windows.InitialConnectionReceiveWindow); v != 0 {
 		l.InitialMaxData = v
 	}
-	cc.StreamWindowCap = uint64(c.MaxStreamReceiveWindow)
-	cc.ConnWindowCap = uint64(c.MaxConnectionReceiveWindow)
-	if c.LatencyBudget > 0 {
-		cc.LatencyBudget = core.Duration(c.LatencyBudget)
+	cc.StreamWindowCap = uint64(c.Windows.MaxStreamReceiveWindow)
+	cc.ConnWindowCap = uint64(c.Windows.MaxConnectionReceiveWindow)
+	if c.Windows.LatencyBudget > 0 {
+		cc.LatencyBudget = core.Duration(c.Windows.LatencyBudget)
 	}
 	if c.MemoryBudget != nil {
 		cc.Budget = c.MemoryBudget.ledger()
@@ -626,7 +724,7 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 		l.MaxStreamsBidi = 0
 	case c.MaxIncomingStreams > 0:
 		if c.MaxIncomingStreams > MaxStreamCredit {
-			return cc, fmt.Errorf("%w: MaxIncomingStreams above MaxStreamCredit", ErrInvalidConfig)
+			return cc, fmt.Errorf("%w: Config.MaxIncomingStreams=%d, use at most %d", ErrInvalidConfig, c.MaxIncomingStreams, MaxStreamCredit)
 		}
 		l.MaxStreamsBidi = uint64(c.MaxIncomingStreams)
 	}
@@ -634,18 +732,18 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	case c.MaxIncomingUniStreams < 0:
 		cc.StagedUni, l.MaxStreamsUni = false, 0
 	case c.MaxIncomingUniStreams > MaxStreamCredit:
-		return cc, fmt.Errorf("%w: MaxIncomingUniStreams above MaxStreamCredit", ErrInvalidConfig)
+		return cc, fmt.Errorf("%w: Config.MaxIncomingUniStreams=%d, use at most %d", ErrInvalidConfig, c.MaxIncomingUniStreams, MaxStreamCredit)
 	case c.MaxIncomingUniStreams > 0:
 		cc.StagedUni, l.MaxStreamsUni = false, uint64(c.MaxIncomingUniStreams)
 	}
 	// The preamble limit: 4096, or the initial stream window when smaller
 	// (at most the sender's own initial stream windows).
 	l.Preamble = min(l.Preamble, l.MaxStreamDataBidiRem, l.MaxStreamDataUni)
-	if c.DatagramFrameSize < 0 || c.DatagramFrameSize > wire.MaxRecordSize {
-		return cc, fmt.Errorf("%w: DatagramFrameSize outside the protocol limit", ErrInvalidConfig)
+	if c.Datagram.FrameSize < 0 || c.Datagram.FrameSize > wire.MaxRecordSize {
+		return cc, configRange("Config.Datagram.FrameSize", c.Datagram.FrameSize, 0, wire.MaxRecordSize)
 	}
-	if c.DatagramFrameSize > 0 {
-		cc.DatagramFrameCap = uint64(c.DatagramFrameSize)
+	if c.Datagram.FrameSize > 0 {
+		cc.DatagramFrameCap = uint64(c.Datagram.FrameSize)
 	}
 	if c.EnableDatagrams {
 		l.Has |= wire.HasDatagram
@@ -656,65 +754,65 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 			*dst = v
 		}
 	}
-	if c.DatagramWindow != 0 && (c.DatagramWindow < 64 || c.DatagramWindow > 16384) {
-		return cc, fmt.Errorf("%w: DatagramWindow outside [64, 16384]", ErrInvalidConfig)
+	if c.Datagram.DedupWindow != 0 && (c.Datagram.DedupWindow < 64 || c.Datagram.DedupWindow > 16384) {
+		return cc, fmt.Errorf("%w: Config.Datagram.DedupWindow=%d, use zero or [64, 16384]", ErrInvalidConfig, c.Datagram.DedupWindow)
 	}
-	if err := c.DatagramDefaults.validate(); err != nil {
+	if err := c.Datagram.Defaults.validateAt("Config.Datagram.Defaults"); err != nil {
 		return cc, err
 	}
-	if c.DatagramCopyLimit < 0 {
-		return cc, fmt.Errorf("%w: negative DatagramCopyLimit", ErrInvalidConfig)
+	if c.Datagram.CopyLimit < 0 {
+		return cc, configNonnegative("Config.Datagram.CopyLimit", c.Datagram.CopyLimit)
 	}
-	if c.DatagramCopyLimit > 0 {
-		cc.DatagramCopyLimit = c.DatagramCopyLimit
+	if c.Datagram.CopyLimit > 0 {
+		cc.DatagramCopyLimit = c.Datagram.CopyLimit
 	}
-	if rate, set := c.CopyBudgetPercent.get(); set {
+	if rate, set := c.Datagram.CopyBudgetPercent.get(); set {
 		if rate < 0 || rate > 100 {
-			return cc, fmt.Errorf("%w: CopyBudgetPercent outside [0, 100]", ErrInvalidConfig)
+			return cc, configRange("Config.Datagram.CopyBudgetPercent", rate, 0, 100)
 		}
 		cc.ReplicaPercent = rate
 	}
-	setInt(&cc.DgramWindow, c.DatagramWindow)
-	setInt(&cc.DgramSendQ, c.DatagramSendQueue)
-	setInt(&cc.DgramRecvQ, c.DatagramReceiveQueue)
-	if c.DatagramStreamQueue < 0 {
+	setInt(&cc.DgramWindow, c.Datagram.DedupWindow)
+	setInt(&cc.DgramSendQ, c.Datagram.SendQueue)
+	setInt(&cc.DgramRecvQ, c.Datagram.ReceiveQueue)
+	if c.Datagram.StreamQueue < 0 {
 		cc.DgramStreamQ = -1 // no per-stream count
 	} else {
-		setInt(&cc.DgramStreamQ, c.DatagramStreamQueue)
+		setInt(&cc.DgramStreamQ, c.Datagram.StreamQueue)
 	}
-	if c.DatagramReceiveBytes > 0 {
-		cc.DgramRecvSize = uint64(c.DatagramReceiveBytes)
+	if c.Datagram.ReceiveBytes > 0 {
+		cc.DgramRecvSize = uint64(c.Datagram.ReceiveBytes)
 	}
-	if c.DatagramSendBytes > 0 {
-		cc.DatagramSendBytes = int(min(c.DatagramSendBytes, math.MaxInt))
+	if c.Datagram.SendBytes > 0 {
+		cc.DatagramSendBytes = int(min(c.Datagram.SendBytes, math.MaxInt))
 	}
 	switch {
-	case c.DatagramStreamBytes < 0:
+	case c.Datagram.StreamReceiveBytes < 0:
 		cc.DgramStreamSize = 0 // unlimited
-	case c.DatagramStreamBytes > 0:
-		cc.DgramStreamSize = uint64(c.DatagramStreamBytes)
+	case c.Datagram.StreamReceiveBytes > 0:
+		cc.DgramStreamSize = uint64(c.Datagram.StreamReceiveBytes)
 	}
 	switch {
-	case c.DatagramQueueDelay < 0:
+	case c.Datagram.QueueDelay < 0:
 		cc.DgramTarget = 0 // off
-	case c.DatagramQueueDelay > 0:
-		cc.DgramTarget = core.Duration(c.DatagramQueueDelay)
+	case c.Datagram.QueueDelay > 0:
+		cc.DgramTarget = core.Duration(c.Datagram.QueueDelay)
 	}
-	if c.ReceiveLoanBudget > 0 {
-		cc.ReceiveLoanBudget = c.ReceiveLoanBudget
+	if c.Windows.ReceiveLoanBudget > 0 {
+		cc.ReceiveLoanBudget = c.Windows.ReceiveLoanBudget
 	}
-	if c.SendBuffer > 0 {
-		cc.SendBuffer = uint64(c.SendBuffer)
+	if c.Windows.SendBuffer > 0 {
+		cc.SendBuffer = uint64(c.Windows.SendBuffer)
 	}
-	if c.MaxLanes > 0 {
-		l.MaxLanes = uint64(c.MaxLanes)
+	if c.Multipath.MaxLanes > 0 {
+		l.MaxLanes = uint64(c.Multipath.MaxLanes)
 	}
-	policy, err := c.SessionPolicy.resolve()
+	policy, err := c.Multipath.policy().resolve("Config.Multipath")
 	if err != nil {
 		return cc, err
 	}
 	cc.SessionPolicy = policy
-	cc.Resume = core.Duration(c.ResumeTimeout)
+	cc.Resume = core.Duration(c.Multipath.ResumeTimeout)
 	switch {
 	case p.Probation < 0:
 		cc.Probation = 0
@@ -726,17 +824,17 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	if p.SpreadChunk > 0 {
 		cc.SpreadChunk = int(p.SpreadChunk)
 	}
-	if c.Scheduler != nil {
-		cc.Policy = c.Scheduler.policy()
+	if c.Scheduling.Scheduler != nil {
+		cc.Policy = c.Scheduling.Scheduler.policy()
 	}
-	a := &c.PipeAuth
+	a := &c.Multipath.PipeAuth
 	cc.Declared = a.EndToEnd
 	cc.JoinEarlyHello = 8 << 10
 	switch {
-	case c.JoinEarlyHello < 0:
+	case c.Multipath.JoinEarlyHello < 0:
 		cc.JoinEarlyHello = 0
-	case c.JoinEarlyHello > 0:
-		cc.JoinEarlyHello = c.JoinEarlyHello
+	case c.Multipath.JoinEarlyHello > 0:
+		cc.JoinEarlyHello = c.Multipath.JoinEarlyHello
 	}
 	cc.DeferredPSK = a.DeferredPSK
 	cc.PSK = a.PSK
@@ -751,34 +849,34 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 		}
 		if cc.Resume > 0 {
 			l.Has |= wire.HasResume
-			l.ResumeGrace = wireMilliseconds(c.ResumeTimeout)
+			l.ResumeGrace = wireMilliseconds(c.Multipath.ResumeTimeout)
 		}
 	}
 	if role == core.RoleAuto {
 		l.Has |= wire.HasRole
 		l.Role = wire.RoleAuto
 	}
-	cc.DgramRecvLimited = c.DatagramLimiter.Receive != nil
-	if c.EarlyData.PlainQMux && c.EarlyData.Replayable {
+	cc.DgramRecvLimited = c.Datagram.Limiter.Receive != nil
+	if c.Security.EarlyData.PlainQMux && c.Security.EarlyData.Replayable {
 		cc.EarlyPlainQMux = true
-		cc.EarlyRemembered = decodeRemembered(c.EarlyData.Remembered)
+		cc.EarlyRemembered = decodeRemembered(c.Security.EarlyData.Remembered)
 	}
 
-	if e := &c.EarlyData; e.HoldFirstFlight {
+	if e := &c.Security.EarlyData; e.HoldFirstFlight {
 		if role != core.RoleInitiator {
-			return cc, fmt.Errorf("%w: EarlyData.HoldFirstFlight requires an initiator", ErrInvalidConfig)
+			return cc, fmt.Errorf("%w: Config.Security.EarlyData.HoldFirstFlight=true, use false unless initiating", ErrInvalidConfig)
 		}
 		cc.HoldFirstFlight = true
 	}
-	return cc, checkLimits(&c.ShapingLimits)
+	return cc, checkLimits(&c.Shaping.Limits)
 }
 
 func (c *Config) configureShaping(cc *core.Config) error {
-	cc.ShapeLimits = c.ShapingLimits.Clone()
+	cc.ShapeLimits = c.Shaping.Limits.Clone()
 	cc.ShapeBudget = shapeacct.LightweightBudget()
 	selected := cc.ShapeBudget
-	if c.Shaping != nil {
-		budget, err := c.Shaping.resolve(c.Logger, cc.TransportRole)
+	if c.Shaping.Shaper != nil {
+		budget, err := c.Shaping.Shaper.resolve(c.Hooks.Logger, cc.TransportRole)
 		if err != nil {
 			return err
 		}
@@ -789,7 +887,7 @@ func (c *Config) configureShaping(cc *core.Config) error {
 		checked = checked.WithPreamble(wire.MaxPreambleSize)
 	}
 	if !checked.Fits(cc.ShapeLimits) || selected.Boundary > shaping.BoundaryCarrierInterface {
-		return fmt.Errorf("%w: invalid shaping budget", ErrInvalidConfig)
+		return fmt.Errorf("%w: Config.Shaping.Shaper budget is invalid, supply a valid budget or leave it unset", ErrInvalidConfig)
 	}
 	cc.ShapeBudget = selected
 	return nil

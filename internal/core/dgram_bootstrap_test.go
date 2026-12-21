@@ -14,7 +14,7 @@ func TestProvisionalDatagramEncoding(t *testing.T) {
 		s.exchange, s.state = awaitingLocal, StateEstablishing
 		s.feat.Family = native
 		payload := []byte("opaque")
-		if err := s.SendDatagram(nil, 0, payload); err != nil {
+		if err := s.TrySendDatagram(nil, 0, payload, DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if f := s.dg.flows[nil]; f.route.pipe != nil || p.datagramRecords != 0 {

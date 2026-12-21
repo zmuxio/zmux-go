@@ -80,7 +80,7 @@ func ResolveDuplicate(s1, s2 *Conn, opts *DuplicateOptions) (DuplicateResult, er
 		lose.s.Shutdown(0, nil)
 	})
 	res := DuplicateResult{Survivor: win, Loser: lose}
-	if o.Rejoin && o.Dial != nil && loserDialer == EndpointLocal && win.ConnectionState().Multipath && win.joinReady() {
+	if o.Rejoin && o.Dial != nil && loserDialer == EndpointLocal && win.Info().Multipath && win.Adapter().JoinReady() {
 		res.RejoinStarted = win.goSide(win.sessionLabels(), "duplicate-rejoin", func() {
 			clk := win.clk.source()
 			ctx, cancel := timeshim.WithDeadline(win.ctx, clk, clk.Now().Add(win.cfg.joinTimeout()))
@@ -144,7 +144,8 @@ func (e Endpoint) String() string {
 // DesignateDialer records which endpoint dialed a session whose bootstrap
 // carrier is symmetric (role auto), for ResolveDuplicate. A value other
 // than EndpointLocal or EndpointPeer forgets the designation.
-func (c *Conn) DesignateDialer(e Endpoint) {
+func (view Membership) DesignateDialer(e Endpoint) {
+	c := view.c
 	if !c.ok() {
 		return
 	}

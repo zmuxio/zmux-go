@@ -89,7 +89,7 @@ func TestDeliveryLimitsSurviveAbsorption(t *testing.T) {
 		t.Fatalf("%d samples, newest limits %b", n, r.last())
 	}
 	// An advance into the absorbed batch alone still takes its limits.
-	r.s.openDelivery(r.p, r.s.now, r.s.now, deliveryWindowMax, 0, false, true, false)
+	r.s.openDelivery(r.p, r.s.now, r.s.now, 0, false, true, false)
 	r.ack(r.ps.so - 15)
 	if w := &r.ps.delivery; !w.open || w.limits != limitRestricted {
 		t.Fatalf("part of an absorbed batch: window open %v limits %b", w.open, w.limits)
@@ -130,7 +130,7 @@ func TestDeliveryLimitsOnAdvance(t *testing.T) {
 		ps.so, r.ol.pos = end, end
 	}
 	open := func() {
-		r.s.openDelivery(r.p, r.s.now, r.s.now, deliveryWindowMax, 0, false, true, false)
+		r.s.openDelivery(r.p, r.s.now, r.s.now, 0, false, true, false)
 	}
 	push(100, 100, 0, false)
 	push(200, 100, limitRestricted, true)
@@ -176,7 +176,7 @@ func TestDeliveryLoadNeedsStream(t *testing.T) {
 	r.ol.pos += 20
 	r.a.onSent(r.p, r.ol, start, &recWriter{anyElic: true, framing: FramingRecords}, r.s.now, aheadSnap{})
 	load := func() LoadEvidence {
-		r.s.openDelivery(r.p, r.s.now, r.s.now, deliveryWindowMax, 0, false, true, false)
+		r.s.openDelivery(r.p, r.s.now, r.s.now, 0, false, true, false)
 		r.ack(r.ps.so)
 		return r.s.deliveryLoad(r.p, r.ps.delivery.limits, r.ps.delivery.carried)
 	}

@@ -3,6 +3,7 @@ package zmux
 import (
 	"reflect"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 )
@@ -43,7 +44,7 @@ func physicalKey(half any, id CarrierID) any {
 	if id != (CarrierID{}) {
 		return id
 	}
-	if carrier, ok := half.(CarrierConner); ok {
+	if carrier, ok := half.(adapter.CarrierConner); ok {
 		if key := carrier.CarrierConn(); comparableCarrierKey(key) {
 			return key
 		}

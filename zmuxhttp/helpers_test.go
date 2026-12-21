@@ -20,8 +20,7 @@ import (
 // Helpers of the root package's tests that these tests share.
 
 func mpConfig() *zmux.Config {
-	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32), EndToEnd: true},
-		SchedulerParams: zmux.SchedulerParams{Probation: -1}}
+	return &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32), EndToEnd: true}}, Scheduling: zmux.Scheduling{Probation: -1}}
 }
 
 // mustNewListener is NewListener for a configuration the test knows valid.
@@ -142,9 +141,7 @@ func decideWith(v zmux.AdmissionVerdict, n *atomic.Int32) *zmux.Admission {
 }
 
 func atkConfig() *zmux.Config {
-	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{PSK: atkPSK, EndToEnd: true}, ResumeTimeout: 60 * time.Second,
-		SchedulerParams: zmux.SchedulerParams{Probation: -1},
-		AllowRecordMode: func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return true }}
+	return &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{PSK: atkPSK, EndToEnd: true}, ResumeTimeout: 60 * time.Second}, Scheduling: zmux.Scheduling{Probation: -1}, Security: zmux.SecurityConfig{AllowRecordMode: func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return true }}}
 }
 
 // headerLen is the length of the test transform's header: a lead byte

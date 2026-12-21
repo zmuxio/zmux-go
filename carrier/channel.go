@@ -7,7 +7,7 @@ import (
 
 // ChannelDemux routes the channel datagrams of one carrier connection
 // shared by several pipes, such as a QUIC connection or a WebTransport
-// session, to those pipes (zmux.DatagramChannel) by their Pipe Stream ID.
+// session, to those pipes (adapter.DatagramChannel) by their Pipe Stream ID.
 // An adapter runs one receive loop per connection that passes every
 // datagram to Deliver, and its pipes' ReceiveChannelDatagrams register
 // with Register. The pipes may belong to several sessions. The zero value
@@ -16,7 +16,7 @@ type ChannelDemux struct{ d carrierio.ChannelDemux }
 
 // Register hands the datagrams for Pipe Stream ID id to deliver until stop
 // is called; a later Register of the same ID replaces it. deliver takes
-// the frame over, as zmux.DatagramChannel's deliver does.
+// the frame over, as adapter.DatagramChannel's deliver does.
 func (d *ChannelDemux) Register(id uint64, deliver func(frame []byte)) (stop func()) {
 	return d.d.Register(id, deliver)
 }

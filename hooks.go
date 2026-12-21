@@ -124,7 +124,7 @@ type hooks struct {
 	log     *slog.Logger
 	warns   []string    // warnings for log, queued under the session lock
 	q       []traceItem // from qh: the calls waiting for the Tracer
-	logLost uint64      // warnings dropped at a full queue (ConnectionStats.LogLinesDropped)
+	logLost uint64      // warnings dropped at a full queue (SessionStats.LogLinesDropped)
 	qh      int
 	nev     int // the events among them: the backlog's fill
 	mu      sync.Mutex
@@ -162,7 +162,7 @@ func newHooks(c *Conn, pick Pick) *hooks {
 	return h
 }
 
-// warn queues a warning for Config.Logger (under the session lock; the
+// warn queues a warning for Config.Hooks.Logger (under the session lock; the
 // leaf lock only); the hook goroutine logs it.
 func (h *hooks) warn(msg string) {
 	if h == nil || h.log == nil {
@@ -187,7 +187,7 @@ func (h *hooks) logLinesDropped() uint64 {
 	return h.logLost
 }
 
-// logger is h's Config.Logger; h may be nil.
+// logger is h's Config.Hooks.Logger; h may be nil.
 func (h *hooks) logger() *slog.Logger {
 	if h == nil {
 		return nil
@@ -353,7 +353,7 @@ func (h *hooks) window() {
 		return
 	}
 	allow := false
-	safeLog(h.log, "Config.AllowConnectionWindowIncrease", func() { allow = h.allow(delta) })
+	safeLog(h.log, "Config.Hooks.AllowConnectionWindowIncrease", func() { allow = h.allow(delta) })
 	c.locked(func() {
 		c.s.SetNow(c.clk.now())
 		c.s.ApplyWindowProposal(w, allow)

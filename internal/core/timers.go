@@ -87,6 +87,15 @@ func (s *Session) NextTimeout() Time {
 	return d.next()
 }
 
+// InputTimeoutDue excludes local work such as pacing, shaping and sending
+// delayed ACKs. A late wake can cover several deadlines, not just the first.
+func (s *Session) InputTimeoutDue(now Time) bool {
+	d := s.deadlines(false)
+	return d.handshake <= now && s.exchange == awaitingPeer ||
+		min(d.writeLost, d.laneWait, d.path, d.lane, d.epoch, d.held) <= now ||
+		d.session <= now && s.sessionInputDeadline() <= now
+}
+
 // HandleTimeout runs every timer that is due at now.
 func (s *Session) HandleTimeout(now Time) {
 	s.SetNow(now)
@@ -113,9 +122,7 @@ func (s *Session) ArmHandshake(now Time, deadline time.Time) {
 	}
 }
 
-// expireHandshake arbitrates the absolute deadline even when completion
-// gets the lock ahead of the timer callback. The check stays inlinable:
-// every poll and read passes here.
+// Local work must finish in time even if the timer has not run yet.
 func (s *Session) expireHandshake() bool {
 	if s.now < s.timers.handshake {
 		return false
@@ -196,6 +203,14 @@ func (s *Session) handleDue(now Time) {
 // sessionTimeout is the earliest deadline of the session itself (resume
 // grace, idle timeout, keep-alive, the outstanding PING) before CLOSING.
 func (s *Session) sessionTimeout() Time {
+	t := s.sessionInputDeadline()
+	if s.ping.nextTry != 0 {
+		t = minT(t, s.ping.nextTry)
+	}
+	return t
+}
+
+func (s *Session) sessionInputDeadline() Time {
 	t := Never
 	if s.state == StateSuspended {
 		t = minT(t, s.timers.grace)
@@ -210,9 +225,6 @@ func (s *Session) sessionTimeout() Time {
 	}
 	if s.ping.outstanding != 0 {
 		t = minT(t, s.ping.expires)
-	}
-	if s.ping.nextTry != 0 {
-		t = minT(t, s.ping.nextTry)
 	}
 	return t
 }

@@ -7,11 +7,17 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/zmuxio/zmux-go/adapter"
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 )
 
 // PipeConn returns p as a net.Conn, for a layer such as tls.Server or
 // tls.Client to run over a carrier (ListenerConfig.WrapPipe, or a
-// Candidate's Dial). On a byte-stream carrier Read and Write go to p's
+// Candidate's Opener). Wrapping TCP here before constructing TLS lets
+// deadline checks follow input through the decoder. A prebuilt tls.Conn
+// over bare TCP exposes no notification when it needs more ciphertext.
+// On a byte-stream carrier Read and Write go to p's
 // halves as they are; on a message carrier (FramingRecords) each Write is
 // one message and Read returns the bytes of the messages in order (each
 // of at most MaxRecordSize bytes, the largest any zmux layer writes). Every
@@ -28,9 +34,10 @@ import (
 // to the bytes that layer adds to each of its writes.
 func PipeConn(p PipeIO) net.Conn {
 	c := &pipeConn{p: owned(p)} // closed through the closer zmux shares while it sets p up
+	c.input.TCP, _ = unprefixed(p.R).(*net.TCPConn)
 	if p.Framing == FramingRecords {
 		c.mr, _ = p.R.(MessageReader)
-		c.mw, _ = p.W.(MessageWriter)
+		c.mw, _ = p.W.(adapter.MessageWriter)
 	}
 	return c
 }
@@ -38,13 +45,21 @@ func PipeConn(p PipeIO) net.Conn {
 var errNoSendingHalf = errors.New("zmux: pipe without a sending half")
 
 type pipeConn struct {
-	mr  MessageReader
-	msg ReceivedMessage
-	mw  MessageWriter
-	buf []byte // the rest of the current message
-	end error
-	p   PipeIO
-	rmu sync.Mutex
+	input carrierio.Input
+	mr    MessageReader
+	msg   ReceivedMessage
+	mw    adapter.MessageWriter
+	buf   []byte // the rest of the current message
+	end   error
+	p     PipeIO
+	rmu   sync.Mutex
+}
+
+func (c *pipeConn) CarrierInput() *carrierio.Input {
+	if c.input.TCP != nil {
+		return &c.input
+	}
+	return carrierio.InputOf(unprefixed(c.p.R))
 }
 
 func (c *pipeConn) Read(b []byte) (int, error) {
@@ -52,7 +67,7 @@ func (c *pipeConn) Read(b []byte) (int, error) {
 		return 0, io.EOF
 	}
 	if c.p.Framing != FramingRecords {
-		return c.p.R.Read(b)
+		return c.input.Read(c.p.R, b)
 	}
 	if c.mr == nil {
 		return 0, errors.New("zmux: message pipe without a MessageReader")
@@ -113,7 +128,7 @@ func (c *pipeConn) Close() error {
 
 // CloseWrite ends the sending half gracefully where it offers CloseWrite.
 func (c *pipeConn) CloseWrite() error {
-	if cw, ok := c.p.W.(CloseWriter); ok {
+	if cw, ok := c.p.W.(adapter.CloseWriter); ok {
 		return cw.CloseWrite()
 	}
 	return errors.ErrUnsupported

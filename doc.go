@@ -6,18 +6,25 @@
 //
 // # Sessions and streams
 //
-// A client dials with Dial (TCP) or DialTLS, or starts a session on a
-// connection it already has with Client. A server serves a net.Listener
+// Conn owns I/O and session lifetime. Membership, Tuning, Observation,
+// Security and Shaping return views of the same session. For example,
+// c.Observation().PipeStats() samples the pipes and c.Membership().Capacity()
+// reports coverage with the channel for the next change.
+// The adapter package defines optional carrier interfaces. The helpers
+// package relays streams between sessions.
+//
+// Dial and DialTLS return a carrier. Pass it or an existing connection
+// wrapped with NetPipe to Start. A server serves a net.Listener
 // with a Listener (Listener.Serve) and takes the sessions from
 // Listener.Accept; the Listener also accepts the pipes that join its
-// sessions, so it is the server for multipath and resume. Server starts a
+// sessions, so it is the server for multipath and resume. Start with RoleServer starts a
 // single-pipe session on one accepted connection. Start takes any carrier
 // (PipeIO, for example a WebSocket connection with FramingRecords) and an
 // explicit Role, and Listener.HandlePipe or zmuxhttp.NewHandler accept any
 // carrier. An Admission on the Listener (ListenerConfig.Admission,
 // admit.PrefixAuth) decides on every carrier before anything is sent on it,
 // whatever entry point took it, and a CarrierCredential is what a
-// client presents for it (Config.CarrierCredential, PresentPipe).
+// client presents for it (DialOptions.Credential, PresentPipe).
 //
 // Packages beside this one: zmuxhttp carries sessions over HTTP requests
 // (stream, split and exchange carriers; the exchange carrier, of short
@@ -31,42 +38,45 @@
 // over WebSocket.
 //
 // A carrier transform (a byte transform, compression, a handshake of its
-// own) wraps carriers with the public API: a Candidate's Dial on the
+// own) wraps carriers with the public API: a Candidate's Opener on the
 // client, ListenerConfig.WrapPipe on the server, behind an Admission that
 // tells its first bytes from a zmux first record (admit.ClassifyFirstBytes,
 // VerdictMore, Decision.Variant). Its halves offer the optional
-// capabilities that PipeIO lists (KeyingMaterialExporter for its own
+// capabilities that PipeIO lists (adapter.KeyingMaterialExporter for its own
 // exporter, EarlyClientCarrier for a first flight that the server may
-// refuse, with EarlyData.HoldFirstFlight and Conn.ReleaseFirstFlight);
+// refuse, with EarlyData.HoldFirstFlight and Conn.Security().ReleaseFirstFlight);
 // admit.ReplayFilter is a single-use cache for its nonces.
 // On a message carrier, MessageReader returns a ReceivedMessage. Use
 // OwnMessage to transfer the backing or CopyMessage to adapt a short-lived
-// buffer. A RecordOpener authenticates and opens a Sealed record in place.
+// buffer. A adapter.RecordOpener authenticates and opens a Sealed record in place.
 //
-// The Conn and Stream methods follow quic-go: OpenStream[Sync],
-// AcceptStream, Read, Write, Close (FIN), CancelRead, CancelWrite,
-// deadlines, SendDatagram and ReceiveDatagram. StreamConn gives a stream
+// Conn and Stream provide OpenBi, TryOpenBi, OpenUni, TryOpenUni,
+// AcceptBi, Read, Write, Close (FIN), Stop, Reset,
+// deadlines, TrySendDatagram and ReceiveDatagram. StreamConn gives a stream
 // the net.Conn interface.
 //
-// Blocking: calls that wait take a context.Context (OpenStreamSync,
-// AcceptStream, Ping, Shutdown, AddPipe, NextEvent, ...) or honour the
+// Blocking: calls that wait take a context.Context (OpenBi,
+// AcceptBi, Observation.Ping, Shutdown, AddPipe, NextEvent, ...) or honour the
 // stream's deadlines (Read, Write). Conn.Close blocks only until the
 // written data is flushed and CONNECTION_CLOSE has been handed to the
-// carriers (at most one second); Conn.Abort, CancelRead, CancelWrite and Pipe.Close never block; Wait
+// carriers (at most one second); Conn.Abort, Stop, Reset and Pipe.Close never block; Wait
 // blocks until the session and all its goroutines ended. Conn.Context and Stream.Context are the
 // session's context.
 //
 // Closing: Conn.Close flushes what the streams have written and ends the
 // session, and a process may exit as soon as it returns; Conn.Abort ends
 // it at once with an error code, discarding data not yet sent;
-// Conn.Shutdown lets open streams finish first. Listener.Shutdown
+// Conn.Shutdown lets open streams finish first. An error matching
+// ErrDrainIncomplete means the session could not confirm the drain.
+// Read Conn.Stats().DrainOutcome after Wait for the local handoff result.
+// Listener.Shutdown
 // does the same for every session of a listener.
 //
 // Ownership: a Stream handle that is garbage-collected without being
 // closed resets its sending part with StreamCancelled and stops its
 // receiving part with code 0, so keep it while it is in use. A
-// net.Conn given to Client, Server or a Dial function and a PipeIO given to
-// Start, AddPipe or HandlePipe belong to zmux from then on, whether the
+// PipeIO given to
+// Start, AddPipe or HandlePipe belongs to zmux from then on, whether the
 // call succeeds or fails (ErrInvalidConfig, a refused or failed join, a
 // panic in a host callback included): zmux closes each half exactly once,
 // and the caller never closes it. ReadChunk borrows a contiguous range,
@@ -76,15 +86,41 @@
 // ErrReceiveLoanLimit, it consumed no bytes. Read can still copy the
 // pending bytes into a caller-owned buffer.
 //
+// # Adding and replacing pipes
+//
+// Use a Listener for the first connection and route later connections to
+// that same listener. Set Multipath.ResumeTimeout on both peers. Losing
+// coverage starts the grace period, but a timeout alone never dials a pipe.
+// Call Conn.AddPipe yourself or give a SessionController candidates to dial.
+// With ReturnOnReply, call Pipe.WaitAttached before retiring the old path.
+// A reply can precede confirmation and the confirmation deadline still applies.
+//
+// Give each candidate a stable ID and a cache key for its network. Use
+// SessionController.RekeyCandidates after a network change so new attempts
+// use the new network's history. For a manual replacement use
+// Membership.BeginChange, wait for the replacement to settle and commit
+// the change before discarding the old carrier. Several attachments on one
+// physical connection share a failure point and consume one physical slot
+// until the last attachment finishes I/O.
+//
+// # Datagram delivery
+//
+// Enable datagrams at both ends. SendDatagramWait waits for local queue
+// space. A successful send cannot tell you whether the peer read the sample.
+// QUIC and WebTransport can carry fitting samples on a native datagram
+// channel. Larger samples and ordinary HTTP/3 requests use records, where
+// retransmission can delay subsequent samples. SessionStats counts native
+// channel traffic separately in DatagramsSentChannel and DatagramsReceivedChannel.
+//
 // # Events
 //
 // Pipe changes and other session events (EventKind) can be read with
-// Conn.NextEvent, or received with a Config.Tracer; both are optional. The
+// Conn.NextEvent, or received with a Config.Hooks.Tracer; both are optional. The
 // NextEvent queue holds at most one unread event per key (a pipe's state, a
 // tier, a kind of session event) and never drops one; a Tracer sees every
 // occurrence on a backlog of 256 events per session and is told how many it
-// lost. The current state is always available from Conn.PipeStats and
-// Conn.ConnectionState.
+// lost. The current state is always available from Conn.Observation().PipeStats and
+// Conn.Info.
 //
 // # Errors
 //
@@ -124,33 +160,33 @@
 // http.Server.IdleTimeout): Liveness.KeepAlivePeriod, StandbyProbe and
 // ProbeInterval turn keep-alive and probes off, a negative ProbeJitter is
 // a jitter of 0, a negative MaxIncomingStreams grants no stream, a budget created with
-// NewMemoryBudget(-1) is unlimited, a negative DatagramStreamBytes leaves a
+// NewMemoryBudget(-1) is unlimited, a negative Datagram.StreamReceiveBytes leaves a
 // stream's datagram queue without a byte bound, a negative
-// SchedulerParams.Probation turns
+// Scheduling.Probation turns
 // probation off and a negative zmuxhttp.Exchange.Coalesce sends at once.
 // A negative value of a field without such a setting (JoinTimeout,
 // ResumeTimeout, the windows, SteadyAttachments) is an error. A feature that is on
 // by default is turned off with a Switch field set to SwitchOff
-// (EpochAfterFirstPipe, SchedulerParams.Redundancy, ...); one that is off
+// (Security.EpochPolicy.AfterFirstPipe, Scheduling.Redundancy, ...); one that is off
 // by default is a bool named for it (EnableDatagrams, ReturnOnReply).
 // Zero values that are not a safe bound: shaping.Limits (zero is
 // unbounded; the session's other limits still apply), RotationPolicy
-// (zero rotates nothing) and Config.ResumeTimeout (zero is no resume). A
+// (zero rotates nothing) and Config.Multipath.ResumeTimeout (zero is no resume). A
 // value out of range is an error, never corrected. Errors are
-// ErrInvalidConfig, from Start, Dial, Client and Server before a byte is
+// ErrInvalidConfig, from Start before a byte is
 // written, and from NewListener.
 //
 // Multipath needs SteadyAttachments above 1 and a PipeAuth (PSK, DeferredPSK with
-// Conn.SetJoinSecret, or Exporter); a session whose first pipe is not on the secure
+// Conn.Security().SetJoinSecret, or Exporter); a session whose first pipe is not on the secure
 // carrier has join keys only once its host declared that pipe end to end
-// (PipeAuth.EndToEnd or Conn.DeclareEndToEnd). Every added pipe uses the Join
+// (PipeAuth.EndToEnd or Conn.Security().DeclareEndToEnd). Every added pipe uses the Join
 // handshake. A process restored from a snapshot MUST reseed its random source before
 // any Join: repeated random output can repeat a Reply's nonce, which replays an old
 // confirmation and reuses record keys.
 //
 // # Time
 //
-// Config.ClockDomain (nil is the process default) supplies session time,
+// Config.Runtime.ClockDomain (nil is the process default) supplies session time,
 // including deadlines, RTT, rate estimates, controller waits and protocol
 // linger. The listener uses it for admission, carrier setup, split pairing,
 // the first record and Join. OfferConfig and SessionConfig may inherit the listener's

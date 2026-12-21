@@ -60,7 +60,7 @@ func TestSplitBoundPrincipals(t *testing.T) {
 			defer func() { _ = l.Close() }()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			p, err := (Split{Client: srv.Client(), URL: srv.URL}).Pipe(ctx)
+			p, err := (Split{Client: srv.Client(), URL: srv.URL}).Dial(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -106,7 +106,7 @@ func TestAdmissionMoreHTTP(t *testing.T) {
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
 	defer srv.Close()
-	p, err := Streaming{Client: srv.Client(), URL: srv.URL}.Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := Streaming{Client: srv.Client(), URL: srv.URL}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +281,7 @@ func TestAdmittedValueSplit(t *testing.T) {
 	defer hs.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p, err := Split{Client: hs.Client(), URL: hs.URL}.Pipe(ctx)
+	p, err := Split{Client: hs.Client(), URL: hs.URL}.Dial(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +322,7 @@ func TestAdmittedValueExchange(t *testing.T) {
 	defer hs.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p, err := xc.exchange(hs.Client(), hs.URL).Pipe(ctx)
+	p, err := xc.exchange(hs.Client(), hs.URL).Dial(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,8 +383,8 @@ func TestListenerStatsIdentity(t *testing.T) {
 		carrierio.Linger(0):     make(chan struct{}, 1),
 	}}
 	scfg := mpConfig()
-	scfg.ClockDomain = zmux.NewClockDomain(clock)
-	lst := mustNewListener(&zmux.ListenerConfig{FirstRecordTimeout: statsFirstRecordTimeout, HandshakeTimeout: statsHandshakeTimeout, Config: scfg})
+	scfg.Runtime.ClockDomain = zmux.NewClockDomain(clock)
+	lst := mustNewListener(&zmux.ListenerConfig{Limits: zmux.ListenerLimits{FirstRecordTimeout: statsFirstRecordTimeout, HandshakeTimeout: statsHandshakeTimeout}, Config: scfg})
 	defer func() { _ = lst.Close() }()
 	hh, err := NewHandler(lst, nil)
 	if err != nil {
@@ -441,7 +441,7 @@ func TestListenerStatsIdentity(t *testing.T) {
 
 	// A session and a join over TCP.
 	nc, done := dial()
-	c, err := zmux.Client(dctx, nc, mpConfig())
+	c, err := zmux.Start(dctx, zmux.NetPipe(nc), zmux.RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestListenerStatsIdentity(t *testing.T) {
 	check(done, true)
 
 	// A split bootstrap: two carriers, one input.
-	sp, err := Split{Client: srv.Client(), URL: srv.URL}.Pipe(dctx)
+	sp, err := Split{Client: srv.Client(), URL: srv.URL}.Dial(dctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,7 +575,7 @@ func TestAdmissionEveryHTTPEntry(t *testing.T) {
 	}
 	ex := newExHandler(t, lst, nil, &exCfg{PSK: make([]byte, 32)})
 	defer func() { _ = ex.Close() }()
-	srv := httptest.NewServer(&Mux{Stream: hh, Exchange: ex})
+	srv := httptest.NewServer(testMux(t, nil, Routes{Stream: hh, Exchange: ex}))
 	defer srv.Close()
 	dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
 	defer dcancel()
@@ -584,17 +584,17 @@ func TestAdmissionEveryHTTPEntry(t *testing.T) {
 		dcancel()
 		dctx, dcancel = context.WithTimeout(ctx, 2*time.Second) //nolint:fatcontext // replaces dctx from ctx, does not nest
 	}
-	if p, err := (Streaming{Client: srv.Client(), URL: srv.URL + "/streaming"}).Pipe(dctx, zmux.DirectionBidirectional); err == nil {
+	if p, err := (Streaming{Client: srv.Client(), URL: srv.URL + "/streaming"}).Dial(dctx, zmux.DirectionBidirectional); err == nil {
 		_, _ = zmux.Start(dctx, p, zmux.RoleClient, mpConfig())
 	}
 	expect("/streaming")
 	fresh()
-	if p, err := (Split{Client: srv.Client(), URL: srv.URL + "/split"}).Pipe(dctx); err == nil {
+	if p, err := (Split{Client: srv.Client(), URL: srv.URL + "/split"}).Dial(dctx); err == nil {
 		_, _ = zmux.Start(dctx, p, zmux.RoleClient, mpConfig())
 	}
 	expect("/split")
 	fresh()
-	if p, err := (&exCfg{PSK: make([]byte, 32)}).exchange(srv.Client(), srv.URL+"/exchange").Pipe(dctx); err == nil {
+	if p, err := (&exCfg{PSK: make([]byte, 32)}).exchange(srv.Client(), srv.URL+"/exchange").Dial(dctx); err == nil {
 		_, _ = zmux.Start(dctx, p, zmux.RoleClient, mpConfig())
 	}
 	expect("/exchange")

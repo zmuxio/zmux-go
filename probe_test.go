@@ -25,7 +25,7 @@ func pipeStat(t *testing.T, p *Pipe) PipeStats {
 
 func TestProbeOptionsValidation(t *testing.T) {
 	for _, j := range []float64{1, 1.5, math.NaN()} {
-		c := &Config{Liveness: Liveness{ProbeJitter: j}}
+		c := &Config{Scheduling: Scheduling{Liveness: Liveness{ProbeJitter: j}}}
 		if _, err := c.coreConfig(core.RoleInitiator, core.RoleInitiator); !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("session ProbeJitter %v: %v", j, err)
 		}
@@ -35,7 +35,7 @@ func TestProbeOptionsValidation(t *testing.T) {
 		set  float64
 		want float64
 	}{{0, 0.25}, {-1, 0}, {-0.1, 0}, {0.3, 0.3}} {
-		cfg := &Config{Liveness: Liveness{ProbeJitter: c.set, ProbeInterval: 20 * time.Second}}
+		cfg := &Config{Scheduling: Scheduling{Liveness: Liveness{ProbeJitter: c.set, ProbeInterval: 20 * time.Second}}}
 		cc, err := cfg.coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if err != nil {
 			t.Errorf("session ProbeJitter %v: %v", c.set, err)
@@ -90,9 +90,9 @@ func TestProbesDoNotKeepSessionAlive(t *testing.T) {
 	t.Parallel()
 	cfg := func(keep time.Duration) *Config {
 		c := mpConfig()
-		c.MaxIdleTimeout = 3 * time.Second
-		c.Liveness.KeepAlivePeriod = keep
-		c.Liveness.ProbeInterval = time.Second
+		c.Timeouts.MaxIdleTimeout = 3 * time.Second
+		c.Scheduling.Liveness.KeepAlivePeriod = keep
+		c.Scheduling.Liveness.ProbeInterval = time.Second
 		return c
 	}
 	t.Run("idle", func(t *testing.T) {
@@ -107,7 +107,7 @@ func TestProbesDoNotKeepSessionAlive(t *testing.T) {
 			synctest.Sleep(2500 * time.Millisecond)
 			var pings uint64
 			for _, c := range []*Conn{e.client, e.server} {
-				for _, st := range c.PipeStats() {
+				for _, st := range c.Observation().PipeStats() {
 					pings += st.PingsSent
 				}
 			}
@@ -133,7 +133,7 @@ func TestProbesDoNotKeepSessionAlive(t *testing.T) {
 			e := newMemMPEnv(t, cfg(time.Second), cfg(-1))
 			p := e.addPipe(t, PipeOptions{})
 			pings := func() (n uint64) {
-				for _, st := range e.client.PipeStats() {
+				for _, st := range e.client.Observation().PipeStats() {
 					n += st.PingsSent
 				}
 				return n
@@ -155,8 +155,8 @@ func TestNextBatchFProbeAnsweredOnSamePair(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config := func() *Config {
 			c := mpConfig()
-			c.MaxIdleTimeout = -1
-			c.Liveness.KeepAlivePeriod = -1
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness.KeepAlivePeriod = -1
 			return c
 		}
 		env := newMemMPEnv(t, config(), config())
@@ -206,9 +206,9 @@ func TestProbeThroughShaperNotSuspect(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		c := mpConfig()
-		c.Liveness.ProbeInterval = time.Second
-		c.Liveness.ProbeJitter = -1
-		c.Liveness.SuspectFloor = 50 * time.Millisecond
+		c.Scheduling.Liveness.ProbeInterval = time.Second
+		c.Scheduling.Liveness.ProbeJitter = -1
+		c.Scheduling.Liveness.SuspectFloor = 50 * time.Millisecond
 		e := newMemMPEnv(t, c, mpConfig())
 		var plans atomic.Int64
 		mustSetShaper(t, e.client, func(ShapedPipe) shaping.Shaper { return delayCounter{delay: 400 * time.Millisecond, plans: &plans} }, nil)

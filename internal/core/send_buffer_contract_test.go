@@ -131,7 +131,7 @@ func TestMinimumCopyReclassified(t *testing.T) {
 	if room, err := s.WritableRoom(st); room != 0 || err != nil {
 		t.Fatal("not temporary", room, err)
 	}
-	w := s.WaitWriteRoom(st, nil)
+	w := waitCopy(s, st)
 	if w == nil || !b.SetLimit(1) || !budgetReleased(w.Done()) {
 		t.Fatal("missing reclassification")
 	}
@@ -141,7 +141,7 @@ func TestMinimumCopyReclassified(t *testing.T) {
 	if _, err := s.WritableRoom(st); !errors.Is(err, ErrMemoryBudget) {
 		t.Fatal(err)
 	}
-	if s.WaitWriteRoom(st, nil) != nil || b.waiters != nil {
+	if waitCopy(s, st) != nil || b.waiters != nil {
 		t.Fatal("impossible registered")
 	}
 	b.Release(1)
@@ -163,12 +163,12 @@ func TestExclusiveTransfer(t *testing.T) {
 	dst := cfg.Budget
 	before := dst.Used()
 	buf.Ref()
-	if buf.move(s.sendMemory) {
+	if buf.move(s.sendMemory, 0) {
 		t.Fatal("moved aliased root")
 	}
 	buf.Unref()
 	failed := NewBudget(2047)
-	if buf.move(newBudgetAllowance(failed, 0)) || failed.Used() != 0 || other.Used() != 2048 || buf.memory.Load() != src {
+	if buf.move(newBudgetAllowance(failed, 0), 0) || failed.Used() != 0 || other.Used() != 2048 || buf.memory.Load() != src {
 		t.Fatal("failed grant changed owners")
 	}
 	dst.SetLimit(before)
@@ -177,7 +177,7 @@ func TestExclusiveTransfer(t *testing.T) {
 		t.Fatal(n, err, buf.Refs(), other.Snapshot(), s.Memory())
 	}
 	st.snd.q.drop()
-	if !buf.move(src) || other.Used() != 2048 || s.Memory().LiveUniqueBacking != 0 {
+	if !buf.move(src, 0) || other.Used() != 2048 || s.Memory().LiveUniqueBacking != 0 {
 		t.Fatal("reverse transfer")
 	}
 }
@@ -198,10 +198,11 @@ func TestTransferWaitQuotesRemainingView(t *testing.T) {
 	if !b.TryCharge(sendBlockCharge - 2048) {
 		t.Fatal("competitor")
 	}
-	if n, err := s.WriteChunk(st, buf.B, buf, false); n != 0 || err != nil {
+	var wait WriteWait
+	if n, err := wait.Write(s, st, buf.B, buf, nil); n != 0 || err != nil {
 		t.Fatal(n, err)
 	}
-	w := s.WaitWriteRoom(st, buf)
+	w := wait.Register(s, st, nil, false)
 	if w == nil {
 		t.Fatal("missing transfer wait")
 	}
@@ -332,4 +333,150 @@ func TestGapChargesSharedSegments(t *testing.T) {
 	if len(g.refs) != 0 {
 		t.Fatal("root retained after final release")
 	}
+}
+
+func TestWriteIndexPriceAndRetry(t *testing.T) {
+	s := capacitySession()
+	b := NewBudget(1 << 20)
+	s.cfg.Budget = b
+	s.sendMemory = newBudgetAllowance(b, 0)
+	st := s.newStream(true, true)
+	q := &st.snd.q
+	defer q.drop()
+	root := newBacking(s.sendMemory, 1)
+	if root == nil {
+		t.Fatal("no backing")
+	}
+	defer root.Unref()
+	for range inlineSegments - 1 {
+		if n, err := s.WriteChunk(st, root.B, root, false); n != 1 || err != nil {
+			t.Fatal(n, err)
+		}
+	}
+	index := q.indexGrowth(1)
+	if index == 0 || !b.SetLimit(b.Used()+index-1) {
+		t.Fatal("index setup")
+	}
+	var wait WriteWait
+	if n, err := wait.Write(s, st, root.B, root, nil); n != 0 || err != nil || wait.need != index {
+		t.Fatal(n, err, wait)
+	}
+	w := wait.Register(s, st, nil, false)
+	defer w.Cancel()
+	if !b.SetLimit(b.Limit()+1) || !w.Claim() {
+		t.Fatal("missing index offer")
+	}
+	if n, err := wait.Write(s, st, root.B, root, nil); n != 1 || err != nil || b.Used() != b.Limit() {
+		t.Fatal(n, err, b.Snapshot())
+	}
+}
+
+func TestTemporaryIndexPeak(t *testing.T) {
+	s := capacitySession()
+	b := NewBudget(sendBlockCharge)
+	s.cfg.Budget = b
+	s.sendMemory = newBudgetAllowance(b, 0)
+	st := s.newStream(true, true)
+	root := newBacking(s.sendMemory, 1)
+	if root == nil {
+		t.Fatal("no backing")
+	}
+	defer root.Unref()
+	defer st.snd.q.drop()
+	for range inlineSegments - 1 {
+		if n, err := s.WriteChunk(st, root.B, root, false); n != 1 || err != nil {
+			t.Fatal(n, err)
+		}
+	}
+	var wait WriteWait
+	if n, err := wait.Writable(s, st); n != 0 || err != nil || wait.need <= b.Limit() || wait.minimum != sendBlockCharge {
+		t.Fatal(n, err, wait)
+	}
+	w := wait.Register(s, st, nil, true)
+	defer w.Cancel()
+	if w.Ready() || !b.SetLimit(b.Limit()-1) || !w.Ready() || w.Claim() {
+		t.Fatal("wrong minimum after shrink")
+	}
+}
+
+func TestLogicalBypass(t *testing.T) {
+	s := capacitySession()
+	s.cfg.SendBuffer = 4 * smallHeld
+	old, young, filler := s.newStream(true, true), s.newStream(true, true), s.newStream(true, true)
+	young.snd.q.end, filler.snd.q.end = smallHeld, smallHeld+1
+	s.syncUnsent(young)
+	s.syncUnsent(filler)
+	var w WriteWait
+	const need = 2 * smallHeld
+	if n, _, err := s.prefix(old, need, need, pin{}, true, &w); n != 0 || err != nil || w.Register(s, old, nil, false) != nil {
+		t.Fatal(n, err, w)
+	}
+	if ok, err := s.TryWriteAll(young, []byte{1}); !ok || err != nil {
+		t.Fatal("first bypass", ok, err)
+	}
+	defer young.snd.q.drop()
+	if ok, err := s.TryWriteAll(young, []byte{2}); ok || err != nil || s.directionRoom(young) == 0 {
+		t.Fatal("second bypass", ok, err)
+	}
+	other := s.newStream(true, true)
+	if s.queueRoom(other) != smallHeld {
+		t.Fatal("independent floor blocked")
+	}
+	s.EndWaitWrite(old)
+	if ok, err := s.TryWriteAll(young, []byte{3}); !ok || err != nil {
+		t.Fatal("cancel failed to release shared room", ok, err)
+	}
+}
+
+func TestBatchCursorFunding(t *testing.T) {
+	s := capacitySession()
+	b := NewBudget(1 << 20)
+	s.cfg.Budget = b
+	s.sendMemory = newBudgetAllowance(b, 0)
+	st := s.newStream(true, true)
+	q := &st.snd.q
+	defer q.drop()
+	root := newBacking(s.sendMemory, 1)
+	if root == nil {
+		t.Fatal("no backing")
+	}
+	defer root.Unref()
+	for range inlineSegments - 1 {
+		if n, err := s.WriteChunk(st, root.B, root, false); n != 1 || err != nil {
+			t.Fatal(n, err)
+		}
+	}
+	index := q.indexGrowth(1)
+	if index == 0 || !b.TryCharge(1<<16) || !b.SetLimit(b.Used()+index-1) {
+		t.Fatal(index)
+	}
+	defer b.Release(1 << 16)
+	batch := Batch{segs: []bseg{{ext: root.B, pin: pin{rb: root, raw: true}}, {ext: []byte{2}}}, n: 2}
+	var cur BatchCursor
+	var wait WriteWait
+	var old *BudgetWait
+	for i, cost := range []uint64{index, uint64(q.budget.blockPlan().charge)} {
+		if err := s.WriteBatch(st, &batch, &cur, &wait); err != nil || cur.Written != i || wait.need != cost {
+			t.Fatal(i, err, cur, wait, cost)
+		}
+		old = wait.Register(s, st, old, false)
+		if !b.SetLimit(b.Used()+cost) || !old.Claim() {
+			t.Fatal(i, b.Snapshot())
+		}
+	}
+	defer old.Recycle()
+	if err := s.WriteBatch(st, &batch, &cur, &wait); err != nil || cur.Written != 2 || st.snd.appWritten != inlineSegments+1 {
+		t.Fatal(err, cur, st.snd.appWritten)
+	}
+}
+
+func (q *sendQ) write(p []byte) { q.writeBlocks(p, false) }
+func (q *sendQ) writeBlocks(p []byte, all bool) int {
+	minimum := 1
+	if all {
+		minimum = len(p)
+	}
+	n := q.copyPrefix(len(p), minimum, true)
+	q.appendCopy(p[:n])
+	return n
 }

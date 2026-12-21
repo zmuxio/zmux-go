@@ -34,7 +34,7 @@ func wantPreambleErr(t *testing.T, err error, lim uint64) {
 // Setters refuse a preamble above the peer's limit and keep the old one.
 func TestPreambleSetterLimit(t *testing.T) {
 	s, _ := preambleSession(t, 100)
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestPreambleSetterLimit(t *testing.T) {
 // Before the peer's parameters are known the floor applies.
 func TestPreambleSetterFloor(t *testing.T) {
 	s := New(DefaultConfig(), 0)
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestPreambleSetterFloor(t *testing.T) {
 // stream, locally: nothing of it is sent and the session goes on.
 func TestPreambleLimitShrinks(t *testing.T) {
 	s, p := preambleSession(t, 4096)
-	big, err := s.OpenStream(true)
+	big, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestPreambleLimitShrinks(t *testing.T) {
 	if _, err := s.PinID(big); err == nil {
 		t.Fatal("PinID succeeded")
 	}
-	ok, err := s.OpenStream(true)
+	ok, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestPreambleLimitShrinks(t *testing.T) {
 func TestPreambleGreaseFits(t *testing.T) {
 	s, _ := preambleSession(t, 64)
 	s.greaseFirst = true
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestPreambleRecordCap(t *testing.T) {
 	s, p := preambleSession(t, rec-32)
 	s.peerMaxRecord = rec << 3
 	p.out.lanes[0].info.MaxRecord = rec
-	big, err := s.OpenStream(true)
+	big, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestPreambleRecordCap(t *testing.T) {
 		t.Fatalf("preambleMax %d", lim)
 	}
 	wantPreambleErr(t, s.SetOpenInfo(big, make([]byte, rec-31)), lim)
-	ok, err := s.OpenStream(true)
+	ok, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

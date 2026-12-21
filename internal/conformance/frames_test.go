@@ -1,3 +1,5 @@
+//go:build zmux_interop
+
 package conformance
 
 import (
@@ -383,15 +385,21 @@ func (c *encodeCtx) encodeFrame(b []byte, f map[string]any) []byte {
 		}
 		return b
 	case "PIPE_QUALITY":
-		entries := f["entries"].([]any)
-		b = wire.AppendPipeQualityHeader(b, getU(f, "batch_sequence"), len(entries))
+		entries, _ := f["entries"].([]any)
+		losses, _ := f["losses"].([]any)
+		var deliveryTable, lossTable []byte
 		for _, v := range entries {
 			e := v.(map[string]any)
-			b = wire.AppendQualityEntry(b, wire.QualityEntry{PipeID: getU(e, "pipe"),
+			deliveryTable = wire.AppendQualityEntry(deliveryTable, wire.QualityEntry{PipeID: getU(e, "pipe"),
 				Interval: getU(e, "interval_us"), Delay: getU(e, "report_delay_us"), Delivered: getU(e, "delivered"),
-				Load: getU(e, "load"), HasLoss: getU(e, "flags")&1 != 0, Sent: getU(e, "sent"), Lost: getU(e, "lost")})
+				Load: getU(e, "load")})
 		}
-		return b
+		for _, v := range losses {
+			e := v.(map[string]any)
+			lossTable = wire.AppendQualityLoss(lossTable, wire.QualityLoss{PipeID: getU(e, "pipe"),
+				Interval: getU(e, "interval_us"), Delay: getU(e, "delay_us"), Sent: getU(e, "sent"), Lost: getU(e, "lost")})
+		}
+		return wire.AppendPipeQuality(b, getU(f, "batch_sequence"), len(entries), deliveryTable, len(losses), lossTable)
 	case "PIPE_LANE":
 		return wire.AppendPipeLane(b, hexb(f["lane_key"]), getU(f, "pipe"), getU(f, "lane"))
 	case "PIPE_PING":
@@ -491,17 +499,17 @@ func frameObj(f *wire.Frame) map[string]any {
 			o["ack_time"] = f.AckTime
 		}
 	case wire.KindPipeQuality:
-		var entries []any
+		entries, losses := []any{}, []any{}
 		it := f.QualityEntries()
 		for e, ok := it.Next(); ok; e, ok = it.Next() {
-			m := map[string]any{"pipe": e.PipeID, "interval_us": e.Interval, "report_delay_us": e.Delay,
-				"delivered": e.Delivered, "load": e.Load, "flags": uint64(0)}
-			if e.HasLoss {
-				m["flags"], m["sent"], m["lost"] = uint64(1), e.Sent, e.Lost
-			}
-			entries = append(entries, m)
+			entries = append(entries, map[string]any{"pipe": e.PipeID, "interval_us": e.Interval, "report_delay_us": e.Delay,
+				"delivered": e.Delivered, "load": e.Load})
 		}
-		o["batch_sequence"], o["entries"] = f.Seq, entries
+		for l, ok := it.NextLoss(); ok; l, ok = it.NextLoss() {
+			losses = append(losses, map[string]any{"pipe": l.PipeID, "interval_us": l.Interval, "delay_us": l.Delay,
+				"sent": l.Sent, "lost": l.Lost})
+		}
+		o["batch_sequence"], o["entries"], o["losses"] = f.Seq, entries, losses
 	case wire.KindPipeLane:
 		o["lane_key"], o["pipe"], o["lane"] = hex.EncodeToString(f.LaneKey), f.PipeID, f.Lane
 	case wire.KindPipeAbandon:

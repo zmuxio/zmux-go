@@ -21,7 +21,7 @@ const earlyReadLimit = 512 << 10
 // earlyIn holds what a server stream received before its connection's
 // handshake completed: exactly its 0-RTT bytes, since 1-RTT data cannot be
 // read before. zmux reads the stream only once the handshake completed
-// (zmux.EarlyServerCarrier); read then delivers these bytes first, and
+// (adapter.EarlyServerCarrier); read then delivers these bytes first, and
 // the stream itself after them.
 type earlyIn struct {
 	budget    *zmux.ListenerAdapter

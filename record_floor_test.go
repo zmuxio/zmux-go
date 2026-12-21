@@ -36,13 +36,13 @@ func TestCloseReasonCutAtCharacterBoundary(t *testing.T) {
 			defer cancel()
 			ch := make(chan *Conn, 1)
 			go func() {
-				s, err := Server(ctx, b, &Config{})
+				s, err := Start(ctx, NetPipe(b), RoleServer, &Config{})
 				if err != nil {
 					s = nil
 				}
 				ch <- s
 			}()
-			client, err := Client(ctx, a, &Config{})
+			client, err := Start(ctx, NetPipe(a), RoleClient, &Config{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -160,7 +160,7 @@ func TestMultipathAtRecordFloor(t *testing.T) {
 	if _, err := cli.AddPipe(ctx, capped(dial(), sealedFloorCap), PipeOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.AdvanceEpoch(); err != nil {
+	if err := cli.Security().AdvanceEpoch(); err != nil {
 		t.Fatal(err)
 	}
 	waitEpochCommit(t, cli, srv)
@@ -170,19 +170,21 @@ func TestMultipathAtRecordFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitTestAttachment(t, ctx, joined, srv)
-	if cli.Epoch() != 1 || srv.Epoch() != 1 {
-		t.Fatalf("committed epochs: client %d, server %d", cli.Epoch(), srv.Epoch())
+	if cli.Security().Epoch() != 1 || srv.Security().Epoch() != 1 {
+		t.Fatalf("committed epochs: client %d, server %d", cli.Security().Epoch(), srv.Security().Epoch())
 	}
-	cli.SetScheduler(SchedulerSpreadRoundRobin())
+	if err := cli.Tuning().SetScheduler(DirectionSendOnly, SchedulerSpreadRoundRobin()); err != nil {
+		t.Fatal(err)
+	}
 	for _, pair := range [][2]*Conn{{cli, srv}, {srv, cli}} {
 		from, to := pair[0], pair[1]
 		const n = 2 << 20
-		st, err := from.OpenStreamSync(ctx)
+		st, err := from.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		go func() { _, _ = st.Write(make([]byte, n)); _ = st.Close() }()
-		rs, err := to.AcceptStream(ctx)
+		rs, err := to.AcceptBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -190,19 +192,19 @@ func TestMultipathAtRecordFloor(t *testing.T) {
 			t.Fatalf("read %d, %v", len(b), err)
 		}
 	}
-	if m := cli.ConnectionState().MaxDatagramPayload; m <= 0 || m >= MinMaxRecord {
+	if m := cli.MaxDatagramPayload(); m <= 0 || m >= MinMaxRecord {
 		t.Fatalf("MaxDatagramPayload %d", m)
-	} else if err := cli.SendDatagram(make([]byte, m)); err != nil {
+	} else if err := cli.TrySendDatagram(make([]byte, m), DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []*Conn{cli, srv} {
-		for i, ps := range c.PipeStats() {
+		for i, ps := range c.Observation().PipeStats() {
 			if ps.RecordsSent == 0 || ps.BytesSent > ps.RecordsSent*uint64(sealedFloorCap+2) {
 				t.Fatalf("pipe %d: %d bytes in %d records", i, ps.BytesSent, ps.RecordsSent)
 			}
 		}
-		if c.ConnectionStats().DatagramsDroppedSend != 0 {
-			t.Fatalf("datagrams dropped: %+v", c.ConnectionStats())
+		if c.Stats().DatagramsDroppedSend != 0 {
+			t.Fatalf("datagrams dropped: %+v", c.Stats())
 		}
 	}
 }

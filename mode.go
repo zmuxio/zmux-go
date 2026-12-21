@@ -44,13 +44,13 @@ func (k CarrierKind) String() string {
 
 // Candidate registers a carrier opener and its capabilities in one domain.
 type Candidate struct {
-	Open        CarrierOpener
-	ID          CandidateID
-	CacheKey    string
-	Variant     string
-	Attachments []AttachmentSpec
-	Tier        uint64
-	Kind        CarrierKind
-	Standby     bool
-	CanStart    bool
+	Opener   CarrierOpener
+	ID       CandidateID
+	CacheKey string
+	Variant  string
+	Layout   []AttachmentSpec
+	Tier     uint64
+	Kind     CarrierKind
+	Standby  bool
+	CanStart bool
 }

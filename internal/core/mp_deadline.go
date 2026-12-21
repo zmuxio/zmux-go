@@ -35,6 +35,7 @@ type pathClock struct {
 // refreshPathTopology runs on membership or direction state changes. Those
 // changes can advance another attachment's last-direction deadline.
 func (s *Session) refreshPathTopology() {
+	s.refreshDatagramCeiling()
 	if s.mp == nil {
 		return
 	}

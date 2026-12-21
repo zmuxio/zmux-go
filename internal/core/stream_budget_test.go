@@ -14,12 +14,12 @@ func TestStreamSendBudgetIsDgramStreamSize(t *testing.T) {
 	s.peer.MaxStreamDataBidiRem = 1 << 20
 	s.loc[0].limit = 10
 	s.cfg.DgramStreamSize = 10
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {
-		if err := s.SendDatagram(st, 0, []byte("abcd")); err != nil {
+		if err := s.TrySendDatagram(st, 0, []byte("abcd"), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -27,7 +27,7 @@ func TestStreamSendBudgetIsDgramStreamSize(t *testing.T) {
 	if len(f.queue) != 2 || f.bytes != 8 || s.stats.DatagramsDroppedSend != 1 {
 		t.Fatalf("queue %d, bytes %d, dropped %d", len(f.queue), f.bytes, s.stats.DatagramsDroppedSend)
 	}
-	if err := s.SendDatagram(st, 0, make([]byte, 30)); err != nil {
+	if err := s.TrySendDatagram(st, 0, make([]byte, 30), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f = s.dg.flows[st]
@@ -36,7 +36,7 @@ func TestStreamSendBudgetIsDgramStreamSize(t *testing.T) {
 	}
 	// Session datagrams are bound only by the session limits.
 	for range 3 {
-		if err := s.SendDatagram(nil, 0, []byte("abcd")); err != nil && !errors.Is(err, ErrNotNegotiated) {
+		if err := s.TrySendDatagram(nil, 0, []byte("abcd"), DatagramOptions{}, s.Now()); err != nil && !errors.Is(err, ErrNotNegotiated) {
 			t.Fatal(err)
 		}
 	}

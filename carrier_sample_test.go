@@ -43,7 +43,7 @@ type carrierTestWriter struct {
 func (*carrierTestWriter) Write(p []byte) (int, error) { return len(p), nil }
 func (*carrierTestWriter) Close() error                { return nil }
 func (w *carrierTestWriter) CarrierSampler() *carrierstats.Sampler {
-	return carrierstats.For(w, w.source, func(w *carrierTestWriter) carrierstats.Readout {
+	return carrierstats.For(w, carrierstats.Source(w.source), func(w *carrierTestWriter) carrierstats.Readout {
 		return carrierstats.Readout{Known: w.known}
 	})
 }
@@ -70,10 +70,10 @@ func TestPipeStatsTCPCarrier(t *testing.T) {
 			t.Fatal("bootstrap carrier sample absent")
 		}
 		got := st.CarrierSample
-		if got.Source != carrierstats.TCPSource || got.Generation != 0 || got.Direction != CarrierOutbound {
+		if got.Source != CarrierSource(carrierstats.TCPSource) || got.Generation != 0 || got.Direction != CarrierOutbound {
 			t.Fatalf("bootstrap sample = %+v", got)
 		}
-		all := c.PipeStats()
+		all := c.Observation().PipeStats()
 		if len(all) != 1 || all[0].CarrierSample == nil || all[0].CarrierSample.CarrierID != got.CarrierID {
 			t.Fatalf("bulk sample = %+v", all)
 		}

@@ -26,7 +26,7 @@ func TestQMuxInteropClient(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c, err := Client(ctx, nc, &Config{EnableDatagrams: true})
+	c, err := Start(ctx, NetPipe(nc), RoleClient, &Config{EnableDatagrams: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestQMuxInteropServer(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c, err := Server(ctx, nc, &Config{EnableDatagrams: true})
+	c, err := Start(ctx, NetPipe(nc), RoleServer, &Config{EnableDatagrams: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func qmuxCommand(t *testing.T, ctx context.Context, c *Conn, cmd string, body []
 // uniReport reads the next unidirectional stream the peer opens.
 func uniReport(t *testing.T, ctx context.Context, c *Conn) string {
 	t.Helper()
-	rs, err := c.AcceptUniStream(ctx)
+	rs, err := c.AcceptUni(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,36 +86,36 @@ func qmuxScript(t *testing.T, ctx context.Context, c *Conn, p *testpeer.Process)
 	}
 	// Our reset reaches the peer with the bytes delivered before it.
 	{
-		st, _ := c.OpenStreamSync(ctx)
+		st, _ := c.OpenBi(ctx)
 		_, _ = st.Write([]byte("count\nabc"))
 		st.SetReliableBoundary()
-		st.CancelWrite(0x3fffffff)
+		st.Reset(0x3fffffff)
 		// With reset_stream_at the bytes before the reset are counted too.
 		if r := uniReport(t, ctx, c); r != "reset:1073741823" && !strings.HasPrefix(r, "reset:1073741823:") {
 			t.Fatalf("reset report: %q", r)
 		}
-		st.CancelRead(0)
+		st.Stop(0)
 	}
 	if r := qmuxCommand(t, ctx, c, "stop:9", nil); r != "stopped" {
 		t.Fatalf("stop: %q", r)
 	}
 	// Our STOP_SENDING stops the peer's flood.
 	{
-		st, _ := c.OpenStreamSync(ctx)
+		st, _ := c.OpenBi(ctx)
 		_, _ = st.Write([]byte("flood\n"))
 		_ = st.Close()
 		buf := make([]byte, 4096)
 		if _, err := io.ReadAtLeast(st, buf, 2048); err != nil {
 			t.Fatal(err)
 		}
-		st.CancelRead(12)
+		st.Stop(12)
 		if r := uniReport(t, ctx, c); r != "stopped:12" {
 			t.Fatalf("flood: %q", r)
 		}
 	}
 	// The peer's reset.
 	{
-		st, _ := c.OpenStreamSync(ctx)
+		st, _ := c.OpenBi(ctx)
 		_, _ = st.Write([]byte("reset:33\n"))
 		_ = st.Close()
 		_, err := io.ReadAll(st)
@@ -126,7 +126,7 @@ func qmuxScript(t *testing.T, ctx context.Context, c *Conn, p *testpeer.Process)
 	}
 	// Streams the peer opens.
 	go func() {
-		st, err := c.AcceptStream(ctx)
+		st, err := c.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
@@ -144,20 +144,20 @@ func qmuxScript(t *testing.T, ctx context.Context, c *Conn, p *testpeer.Process)
 		t.Fatalf("uni: %q", r)
 	}
 	// Unidirectional echo and datagrams.
-	us, _ := c.OpenUniStreamSync(ctx)
+	us, _ := c.OpenUni(ctx)
 	_, _ = us.Write([]byte("ue"))
 	_ = us.Close()
 	if r := uniReport(t, ctx, c); r != "ue" {
 		t.Fatalf("uni echo: %q", r)
 	}
-	if err := c.SendDatagram([]byte("dg")); err != nil {
+	if err := c.TrySendDatagram([]byte("dg"), DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if d, err := c.ReceiveDatagram(ctx); err != nil || string(d) != "dg" {
 		t.Fatalf("datagram: %q %v", d, err)
 	}
 	// QX_PING round trip.
-	if _, err := c.Ping(ctx); err != nil {
+	if _, err := c.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if r := qmuxCommand(t, ctx, c, "close:42:bye", nil); r != "closing" {

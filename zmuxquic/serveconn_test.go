@@ -66,7 +66,11 @@ func TestServeConnDialled(t *testing.T) {
 	}
 	q1 := connect(ctx)
 	defer func() { _ = q1.CloseWithError(0, "") }()
-	c, err := Client(ctx, q1, mpConfig())
+	openedPipe, err := OpenPipe(ctx, q1, zmux.OpenRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +86,7 @@ func TestServeConnDialled(t *testing.T) {
 	sctx, scancel := context.WithCancel(ctx)
 	q2 := connect(sctx)
 	defer func() { _ = q2.CloseWithError(0, "") }()
-	pio, err := ConnPipe(ctx, q2)
+	pio, err := OpenPipe(ctx, q2, zmux.OpenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +98,7 @@ func TestServeConnDialled(t *testing.T) {
 		t.Fatal(err)
 	}
 	echo(t, c, s, 1<<16)
-	if n := len(s.PipeStats()); n != 2 {
+	if n := len(s.Observation().PipeStats()); n != 2 {
 		t.Fatalf("server: %d pipes, want 2", n)
 	}
 	// Stop only the listener while a further stream on q2 is in setup.
@@ -191,7 +195,7 @@ func TestQUICFirstReservationEndsWithServeScope(t *testing.T) {
 			}
 			defer func() { _ = peer.CloseWithError(0, "") }()
 			clk := timeshim.NewFake(time.Now())
-			l := mustNewListener(&zmux.ListenerConfig{HandshakeTimeout: time.Second, MaxPending: 1, Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}})
+			l := mustNewListener(&zmux.ListenerConfig{Limits: zmux.ListenerLimits{HandshakeTimeout: time.Second, MaxPending: 1}, Config: &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}}})
 			setup, stop := context.WithCancel(ctx)
 			service, err := AdoptConn(setup, l, peer)
 			if err != nil {
@@ -245,9 +249,9 @@ func TestLaneFirstRecordAfterHandshake(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			clk := timeshim.NewFake(time.Unix(1, 0))
-			cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}
+			cfg := &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}}
 			const handshake = 10 * time.Second
-			l := mustNewListener(&zmux.ListenerConfig{Config: cfg, FirstRecordTimeout: time.Second, HandshakeTimeout: handshake})
+			l := mustNewListener(&zmux.ListenerConfig{Config: cfg, Limits: zmux.ListenerLimits{FirstRecordTimeout: time.Second, HandshakeTimeout: handshake}})
 			defer func() { _ = l.Close() }()
 			x, y := net.Pipe()
 			defer func() { _ = y.Close() }()

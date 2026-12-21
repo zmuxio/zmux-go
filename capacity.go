@@ -8,15 +8,15 @@ import (
 )
 
 // Directions is a set of local directions.
-type Directions = core.Directions
+type Directions core.Directions
 
 const (
 	// Send is the local outbound direction.
-	Send = core.DirectionSend
+	Send = Directions(core.DirectionSend)
 	// Receive is the local inbound direction.
-	Receive = core.DirectionReceive
+	Receive = Directions(core.DirectionReceive)
 	// Both includes both local directions.
-	Both = core.DirectionBoth
+	Both = Directions(core.DirectionBoth)
 )
 
 // CapacitySnapshot reports the session's locally enforced capacity and
@@ -25,18 +25,19 @@ type CapacitySnapshot struct {
 	BindingGeneration, TargetRevision uint64
 	Changed                           <-chan struct{}
 	Members                           []MemberSnapshot
-	Limits                            CapacityLimits
-	Openers                           int
-	Observed                          uint64
-	PolicyRevision                    uint64
-	AuthGeneration                    uint64
-	Envelope                          int
-	OwnAttachments                    int
-	PeerAttachments                   int
-	Reserved                          int
-	LocalCarriers                     int
-	PendingPeerJoins                  int
-	AuthorizingPeerJoins              int
+	// Limits reports effective values. Edit Membership.SessionPolicy to retain automatic limits.
+	Limits               CapacityLimits
+	Openers              int
+	Observed             uint64
+	PolicyRevision       uint64
+	AuthGeneration       uint64
+	Envelope             int
+	OwnAttachments       int
+	PeerAttachments      int
+	Reserved             int
+	LocalCarriers        int
+	PendingPeerJoins     int
+	AuthorizingPeerJoins int
 	// Held counts the held attachments (PipeUpdate.Hold), which cover no
 	// direction.
 	Held     int
@@ -47,7 +48,8 @@ type CapacitySnapshot struct {
 
 // Capacity atomically observes capacity and subscribes to changes future
 // callers can use to refresh that snapshot.
-func (c *Conn) Capacity() (CapacitySnapshot, error) {
+func (view Membership) Capacity() (CapacitySnapshot, error) {
+	c := view.c
 	var v CapacitySnapshot
 	if !c.ok() {
 		return v, net.ErrClosed
@@ -82,12 +84,13 @@ type MemberSnapshot struct {
 }
 
 // MemberOf resolves a currently indexed PipeID to its whole member.
-func (c *Conn) MemberOf(pipe PipeID) (MemberID, error) {
+func (view Membership) MemberOf(pipe PipeID) (MemberID, error) {
+	c := view.c
 	if !c.ok() {
 		return 0, net.ErrClosed
 	}
 	var id MemberID
-	c.peek(func() { id = c.s.MemberOf(uint64(pipe)) })
+	c.peek(func() { id = MemberID(c.s.MemberOf(uint64(pipe))) })
 	if id == 0 {
 		return 0, ErrUnknownMember
 	}
@@ -106,8 +109,9 @@ func (c *Conn) capacityLocked() CapacitySnapshot {
 	p := c.s.SessionPolicy()
 	v.Observed, v.Changed = c.s.WatchCapacity()
 	v.PolicyRevision, v.AuthGeneration = p.Revision, c.s.AuthGeneration()
-	v.Required = c.s.RequiredDirections()
-	v.Covered, v.Stable = c.s.Coverage(nil)
+	v.Required = Directions(c.s.RequiredDirections())
+	covered, stable := c.s.Coverage(nil)
+	v.Covered, v.Stable = Directions(covered), Directions(stable)
 	v.Held = c.s.HeldAttachments()
 	v.OwnAttachments, v.PeerAttachments, v.Reserved, v.Envelope = c.s.ProtocolCapacity()
 	v.LocalCarriers = c.s.CarrierCount()
@@ -117,13 +121,13 @@ func (c *Conn) capacityLocked() CapacitySnapshot {
 	v.Limits = CapacityLimits{
 		SteadyAttachments: p.Limits.SteadyAttachments,
 		JoinHeadroom:      new(p.Limits.JoinHeadroom),
-		LocalCarriers:     p.Limits.LocalCarriers,
+		LocalCarriers:     c.s.CarrierLimit(),
 		PendingPeerJoins:  p.Limits.PendingPeerJoins,
 	}
 	physical := directionLossView{local: make(map[CarrierID]*CarrierLoss), peer: c.s.ReceiveCarrierLosses()}
 	for _, member := range c.s.Members(nil) {
-		m := MemberSnapshot{Rotate: member.Rotate, ID: member.ID, Candidate: CandidateID(member.Candidate),
-			Expected: member.Expected, Covered: member.Covered, Stable: member.Stable,
+		m := MemberSnapshot{Rotate: member.Rotate, ID: MemberID(member.ID), Candidate: CandidateID(member.Candidate),
+			Expected: Directions(member.Expected), Covered: Directions(member.Covered), Stable: Directions(member.Stable),
 			Complete: member.Complete, Draining: member.Draining, Attachments: member.Attachments, Held: member.Held,
 			JoinedAt: c.clk.wall(member.JoinedAt), Pipes: make([]PipeID, len(member.Pipes))}
 		for i, id := range member.Pipes {
@@ -134,3 +138,5 @@ func (c *Conn) capacityLocked() CapacitySnapshot {
 	}
 	return v
 }
+
+func (x Directions) String() string { return core.Directions(x).String() }

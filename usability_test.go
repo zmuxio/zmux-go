@@ -41,39 +41,39 @@ func TestOwnershipOnFailure(t *testing.T) {
 		name  string
 	}{
 		{name: "invalid config", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Client(ctx, nc, &Config{JoinTimeout: -1})
+			_, err := Start(ctx, NetPipe(nc), RoleClient, &Config{Timeouts: Timeouts{JoinTimeout: -1}})
 			return err
 		}},
 		{name: "short PSK", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Client(ctx, nc, &Config{PipeAuth: PipeAuth{PSK: []byte{1}}})
+			_, err := Start(ctx, NetPipe(nc), RoleClient, &Config{Multipath: MultipathConfig{PipeAuth: PipeAuth{PSK: []byte{1}}}})
 			return err
 		}},
 		{name: "static and deferred PSK", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Client(ctx, nc, &Config{PipeAuth: PipeAuth{PSK: psk, DeferredPSK: true}})
+			_, err := Start(ctx, NetPipe(nc), RoleClient, &Config{Multipath: MultipathConfig{PipeAuth: PipeAuth{PSK: psk, DeferredPSK: true}}})
 			return err
 		}},
 		{name: "multipath without a source", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Client(ctx, nc, &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}})
+			_, err := Start(ctx, NetPipe(nc), RoleClient, &Config{Multipath: MultipathConfig{SteadyAttachments: 2}})
 			return err
 		}},
 		{name: "resume without a source", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Client(ctx, nc, &Config{ResumeTimeout: time.Second})
+			_, err := Start(ctx, NetPipe(nc), RoleClient, &Config{Multipath: MultipathConfig{ResumeTimeout: time.Second}})
 			return err
 		}},
 		{name: "EndToEnd only", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Client(ctx, nc, &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: PipeAuth{EndToEnd: true}})
+			_, err := Start(ctx, NetPipe(nc), RoleClient, &Config{Multipath: MultipathConfig{SteadyAttachments: 2, PipeAuth: PipeAuth{EndToEnd: true}}})
 			return err
 		}},
 		{name: "Server with SteadyAttachments", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Server(ctx, nc, &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: PipeAuth{PSK: psk}})
+			_, err := Start(ctx, NetPipe(nc), RoleServer, &Config{Multipath: MultipathConfig{SteadyAttachments: 2, PipeAuth: PipeAuth{PSK: psk}}})
 			return err
 		}},
 		{name: "Server with ResumeTimeout", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Server(ctx, nc, &Config{ResumeTimeout: time.Second, PipeAuth: PipeAuth{PSK: psk}})
+			_, err := Start(ctx, NetPipe(nc), RoleServer, &Config{Multipath: MultipathConfig{ResumeTimeout: time.Second, PipeAuth: PipeAuth{PSK: psk}}})
 			return err
 		}},
 		{name: "RoleAuto with SteadyAttachments", start: func(ctx context.Context, nc net.Conn) error {
-			_, err := Start(ctx, NetPipe(nc), RoleAuto, &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: PipeAuth{PSK: psk}})
+			_, err := Start(ctx, NetPipe(nc), RoleAuto, &Config{Multipath: MultipathConfig{SteadyAttachments: 2, PipeAuth: PipeAuth{PSK: psk}}})
 			return err
 		}},
 	} {
@@ -107,7 +107,7 @@ func secureTestPipe(nc net.Conn) PipeIO {
 // Multipath uses the secure carrier's secret after Establish.
 func TestSecureFirstPipeIgnoresConfiguredSource(t *testing.T) {
 	for _, auth := range []PipeAuth{{}, {EndToEnd: true}, {PSK: make([]byte, 16), Exporter: true}, {PSK: []byte{1}}, {PSK: []byte{1}, DeferredPSK: true, Exporter: true}} {
-		cfg := &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 2}}, PipeAuth: auth, ReturnBeforeEstablished: true}
+		cfg := &Config{Multipath: MultipathConfig{SteadyAttachments: 2, PipeAuth: auth}, Security: SecurityConfig{EarlyData: EarlyData{ReturnBeforeEstablished: true}}}
 		cc, err := cfg.coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if err != nil {
 			t.Fatal(err)
@@ -124,7 +124,7 @@ func TestSecureFirstPipeIgnoresConfiguredSource(t *testing.T) {
 				t.Errorf("configured secret source survived Establish: %+v", got.Local.SecretFlags)
 			}
 		})
-		if err := c.SetJoinSecret(make([]byte, 16)); !errors.Is(err, ErrInvalidConfig) {
+		if err := c.Security().SetJoinSecret(make([]byte, 16)); !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("SetJoinSecret on secure bootstrap: %v", err)
 		}
 		_ = b.Close()
@@ -141,7 +141,7 @@ func TestNewListenerInvalid(t *testing.T) {
 	}{
 		{name: "long InstanceID", cfg: ListenerConfig{InstanceID: make([]byte, MaxInstanceIDLen+1)}},
 		{name: "negative count", cfg: ListenerConfig{Backlog: -1}},
-		{name: "invalid session Config", cfg: ListenerConfig{Config: &Config{JoinTimeout: -1}}},
+		{name: "invalid session Config", cfg: ListenerConfig{Config: &Config{Timeouts: Timeouts{JoinTimeout: -1}}}},
 		{name: "invalid Admission", cfg: ListenerConfig{Admission: &Admission{}}},
 		{name: "invalid WrapPipe", cfg: ListenerConfig{WrapPipe: invalidWrapper{}}},
 	} {
@@ -201,7 +201,7 @@ func TestJoinPendingText(t *testing.T) {
 
 // rejectPolicy sets a decision and rejects the look.
 
-// Contained panics of host callbacks reach Config.Logger.
+// Contained panics of host callbacks reach Config.Hooks.Logger.
 func TestLoggerContainedPanics(t *testing.T) {
 	rec := &logRecorder{}
 	l := slog.New(rec)

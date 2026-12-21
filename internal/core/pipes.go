@@ -25,8 +25,9 @@ const (
 type CarrierInfo struct {
 	ReceiveCarrier  carrierstats.CarrierID
 	CounterSampler  *carrierstats.Sampler
-	CarrierIdentity any    // comparable actual outbound connection identity
-	FateDomain      string // host-attested independent outbound domain
+	CounterStart    carrierstats.Observation // CounterSampler's sample at attachment
+	CarrierIdentity any                      // comparable actual outbound connection identity
+	FateDomain      string                   // host-attested independent outbound domain
 	Liveness        PipeLiveness
 	// MaxRecord bounds the record size locally; 0: no bound.
 	MaxRecord int
@@ -237,6 +238,7 @@ type outLane struct {
 	closeSent        bool
 	closeDone        bool // the batch with CONNECTION_CLOSE was written (CloseHandedOff)
 	shut             bool
+	streamWrite      bool          // current carrier batch contains STREAM data or FIN
 	writing          bool          // a write call is in progress (since stallAt)
 	placementWaiting bool          // a different writer placed work here while this batch was in flight
 	log              historyLog    // multipath retention

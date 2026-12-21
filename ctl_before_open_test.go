@@ -12,12 +12,12 @@ import (
 )
 
 // Control frames of a local stream queued before its opening STREAM
-// frame (STOP_SENDING after CancelRead, MAX_STREAM_DATA after
+// frame (STOP_SENDING after Stop, MAX_STREAM_DATA after
 // SetReceiveWindow) wait for it and carry the stream's own ID: stream 0
 // stays untouched and the session lives, for either opener.
 func TestStreamCtlBeforeOpen(t *testing.T) {
 	for _, opener := range []string{"responder", "initiator"} {
-		for _, op := range []string{"CancelRead", "SetReceiveWindow"} {
+		for _, op := range []string{"Stop", "SetReceiveWindow"} {
 			t.Run(opener+"/"+op, func(t *testing.T) {
 				leakcheck.Check(t)
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -25,14 +25,14 @@ func TestStreamCtlBeforeOpen(t *testing.T) {
 				a, b := net.Pipe()
 				c, s := pair(t, a, b, nil, nil)
 				// Stream 0, the initiator's first.
-				cs, err := c.OpenStreamSync(ctx)
+				cs, err := c.OpenBi(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if _, err := cs.Write([]byte("hello")); err != nil {
 					t.Fatal(err)
 				}
-				ss, err := s.AcceptStream(ctx)
+				ss, err := s.AcceptBi(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -44,12 +44,12 @@ func TestStreamCtlBeforeOpen(t *testing.T) {
 				if opener == "initiator" {
 					o, peer = c, s
 				}
-				ns, err := o.OpenStream()
+				ns, err := o.TryOpenBi()
 				if err != nil {
 					t.Fatal(err)
 				}
-				if op == "CancelRead" {
-					ns.CancelRead(7)
+				if op == "Stop" {
+					ns.Stop(7)
 				} else {
 					_ = ns.SetReceiveWindow(1<<20, 1<<20)
 				}
@@ -57,17 +57,17 @@ func TestStreamCtlBeforeOpen(t *testing.T) {
 					t.Fatal(err)
 				}
 				_ = ns.Close()
-				ps, err := peer.AcceptStream(ctx)
+				ps, err := peer.AcceptBi(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if testStreamID(t, ps) == 0 || testStreamID(t, ps) != testStreamID(t, ns) {
-					t.Fatalf("peer stream %d, opener's %d", testStreamID(t, ps), testStreamID(t, ns))
+				if testPinID(t, ps) == 0 || testPinID(t, ps) != testPinID(t, ns) {
+					t.Fatalf("peer stream %d, opener's %d", testPinID(t, ps), testPinID(t, ns))
 				}
 				if got, err := io.ReadAll(ps); err != nil || string(got) != "grant" {
 					t.Fatalf("read %q, %v", got, err)
 				}
-				if op == "CancelRead" {
+				if op == "Stop" {
 					// The STOP_SENDING reached this stream: its writer
 					// learns it.
 					var stop *StreamError

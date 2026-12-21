@@ -27,7 +27,7 @@ func mustSetShaper(t testing.TB, c *Conn, f ShaperFactory, budget func() shaping
 	if f != nil || budget != nil {
 		policy = &ShapingPolicy{Factory: f, Budget: budget}
 	}
-	if err := c.SetShaper(policy); err != nil {
+	if err := c.Shaping().SetShaper(policy); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -77,7 +77,7 @@ func localLimits(name string, a shaping.Account) shaping.Limits {
 
 // shapingAccount is the session's reading of the account name.
 func shapingAccount(c *Conn, name string) shaping.AccountMeters {
-	return c.ShapingReadings().Accounts[name]
+	return c.Shaping().Readings().Accounts[name]
 }
 
 // recConn captures writes from the beginning of the byte stream. A start mark
@@ -177,8 +177,8 @@ func shapedPair(t *testing.T, cfg *Config, server bool) (*Conn, *Conn, *recConn)
 	a, b := net.Pipe()
 	rc := &recConn{Conn: a}
 	cfg = cfg.Clone()
-	cfg.ClockDomain = NewClockDomain(timeshim.Real)
-	peer := &Config{ClockDomain: cfg.ClockDomain}
+	cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+	peer := &Config{Runtime: RuntimeConfig{ClockDomain: cfg.Runtime.ClockDomain}}
 	var c, s *Conn
 	if server {
 		c, s = pair(t, b, rc, peer, cfg)
@@ -194,7 +194,7 @@ func shapedPair(t *testing.T, cfg *Config, server bool) (*Conn, *Conn, *recConn)
 // are installed under fundedBudget.
 func fundedShapePair(t *testing.T, limits shaping.Limits, server bool, baseline int) (*Conn, *Conn, *recConn) {
 	t.Helper()
-	c, peer, rc := shapedPair(t, &Config{ShapingLimits: limits}, server)
+	c, peer, rc := shapedPair(t, &Config{Shaping: ShapingConfig{Limits: limits}}, server)
 	transfer(t, c, peer, baseline)
 	synctest.Wait()
 	return c, peer, rc
@@ -204,7 +204,7 @@ func fundedShapePair(t *testing.T, limits shaping.Limits, server bool, baseline 
 func transfer(t *testing.T, c, s *Conn, n int) {
 	t.Helper()
 	data := bytes.Repeat([]byte{7}, n)
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func transfer(t *testing.T, c, s *Conn, n int) {
 		_ = st.Close()
 	}()
 	ctx := t.Context()
-	in, err := s.AcceptStream(ctx)
+	in, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +305,7 @@ func TestShapingRecords(t *testing.T) {
 						t.Fatalf("record of %d wire bytes, %d trailing zero bytes", w, zeros[i])
 					}
 				}
-				st := c.ShapingStats()
+				st := c.Shaping().Stats()
 				consumed := shapingAccount(c, "ongoing").ConsumedBytes
 				if v.clamped && st.Clamped == 0 || v.padding && consumed == 0 {
 					t.Fatalf("stats %+v", st)
@@ -335,7 +335,7 @@ func TestShapingInjectZmuxPeer(t *testing.T) {
 		}), func() shaping.Budget { return withCover(fundedBudget(), cover) })
 		waitTestSignal(t, done, "padding injections")
 		synctest.Wait()
-		st := c.ShapingStats()
+		st := c.Shaping().Stats()
 		sizes, zeros := rc.records(false)
 		pad := 0
 		for i := range sizes {
@@ -361,7 +361,7 @@ func TestShapingProfileAppliesFeasibleRate(t *testing.T) {
 		}, nil)
 		transfer(t, c, peer, 50000)
 		synctest.Wait()
-		if stats := c.ShapingStats(); stats.RuntimeReasons[shaping.ReasonUnsupportedCapability] != 0 || stats.MaxAddedDelay > shaping.Lightweight().MaxAddedDelay {
+		if stats := c.Shaping().Stats(); stats.RuntimeReasons[shaping.ReasonUnsupportedCapability] != 0 || stats.MaxAddedDelay > shaping.Lightweight().MaxAddedDelay {
 			t.Fatalf("feasible rate gate: %+v", stats)
 		}
 	})
@@ -376,7 +376,7 @@ func TestShapingDelayResumes(t *testing.T) {
 		}), nil)
 		transfer(t, c, s, 10000)
 		synctest.Wait()
-		if got := c.ShapingMeters().MaxAddedDelay; got != 2*time.Millisecond {
+		if got := c.Shaping().Meters().MaxAddedDelay; got != 2*time.Millisecond {
 			t.Fatalf("Lightweight added delay = %v, want 2 ms", got)
 		}
 	})
@@ -410,7 +410,7 @@ func TestShapingTimerAndReplace(t *testing.T) {
 		}
 		want(shaping.EventStart)
 		want(shaping.EventTimer)
-		if err := c.SetShaper(nil); err != nil {
+		if err := c.Shaping().SetShaper(nil); err != nil {
 			t.Fatal(err)
 		}
 		want(shaping.EventReplaced)
@@ -422,7 +422,7 @@ func TestShapingFault(t *testing.T) {
 		c, s, _ := shapedPair(t, nil, false)
 		mustSetShaper(t, c, planShaper(func(*shaping.RecordPlan) { panic("x") }), nil)
 		transfer(t, c, s, 1000)
-		if st := c.ShapingStats(); st.Faults != 1 {
+		if st := c.Shaping().Stats(); st.Faults != 1 {
 			t.Fatalf("stats %+v", st)
 		}
 	})
@@ -475,7 +475,7 @@ func TestShapingExactSize(t *testing.T) {
 				}
 				// MaxLen stays effective under the profile: each boundary is
 				// priced as a split, never refused as a capability.
-				st := c.ShapingStats()
+				st := c.Shaping().Stats()
 				if st.RuntimeReasons[shaping.ReasonUnsupportedCapability] != 0 {
 					t.Fatal("a record split was refused as unsupported")
 				}
@@ -532,7 +532,7 @@ func TestShapingHugePadding(t *testing.T) {
 			func(p *shaping.RecordPlan) { p.PadTo, p.Pad = 300, math.MaxInt },
 			func(p *shaping.RecordPlan) { p.PadTo, p.PadMultiple = 300, math.MaxInt },
 		} {
-			c, s, rc := shapedPair(t, &Config{ShapingLimits: coverLimits(shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20})}, false)
+			c, s, rc := shapedPair(t, &Config{Shaping: ShapingConfig{Limits: coverLimits(shaping.Account{Ceiling: 1 << 20, Initial: 1 << 20})}}, false)
 			mustSetShaper(t, c, planShaper(f), nil)
 			rc.start()
 			transfer(t, c, s, 100)
@@ -549,31 +549,31 @@ func TestShapingHugePadding(t *testing.T) {
 	})
 }
 
-// SetShapingLimits before a shaper is installed bounds it once installed;
+// SetLimits before a shaper is installed bounds it once installed;
 // an invalid value changes nothing; concurrent calls are safe.
 func TestSetShapingLimits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, s, rc := shapedPair(t, nil, false)
-		if err := c.SetShapingLimits(coverLimits(shaping.Account{Ceiling: 0, PerMB: shaping.MaxAccountRate + 1})); !errors.Is(err, ErrInvalidConfig) {
+		if err := c.Shaping().SetLimits(coverLimits(shaping.Account{Ceiling: 0, PerMB: shaping.MaxAccountRate + 1})); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("ppm above 10^6: %v", err)
 		}
-		if !reflect.DeepEqual(c.ShapingLimits(), shaping.Limits{}) {
+		if !reflect.DeepEqual(c.Shaping().Limits(), shaping.Limits{}) {
 			t.Fatal("an invalid value changed the limits")
 		}
 		want := coverLimits(shaping.Account{Ceiling: 4096, Initial: 4096})
-		if err := c.SetShapingLimits(want); err != nil {
+		if err := c.Shaping().SetLimits(want); err != nil {
 			t.Fatal(err)
 		}
-		if got := c.ShapingLimits(); !reflect.DeepEqual(got, want) {
-			t.Fatalf("limits %+v", c.ShapingLimits())
+		if got := c.Shaping().Limits(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("limits %+v", c.Shaping().Limits())
 		}
 		var wg sync.WaitGroup
 		for range 4 {
 			wg.Go(func() {
 				for range 50 {
-					_ = c.SetShapingLimits(want)
-					_ = c.ShapingLimits()
-					_ = c.ShapingStats()
+					_ = c.Shaping().SetLimits(want)
+					_ = c.Shaping().Limits()
+					_ = c.Shaping().Stats()
 				}
 			})
 		}
@@ -646,7 +646,7 @@ func TestReleaseAdmitsSplit(t *testing.T) {
 				// The receiver can read FIN before the sender reports the
 				// carrier prefix that settles the grant.
 				synctest.Wait()
-				st, burst := c.ShapingStats(), shapingAccount(c, "burst")
+				st, burst := c.Shaping().Stats(), shapingAccount(c, "burst")
 				switch {
 				case !released && (st.RecordSplits != 0 || st.RecordSplitsRejected == 0):
 					t.Fatalf("without a release: %+v", st)
@@ -665,7 +665,7 @@ func TestClearedShapingChargesNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ccfg, scfg := mpConfig(), mpConfig()
 		for _, x := range []*Config{ccfg, scfg} {
-			x.PeerQuality = true
+			x.Scheduling.PeerQuality = true
 		}
 		e := newMemMPEnv(t, ccfg, scfg)
 		c, s := e.client, e.server
@@ -675,7 +675,7 @@ func TestClearedShapingChargesNothing(t *testing.T) {
 		transfer(t, c, s, 20000)
 		transfer(t, s, c, 20000)
 		for _, x := range []*Conn{c, s} {
-			if err := x.SetShaper(nil); err != nil {
+			if err := x.Shaping().SetShaper(nil); err != nil {
 				t.Fatal(err)
 			}
 		}

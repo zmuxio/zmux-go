@@ -32,3 +32,13 @@ func tcpMinRTT(fd uintptr) (time.Duration, bool) {
 func (tcpInfo) countsUnsent() bool { return false }
 
 func tcpUnsent(uintptr) (uint64, bool) { return 0, false }
+
+func tcpUnread(fd uintptr) int {
+	const fionread = 0x4004667f
+	var n int32
+	var returned uint32
+	if syscall.WSAIoctl(syscall.Handle(fd), fionread, nil, 0, (*byte)(unsafe.Pointer(&n)), 4, &returned, nil, 0) != nil {
+		return 0
+	}
+	return int(max(n, 0))
+}

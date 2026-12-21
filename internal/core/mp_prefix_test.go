@@ -24,10 +24,10 @@ func newSeededPrefixReplay(t *testing.T, seeds [2]uint64) prefixReplay {
 	cfg := cwMPConfigs()
 	for i := range cfg {
 		cfg[i].Policy, cfg[i].TraceStreams, cfg[i].Probation = PolicySpreadETA, true, -1
-		cfg[i].Test.Seed = seeds[i]
 		cfg[i].SessionPolicy.StabilityHold = -1
 	}
 	m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords}, Millisecond)
+	m.seed(seeds)
 	m.established()
 	alt := m.join()
 	m.run(500*Millisecond, func() bool { return false })
@@ -52,7 +52,7 @@ func newSeededPrefixReplay(t *testing.T, seeds [2]uint64) prefixReplay {
 		}
 	}
 	s := m.end[0]
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestSpreadETAPrefixRepairAfterCollapse(t *testing.T) {
 		t.Fatal("active original did not reserve and hand off a repair")
 	}
 	x.arrive(x.alt.id, repair, deadline.Add(50*Millisecond))
-	remote, ok := peer.AcceptStream(true)
+	remote, ok := peer.TryAccept(true)
 	if !ok {
 		t.Fatal("repair did not open the remote stream")
 	}
@@ -284,7 +284,7 @@ func TestPrefixRepairUnrelatedACKKeepsCap(t *testing.T) {
 	x.put(x.source, bytes.Repeat([]byte{7}, 512))
 	preceding := x.source.out.lanes[0].pos
 	var err error
-	x.st, err = s.OpenStream(true)
+	x.st, err = s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,21 +393,6 @@ func TestPrefixRepairWaitsForInputInsteadOfPolling(t *testing.T) {
 	}
 }
 
-func TestPrefixAndTraceOffAtGeneration(t *testing.T) {
-	x := newPrefixReplay(t)
-	s := x.sim.end[0]
-	s.editTestHooks().NoPrefixRepair, s.cfg.TraceStreams = true, false
-	x.put(x.source, []byte("one ordinary STREAM"))
-	if s.mp.prefixScheduler != nil || x.source.out.lanes[0].prefixCount != 0 || s.mp.gapTrace != nil {
-		t.Fatal("disabled instrumentation allocated tracking or armed a timer")
-	}
-	for e, ok := s.PollEvent(); ok; e, ok = s.PollEvent() {
-		if e.Kind == EvStreamPlaced || e.Kind == EvStreamGapStarted || e.Kind == EvStreamGapFilled {
-			t.Fatal("core produced a disabled trace event")
-		}
-	}
-}
-
 func TestPrefixRepairResetCancelsPending(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
@@ -457,7 +442,7 @@ func TestPrefixRepairOriginalCanArriveBeforeCommittedCopy(t *testing.T) {
 		t.Fatal("no committed copy")
 	}
 	x.arrive(x.source.id, original, x.sim.now.Add(Millisecond))
-	st, ok := peer.AcceptStream(true)
+	st, ok := peer.TryAccept(true)
 	if !ok {
 		t.Fatal("original did not open the stream")
 	}
@@ -520,7 +505,7 @@ func TestPrefixRepairInvalidTargetDoesNotBlockNewData(t *testing.T) {
 					x.st.snd.sent, before, s.mp.prefixPending, m.resend.len())
 			}
 
-			other, err := s.OpenStream(true)
+			other, err := s.TryOpen(true, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

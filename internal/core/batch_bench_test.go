@@ -16,7 +16,7 @@ func BenchmarkPollSmallWrites(b *testing.B) {
 	s.conn.sendMax = 1 << 62
 	var sts []*Stream
 	for range 16 {
-		st, _ := s.OpenStream(true)
+		st, _ := s.TryOpen(true, nil, nil)
 		sts = append(sts, st)
 	}
 	data := make([]byte, 100)

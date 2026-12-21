@@ -25,12 +25,12 @@ func (c *panicTimerClock) AfterFunc(d time.Duration, f func()) timeshim.Timer {
 func TestSessionDrivePanicDuringCompletion(t *testing.T) {
 	clk := &panicTimerClock{Clock: timeshim.NewFake(time.Unix(0, 0))}
 	a, b := tcpPair(t)
-	c, peer := pair(t, a, b, &Config{ClockDomain: NewClockDomain(clk)}, nil)
+	c, peer := pair(t, a, b, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}, nil)
 	pipe, ok := c.Pipe(0)
 	if !ok {
 		t.Fatal("missing bootstrap")
 	}
-	view, err := c.Capacity()
+	view, err := c.Membership().Capacity()
 	if err != nil {
 		t.Fatal(err)
 	}

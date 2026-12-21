@@ -26,9 +26,9 @@ func (h firstRTTHost) writeBootstrapPing(t *testing.T) {
 func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
-			c.PeerQuality = true
-			c.MaxIdleTimeout = -1
-			c.Liveness.ProbeInterval, c.Liveness.KeepAlivePeriod = -1, -1
+			c.Scheduling.PeerQuality = true
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness.ProbeInterval, c.Scheduling.Liveness.KeepAlivePeriod = -1, -1
 		})
 		base := clk.Now()
 		h := newFirstRTTHost(t, cfg, server)
@@ -53,7 +53,7 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 
 		view := func(id PipeID) AttachmentQuality {
 			t.Helper()
-			v, err := c.Capacity()
+			v, err := c.Membership().Capacity()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -69,11 +69,15 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 		}
 
 		write := func(on PipeID, seq, stamp, delivered uint64, loss bool) {
-			msg := wire.AppendPipeQualityHeader(ack(0, stamp, 0), seq, 1)
-			msg = wire.AppendQualityEntry(msg, wire.QualityEntry{PipeID: uint64(p.ID()), Interval: 250_000,
-				Delay: 50_000, Delivered: delivered, Load: 4, HasLoss: loss,
-				Sent: 100, Lost: 0})
-			h.receive(t, on, msg)
+			entry := wire.AppendQualityEntry(nil, wire.QualityEntry{PipeID: uint64(p.ID()), Interval: 250_000,
+				Delay: 50_000, Delivered: delivered, Load: 4})
+			var losses []byte
+			count := 0
+			if loss {
+				count = 1
+				losses = wire.AppendQualityLoss(nil, wire.QualityLoss{PipeID: uint64(p.ID()), Interval: 1_000_000, Delay: 20_000, Sent: 100})
+			}
+			h.receive(t, on, wire.AppendPipeQuality(ack(0, stamp, 0), seq, 1, entry, count, losses))
 		}
 		advance(2 * time.Second)
 		write(0, 2, 1_950_000, 30_000, true)
@@ -151,9 +155,9 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 func TestPeerReceiveQualityWithoutACKIsProjected(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) {
-			c.PeerQuality = true
-			c.MaxIdleTimeout = -1
-			c.Liveness.ProbeInterval, c.Liveness.KeepAlivePeriod = -1, -1
+			c.Scheduling.PeerQuality = true
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness.ProbeInterval, c.Scheduling.Liveness.KeepAlivePeriod = -1, -1
 		})
 		base := clk.Now()
 		h := newFirstRTTHost(t, cfg, server)
@@ -167,12 +171,11 @@ func TestPeerReceiveQualityWithoutACKIsProjected(t *testing.T) {
 		h.receive(t, 0, wire.AppendAckEntry(wire.AppendPipeAckHeader(nil, true, 50_000, 1),
 			wire.AckEntry{Position: p0.BytesSent}))
 		clk.AdvanceTo(base.Add(2 * time.Second))
-		msg := wire.AppendPipeQualityHeader(nil, 1, 1)
-		msg = wire.AppendQualityEntry(msg, wire.QualityEntry{PipeID: uint64(p.ID()), Interval: 250_000,
-			Delay: 50_000, Delivered: 30_000, Load: 4})
+		msg := wire.AppendPipeQuality(nil, 1, 1, wire.AppendQualityEntry(nil, wire.QualityEntry{PipeID: uint64(p.ID()),
+			Interval: 250_000, Delay: 50_000, Delivered: 30_000, Load: 4}), 0, nil)
 		msg = wire.AppendMaxData(msg, 1<<40)
 		h.receive(t, 0, msg)
-		v, err := c.Capacity()
+		v, err := c.Membership().Capacity()
 		if err != nil {
 			t.Fatal(err)
 		}

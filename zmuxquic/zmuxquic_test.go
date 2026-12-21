@@ -50,7 +50,7 @@ func waitTicket(t *testing.T, ctx context.Context, cfg *tls.Config) {
 }
 
 func mpConfig() *zmux.Config {
-	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{Exporter: true, EndToEnd: true}}
+	return &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{Exporter: true, EndToEnd: true}}}
 }
 
 type env struct {
@@ -133,14 +133,14 @@ func echo(t *testing.T, c, s *zmux.Conn, n int) {
 	t.Helper()
 	msg := make([]byte, n)
 	_, _ = rand.Read(msg)
-	teststream.Echo(t, t.Context(), c.OpenStreamSync, s.AcceptStream, msg)
+	teststream.Echo(t, t.Context(), c.OpenBi, s.AcceptBi, msg)
 }
 
 func TestQUICPipeAndLanes(t *testing.T) {
 	e := newEnv(t, mpConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	c, err := Dial(ctx, e.ln.Addr().String(), e.cli, nil, mpConfig())
+	c, err := Connect(ctx, e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,11 +165,11 @@ func TestQUICPipeAndLanes(t *testing.T) {
 	}
 	wg.Wait()
 	var lanes uint64
-	for _, p := range c.PipeStats() {
+	for _, p := range c.Observation().PipeStats() {
 		lanes += p.LanesOut
 	}
 	if lanes < 2 {
-		t.Fatalf("no lanes were opened: %+v", c.PipeStats())
+		t.Fatalf("no lanes were opened: %+v", c.Observation().PipeStats())
 	}
 }
 
@@ -189,7 +189,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 	t.Helper()
 	withAuth := func(cfg *zmux.Config) *zmux.Config {
 		if exporter {
-			cfg.SessionPolicy.Limits.SteadyAttachments, cfg.PipeAuth = 4, zmux.PipeAuth{Exporter: true, EndToEnd: true}
+			cfg.Multipath.SteadyAttachments, cfg.Multipath.PipeAuth = 4, zmux.PipeAuth{Exporter: true, EndToEnd: true}
 		}
 		return cfg
 	}
@@ -202,7 +202,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 		c.Allow0RTT = allow.Load()
 		return c, nil
 	}
-	e := newEnvQUIC(t, "127.0.0.1:0", withAuth(&zmux.Config{EarlyData: zmux.EarlyData{Replayable: true}}), base)
+	e := newEnvQUIC(t, "127.0.0.1:0", withAuth(&zmux.Config{Security: zmux.SecurityConfig{EarlyData: zmux.EarlyData{Replayable: true}}}), base)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	// A first session gets a session ticket and the parameters; it runs on
@@ -212,7 +212,11 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	c, err := Client(ctx, qc, withAuth(&zmux.Config{}))
+	openedPipe, err := OpenPipe(ctx, qc, zmux.OpenRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, withAuth(&zmux.Config{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +225,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 		t.Fatal(err)
 	}
 	echo(t, c, s, 1000)
-	remembered := c.RememberedParameters()
+	remembered := c.Security().RememberedParameters()
 	_ = c.Close()
 	_ = s.Close()
 	_ = c.Wait()
@@ -234,12 +238,12 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 	}
 	// The second uses replayable parameters and a resumed native connection.
 	// Native streams currently wait for handshake completion (upstream race).
-	cfg := withAuth(&zmux.Config{EarlyData: zmux.EarlyData{Replayable: true, Remembered: remembered}})
-	c2, err := Dial(ctx, e.ln.Addr().String(), secondTLS, testQUIC(nil), cfg)
+	cfg := withAuth(&zmux.Config{Security: zmux.SecurityConfig{EarlyData: zmux.EarlyData{Replayable: true, Remembered: remembered}}})
+	c2, err := Connect(ctx, e.ln.Addr().String(), secondTLS, testQUIC(nil), zmux.DialOptions{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := c2.OpenStreamSync(ctx)
+	st, err := c2.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +255,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 	if err != nil {
 		t.Fatal(err)
 	}
-	ss, err := s2.AcceptStream(ctx)
+	ss, err := s2.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +269,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 			t.Fatal(err)
 		}
 		defer func() { _ = jc.CloseWithError(0, "") }()
-		pio, err := ConnPipe(ctx, jc)
+		pio, err := OpenPipe(ctx, jc, zmux.OpenRequest{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -277,7 +281,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 			t.Fatal(err)
 		}
 		echo(t, c2, s2, 1<<10)
-		if n := len(s2.PipeStats()); n != 2 {
+		if n := len(s2.Observation().PipeStats()); n != 2 {
 			t.Fatalf("server has %d pipes", n)
 		}
 	}
@@ -294,8 +298,8 @@ func TestQUICDialZmuxPeer(t *testing.T) {
 		e := newEnv(t, mpConfig())
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		cfg := mpConfig()
-		cfg.EarlyData = zmux.EarlyData{PlainQMux: true, Replayable: replayable}
-		c, err := Dial(ctx, e.ln.Addr().String(), e.cli, nil, cfg)
+		cfg.Security.EarlyData = zmux.EarlyData{PlainQMux: true, Replayable: replayable}
+		c, err := Connect(ctx, e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, cfg)
 		if err != nil {
 			cancel()
 			t.Fatalf("replayable %v: %v", replayable, err)
@@ -358,7 +362,7 @@ func TestQUICPool(t *testing.T) {
 	}
 	echo(t, c, s, 1<<20)
 	for _, endpoint := range []*zmux.Conn{c, s} {
-		stats := endpoint.PipeStats()
+		stats := endpoint.Observation().PipeStats()
 		if len(stats) != 3 {
 			t.Fatalf("%d pipes", len(stats))
 		}
@@ -452,8 +456,8 @@ func waitLaneAck(t *testing.T, ctx context.Context, pipe *zmux.Pipe, progress <-
 // lane, after the peer acknowledges both the primary and the lane header.
 func TestQUICCopyLane(t *testing.T) {
 	conf := mpConfig()
-	conf.MaxLanes = 2
-	conf.CopyBudgetPercent = zmux.Set(100)
+	conf.Multipath.MaxLanes = 2
+	conf.Datagram.CopyBudgetPercent = zmux.Set(100)
 	e := newEnv(t, conf)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -462,7 +466,7 @@ func TestQUICCopyLane(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	p, err := ConnPipe(ctx, qc)
+	p, err := OpenPipe(ctx, qc, zmux.OpenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,12 +489,12 @@ func TestQUICCopyLane(t *testing.T) {
 	sendUrgent := func(tag byte) {
 		t.Helper()
 		teststream.Echo(t, ctx, func(ctx context.Context) (*zmux.Stream, error) {
-			st, err := c.OpenStreamSync(ctx)
+			st, err := c.OpenBi(ctx)
 			if err == nil {
 				st.SetRedundant(true)
 			}
 			return st, err
-		}, s.AcceptStream, bytes.Repeat([]byte{tag}, 4096))
+		}, s.AcceptBi, bytes.Repeat([]byte{tag}, 4096))
 	}
 	sendUrgent(1)
 	waitLaneAck(t, ctx, pipe, reader.progress, 0)
@@ -498,7 +502,7 @@ func TestQUICCopyLane(t *testing.T) {
 	waitLaneAck(t, ctx, pipe, reader.progress, 1)
 
 	reader.holdACK.Store(true)
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +516,7 @@ func TestQUICCopyLane(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatalf("copy lane did not carry redundant data: %v", ctx.Err())
 	}
-	session := c.ConnectionStats().BytesRedundant
+	session := c.Stats().BytesRedundant
 	stats, _ := pipe.Stats()
 	if session == 0 || stats.BytesRedundant < session {
 		t.Fatalf("redundant bytes: session %d, pipe %d", session, stats.BytesRedundant)
@@ -533,7 +537,7 @@ func testQUIC(base *quic.Config) *quic.Config {
 func checkKind(t *testing.T, k zmux.CarrierKind, cs ...*zmux.Conn) {
 	t.Helper()
 	for _, c := range cs {
-		st := c.PipeStats()
+		st := c.Observation().PipeStats()
 		if len(st) == 0 {
 			t.Fatal("no pipes")
 		}
@@ -631,7 +635,7 @@ func TestQUICLanesHonourMaxRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	p, err := ConnPipe(ctx, qc)
+	p, err := OpenPipe(ctx, qc, zmux.OpenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +660,7 @@ func TestQUICLanesHonourMaxRecord(t *testing.T) {
 	}
 	wg.Wait()
 	var lanes uint64
-	for _, ps := range c.PipeStats() {
+	for _, ps := range c.Observation().PipeStats() {
 		lanes += ps.LanesOut
 		// A record is its Size field and at most capRec bytes.
 		if ps.RecordsSent == 0 || ps.BytesSent > ps.RecordsSent*(capRec+2) {
@@ -664,6 +668,6 @@ func TestQUICLanesHonourMaxRecord(t *testing.T) {
 		}
 	}
 	if lanes < 2 {
-		t.Fatalf("no lanes were opened: %+v", c.PipeStats())
+		t.Fatalf("no lanes were opened: %+v", c.Observation().PipeStats())
 	}
 }

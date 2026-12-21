@@ -69,7 +69,7 @@ func TestHandoffPartialRangesOverlapAndRefund(t *testing.T) {
 func TestHandoffDatagramSameBackingAndReplica(t *testing.T) {
 	s, _ := channelSession(t, nil, false)
 	s.loc[0].limit = 10
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

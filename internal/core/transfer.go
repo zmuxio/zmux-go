@@ -49,7 +49,7 @@ func (b *Buf) movable(src, dst *budgetAllowance) bool {
 // Only an exclusive, non-loaned backing can move. Restoring the source
 // allowance also restores any credit that paid for the allocation.
 // No release, pressure event or waiter is published on an aborted move.
-func (b *Buf) move(dst *budgetAllowance) bool {
+func (b *Buf) move(dst *budgetAllowance, index int64) bool {
 	src := b.memory.Load()
 	if !b.movable(src, dst) {
 		return false
@@ -63,7 +63,7 @@ func (b *Buf) move(dst *budgetAllowance) bool {
 	defer src.mu.Unlock()
 	from, to := src.b, dst.b
 	n := int64(cap(b.B))
-	if d < n-math.MaxInt64 {
+	if d < n+index-math.MaxInt64 {
 		return false
 	}
 	token := from.mu.delegate()
@@ -82,7 +82,7 @@ func (b *Buf) move(dst *budgetAllowance) bool {
 	if !b.movable(src, dst) || b.memory.Load() != src {
 		return false
 	}
-	prepaid, private, ok := dst.spendGrant(d, n)
+	prepaid, private, ok := dst.spendGrant(d, n+index)
 	if !ok {
 		return false
 	}
@@ -90,6 +90,6 @@ func (b *Buf) move(dst *budgetAllowance) bool {
 	to.mu.move.Store(token)
 	defer to.mu.move.Store(nil)
 	src.replace(a, a+n, src.floor, src.credit)
-	dst.replaceGrant(d, d-n, dst.floor, dst.credit, prepaid, private)
+	dst.replaceGrant(d, d-n-index, dst.floor, dst.credit, prepaid, private)
 	return true
 }

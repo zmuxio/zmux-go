@@ -42,28 +42,15 @@ func (c Class) String() string {
 	return "Class(?)"
 }
 
-// Classify classifies a request by its head alone, before any body
-// byte is read, by the first of its rules that matches, with the pairing
-// field HeaderPair; Options.Classify does so with the configured one.
-// It is the one classification of every HTTP adapter: NewHandler
-// serves the downlink, uplink and bidirectional classes and Mux
-// dispatches all of them.
-func Classify(r *http.Request) Class { return classifyHTTP(r, HeaderPair) }
-
-// Classify is the package function Classify with o's pairing field
-// (Options.PairField); a nil o classifies as it does.
+// Classify reads only the request head. A nil Options uses HeaderPair.
 func (o *Options) Classify(r *http.Request) Class {
-	return classifyHTTP(r, o.pairField())
-}
-
-// classifyHTTP classifies r, pair being the canonical pairing field.
-func classifyHTTP(r *http.Request, pair string) Class {
+	pair := o.pairField()
 	switch r.Method {
 	case http.MethodGet:
 		switch {
 		case r.ProtoMajor == 1 && headerHasToken(r.Header, "Upgrade", "websocket"):
 			return ClassWebSocket
-		case r.Header.Get(pair) != "":
+		case pairValue(r.Header, pair) != "":
 			return ClassDownlink
 		}
 	case http.MethodConnect:
@@ -82,7 +69,7 @@ func classifyHTTP(r *http.Request, pair string) Class {
 		}
 	case http.MethodPost:
 		switch {
-		case r.Header.Get(pair) != "":
+		case pairValue(r.Header, pair) != "":
 			return ClassUplink
 		case r.ContentLength >= 0:
 			return ClassExchange
@@ -90,6 +77,15 @@ func classifyHTTP(r *http.Request, pair string) Class {
 		return ClassBidirectional
 	}
 	return ClassNone
+}
+
+// pairValue reads the first value, like Header.Get. pairField has
+// already canonicalized the key.
+func pairValue(h http.Header, pair string) string {
+	if vs := h[pair]; len(vs) > 0 {
+		return vs[0]
+	}
+	return ""
 }
 
 // headerHasToken reports whether a comma-separated field of h holds token
@@ -105,16 +101,10 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
-// Mux serves every HTTP carrier kind on one request target:
-// it classifies each request with Options.Classify and hands it to the
-// adapter of its class, which runs its own admission and serves what it
-// does not accept with its own fallback. It adds no behaviour of its own:
-// a request of a class without an adapter, and every request that is not
-// a carrier, goes to Options.Fallback. Options is the one value of
-// the endpoint: make every adapter with the same value (NewHandler,
-// NewExchangeHandler, zmuxws.NewHandler, zmuxh3.HTTP3Handler), so that
-// they classify alike and every request that is not taken reaches the
-// host, with the body bytes the adapter read replayed.
+// Mux classifies each request once. Its Options govern all built-in
+// adapters, including pairing, trusted proxies and fallback. A custom
+// http.Handler receives requests of its configured class directly.
+// Requests without an adapter go to Options.Fallback.
 //
 // Behind a reverse proxy that speaks HTTP/2 to the server without TLS,
 // serve the endpoint with prior-knowledge HTTP/2 enabled, so that
@@ -124,42 +114,68 @@ func headerHasToken(h http.Header, name, token string) bool {
 //	srv.Protocols.SetHTTP1(true)
 //	srv.Protocols.SetUnencryptedHTTP2(true)
 type Mux struct {
-	// Options are the endpoint's HTTP options (nil: the defaults): their
-	// PairField classifies requests and their Next (Options.Fallback)
-	// serves the requests that no adapter takes.
-	Options *Options
-	// Stream serves downlinks, uplinks and bidirectional carriers: the
-	// handler of NewHandler.
-	Stream http.Handler
-	// Exchange serves exchange requests: an *ExchangeHandler.
-	Exchange http.Handler
-	// WebSocket serves WebSocket opening handshakes, such as
-	// zmuxws.NewHandler.
-	WebSocket http.Handler
-	// WebTransport serves WebTransport sessions, such as zmuxh3.NewHandler.
+	o      Options
+	routes [ClassBidirectional + 1]route
+}
+
+type route func(http.ResponseWriter, *http.Request, Class, *Options)
+
+// Routes selects the adapters of a unified endpoint. A nil handler
+// leaves its requests to Options.Fallback.
+type Routes struct {
+	Stream       http.Handler // streaming and both halves of a split carrier
+	Exchange     http.Handler
+	WebSocket    http.Handler
 	WebTransport http.Handler
 }
 
-// ServeHTTP dispatches r by its class.
-func (e *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	var h http.Handler
-	switch e.Options.Classify(r) {
-	case ClassWebSocket:
-		h = e.WebSocket
-	case ClassWebTransport:
-		h = e.WebTransport
-	case ClassDownlink, ClassUplink, ClassBidirectional:
-		h = e.Stream
-	case ClassExchange:
-		h = e.Exchange
-	case ClassNone:
-		// Not a zmux request: the host's handler.
+// NewMux validates and snapshots the endpoint options. Built-in handlers
+// use these options throughout a request. Their standalone options only
+// apply when served directly.
+func NewMux(o *Options, handlers Routes) (*Mux, error) {
+	if err := o.Validate(); err != nil {
+		return nil, err
 	}
-	if h == nil {
-		e.Options.Fallback(w, r)
+	m := new(Mux)
+	if o != nil {
+		m.o = *o
+	}
+	if m.o.PairField != "" {
+		m.o.PairField = m.o.pairField()
+	}
+	stream := bind(handlers.Stream)
+	m.routes[ClassDownlink], m.routes[ClassUplink], m.routes[ClassBidirectional] = stream, stream, stream
+	m.routes[ClassExchange] = bind(handlers.Exchange)
+	m.routes[ClassWebSocket] = bind(handlers.WebSocket)
+	m.routes[ClassWebTransport] = bind(handlers.WebTransport)
+	return m, nil
+}
+
+func bind(h http.Handler) route {
+	switch a := h.(type) {
+	case nil:
+		return nil
+	case interface {
+		serveClass(http.ResponseWriter, *http.Request, Class, *Options)
+	}:
+		return a.serveClass
+	case interface {
+		ServeUpgrade(http.ResponseWriter, *http.Request, *Options)
+	}:
+		return func(w http.ResponseWriter, r *http.Request, _ Class, o *Options) { a.ServeUpgrade(w, r, o) }
+	default:
+		return func(w http.ResponseWriter, r *http.Request, _ Class, _ *Options) { h.ServeHTTP(w, r) }
+	}
+}
+
+// ServeHTTP dispatches r by its class.
+func (m *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	class := m.o.Classify(r)
+	if serve := m.routes[class]; serve != nil {
+		serve(w, r, class, &m.o)
 		return
 	}
-	h.ServeHTTP(w, r)
+	m.o.Fallback(w, r)
 }
 
 // pairField returns the canonical request field of o's pairing (HeaderPair

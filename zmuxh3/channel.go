@@ -1,42 +1,6 @@
 package zmuxh3
 
-import (
-	"net/http"
-
-	"github.com/zmuxio/zmux-go/internal/carrierstats"
-	"github.com/zmuxio/zmux-go/zmuxhttp"
-	"github.com/zmuxio/zmux-go/zmuxquic/streamio"
-)
-
-// HTTP3Handler publishes the connection's carrier statistics for streaming
-// requests. The server must set ConnContext to QUICConnContext. The
-// classification uses the options of the wrapped zmuxhttp handler.
-func HTTP3Handler(h http.Handler, o *zmuxhttp.Options) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		state := quicInContext(r.Context())
-		if class := o.Classify(r); state.qc != nil &&
-			(class == zmuxhttp.ClassDownlink || class == zmuxhttp.ClassUplink || class == zmuxhttp.ClassBidirectional) {
-			w = &h3CarrierWriter{ResponseWriter: w, state: state}
-		}
-		h.ServeHTTP(w, r)
-	})
-}
-
-type h3CarrierWriter struct {
-	http.ResponseWriter
-	state quicState
-}
-
-func (w *h3CarrierWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-func (w *h3CarrierWriter) PhysicalCarrier() any {
-	if w.state.qc != nil {
-		return w.state.qc
-	}
-	return nil
-}
-
-// CarrierSampler is for internal use by zmux modules.
-func (w *h3CarrierWriter) CarrierSampler() *carrierstats.Sampler { return w.state.CarrierSampler() }
+import "github.com/zmuxio/zmux-go/zmuxquic/streamio"
 
 // ---- WebTransport ----
 

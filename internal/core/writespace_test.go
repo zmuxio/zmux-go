@@ -16,7 +16,7 @@ func lentSession(t *testing.T) (*Session, *Pipe, *Stream) {
 	s.peer.MaxStreamDataBidiRem = 1 << 62
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 62
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

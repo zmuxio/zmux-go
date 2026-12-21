@@ -12,16 +12,16 @@ import (
 )
 
 // sessions returns a client and a server session over an in-memory carrier.
-func sessions(ctx context.Context, ccfg, scfg *zmux.Config) (client, server *zmux.Conn, err error) {
+func sessions(ctx context.Context, ccfg *zmux.Config) (client, server *zmux.Conn, err error) {
 	a, b := net.Pipe()
 	ch := make(chan error, 1)
 	srv := make(chan *zmux.Conn, 1)
 	go func() {
-		s, err := zmux.Server(ctx, b, scfg)
+		s, err := zmux.Start(ctx, zmux.NetPipe(b), zmux.RoleServer, nil)
 		srv <- s
 		ch <- err
 	}()
-	client, err = zmux.Client(ctx, a, ccfg)
+	client, err = zmux.Start(ctx, zmux.NetPipe(a), zmux.RoleClient, ccfg)
 	server = <-srv
 	if serr := <-ch; err == nil {
 		err = serr
@@ -50,14 +50,14 @@ func closeBoth(a, b *zmux.Conn) {
 func ExampleStreamConn() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	client, server, err := sessions(ctx, nil, nil)
+	client, server, err := sessions(ctx, nil)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
 	defer closeBoth(client, server)
 	go func() {
-		st, err := server.AcceptStream(ctx)
+		st, err := server.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
@@ -65,7 +65,7 @@ func ExampleStreamConn() {
 		_ = st.Close()
 	}()
 
-	st, err := client.OpenStreamSync(ctx)
+	st, err := client.OpenBi(ctx)
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -91,14 +91,14 @@ func ExampleStreamConn() {
 func ExampleStreamError() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	client, server, err := sessions(ctx, nil, nil)
+	client, server, err := sessions(ctx, nil)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
 	defer closeBoth(client, server)
 
-	st, err := client.OpenStreamSync(ctx)
+	st, err := client.OpenBi(ctx)
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -107,12 +107,12 @@ func ExampleStreamError() {
 		fmt.Println(err)
 		return
 	}
-	peer, err := server.AcceptStream(ctx)
+	peer, err := server.AcceptBi(ctx)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
-	st.CancelWrite(zmux.StreamCancelled)
+	st.Reset(zmux.StreamCancelled)
 
 	_, err = io.ReadAll(peer)
 	if se, ok := errors.AsType[*zmux.StreamError](err); ok {
@@ -164,8 +164,8 @@ func ExampleTransportError() {
 func ExampleScheduler() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cfg := &zmux.Config{Scheduler: zmux.SchedulerSessionAffinity()} // one active pipe per tier
-	client, server, err := sessions(ctx, cfg, nil)
+	cfg := &zmux.Config{Scheduling: zmux.Scheduling{Scheduler: zmux.SchedulerSessionAffinity()}} // one active pipe per tier
+	client, server, err := sessions(ctx, cfg)
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -173,7 +173,10 @@ func ExampleScheduler() {
 	defer closeBoth(client, server)
 
 	// Share chunks by weight times measured rate from now on.
-	client.SetScheduler(zmux.SchedulerSpreadRateWeighted())
-	fmt.Println(len(client.PipeStats()))
+	if err := client.Tuning().SetScheduler(zmux.DirectionSendOnly, zmux.SchedulerSpreadRateWeighted()); err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println(len(client.Observation().PipeStats()))
 	// Output: 1
 }

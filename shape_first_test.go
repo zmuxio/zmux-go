@@ -45,10 +45,10 @@ func TestShapingDelayFirstRecordKeepsParametersFirst(t *testing.T) {
 		}
 		sc := make(chan res, 1)
 		go func() {
-			c, err := Server(ctx, b, &Config{Shaping: &ShapingPolicy{Factory: f}})
+			c, err := Start(ctx, NetPipe(b), RoleServer, &Config{Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: f}}})
 			sc <- res{c, err}
 		}()
-		c, err := Client(ctx, a, &Config{Shaping: &ShapingPolicy{Factory: f}})
+		c, err := Start(ctx, NetPipe(a), RoleClient, &Config{Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: f}}})
 		if err != nil {
 			t.Fatalf("all=%v: client: %v", all, err)
 		}
@@ -57,13 +57,13 @@ func TestShapingDelayFirstRecordKeepsParametersFirst(t *testing.T) {
 			t.Fatalf("all=%v: server: %v", all, s.err)
 		}
 		go func() {
-			st, err := s.c.AcceptStream(ctx)
+			st, err := s.c.AcceptBi(ctx)
 			if err == nil {
 				_, _ = io.Copy(st, st)
 				_ = st.Close()
 			}
 		}()
-		st, err := c.OpenStreamSync(ctx)
+		st, err := c.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -92,13 +92,13 @@ func TestShapingDelayedFirstRecordCloseAtOnce(t *testing.T) {
 	// The server learns the close while it establishes, or after.
 	sc := make(chan error, 1)
 	go func() {
-		s, err := Server(ctx, b, nil)
+		s, err := Start(ctx, NetPipe(b), RoleServer, nil)
 		if err == nil {
 			err = s.Wait()
 		}
 		sc <- err
 	}()
-	c, err := Client(ctx, a, &Config{Shaping: &ShapingPolicy{Factory: f}})
+	c, err := Start(ctx, NetPipe(a), RoleClient, &Config{Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: f}}})
 	if err != nil {
 		t.Fatal(err)
 	}

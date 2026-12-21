@@ -15,20 +15,30 @@ import (
 // wildcard. In particular, Darwin may assign that wildcard an IPv4 listener's
 // port, causing local handshake replies to return to the listener itself.
 func dialAddr(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, early bool) (*quic.Conn, <-chan struct{}, error) {
-	qc, socketDone, err := dialNative(ctx, addr, tlsConf, conf, early)
-	if err != nil || !early {
-		return qc, socketDone, err
+	dial := quic.Dial
+	if early {
+		dial = dialResumed
+	}
+	return dialConnection(ctx, addr, tlsConf, conf, dial)
+}
+
+// Keep the handshake inside the address attempt. No stream or
+// application credential has been submitted when an attempt fails.
+func dialResumed(ctx context.Context, pc net.PacketConn, dst net.Addr, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+	qc, err := quic.DialEarly(ctx, pc, dst, tlsConf, conf)
+	if err != nil {
+		return nil, err
 	}
 	if err = handshakeReady(ctx, qc); err != nil {
 		_ = qc.CloseWithError(0, "")
-		return nil, nil, err
+		return nil, err
 	}
-	return qc, socketDone, nil
+	return qc, nil
 }
 
-// dialNative dials over a socket that carrierio.DialPacket owns. Production
-// stream users enter through dialAddr/ConnPipe, which apply the handshake barrier.
-func dialNative(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, early bool) (*quic.Conn, <-chan struct{}, error) {
+type packetDial func(context.Context, net.PacketConn, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
+
+func dialConnection(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, dial packetDial) (*quic.Conn, <-chan struct{}, error) {
 	if tlsConf == nil {
 		return nil, nil, errors.New("zmuxquic: TLS config required")
 	}
@@ -40,11 +50,8 @@ func dialNative(ctx context.Context, addr string, tlsConf *tls.Config, conf *qui
 		}
 		tlsConf.ServerName = host
 	}
-	return carrierio.DialPacket(ctx, addr, func(pc net.PacketConn, dst net.Addr) (*quic.Conn, error) {
-		if early {
-			return quic.DialEarly(ctx, pc, dst, tlsConf, conf)
-		}
-		return quic.Dial(ctx, pc, dst, tlsConf, conf)
+	return carrierio.DialPacket(ctx, addr, func(attempt context.Context, pc net.PacketConn, dst net.Addr) (*quic.Conn, error) {
+		return dial(attempt, pc, dst, tlsConf, conf)
 	})
 }
 
@@ -58,7 +65,7 @@ func dialNative(ctx context.Context, addr string, tlsConf *tls.Config, conf *qui
 // default rejection test exercises the guarded adapter. The barrier gives up
 // native 0-RTT payload latency only: zmux replayable and resumed startup, TLS
 // validation, cancellation and socket ownership stay. It covers the default
-// dialers and borrowed connections passed to ConnPipe and Client; incoming
+// dialers and borrowed connections passed to OpenPipe; incoming
 // early data is unchanged. qStream.EarlyAccepted relies on it: every outgoing
 // stream is created as 1-RTT, so its bytes were not invalidated by a 0-RTT
 // rejection. When removing the barrier, decide the verdict per pipe for its

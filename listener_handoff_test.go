@@ -19,8 +19,8 @@ import (
 func TestBootstrapExpiredBeforeAdoption(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
-		l := mustNewListener(&ListenerConfig{HandshakeTimeout: time.Second, Config: cfg})
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Second}, Config: cfg})
 		defer func() { _ = l.Close() }()
 		raw := newCountingCarrier()
 		wait := newAttachment(l, true)
@@ -53,8 +53,8 @@ func TestBootstrapExpiredBeforeAdoption(t *testing.T) {
 func TestBootstrapChannelAccounting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := dgramCfg()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
-		cfg.Accounting.Enabled = true
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.Accounting.Enabled = true
 		l := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = l.Close() }()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -63,7 +63,7 @@ func TestBootstrapChannelAccounting(t *testing.T) {
 		client, server := newChanPair(a, b)
 		done := make(chan error, 1)
 		go func() { done <- l.HandlePipe(ctx, NetPipe(server), PipeHint{}) }()
-		c, err := Client(ctx, client, cfg)
+		c, err := Start(ctx, NetPipe(client), RoleClient, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -92,9 +92,9 @@ func TestBootstrapChannelAccounting(t *testing.T) {
 func TestSessionDeadlineIncludesSelection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := mustNewListener(&ListenerConfig{
-			HandshakeTimeout: 500 * time.Millisecond,
-			Config:           &Config{ClockDomain: NewClockDomain(timeshim.Real)},
-			WrapPipe:         WrapPipeFunc(customEstablish),
+			Limits:   ListenerLimits{HandshakeTimeout: 500 * time.Millisecond},
+			Config:   &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}},
+			WrapPipe: WrapPipeFunc(customEstablish),
 			SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 				time.Sleep(time.Second)
 				return &Config{}, nil
@@ -143,7 +143,7 @@ func TestDrainAfterSharedOffer(t *testing.T) {
 
 func TestSplitBootstrapAccounting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := mustNewListener(&ListenerConfig{Config: &Config{Accounting: AccountingPolicy{Enabled: true, Strict: true}}})
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real), Accounting: AccountingPolicy{Enabled: true, Strict: true}}}})
 		defer func() { _ = l.Close() }()
 		const pair = "AAAAAAAAAAAAAAAAAAAAAA"
 		up, read := net.Pipe()
@@ -157,7 +157,7 @@ func TestSplitBootstrapAccounting(t *testing.T) {
 		go func() {
 			done <- l.HandlePipe(t.Context(), PipeIO{W: write, SendSource: send, HandshakeWrites: writes}, PipeHint{Pair: pair})
 		}()
-		c, err := Start(t.Context(), PipeIO{R: down, W: up}, RoleClient, nil)
+		c, err := Start(t.Context(), PipeIO{R: down, W: up}, RoleClient, bubbleConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -178,8 +178,8 @@ func TestSplitBootstrapAccounting(t *testing.T) {
 			t.Fatal(err)
 		}
 		snapshot := ticket.Snapshot()
-		if snapshot.Receive[0].Source != recv || snapshot.Send[0].Source != send || s.ShapingReadings().Accounts["handshake"].ConsumedBytes != 17 {
-			t.Fatalf("accounting %+v, readings %+v", snapshot, s.ShapingReadings())
+		if snapshot.Receive[0].Source != recv || snapshot.Send[0].Source != send || s.Shaping().Readings().Accounts["handshake"].ConsumedBytes != 17 {
+			t.Fatalf("accounting %+v, readings %+v", snapshot, s.Shaping().Readings())
 		}
 	})
 }
@@ -234,8 +234,8 @@ func TestSharedWriteFailureAccounting(t *testing.T) {
 	for _, failure := range []string{"complete", "partial", "padding", "unknown"} {
 		t.Run(failure, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				cfg := &Config{Accounting: AccountingPolicy{Enabled: true}}
-				cfg.Shaping = &ShapingPolicy{Factory: (&kindRecorder{padTo: 300}).factory}
+				cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real), Accounting: AccountingPolicy{Enabled: true}}}
+				cfg.Shaping.Shaper = &ShapingPolicy{Factory: (&kindRecorder{padTo: 300}).factory}
 				l := mustNewListener(&ListenerConfig{Config: cfg})
 				defer func() { _ = l.Close() }()
 				p := &failedParameters{countingCarrier: newCountingCarrier(), result: failure, proceed: make(chan struct{})}
@@ -252,10 +252,10 @@ func TestSharedWriteFailureAccounting(t *testing.T) {
 					t.Fatal(err)
 				}
 				ticket := bp.driver.pd.end.accounting
-				if st := bp.driver.c.ConnectionStats(); st.RecordsSent != 0 || st.BytesSent != 0 {
+				if st := bp.driver.c.Stats(); st.RecordsSent != 0 || st.BytesSent != 0 {
 					t.Errorf("pending write counted %d records and %d bytes", st.RecordsSent, st.BytesSent)
 				}
-				if st := bp.driver.c.PipeStats(); len(st) != 1 || st[0].RecordsSent != 0 || st[0].BytesSent != 0 {
+				if st := bp.driver.c.Observation().PipeStats(); len(st) != 1 || st[0].RecordsSent != 0 || st[0].BytesSent != 0 {
 					t.Error("pending position visible in pipe totals")
 				}
 				close(p.proceed)
@@ -280,13 +280,13 @@ func TestSharedWriteFailureAccounting(t *testing.T) {
 				case "unknown":
 					unresolved = pad
 				}
-				if st := bp.driver.c.ConnectionStats(); st.RecordsSent != want.Records || st.BytesSent != want.Bytes+want.PartialBytes {
+				if st := bp.driver.c.Stats(); st.RecordsSent != want.Records || st.BytesSent != want.Bytes+want.PartialBytes {
 					t.Errorf("terminal write counted %d records and %d bytes, want %+v", st.RecordsSent, st.BytesSent, want)
 				}
-				if st := bp.driver.c.PipeStats(); len(st) != 0 && (st[0].RecordsSent != want.Records || st[0].BytesSent != want.Bytes+want.PartialBytes) {
+				if st := bp.driver.c.Observation().PipeStats(); len(st) != 0 && (st[0].RecordsSent != want.Records || st[0].BytesSent != want.Bytes+want.PartialBytes) {
 					t.Errorf("terminal pipe counted %d records and %d bytes, want %+v", st[0].RecordsSent, st[0].BytesSent, want)
 				}
-				r := bp.driver.c.ShapingReadings().Accounts["ongoing"]
+				r := bp.driver.c.Shaping().Readings().Accounts["ongoing"]
 				if r.ReservedBytes != 0 || r.BaselineBytes != base || r.ConsumedBytes != paid || r.UnresolvedBytes != unresolved {
 					t.Errorf("incorrect terminal payment %+v, want baseline %d, consumed %d, unresolved %d", r, base, paid, unresolved)
 				}

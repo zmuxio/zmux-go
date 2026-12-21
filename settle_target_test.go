@@ -13,13 +13,13 @@ import (
 func TestRenewedReplacementWaitsForSettle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Hour
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Hour
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		sc := installTestController(t, "settle", env, nil)
-		base, err := env.client.MemberOf(0)
+		base, err := env.client.Membership().MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,9 +63,9 @@ func TestReplacementBatchHeadroom(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk, client, server := fakeConfigs(func(cfg *Config) {
-					cfg.MaxIdleTimeout = -1
-					cfg.SessionPolicy.Limits.SteadyAttachments = 3
-					cfg.SessionPolicy.Limits.JoinHeadroom = &tc.headroom
+					cfg.Timeouts.MaxIdleTimeout = -1
+					cfg.Multipath.SteadyAttachments = 3
+					cfg.Multipath.JoinHeadroom = &tc.headroom
 				})
 				env := newMemMPEnv(t, client, server)
 				cleanupFakeMPEnv(t, env, clk)
@@ -74,7 +74,7 @@ func TestReplacementBatchHeadroom(t *testing.T) {
 					testMember(t, env, "repair", Both).Member,
 				}
 				sc := installTestController(t, "replacement-batch", env, nil)
-				base, err := env.client.MemberOf(0)
+				base, err := env.client.Membership().MemberOf(0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -107,9 +107,9 @@ func TestReplacementBatchHeadroom(t *testing.T) {
 func TestReplacementUsesFreeSteadySlot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.SessionPolicy.Limits.SteadyAttachments = 3
-			cfg.SessionPolicy.Limits.JoinHeadroom = new(0)
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.SteadyAttachments = 3
+			cfg.Multipath.JoinHeadroom = new(0)
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -136,7 +136,7 @@ func TestReplacementUsesFreeSteadySlot(t *testing.T) {
 func TestSessionPolicyUpdatesStabilityHold(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
+			cfg.Timeouts.MaxIdleTimeout = -1
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
@@ -157,10 +157,10 @@ func TestSessionPolicyUpdatesStabilityHold(t *testing.T) {
 			t.Fatal("did not settle at the default five seconds")
 		}
 
-		policy := client.SessionPolicy
+		policy := client.Multipath.policy()
 		policy.Revision = 1
 		policy.StabilityPolicy.HoldFor = Set(time.Duration(0))
-		if err := env.client.SetSessionPolicy(policy); err != nil {
+		if err := env.client.Membership().SetSessionPolicy(policy); err != nil {
 			t.Fatal(err)
 		}
 		next := testMember(t, env, "new", Both)

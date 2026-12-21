@@ -11,7 +11,7 @@ import (
 // rotation moves past a group only once its change began.
 func TestControllerGatedGroupPassesToNextShortGroup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, client, server := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		clk, client, server := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: env.client.clk.domain})
@@ -31,7 +31,7 @@ func TestControllerGatedGroupPassesToNextShortGroup(t *testing.T) {
 		}
 		candidate := func(id CandidateID) Candidate {
 			return Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, CanStart: true,
-				Attachments: []AttachmentSpec{{Directions: Both}}, Open: opener(id)}
+				Layout: []AttachmentSpec{{Directions: Both}}, Opener: opener(id)}
 		}
 		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: env.client.clk.domain, Cache: cache,
 			Candidates: []Candidate{candidate("a"), candidate("b")}})

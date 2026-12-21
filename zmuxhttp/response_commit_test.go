@@ -68,7 +68,7 @@ func TestTakeoverResponseCommit(t *testing.T) {
 						cfgAd := &zmux.Admission{Decide: func(context.Context, zmux.CarrierInfo, []byte) zmux.Decision {
 							return zmux.Decision{Verdict: zmux.VerdictTakeover}
 						}}
-						l := mustNewListener(&zmux.ListenerConfig{Config: cfg, HandshakeTimeout: time.Second, MaxPending: 1, Admission: cfgAd, Fallback: func(_ context.Context, take *zmux.Takeover) {
+						l := mustNewListener(&zmux.ListenerConfig{Config: cfg, Limits: zmux.ListenerLimits{HandshakeTimeout: time.Second, MaxPending: 1}, Admission: cfgAd, Fallback: func(_ context.Context, take *zmux.Takeover) {
 							if up {
 								var b [4]byte
 								if _, err := io.ReadFull(take.Pipe().R, b[:]); err != nil || string(b[:]) != "data" {
@@ -205,7 +205,7 @@ func TestTakeoverInterruptKeepsSlotThroughResponseWrite(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
-					l := mustNewListener(&zmux.ListenerConfig{MaxPending: 1, Admission: &zmux.Admission{Decide: func(context.Context, zmux.CarrierInfo, []byte) zmux.Decision {
+					l := mustNewListener(&zmux.ListenerConfig{Limits: zmux.ListenerLimits{MaxPending: 1}, Admission: &zmux.Admission{Decide: func(context.Context, zmux.CarrierInfo, []byte) zmux.Decision {
 						return zmux.Decision{Verdict: zmux.VerdictTakeover}
 					}}, Fallback: func(context.Context, *zmux.Takeover) { t.Error("cancelled response handed off") }})
 					defer func() { _ = l.Close() }()

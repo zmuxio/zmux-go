@@ -22,7 +22,7 @@ func TestFlushServerFirst(t *testing.T) {
 	defer cancel()
 	a, b := net.Pipe()
 	c, s := pair(t, a, b, nil, nil)
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,12 +35,12 @@ func TestFlushServerFirst(t *testing.T) {
 	if err := st.SetPreamble([]byte("late")); !errors.Is(err, ErrTooLate) {
 		t.Fatalf("SetPreamble after Flush: %v", err)
 	}
-	ss, err := s.AcceptStream(ctx)
+	ss, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(ss.Preamble()) != "svc" || testStreamID(t, ss) != testStreamID(t, st) {
-		t.Fatalf("preamble %q, id %d/%d", ss.Preamble(), testStreamID(t, ss), testStreamID(t, st))
+	if string(ss.Preamble()) != "svc" || testPinID(t, ss) != testPinID(t, st) {
+		t.Fatalf("preamble %q, id %d/%d", ss.Preamble(), testPinID(t, ss), testPinID(t, st))
 	}
 	if _, err := ss.Write([]byte("banner")); err != nil {
 		t.Fatal(err)
@@ -49,14 +49,14 @@ func TestFlushServerFirst(t *testing.T) {
 	if _, err := io.ReadFull(st, buf); err != nil || string(buf) != "banner" {
 		t.Fatalf("read %q, %v", buf, err)
 	}
-	// Flush, then CancelRead: the STOP_SENDING carries the stream's ID.
-	st.CancelRead(7)
+	// Flush, then Stop: the STOP_SENDING carries the stream's ID.
+	st.Stop(7)
 	var stop *StreamError
 	if err := waitStreamStop(ctx, ss); !errors.As(err, &stop) || !stop.Remote || stop.ErrorCode != 7 {
 		t.Fatalf("STOP_SENDING: %v", err)
 	}
 	if err := st.Flush(); err != nil {
-		t.Fatalf("Flush after CancelRead: %v", err)
+		t.Fatalf("Flush after Stop: %v", err)
 	}
 	_ = c.Close()
 	if err := st.Flush(); err == nil {
@@ -76,7 +76,7 @@ func TestFlushHeldFirstFlight(t *testing.T) {
 	a, b := net.Pipe()
 	wl := &writeLog{c: a}
 	c, server := startHeld(t, ctx, PipeIO{R: a, W: wl}, NetPipe(b), holdConfig())
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,14 +86,14 @@ func TestFlushHeldFirstFlight(t *testing.T) {
 	if n := len(wl.log()); n != 0 {
 		t.Fatalf("%d writes before the release", n)
 	}
-	c.ReleaseFirstFlight()
+	c.Security().ReleaseFirstFlight()
 	s := server()
 	if s == nil {
 		_ = c.Close()
 		return
 	}
 	defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
-	ss, err := s.AcceptStream(ctx)
+	ss, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,9 +116,9 @@ func TestFlushEarly(t *testing.T) {
 	a, b := net.Pipe()
 	wl := &writeLog{c: a}
 	cfg := mpConfig()
-	cfg.ReturnBeforeEstablished = true
+	cfg.Security.EarlyData.ReturnBeforeEstablished = true
 	c, server := startHeld(t, ctx, PipeIO{R: a, W: wl}, NetPipe(b), cfg)
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestFlushEarly(t *testing.T) {
 		return
 	}
 	defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
-	ss, err := s.AcceptStream(ctx)
+	ss, err := s.AcceptBi(ctx)
 	if err != nil || string(ss.Preamble()) != "svc" {
 		t.Fatalf("accept %v", err)
 	}
@@ -150,17 +150,17 @@ func TestFlushPeerStopsAfterSend(t *testing.T) {
 	c, s := pair(t, a, b, nil, nil)
 	go func() {
 		for {
-			ss, err := s.AcceptStream(ctx)
+			ss, err := s.AcceptBi(ctx)
 			if err != nil {
 				return
 			}
 			buf := make([]byte, 1)
 			_, _ = io.ReadFull(ss, buf)
-			ss.CancelRead(0x77)
+			ss.Stop(0x77)
 		}
 	}()
 	for i := range 100 {
-		st, err := c.OpenStreamSync(ctx)
+		st, err := c.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}

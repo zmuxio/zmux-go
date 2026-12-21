@@ -30,3 +30,12 @@ func dialLoopback(ctx context.Context, addr string, tlsConf *tls.Config, conf *q
 	qc, _, err := dialNative(ctx, addr, tlsConf, conf, early)
 	return qc, err
 }
+
+// dialNative lets transport tests observe the early connection directly.
+func dialNative(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, early bool) (*quic.Conn, <-chan struct{}, error) {
+	dial := quic.Dial
+	if early {
+		dial = quic.DialEarly
+	}
+	return dialConnection(ctx, addr, tlsConf, conf, dial)
+}

@@ -28,7 +28,7 @@ func feed(t *testing.T, data []byte, serve func(ctx context.Context, p PipeIO) (
 	}
 	go func() {
 		for {
-			st, err := c.AcceptStream(ctx)
+			st, err := c.AcceptBi(ctx)
 			if err != nil {
 				return
 			}
@@ -57,7 +57,7 @@ func feed(t *testing.T, data []byte, serve func(ctx context.Context, p PipeIO) (
 }
 
 func FuzzServerInput(f *testing.F) {
-	cfg := &Config{EnableDatagrams: true, MaxIdleTimeout: 2 * time.Second}
+	cfg := &Config{EnableDatagrams: true, Timeouts: Timeouts{MaxIdleTimeout: 2 * time.Second}}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		feed(t, data, func(ctx context.Context, p PipeIO) (*Conn, error) {
 			return Start(ctx, p, RoleServer, cfg)
@@ -66,10 +66,9 @@ func FuzzServerInput(f *testing.F) {
 }
 
 func FuzzListenerInput(f *testing.F) {
-	cfg := &Config{EnableDatagrams: true, SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{PSK: []byte("a pre-shared key of 32 bytes...."), EndToEnd: true},
-		MaxIdleTimeout: 2 * time.Second}
+	cfg := &Config{EnableDatagrams: true, Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{PSK: []byte("a pre-shared key of 32 bytes...."), EndToEnd: true}}, Timeouts: Timeouts{MaxIdleTimeout: 2 * time.Second}}
 	f.Fuzz(func(_ *testing.T, data []byte) {
-		l := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 500 * time.Millisecond})
+		l := mustNewListener(&ListenerConfig{Config: cfg, Limits: ListenerLimits{FirstRecordTimeout: 500 * time.Millisecond}})
 		defer func() { _ = l.Close() }()
 		a, b := net.Pipe()
 		go func() { _, _ = io.Copy(io.Discard, b) }()

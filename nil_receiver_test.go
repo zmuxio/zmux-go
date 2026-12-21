@@ -10,6 +10,8 @@ import (
 // or listener adapter reports it as closed instead of panicking.
 func TestNilReceivers(t *testing.T) {
 	for _, v := range []any{(*Conn)(nil), (*Stream)(nil), (*SendStream)(nil), (*ReceiveStream)(nil), (*Pipe)(nil),
+		Membership{}, Security{}, Shaping{}, Tuning{}, Observation{},
+		(*PipeAdapter)(nil), &PipeAdapter{}, (*ConnAdapter)(nil), &ConnAdapter{},
 		(*Listener)(nil), (*ListenerAdapter)(nil),
 		&Conn{}, &Stream{}, &SendStream{}, &ReceiveStream{}, &Pipe{}, &Listener{}, &ListenerAdapter{}} {
 		rv := reflect.ValueOf(v)

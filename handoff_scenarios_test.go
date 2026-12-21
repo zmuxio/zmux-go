@@ -103,8 +103,8 @@ func (e *observedExporter) Close() error                       { e.closes.Add(1)
 func TestListenerCancelExporterWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := earlyServerConfig()
-		cfg.EarlyData.Replayable = false // only the exporter waits for the transport handshake
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Security.EarlyData.Replayable = false // only the exporter waits for the transport handshake
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		l := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = l.Close() }()
 		ctx, cancel := context.WithCancel(t.Context())
@@ -124,7 +124,7 @@ func TestListenerCancelExporterWait(t *testing.T) {
 		client := make(chan struct{})
 		go func() {
 			defer close(client)
-			c, _ := Start(t.Context(), PipeIO{R: cc, W: cc}, RoleClient, &Config{ClockDomain: NewClockDomain(timeshim.Real), SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true}, ReturnBeforeEstablished: true})
+			c, _ := Start(t.Context(), PipeIO{R: cc, W: cc}, RoleClient, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true}}, Security: SecurityConfig{EarlyData: EarlyData{ReturnBeforeEstablished: true}}})
 			if c != nil {
 				<-c.Done()
 			}
@@ -213,7 +213,7 @@ func TestServeRecoversTLSHandshakePanic(t *testing.T) {
 	}
 	_ = failed.Close()
 	good := dial()
-	c, err := Client(t.Context(), good, nil)
+	c, err := Start(t.Context(), NetPipe(good), RoleClient, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,13 +251,13 @@ func TestRequestTakeoverRequiresPreparation(t *testing.T) {
 // session to the caller's shutdown policy.
 func TestShutdownBacklogCloseCode(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := mustNewListener(nil)
+		l := mustNewListener(&ListenerConfig{Config: bubbleConfig()})
 		defer func() { _ = l.Close() }()
 		connect := func() *Conn {
 			x, y := net.Pipe()
 			setup := make(chan error, 1)
 			go func() { setup <- l.HandlePipe(t.Context(), NetPipe(y), PipeHint{}) }()
-			c, err := Client(t.Context(), x, nil)
+			c, err := Start(t.Context(), NetPipe(x), RoleClient, bubbleConfig())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -275,15 +275,13 @@ func TestShutdownBacklogCloseCode(t *testing.T) {
 		if err := l.Shutdown(t.Context(), 37, "exit"); err != nil {
 			t.Fatal(err)
 		}
-		for _, tc := range []struct {
-			c    *Conn
-			code ApplicationErrorCode
-		}{{first, 37}, {queued, 0}} {
-			var ae *ApplicationError
-			err := tc.c.Wait()
-			if !errors.As(err, &ae) || ae.ErrorCode != tc.code {
-				t.Fatalf("peer close %v, want %d", err, tc.code)
-			}
+		var ae *ApplicationError
+		if err := first.Wait(); !errors.As(err, &ae) || ae.ErrorCode != 37 {
+			t.Fatalf("accepted session: %v", err)
+		}
+		var te *TransportError
+		if err := queued.Wait(); !errors.As(err, &te) || !te.Remote || te.ErrorCode != TransportConnectionRefused || te.ErrorMessage != "exit" {
+			t.Fatalf("queued session: %v", err)
 		}
 	})
 }
@@ -292,7 +290,7 @@ func TestShutdownBacklogCloseCode(t *testing.T) {
 func TestSplitHalfWithdrawal(t *testing.T) {
 	for _, expire := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			l := mustNewListener(&ListenerConfig{HandshakeTimeout: time.Second, Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}})
+			l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Second}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}})
 			defer func() { _ = l.Close() }()
 			const token = "AAAAAAAAAAAAAAAAAAAAAA"
 			for _, up := range []bool{true, false} {
@@ -360,7 +358,7 @@ func TestListenerStopBeforeRefusalClaim(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
 		out := make(chan error, 2)
-		cfg.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; out <- err }
+		cfg.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; out <- err }
 		e := newMemMPEnv(t, mpConfig(), cfg)
 		x, y := net.Pipe()
 		// Only the Join samples the carrier identity.
@@ -428,7 +426,7 @@ func TestPairedSetupSurvivesOneWithdrawal(t *testing.T) {
 	for _, cancelUp := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			cfg := mpConfig()
-			cfg.ClockDomain = NewClockDomain(timeshim.Real)
+			cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 			entered, release := make(chan struct{}), make(chan struct{})
 			l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) { close(entered); <-release; return cfg, nil }})
 			defer func() { _ = l.Close() }()
@@ -511,7 +509,7 @@ func TestImmediateCloseLingersUntilAbort(t *testing.T) {
 func TestLaneCompletesWithinLivePipe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
-		cc.MaxLanes, sc.MaxLanes = 4, 4
+		cc.Multipath.MaxLanes, sc.Multipath.MaxLanes = 4, 4
 		e := newMemMPEnv(t, cc, sc)
 		key := new(int)
 		e.server.locked(func() { e.server.s.SetCarrierConn(0, key) })
@@ -565,14 +563,14 @@ func TestShutdownInterruptsProvisionalHandshake(t *testing.T) {
 	e := newMPEnv(t, mpConfig(), mpConfig())
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	st, err := e.client.OpenStreamSync(ctx)
+	st, err := e.client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err = st.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	ss, err := e.server.AcceptStream(ctx)
+	ss, err := e.server.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -595,7 +593,7 @@ func TestShutdownInterruptsProvisionalHandshake(t *testing.T) {
 		}
 		setup <- e.lst.startSession(ctx, NetPipe(c), nil, nil, owner)
 	}()
-	peer, err := Client(ctx, x, mpConfig())
+	peer, err := Start(ctx, NetPipe(x), RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -605,7 +603,7 @@ func TestShutdownInterruptsProvisionalHandshake(t *testing.T) {
 	go func() { shut <- e.lst.Shutdown(ctx, 39, "already accepted") }()
 	select {
 	case err := <-setup:
-		if !errors.Is(err, net.ErrClosed) {
+		if !errors.Is(err, errRefused) {
 			t.Fatal(err)
 		}
 	case <-ctx.Done():
@@ -614,7 +612,7 @@ func TestShutdownInterruptsProvisionalHandshake(t *testing.T) {
 	resume()
 	var te *TransportError
 	err = peer.Wait()
-	if !errors.As(err, &te) || !te.Remote || te.ErrorCode != TransportNoError {
+	if !errors.As(err, &te) || !te.Remote || te.ErrorCode != TransportConnectionRefused || te.ErrorMessage != "already accepted" {
 		t.Fatalf("provisional peer close %v", err)
 	}
 	select {

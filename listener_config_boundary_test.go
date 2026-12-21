@@ -25,8 +25,8 @@ func TestSharedOfferRequiresFirstPipeAuth(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := mpConfig()
-				cfg.ClockDomain = NewClockDomain(timeshim.Real)
-				cfg.PipeAuth = auth
+				cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+				cfg.Multipath.PipeAuth = auth
 				l := mustNewListener(&ListenerConfig{Config: cfg})
 				defer func() { _ = l.Close() }()
 				raw := newCountingCarrier()
@@ -45,8 +45,8 @@ func TestSharedOfferRequiresFirstPipeAuth(t *testing.T) {
 func TestInvalidOfferAllowsSessionSelection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
-		cfg.PipeAuth = PipeAuth{}
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Multipath.PipeAuth = PipeAuth{}
 		l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 			return &Config{}, nil
 		}})
@@ -74,16 +74,16 @@ func TestInvalidOfferAllowsSessionSelection(t *testing.T) {
 func TestListenerConfigEncodingBoundaries(t *testing.T) {
 	const overflow = varint.MaxVarint + 1
 	invalid := map[string]*Config{
-		"stream window":     {InitialStreamReceiveWindow: overflow},
-		"connection window": {InitialConnectionReceiveWindow: overflow},
-		"send policy":       {Scheduler: struct{ Scheduler }{}},
-		"receive policy":    {ReceiveScheduler: struct{ Scheduler }{}},
+		"stream window":     {Windows: Windows{InitialStreamReceiveWindow: overflow}},
+		"connection window": {Windows: Windows{InitialConnectionReceiveWindow: overflow}},
+		"send policy":       {Scheduling: Scheduling{Scheduler: struct{ Scheduler }{}}},
+		"receive policy":    {Scheduling: Scheduling{ReceiveScheduler: struct{ Scheduler }{}}},
 	}
-	valid := &Config{InitialStreamReceiveWindow: varint.MaxVarint, InitialConnectionReceiveWindow: varint.MaxVarint}
+	valid := &Config{Windows: Windows{InitialStreamReceiveWindow: varint.MaxVarint, InitialConnectionReceiveWindow: varint.MaxVarint}}
 	if strconv.IntSize == 64 {
 		limit := int64(varint.MaxVarint)
-		invalid["lanes"] = &Config{MaxLanes: int(limit + 1)}
-		valid.MaxLanes = int(limit)
+		invalid["lanes"] = &Config{Multipath: MultipathConfig{MaxLanes: int(limit + 1)}}
+		valid.Multipath.MaxLanes = int(limit)
 	}
 	for name, cfg := range invalid {
 		t.Run(name, func(t *testing.T) {

@@ -40,6 +40,12 @@ func TestHistoryPreflight(t *testing.T) {
 		t.Fatal("other path starved")
 	}
 	peak := uint64(historyPageCost + 4*fifoPage*historyEntryCost)
+	if !b.SetLimit(held+peak) || !b.Pressure() || w.historyRoom(fifoPage+1) {
+		t.Fatal("optional history grew before pressure recovery")
+	}
+	if !b.SetLimit(24<<20) || b.Pressure() {
+		t.Fatal("pressure recovery")
+	}
 	if !b.SetLimit(held+peak-1) || w.historyRoom(fifoPage+1) || b.Used() != held {
 		t.Fatal("old remap not covered")
 	}
@@ -236,7 +242,7 @@ func TestAckPageBursts(t *testing.T) {
 	}
 	q.drop(q.n)
 	a.settle(s, q)
-	s.TrimIdleWriter(p.id, 0)
+	s.ParkWriter(p.id, 0)
 	if b.Used() != 0 || q.fifoPages != nil || s.observationBytes != 0 {
 		t.Fatal("idle writer kept a page")
 	}
@@ -260,7 +266,7 @@ func TestAckCursorLifetime(t *testing.T) {
 	if !a.push(s, q, 2) || !a.push(s, q, 3) || *q.at(0) != 2 {
 		t.Fatal("promotion lost the first entry")
 	}
-	s.TrimIdleWriter(p.id, 0)
+	s.ParkWriter(p.id, 0)
 	if q.n != 2 || b.Used() != a.price(1) {
 		t.Fatal("idle writer dropped live activity")
 	}

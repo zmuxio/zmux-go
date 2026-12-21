@@ -40,16 +40,21 @@ func main() {
 		peer.Ready(os.Stdout, ln)
 		tlsConfig, err := peer.SelfSignedTLS()
 		check(err)
-		check((&http.Server{Handler: h, TLSConfig: tlsConfig}).ServeTLS(ln, "", ""))
+		srv := &http.Server{Handler: h, TLSConfig: tlsConfig}
+		check(zmuxhttp.ServeTLS(srv, ln, "", ""))
 	case "client", "bad":
-		cfg := &zmux.Config{}
+		o := &zmuxws.DialOptions{TLSConfig: &tls.Config{InsecureSkipVerify: true}} // ephemeral interop fixture
 		if mode == "client" {
 			auth, err := peer.Auth("ws-interop")
 			check(err)
-			cfg.CarrierCredential = auth
+			o.Credential = auth
 		}
-		o := &zmuxws.DialOptions{TLSConfig: &tls.Config{InsecureSkipVerify: true}} // ephemeral interop fixture
-		c, err := zmuxws.Dial(ctx, "wss://"+addr+"/zmux", o, cfg)
+
+		input, err := zmuxws.Dial(ctx, "wss://"+addr+"/zmux", o)
+		var c *zmux.Conn
+		if err == nil {
+			c, err = zmux.Start(ctx, input, zmux.RoleClient, nil)
+		}
 		if err != nil {
 			if mode == "bad" {
 				fmt.Printf("REFUSED %v\n", err)

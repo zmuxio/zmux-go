@@ -71,7 +71,7 @@ func laneSession(t *testing.T, n uint64) (*Session, *Pipe) {
 
 func laneStream(t *testing.T, s *Session, n int) *Stream {
 	t.Helper()
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,10 +390,11 @@ func TestLaneFirstRecordShaped(t *testing.T) {
 // whole close stays bounded.
 func TestCloseLaneWaitKeepsHandOff(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.Test.RTT = Second // linger: min(2 s, 3 x SRTT) = 2 s
 	s := New(cfg, 0)
 	info := CarrierInfo{Lanes: true}
 	p := s.AttachBootstrap(info, info, nil)
+	s.ack = newAckState(s)
+	p.rtt().has, p.rtt().smoothed = true, Second
 	s.exchange = exchanged
 	s.state = StateActive
 	s.feat = Features{PipeAck: true, LanesOut: true, LanesIn: true}
@@ -445,7 +446,7 @@ func TestLanesCappedScenario(t *testing.T) {
 	var writers []*writer
 	for i := range 2 {
 		for k := range 6 {
-			st, err := m.end[i].OpenStream(true)
+			st, err := m.end[i].TryOpen(true, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

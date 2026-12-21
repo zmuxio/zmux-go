@@ -13,7 +13,7 @@ func TestReliableResetWaitsForStreamCredit(t *testing.T) {
 	s.peer.Has |= wire.HasResetAt
 	s.feat.Preamble = true
 	s.conn.sendMax, s.peer.MaxStreamDataBidiRem = 1024, 1024
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,12 +43,12 @@ func TestProvisionalDatagramOpeningOrder(t *testing.T) {
 	s.loc[0].limit = 2
 	s.conn.sendMax, s.peer.MaxStreamDataBidiRem = 1024, 1024
 	for _, u := range []uint8{3, 0} {
-		st, err := s.OpenStream(true)
+		st, err := s.TryOpen(true, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		s.SetPriority(st, u, false)
-		if err := s.SendDatagram(st, 0, []byte("hello")); err != nil {
+		if err := s.TrySendDatagram(st, 0, []byte("hello"), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -65,7 +65,7 @@ func TestConnectionBlockedDoesNotAllocateID(t *testing.T) {
 		s.feat.Preamble = pre
 		s.loc[0].limit = 1
 		s.peer.MaxStreamDataBidiRem = 1024
-		st, err := s.OpenStream(true)
+		st, err := s.TryOpen(true, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

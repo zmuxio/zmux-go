@@ -170,6 +170,7 @@ func (c *writeCtx) part(recs []recMark, last bool) writeCtx {
 			p.anyElic, p.elicEnd = true, body
 		}
 	}
+	p.streamWrite = flags&flagStream != 0
 	p.activity = flags&(flagTraffic|flagPingRequest|flagPingResponse) != 0
 	p.traffic = flags&flagTraffic != 0
 	p.onlyPing = flags&(flagTraffic|flagPingResponse) == 0
@@ -245,6 +246,9 @@ func (s *Session) releaseFrozen(ol *outLane, lost bool) {
 		return
 	}
 	ol.frozen = nil
+	if s.ga.closeWhenDone && !s.isClosing() {
+		s.ga.recheck = true
+	}
 	s.shp.timers.Cancel(&f.timer)
 	b := f.writer.b
 	b.deferredCover.finish(shaping.ReasonCancelled)

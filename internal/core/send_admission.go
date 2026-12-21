@@ -1,86 +1,90 @@
 package core
 
-type grantState uint8
+import "math"
 
-const (
-	grantEnded grantState = iota
-	grantReady
-	grantPrefix
-	grantShort
-	grantImpossible
-)
-
-// sendOffer describes the same minimum for a query, an attempt and
-// the subscription after it. Bytes of a view are never its root price.
-type sendOffer struct {
-	state      grantState
-	room, need uint64
-	root       *Buf
-	err        error
+// WriteWait carries a failed attempt's dependency across local signal
+// registration. A zero price waits only for a change of logical room.
+type WriteWait struct {
+	need, minimum, fixed uint64
+	progress             bool
 }
 
-func (s *Session) offerWrite(st *Stream, want uint64, buf *Buf, whole bool) sendOffer {
+// short distinguishes a temporary allocation peak from the minimum
+// after independent progress, e.g. draining a full segment table.
+func (s *Session) short(a *budgetAllowance, w *WriteWait, need, minimum uint64) error {
+	fixed := s.fixedBeside(a)
+	if impossible(minimum, fixed, a.b.Limit()) {
+		return ErrMemoryBudget
+	}
+	if w != nil {
+		w.need, w.minimum, w.fixed = need, minimum, fixed
+	}
+	return nil
+}
+
+// prefix chooses the longest allowed representation. A root can take
+// the entire logical prefix. A foreign move requires the entire view.
+func (s *Session) prefix(st *Stream, maximum, minimum int, input pin, commit bool, w *WriteWait) (int, bool, error) {
+	if w != nil {
+		*w = WriteWait{}
+	}
+	if maximum == 0 {
+		return 0, false, nil
+	}
+	room := min(uint64(maximum), s.queueRoom(st))
+	if room < uint64(minimum) {
+		if w != nil {
+			w.minimum = uint64(minimum)
+		}
+		if uint64(minimum) > min(s.SendBuffer(st), max(uint64(smallHeld), s.cfg.SendBuffer)) {
+			return 0, false, ErrMemoryBudget
+		}
+		return 0, false, nil
+	}
+	q := &st.snd.q
+	peak, base := uint64(math.MaxUint64), uint64(math.MaxUint64)
+	if input.rb != nil || input.blk != nil && input.shared(q.budget) {
+		var ok bool
+		ok, peak, base = q.reserveIndex(input.rb, int(room) == maximum, commit)
+		if ok {
+			return int(room), true, nil
+		}
+	}
+	n := q.copyPrefix(int(room), minimum, commit)
+	if n > 0 {
+		return n, false, nil
+	}
+	cost, floor := q.copyCost(minimum)
+	return 0, false, s.short(s.sendMemory, w, min(peak, cost), min(base, floor))
+}
+
+// Writable observes the ordinary copy path without changing writer state.
+func (w *WriteWait) Writable(s *Session, st *Stream) (uint64, error) {
 	if err := s.writeErr(st); err != nil {
-		return sendOffer{state: grantEnded, err: err}
+		return 0, err
 	}
-	if want == 0 {
-		return sendOffer{state: grantReady}
+	n, _, err := s.prefix(st, math.MaxInt, 1, pin{}, false, w)
+	return uint64(n), err
+}
+
+// Write admits the actual remaining view, optionally recording handoffs.
+func (w *WriteWait) Write(s *Session, st *Stream, p []byte, buf *Buf, report func(sent, unsent int)) (int, error) {
+	return s.write(st, p, buf, false, report, w)
+}
+
+// fundWhole charges the complete operation or registers its actual cost.
+// A local wake can change the representation before an offer arrives.
+func (s *Session) fundWhole(a *budgetAllowance, need, meta int64, capsule bool, slot **BudgetWait, prior *BudgetWait) bool {
+	if a.adjustBacking(need, capsule, meta) {
+		return true
 	}
-	room := s.queueRoom(st)
-	if whole && want > min(s.SendBuffer(st), max(uint64(smallHeld), s.cfg.SendBuffer)) {
-		return sendOffer{state: grantImpossible, err: ErrMemoryBudget}
-	}
-	if room == 0 || whole && want > room {
-		return sendOffer{state: grantShort}
-	}
-	room = min(room, want)
-	a := s.sendMemory
-	plan := a.blockPlan()
-	index := st.snd.q.indexGrowth(1)
-	need := uint64(plan.charge) + index
-	var root *Buf
-	if buf != nil {
-		src := buf.memory.Load()
-		if sameDomain(src, a) || room == want && buf.movable(src, a) {
-			cost := index
-			if src == nil || !sameDomain(src, a) {
-				cost += uint64(cap(buf.B))
-			}
-			if a == nil || cost <= a.room() {
-				root = buf
-			} else {
-				need = min(need, cost)
-			}
-		}
-	}
-	if root == nil {
-		room = s.copyRoom(st, room)
-		if whole && room < want {
-			tail := uint64(st.snd.q.tailRoom())
-			blocks := 1 + (want-tail-1)/uint64(plan.width)
-			need = blocks*uint64(plan.charge) + st.snd.q.indexGrowth(blocks)
-			room = 0
-		}
-	}
-	if room == 0 {
-		if a != nil && impossible(need, s.fixedBeside(a), a.b.Limit()) {
-			return sendOffer{state: grantImpossible, err: ErrMemoryBudget}
-		}
-		return sendOffer{state: grantShort, need: need}
-	}
-	state := grantReady
-	if room < want {
-		state = grantPrefix
-	}
-	// Also quote a ready offer. A refund can race with registration.
-	if root != nil {
-		if root.memory.Load() != nil && sameDomain(root.memory.Load(), a) {
-			need = index
+	var wait WriteWait
+	if slot != nil && s.short(a, &wait, uint64(need), uint64(need)) == nil {
+		if prior != nil && prior.send == a && prior.reprice(&wait) {
+			*slot = prior
 		} else {
-			need = uint64(cap(root.B)) + index
+			*slot = a.register(wait.need, wait.minimum, wait.fixed, false)
 		}
-	} else if st.snd.q.tailRoom() != 0 {
-		need = 0
 	}
-	return sendOffer{state: state, room: room, need: need, root: root}
+	return false
 }

@@ -17,8 +17,8 @@ func TestInboundJoinWithdrawalBeforeClaim(t *testing.T) {
 				entered, gate := make(chan struct{}), make(chan struct{})
 				outcomes := make(chan error, 2)
 				cfg := mpConfig()
-				cfg.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
-				cfg.AllowRecordMode = func(RecordPolicyInput, RecordMode, any) bool {
+				cfg.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
+				cfg.Security.AllowRecordMode = func(RecordPolicyInput, RecordMode, any) bool {
 					close(entered)
 					<-gate
 					return true
@@ -92,7 +92,7 @@ func TestUnconfirmedPipeCloseAndTornSession(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := mpConfig()
 				outcomes := make(chan error, 2)
-				cfg.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
+				cfg.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
 				e := newMemMPEnv(t, cfg, mpConfig())
 				gate := make(chan struct{})
 				defer close(gate)
@@ -110,7 +110,7 @@ func TestUnconfirmedPipeCloseAndTornSession(t *testing.T) {
 				}
 				var before uint64
 				c.peek(func() { before = c.s.JoinFailures() })
-				failures := c.ConnectionStats().PipeFailures
+				failures := c.Stats().PipeFailures
 
 				if torn {
 					synctest.Wait()
@@ -135,7 +135,7 @@ func TestUnconfirmedPipeCloseAndTornSession(t *testing.T) {
 							t.Errorf("join failures = %d, want %d", got, before)
 						}
 					})
-					if got := c.ConnectionStats().PipeFailures; got != failures {
+					if got := c.Stats().PipeFailures; got != failures {
 						t.Errorf("pipe failures = %d, want %d", got, failures)
 					}
 				}

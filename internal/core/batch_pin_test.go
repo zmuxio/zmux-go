@@ -17,13 +17,13 @@ func TestBatchPinsOnlyReferencedPieces(t *testing.T) {
 	const streams = 16
 	var blks []*block
 	for range streams {
-		st, _ := s.OpenStream(true)
+		st, _ := s.TryOpen(true, nil, nil)
 		if _, err := s.Write(st, bytes.Repeat([]byte{7}, 100), false); err != nil {
 			t.Fatal(err)
 		}
 		blks = append(blks, st.snd.q.segs[0].blk)
 	}
-	big, _ := s.OpenStream(true)
+	big, _ := s.TryOpen(true, nil, nil)
 	if _, err := s.Write(big, bytes.Repeat([]byte{8}, 2*inlineSendLimit), false); err != nil {
 		t.Fatal(err)
 	}

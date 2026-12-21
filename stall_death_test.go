@@ -8,7 +8,7 @@ import (
 )
 
 // A negative DeadTimeout is off (-1 in the core) for a pipe and for the
-// session, and survives Conn.Liveness; a positive one keeps its 1 s
+// session, and survives Conn.Tuning().Liveness; a positive one keeps its 1 s
 // floor and any larger value, the largest included.
 func TestDeadTimeoutOff(t *testing.T) {
 	for _, d := range []time.Duration{-1, -time.Hour, math.MinInt64} {

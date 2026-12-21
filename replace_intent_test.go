@@ -15,13 +15,13 @@ import (
 func TestReplaceIntentDoneStopsBlocking(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Hour
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Hour
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		sc := installTestController(t, "replace", env, nil)
-		base, err := env.client.MemberOf(0)
+		base, err := env.client.Membership().MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,8 +89,8 @@ func avoidRig(t *testing.T, env *mpEnv, ids ...CandidateID) (*SessionControl, ma
 		n := new(int)
 		opens[id] = n
 		open := testMemberOpener(env)
-		cands = append(cands, Candidate{ID: id, CacheKey: string(id), Attachments: testMemberSpec("", Both).Attachments, Kind: CarrierRaw,
-			Open: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) { *n++; return open(ctx, r) }})
+		cands = append(cands, Candidate{ID: id, CacheKey: string(id), Layout: testMemberSpec("", Both).Attachments, Kind: CarrierRaw,
+			Opener: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) { *n++; return open(ctx, r) }})
 	}
 	ctl, err := NewSessionController(ControllerOptions{Domain: "avoid", ClockDomain: env.client.clk.domain, Candidates: cands})
 	if err != nil {
@@ -132,13 +132,13 @@ func TestReplaceIntentAvoidsCandidate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk, client, server := fakeConfigs(func(cfg *Config) {
-					cfg.MaxIdleTimeout = -1
-					cfg.ResumeTimeout = time.Hour
+					cfg.Timeouts.MaxIdleTimeout = -1
+					cfg.Multipath.ResumeTimeout = time.Hour
 				})
 				env := newMemMPEnv(t, client, server)
 				cleanupFakeMPEnv(t, env, clk)
 				sc, opens := avoidRig(t, env, tc.cands...)
-				base, err := env.client.MemberOf(0)
+				base, err := env.client.Membership().MemberOf(0)
 				if err != nil {
 					t.Fatal(err)
 				}

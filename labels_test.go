@@ -25,7 +25,7 @@ func TestGoroutineLabels(t *testing.T) {
 func testGoroutineLabels(t *testing.T) {
 	a, b := net.Pipe()
 	gate := &writerGate{Conn: a}
-	client, server := pair(t, gate, b, &Config{ClockDomain: NewClockDomain(timeshim.Real)}, &Config{ClockDomain: NewClockDomain(timeshim.Real)})
+	client, server := pair(t, gate, b, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}})
 	synctest.Wait()
 	profile := func() bytes.Buffer {
 		var buf bytes.Buffer
@@ -48,7 +48,7 @@ func testGoroutineLabels(t *testing.T) {
 	count(buf, "read", 2)
 	count(buf, "write", 0)
 	gate.arm()
-	out, err := client.OpenStreamSync(t.Context())
+	out, err := client.OpenBi(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func testGoroutineLabels(t *testing.T) {
 	buf = profile()
 	close(gate.release)
 	count(buf, "write", 1)
-	in, err := server.AcceptStream(t.Context())
+	in, err := server.AcceptBi(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

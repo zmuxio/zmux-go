@@ -22,9 +22,9 @@ type DirectionCursor struct {
 
 // DirectionObservation is one publication of directional evidence. Delivery
 // and Load describe the same delivery window: for Send, the bytes the peer
-// acknowledged between two acknowledgements at least one round trip and the
-// peer's maximum ACK delay apart and at most 1 s, timed by the peer's
-// receipt (the ACK Delay removed); for a peer report, the windows the peer
+// acknowledged between two acknowledgements that enclose a whole round trip
+// or lie at least 1 s apart, never closer than the peer's maximum ACK delay,
+// timed by the peer's receipt (the ACK Delay removed); for a peer report, the windows the peer
 // merged since its previous report. Timing and physical loss
 // are independent publications. Source is relative to this connection, and
 // Direction is always the local data direction. CarrierID identifies the
@@ -38,10 +38,12 @@ type DirectionCursor struct {
 // measured Receive observations leave it zero. Peer reports can skip sequence
 // numbers for a pipe. PhysicalLoss covers one physical sender, potentially
 // shared by several pipes, and must not be added to a snapshot of the same
-// counters or treated as loss attributable to the publishing pipe. The
-// CarrierLoss identifies its own counter source and generation. For local
-// loss, a send ACK publication may discover a new cached native delta. Its
-// interval is the carrier sampler's interval.
+// counters or treated as loss attributable to the publishing pipe. Its
+// SampledAt and Interval are its own, independent of any delivery window. For
+// local loss they are the carrier sampler's: a send ACK publication may
+// discover a new cached native delta, whose CarrierLoss identifies its counter
+// source and generation. For a peer report they span the peer's samples since
+// its previous loss report for the carrier.
 type DirectionObservation struct {
 	RTT, MinimumRTT, QueueDelay *QualityMeasurement[time.Duration]
 	Delivery                    *QualityMeasurement[float64]
@@ -137,7 +139,8 @@ func copyMeasurement[T any](p *T) *T {
 // evidence. Repeated calls with the same capacity return another tail cursor.
 // A different capacity returns ErrInvalidConfig. The caller chooses the
 // retention bound, which is fixed for the connection's lifetime.
-func (c *Conn) EnableDirectionObservations(capacity int) (out DirectionObservationRead, err error) {
+func (view Observation) EnableDirectionObservations(capacity int) (out DirectionObservationRead, err error) {
+	c := view.c
 	if !c.ok() {
 		return out, net.ErrClosed
 	}
@@ -174,7 +177,8 @@ func (c *Conn) EnableDirectionObservations(capacity int) (out DirectionObservati
 // It accepts an empty destination, including for acquiring a watch. A cursor
 // can be read repeatedly and by independent readers. Retained observations
 // can be read after connection closure, including expired evidence.
-func (c *Conn) ReadDirectionObservations(cursor DirectionCursor, dst []DirectionObservation) (out DirectionObservationRead, err error) {
+func (view Observation) ReadDirectionObservations(cursor DirectionCursor, dst []DirectionObservation) (out DirectionObservationRead, err error) {
+	c := view.c
 	if !c.ok() {
 		return out, net.ErrClosed
 	}
@@ -189,18 +193,19 @@ func (c *Conn) ReadDirectionObservations(cursor DirectionCursor, dst []Direction
 	return out, err
 }
 
-func (c *Conn) recordDirectionObservationLocked(id uint64, direction Directions, field core.MeasurementField, lane uint64, measured *core.MeasuredQuality) {
+func (c *Conn) recordDirectionObservationLocked(id uint64, dir core.Directions, field core.MeasurementField, lane uint64, measured *core.MeasuredQuality) {
+	direction := Directions(dir)
 	h, ok := c.s.PipeHealth(id)
 	if !ok {
 		return
 	}
 	pd := c.pipes.get(id)
 	member, pipe := c.s.MemberOf(id), PipeID(id)
-	ref := c.qualityReferenceLocked(member, pipe)
+	ref := c.qualityReferenceLocked(MemberID(member), pipe)
 	ref.direction = direction
 	now, window := c.s.Now(), c.qualityWindowLocked()
 	var d DirectionQuality
-	o := DirectionObservation{Direction: direction, MemberID: member, PipeID: pipe, Source: QualityLocal}
+	o := DirectionObservation{Direction: direction, MemberID: MemberID(member), PipeID: pipe, Source: QualityLocal}
 	switch direction {
 	case Send:
 		if h.Send.State == core.HealthAbsent {
@@ -229,19 +234,19 @@ func (c *Conn) recordDirectionObservationLocked(id uint64, direction Directions,
 		switch field {
 		case core.QueueDelayEvidence:
 			q := c.s.ReceiveQueueQuality(id, lane)
-			o.Lane, o.CarrierID = lane, q.Carrier
+			o.Lane, o.CarrierID = lane, CarrierID(q.Carrier)
 			c.projectReceiveQuality(&d, ref, q, now, window, field)
 		case core.PhysicalLossEvidence:
 			loss := c.s.ReportedCarrierLoss(id)
 			if loss.Sequence != 0 && now < loss.End.Add(core.Duration(window)) {
-				o.Source, o.PeerSequence, o.CarrierID = QualityPeer, loss.Sequence, loss.Carrier
+				o.Source, o.PeerSequence, o.CarrierID = QualityPeer, loss.Sequence, CarrierID(loss.Carrier)
 				d.PhysicalLoss = c.peerCarrierLoss(loss, window)
 				d.LossReference = peerLossReference(ref, loss, d.PhysicalLoss)
 			}
 		default:
 			q := c.s.ReceiveDirectionQuality(id)
-			if q.Carrier != (CarrierID{}) {
-				o.CarrierID = q.Carrier
+			if CarrierID(q.Carrier) != (CarrierID{}) {
+				o.CarrierID = CarrierID(q.Carrier)
 			}
 			if field == core.DeliveryEvidence {
 				o.Source, o.PeerSequence = QualityPeer, q.Sequence

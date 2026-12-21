@@ -30,9 +30,9 @@ func advancePresentationDrain(t *testing.T, clk *timeshim.Fake) {
 
 func TestFirstRecordIncludesWrapPipe(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
-	cfg := &Config{ClockDomain: NewClockDomain(clk)}
+	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}
 	var wrapped time.Time
-	l := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 2 * time.Second,
+	l := mustNewListener(&ListenerConfig{Config: cfg, Limits: ListenerLimits{FirstRecordTimeout: 2 * time.Second},
 		Admission: &Admission{PeekTimeout: 5 * time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision {
 			clk.Advance(3 * time.Second)
 			return Decision{}
@@ -93,7 +93,7 @@ func TestWrapPipeHandshakeRestartsFirstRecord(t *testing.T) {
 	x, y := net.Pipe()
 	defer func() { _ = y.Close() }()
 	half := &slowHandshakeHalf{firstReadConn: &firstReadConn{Conn: x, reading: make(chan struct{})}, clk: clk, took: handshake - time.Second/2}
-	l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(clk)}, HandshakeTimeout: handshake, FirstRecordTimeout: first,
+	l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}, Limits: ListenerLimits{HandshakeTimeout: handshake, FirstRecordTimeout: first},
 		WrapPipe: WrapPipeFunc(func(context.Context, PipeIO, PipeHint) (PipeIO, error) {
 			return PipeIO{R: half}, nil
 		})})
@@ -116,6 +116,7 @@ func TestWrapPipeHandshakeRestartsFirstRecord(t *testing.T) {
 
 type activeHalf struct {
 	net.Conn
+	started  chan struct{} // closed by the only expected call
 	calls    int
 	deadline time.Time
 }
@@ -123,6 +124,9 @@ type activeHalf struct {
 func (h *activeHalf) HandshakeContext(ctx context.Context) error {
 	h.calls++
 	h.deadline, _ = ctx.Deadline()
+	if h.calls == 1 {
+		close(h.started)
+	}
 	return nil
 }
 
@@ -130,19 +134,20 @@ func TestAdmissionWaitsForBothHandshakes(t *testing.T) {
 	for _, outcome := range []string{"complete", "failed", "timeout"} {
 		t.Run(outcome, func(t *testing.T) {
 			clk := timeshim.NewFake(time.Unix(1, 0))
-			cfg := &Config{ClockDomain: NewClockDomain(clk)}
+			cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}
 			const handshake = 10 * time.Second
-			l := mustNewListener(&ListenerConfig{HandshakeTimeout: handshake, Config: cfg, Admission: &Admission{Peek: 1, PeekTimeout: time.Second,
+			l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: handshake}, Config: cfg, Admission: &Admission{Peek: 1, PeekTimeout: time.Second,
 				Decide: func(context.Context, CarrierInfo, []byte) Decision { t.Error("unexpected decision"); return Decision{} }}})
 			defer func() { _ = l.Close() }()
 			x, y := net.Pipe()
 			defer func() { _ = y.Close() }()
-			r := &activeHalf{Conn: x}
+			r := &activeHalf{Conn: x, started: make(chan struct{})}
 			w := newEarlyExporterConn(x)
 			done := make(chan error, 1)
 			due := clk.Now().Add(handshake)
 			go func() { done <- l.HandlePipe(t.Context(), PipeIO{R: r, W: w}, PipeHint{}) }()
 			waitClockDeadline(t, clk, due)
+			waitTestSignal(t, r.started, "active handshake")
 			clk.Advance(3 * time.Second)
 			switch outcome {
 			case "complete":
@@ -171,9 +176,9 @@ func TestAdmissionWaitsForBothHandshakes(t *testing.T) {
 
 func TestAdmissionEitherHalfCanFail(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
-	cfg := &Config{ClockDomain: NewClockDomain(clk)}
+	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}
 	const handshake = 10 * time.Second
-	l := mustNewListener(&ListenerConfig{HandshakeTimeout: handshake, Config: cfg, Admission: &Admission{Peek: 1, PeekTimeout: time.Second,
+	l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: handshake}, Config: cfg, Admission: &Admission{Peek: 1, PeekTimeout: time.Second,
 		Decide: func(context.Context, CarrierInfo, []byte) Decision { t.Error("unexpected decision"); return Decision{} }}})
 	defer func() { _ = l.Close() }()
 	x, y := net.Pipe()
@@ -194,8 +199,8 @@ func TestSharedCarrierHasNoSessionClockBeforeClassification(t *testing.T) {
 	// session clock until the peer's first record identifies a bootstrap.
 	const sessionTimeout = 10 * time.Second
 	clk := timeshim.NewFake(time.Unix(1, 0))
-	cfg := &Config{ClockDomain: NewClockDomain(clk)}
-	l := mustNewListener(&ListenerConfig{HandshakeTimeout: sessionTimeout, Config: cfg, FirstRecordTimeout: 6 * time.Second,
+	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}
+	l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: sessionTimeout, FirstRecordTimeout: 6 * time.Second}, Config: cfg,
 		SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 			t.Error("selected session before classification")
 			return &Config{}, nil

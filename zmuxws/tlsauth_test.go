@@ -12,8 +12,7 @@ import (
 )
 
 func tlsAuthConfig() *zmux.Config {
-	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{Exporter: true, EndToEnd: true},
-		AllowRecordMode: func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return true }}
+	return &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{Exporter: true, EndToEnd: true}}, Security: zmux.SecurityConfig{AllowRecordMode: func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return true }}}
 }
 
 // A carrier on TLS terminated here declares the Bound contract.
@@ -48,7 +47,11 @@ func TestPipeAuthExporter(t *testing.T) {
 	roots.AddCert(srv.Certificate())
 	u := "wss" + strings.TrimPrefix(srv.URL, "https")
 	o := &DialOptions{TLSConfig: &tls.Config{RootCAs: roots, ServerName: "example.com"}}
-	c, err := Dial(ctx, u, o, tlsAuthConfig())
+	openedPipe, err := Dial(ctx, u, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, tlsAuthConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +59,7 @@ func TestPipeAuthExporter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := DialPipe(ctx, u, o)
+	p, err := Dial(ctx, u, o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +67,7 @@ func TestPipeAuthExporter(t *testing.T) {
 		t.Fatal(err)
 	}
 	echo(t, ctx, c, s, 64<<10)
-	if n := len(c.PipeStats()); n != 2 {
+	if n := len(c.Observation().PipeStats()); n != 2 {
 		t.Fatalf("%d pipes", n)
 	}
 	closeBoth(c, s)
@@ -76,13 +79,17 @@ func TestPipeAuthExporterPlain(t *testing.T) {
 	ctx := testContext(t)
 	l := mustNewListener(&zmux.ListenerConfig{Config: tlsAuthConfig()})
 	u := server(t, l, nil)
-	if c, err := Dial(ctx, u, nil, tlsAuthConfig()); !errors.Is(err, zmux.ErrInvalidConfig) {
+	openedPipe2, err := Dial(ctx, u, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := zmux.Start(ctx, openedPipe2, zmux.RoleClient, tlsAuthConfig()); !errors.Is(err, zmux.ErrInvalidConfig) {
 		if c != nil {
 			_ = c.Close()
 		}
 		t.Fatalf("PipeAuth.Exporter over ws: %v", err)
 	}
-	p, err := DialPipe(ctx, u, nil)
+	p, err := Dial(ctx, u, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

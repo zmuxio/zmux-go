@@ -7,7 +7,7 @@ import "testing"
 // what admits a write.
 func TestSendRoomWithoutCredit(t *testing.T) {
 	s := New(DefaultConfig(), 0)
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestSendRoomWithoutCredit(t *testing.T) {
 // and Finish wakes the writer that waits.
 func TestEndWaitWrite(t *testing.T) {
 	s := New(DefaultConfig(), 0)
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestEndWaitWrite(t *testing.T) {
 	sig := NewSignal()
 	st.SetSignals(nil, sig, nil)
 	s.WaitWrite(st)
-	if !st.snd.wwait || !classOf(st).big || s.conn.smallHeld != 0 {
+	if !st.snd.wwait || classOf(st).big || s.conn.smallHeld != 10 {
 		t.Fatal("WaitWrite did not make the stream a waiting writer")
 	}
 	s.EndWaitWrite(st)
@@ -82,7 +82,7 @@ func TestWaitWriteEndsWithPart(t *testing.T) {
 			s.peer.MaxStreamDataBidiRem = 1 << 20
 			s.loc[0].limit = 10
 			s.conn.sendMax = 1 << 20
-			st, _ := s.OpenStream(true)
+			st, _ := s.TryOpen(true, nil, nil)
 			_, _ = s.Write(st, []byte("data"), false)
 			pollStream(t, s, p)
 			s.WaitWrite(st)
@@ -102,14 +102,14 @@ func TestWaitWriteEndsWithPart(t *testing.T) {
 	}
 }
 
-// TestResetWakesWriter: a local reset (CancelWrite, Reject, a release)
+// TestResetWakesWriter: a local reset (Reset, Reject, a release)
 // wakes a writer that waits for room at once, not when the RESET leaves.
 func TestResetWakesWriter(t *testing.T) {
 	s, p := channelSession(t, nil, false)
 	s.peer.MaxStreamDataBidiRem = 1 << 20
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
-	st, _ := s.OpenStream(true)
+	st, _ := s.TryOpen(true, nil, nil)
 	_, _ = s.Write(st, []byte("data"), false)
 	pollStream(t, s, p)
 	s.TakeWakes(nil)

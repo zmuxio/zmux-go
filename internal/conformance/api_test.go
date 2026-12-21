@@ -1,3 +1,5 @@
+//go:build zmux_interop
+
 package conformance
 
 import (
@@ -57,7 +59,7 @@ func (r *runner) api(st map[string]any) error {
 	switch call {
 	case "open_bidi", "open_uni":
 		var h *core.Stream
-		h, err = s.OpenStream(call == "open_bidi")
+		h, err = s.TryOpen(call == "open_bidi", nil, nil)
 		if err == nil {
 			if oi, ok := args["open_info"].(string); ok {
 				err = s.SetOpenInfo(h, hexb(oi))
@@ -70,7 +72,7 @@ func (r *runner) api(st map[string]any) error {
 			}
 		}
 	case "accept_bidi", "accept_uni":
-		h, ok := s.AcceptStream(call == "accept_bidi")
+		h, ok := s.TryAccept(call == "accept_bidi")
 		if !ok {
 			res = map[string]any{"pending": true}
 			break
@@ -78,7 +80,7 @@ func (r *runner) api(st map[string]any) error {
 		if b, ok := st["bind"].(string); ok {
 			r.streams[b] = h
 		}
-		id, _ := h.StreamID()
+		id, _ := h.ID()
 		res = map[string]any{"stream": id}
 		if pp, ok := h.PeerPreamble(); ok {
 			if pp.HasOpenInfo {
@@ -196,7 +198,7 @@ func (r *runner) api(st map[string]any) error {
 				return err
 			}
 		}
-		err = s.SendDatagram(h, getU(args, "context"), hexb(args["data"]))
+		err = s.TrySendDatagram(h, getU(args, "context"), hexb(args["data"]), core.DatagramOptions{}, s.Now())
 	case "recv_datagram":
 		if _, ok := args["stream"]; ok {
 			h, e := r.stream(args)

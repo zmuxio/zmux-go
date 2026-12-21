@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/djylb/timeshim"
+	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
@@ -34,7 +35,7 @@ func (c *faultingCarrier) Read(p []byte) (int, error) {
 
 func TestPhysicalFaultOneCooldownForTwoMembers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, cc, sc := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		clk, cc, sc := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 		e := newMemMPEnv(t, cc, sc)
 		cleanupFakeMPEnv(t, e, clk)
 		carrier := NewCarrierID()
@@ -56,17 +57,17 @@ func TestPhysicalFaultOneCooldownForTwoMembers(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		choice := Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, Open: testMemberOpener(e)}
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain, Backoff: Backoff{Min: 30 * time.Second, Max: time.Hour, Jitter: Set(0.0)}})
+		choice := Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, Opener: testMemberOpener(e)}
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, Backoff: Backoff{Min: 30 * time.Second, Max: time.Hour, Jitter: Set(0.0)}})
 		subscription := cache.CooldownEvents()
 		defer subscription.Close()
 		events := subscription.Events()
-		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.ClockDomain, Cache: cache, Candidates: []Candidate{choice}})
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{choice}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
-		if _, err := ctl.Manage(e.client, SessionTarget{}); err != nil {
+		if _, err := ctl.Manage(e.client, SessionTarget{}, ManageOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		for _, half := range halves {
@@ -155,11 +156,11 @@ func TestCooldownLevelSurvivesRestartAndClearsOnHealthReset(t *testing.T) {
 
 func TestPhysicalFaultGenerationsCanArriveOutOfOrder(t *testing.T) {
 	clk, cc, _ := fakeConfigs(func(*Config) {})
-	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain, Backoff: Backoff{Min: time.Second, Max: time.Minute, Jitter: Set(0.0)}})
+	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, Backoff: Backoff{Min: time.Second, Max: time.Minute, Jitter: Set(0.0)}})
 	a, b := NewCarrierID(), NewCarrierID()
 	key := CarrierCacheKey{Key: "shared", Kind: CarrierRaw}
-	for _, fault := range []core.PhysicalFault{{CarrierID: a, Generation: 3}, {CarrierID: a, Generation: 2},
-		{CarrierID: a, Generation: 3}, {CarrierID: b, Generation: 3}} {
+	for _, fault := range []core.PhysicalFault{{CarrierID: carrierstats.CarrierID(a), Generation: 3}, {CarrierID: carrierstats.CarrierID(a), Generation: 2},
+		{CarrierID: carrierstats.CarrierID(a), Generation: 3}, {CarrierID: carrierstats.CarrierID(b), Generation: 3}} {
 		if err := cache.applyFeedback(key, CacheLateDrop, CarrierObservation{}, cacheFeedback{fault: &fault}); err != nil {
 			t.Fatal(err)
 		}
@@ -172,14 +173,14 @@ func TestPhysicalFaultGenerationsCanArriveOutOfOrder(t *testing.T) {
 
 func TestControllerHonorsAuthenticatedPeerRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, cc, sc := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		clk, cc, sc := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 		e := newMemMPEnv(t, cc, sc)
 		cleanupFakeMPEnv(t, e, clk)
 		start := clk.Now()
 		starts := make(chan time.Time, 4)
 		first := true // the reservation serializes openers on this key
-		candidate := Candidate{ID: "candidate", CacheKey: "key", Kind: CarrierRaw, Attachments: []AttachmentSpec{{Directions: Both}},
-			Open: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+		candidate := Candidate{ID: "candidate", CacheKey: "key", Kind: CarrierRaw, Layout: []AttachmentSpec{{Directions: Both}},
+			Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 				starts <- clk.Now()
 				if first {
 					first = false
@@ -187,8 +188,8 @@ func TestControllerHonorsAuthenticatedPeerRetry(t *testing.T) {
 				}
 				return testMemberOpener(e)(ctx, req)
 			}}
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.ClockDomain, Backoff: Backoff{Min: time.Second, Max: time.Second, Jitter: Set(0.0)}})
-		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.ClockDomain, Cache: cache, Candidates: []Candidate{candidate}})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, Backoff: Backoff{Min: time.Second, Max: time.Second, Jitter: Set(0.0)}})
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{candidate}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,7 +198,7 @@ func TestControllerHonorsAuthenticatedPeerRetry(t *testing.T) {
 			ID: "group", Quotas: []MemberQuota{{
 				ID: "member", Directions: Both, Count: 1, Candidates: []TargetCandidate{{ID: candidate.ID}},
 			}},
-		}}})
+		}}}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -209,7 +210,7 @@ func TestControllerHonorsAuthenticatedPeerRetry(t *testing.T) {
 		}
 		var demand controllerDemand
 		defer ctl.dropDemand(&demand)
-		work, next, err := ctl.acquire(candidate, AttemptRecovery, &demand, len(candidate.Attachments), time.Time{})
+		work, next, err := ctl.acquire(candidate, AttemptRecovery, &demand, len(candidate.Layout), time.Time{})
 		if work != nil {
 			work.releaseWork()
 			work.releaseKey()

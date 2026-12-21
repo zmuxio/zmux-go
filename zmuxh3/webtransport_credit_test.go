@@ -106,7 +106,7 @@ func testWebTransportStreamCredit(t *testing.T, borrowed bool) {
 	} else {
 		// A credential selects the adapter's owned QUIC dialer.
 		auth, _, _ := prefixtest.New(t, admit.PrefixCarrierOptions{BindTLS: true}, zmux.VerdictClose)
-		client, err = DialSession(ctx, transport, url, nil, auth)
+		client, err = Dial(ctx, transport, url, nil, auth)
 		if err != nil {
 			t.Fatal(err)
 		}

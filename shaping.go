@@ -67,7 +67,8 @@ type ShapingPolicy struct {
 }
 
 // SetShaper replaces the entire direction policy. Nil disables it.
-func (c *Conn) SetShaper(policy *ShapingPolicy) error {
+func (view Shaping) SetShaper(policy *ShapingPolicy) error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -98,10 +99,11 @@ func (c *Conn) invalidateHandshakePlans() {
 	}
 }
 
-// SetShapingLimits replaces the session's Config.ShapingLimits, tighter or
+// SetLimits replaces the session's Config.Shaping.Limits, tighter or
 // looser; they are never sent. The accounts carry over. An invalid l fails
 // with ErrInvalidConfig and changes nothing.
-func (c *Conn) SetShapingLimits(l shaping.Limits) error {
+func (view Shaping) SetLimits(l shaping.Limits) error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -118,8 +120,9 @@ func (c *Conn) SetShapingLimits(l shaping.Limits) error {
 	})
 }
 
-// ShapingLimits returns the session's shaping limits.
-func (c *Conn) ShapingLimits() shaping.Limits {
+// Limits returns the session's shaping limits.
+func (view Shaping) Limits() shaping.Limits {
+	c := view.c
 	if !c.ok() {
 		return shaping.Limits{}
 	}
@@ -128,10 +131,11 @@ func (c *Conn) ShapingLimits() shaping.Limits {
 	})
 }
 
-// ShapingReadings returns the readings of the session's shaping accounts:
+// Readings returns the readings of the session's shaping accounts:
 // a pipe account as the sum over the session's attachments, retired ones
 // included (PipeStats.Shaping has those of one pipe).
-func (c *Conn) ShapingReadings() shaping.Readings {
+func (view Shaping) Readings() shaping.Readings {
+	c := view.c
 	if !c.ok() {
 		return shaping.Readings{}
 	}
@@ -141,9 +145,10 @@ func (c *Conn) ShapingReadings() shaping.Readings {
 	})
 }
 
-// ShapingMeters returns the session's shaping readings that are not
+// Meters returns the session's shaping readings that are not
 // accounts (ShapingReadings has those).
-func (c *Conn) ShapingMeters() shaping.Meters {
+func (view Shaping) Meters() shaping.Meters {
+	c := view.c
 	if !c.ok() {
 		return shaping.Meters{}
 	}
@@ -153,8 +158,9 @@ func (c *Conn) ShapingMeters() shaping.Meters {
 	})
 }
 
-// ShapingStats returns the shaping counters.
-func (c *Conn) ShapingStats() shaping.Stats {
+// Stats returns the shaping counters.
+func (view Shaping) Stats() shaping.Stats {
+	c := view.c
 	if !c.ok() {
 		return shaping.Stats{}
 	}

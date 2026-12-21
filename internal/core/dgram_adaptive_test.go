@@ -251,7 +251,7 @@ func TestDatagramAdaptiveBudgetAndUrgentLeaveLatchesUntouched(t *testing.T) {
 	send := func(urgent bool) {
 		t.Helper()
 		o := DatagramOptions{Copy: DatagramAdaptive, Urgent: urgent, HasUrgent: true}
-		if err := s.SendDatagramWith(nil, 0, []byte("x"), o, s.now); err != nil {
+		if err := s.TrySendDatagram(nil, 0, []byte("x"), o, s.now); err != nil {
 			t.Fatal(err)
 		}
 		out, _ := s.PollChannel(a.id, a.chUse, nil, s.now)
@@ -313,7 +313,7 @@ func TestDatagramAdaptiveDispatchKeepsLatches(t *testing.T) {
 	if !s.adaptiveDatagramPair(a, c, true, true) {
 		t.Fatal("separate alternative did not qualify")
 	}
-	err := s.SendDatagramWith(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramAdaptive}, s.now)
+	err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramAdaptive}, s.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestDatagramAdaptiveDispatchEntersNoLatch(t *testing.T) {
 	s, a, b, _ := adaptiveDatagramPaths(t)
 	reportDatagramLoss(t, s, a, true, 1, 6)
 	reportDatagramLoss(t, s, b, true, 1, 0)
-	err := s.SendDatagramWith(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramAdaptive}, s.now)
+	err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramAdaptive}, s.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +366,7 @@ func TestDatagramAdaptiveSampleKeepsQueuedCopy(t *testing.T) {
 	s, a, b, _ := adaptiveDatagramPaths(t)
 	reportDatagramLoss(t, s, a, true, 1, 6)
 	reportDatagramLoss(t, s, b, true, 1, 0)
-	if err := s.SendDatagramWith(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramAdaptive}, s.now); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramAdaptive}, s.now); err != nil {
 		t.Fatal(err)
 	}
 	out, _ := s.PollChannel(a.id, a.chUse, nil, s.now)

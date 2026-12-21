@@ -11,6 +11,7 @@ import (
 	"github.com/djylb/netx"
 	"github.com/djylb/timeshim"
 
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
@@ -38,9 +39,9 @@ func (r keyedReader) CarrierConn() any { return r.key }
 func TestHandleLaneCancelSettlesGraceAbort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
-		cc.MaxLanes, sc.MaxLanes = 4, 4
-		cc.ClockDomain = NewClockDomain(timeshim.Real)
-		sc.ClockDomain = cc.ClockDomain
+		cc.Multipath.MaxLanes, sc.Multipath.MaxLanes = 4, 4
+		cc.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		sc.Runtime.ClockDomain = cc.Runtime.ClockDomain
 		// The client's carrier has no half-close: reading the peer's
 		// CONNECTION_CLOSE retires it gracefully at once.
 		ln := netx.NewChanListener(nil, 0)
@@ -56,7 +57,7 @@ func TestHandleLaneCancelSettlesGraceAbort(t *testing.T) {
 		laneCtx, cancelLane := context.WithCancel(t.Context())
 		defer cancelLane()
 		handled := make(chan error, 1)
-		go func() { handled <- HandleLane(laneCtx, PipeIO{R: r}) }()
+		go func() { handled <- carrierio.RouteLane(laneCtx, PipeIO{R: r}) }()
 
 		// The server opens a lane over the client's pipe 0.
 		var open pendingAct

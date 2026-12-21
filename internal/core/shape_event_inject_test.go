@@ -62,7 +62,7 @@ func TestStreamOpenInjects(t *testing.T) {
 		o := &openInject{pad: 500}
 		s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return o })
 		s.SetNow(now)
-		st, err := s.OpenStream(true)
+		st, err := s.TryOpen(true, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -157,7 +157,7 @@ func hasKind(rec []wire.Kind, k wire.Kind) bool { return slices.Contains(rec, k)
 func TestStreamOpenInjectDoesNotFit(t *testing.T) {
 	o := &openInject{pad: 500}
 	s, p := injectOpenSession(t, o, windowBudget(10, 1, 1, 2*time.Millisecond))
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestStreamOpenInjectPeerBidi(t *testing.T) {
 	if o.accepted+o.rejected != 0 {
 		t.Fatalf("decided before our first frame: accepted %d rejected %d", o.accepted, o.rejected)
 	}
-	st, ok := s.AcceptStream(true)
+	st, ok := s.TryAccept(true)
 	if !ok {
 		t.Fatal("no stream")
 	}
@@ -242,10 +242,11 @@ func TestStreamOpenInjectPeerBidiClosedBeforeWrite(t *testing.T) {
 	if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: 1, Data: []byte("hi")}); err != nil {
 		t.Fatal(err)
 	}
-	st, ok := s.AcceptStream(true)
-	if !ok || !s.Release(st) {
+	st, ok := s.TryAccept(true)
+	if !ok {
 		t.Fatal("could not close peer stream")
 	}
+	s.Release(st)
 	for _, rec := range pollRecords(t, s, p) {
 		if hasKind(rec, wire.KindPadding) {
 			t.Fatalf("cover after close: %v", rec)
@@ -273,7 +274,7 @@ func TestStreamOpenInjectReplacementRejectsFirst(t *testing.T) {
 		t.Fatalf("rejected %d (%v), stats %+v cover %+v", o.rejected, o.reason, stats, c)
 	}
 	for _, wantCover := range []bool{false, true} {
-		st, ok := s.AcceptStream(true)
+		st, ok := s.TryAccept(true)
 		if !ok {
 			t.Fatal("no peer stream")
 		}

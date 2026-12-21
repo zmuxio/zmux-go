@@ -85,14 +85,14 @@ func TestInteropQUICChannelGoClient(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	tc := &tls.Config{InsecureSkipVerify: true, ServerName: "localhost", NextProtos: []string{channelALPN}}
-	c, err := Dial(ctx, addr, tc, nil, &zmux.Config{EnableDatagrams: true, DatagramQueueDelay: -1})
+	c, err := Connect(ctx, addr, tc, nil, zmux.DialOptions{}, &zmux.Config{EnableDatagrams: true, Datagram: zmux.DatagramConfig{QueueDelay: -1}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
 	const n = 20
 	for i := range n {
-		if err := c.SendDatagramWait(ctx, channelStamp(i)); err != nil {
+		if err := c.SendDatagramWait(ctx, channelStamp(i), zmux.DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		d, err := c.ReceiveDatagram(ctx)
@@ -103,7 +103,7 @@ func TestInteropQUICChannelGoClient(t *testing.T) {
 			t.Fatalf("unexpected echo for %d: %x", i, d)
 		}
 	}
-	if s := c.ConnectionStats(); s.DatagramsReceivedChannel != n {
+	if s := c.Stats(); s.DatagramsReceivedChannel != n {
 		t.Fatalf("channel counts: %+v", s)
 	}
 	_ = c.Close()
@@ -123,7 +123,7 @@ func TestInteropQUICChannelGoServer(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	l := mustNewListener(&zmux.ListenerConfig{Config: &zmux.Config{EnableDatagrams: true, DatagramQueueDelay: -1}})
+	l := mustNewListener(&zmux.ListenerConfig{Config: &zmux.Config{EnableDatagrams: true, Datagram: zmux.DatagramConfig{QueueDelay: -1}}})
 	defer func() { _ = l.Close() }()
 	serveInteropListener(t, ctx, l, ln)
 	const n = 20
@@ -138,12 +138,12 @@ func TestInteropQUICChannelGoServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := c.SendDatagramWait(ctx, d); err != nil {
+		if err := c.SendDatagramWait(ctx, d, zmux.DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	checkChannelStats(t, p.Expect(t, "STATS "), n)
-	if s := c.ConnectionStats(); s.DatagramsReceivedChannel != n {
+	if s := c.Stats(); s.DatagramsReceivedChannel != n {
 		t.Fatalf("channel counts: %+v", s)
 	}
 	if err := p.Wait(t); err != nil {

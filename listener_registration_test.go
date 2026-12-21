@@ -83,7 +83,7 @@ func TestListenerRegistersBeforeBootstrapParameters(t *testing.T) {
 // ends or the listener closes, not only at the first-record timeout.
 func TestListenerFirstRecordAbandoned(t *testing.T) {
 	leakcheck.Check(t)
-	l := mustNewListener(&ListenerConfig{FirstRecordTimeout: time.Minute})
+	l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{FirstRecordTimeout: time.Minute}})
 	ctx, cancel := context.WithCancel(context.Background())
 	for _, stop := range []func(){cancel, func() { _ = l.Close() }} {
 		a, b := net.Pipe()

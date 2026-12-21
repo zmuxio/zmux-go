@@ -11,6 +11,9 @@ import (
 // probeSession is a multipath session with pipe 0 idle and live at time 0.
 func probeSession(cfg Config) (*Session, *Pipe) {
 	s := New(cfg, 0)
+	if cfg.ProbeJitter > 0 {
+		s.rng = schedulingRand(7)
+	}
 	s.AttachBootstrap(CarrierInfo{}, CarrierInfo{}, nil)
 	s.exchange, s.state = exchanged, StateActive
 	s.mp = &multiPath{}
@@ -58,7 +61,7 @@ func TestProbeWaitJitter(t *testing.T) {
 		}
 	}
 	cfg.ProbeJitter = 0.4
-	cfg.Test.Seed = 7
+
 	s, p = probeSession(cfg)
 	spread(t, 0, 10*Second, func() Duration { // a bootstrap pipe's first wait
 		s.drawProbe(p.mp, p, true)
@@ -181,8 +184,8 @@ func TestQuietSampleOutOfMinRTT(t *testing.T) {
 // idle timeout, once per restart of the timer; j = 0 gives exactly k.
 func TestKeepAliveWait(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.Test.Seed = 3
 	s := New(cfg, 0)
+	s.rng = schedulingRand(3)
 	s.exchange = exchanged
 	if k := s.cfg.KeepAlive; k != 15*Second {
 		t.Fatalf("default keep-alive %v", k)
@@ -333,8 +336,7 @@ func TestProbeAcceptedJoinFirstWait(t *testing.T) {
 	for i := range 200 {
 		s, _ := statsMP()
 		s.cfg.ProbeInterval, s.cfg.ProbeJitter = 10*Second, 0.5
-		s.rng = nil
-		s.editTestHooks().Seed = uint64(i + 1)
+		s.rng = schedulingRand(uint64(i + 1))
 		s.role, s.roleKnown = RoleInitiator, true
 		s.exchange, s.mp.cap = exchanged, 16
 		s.prepareAdditional()

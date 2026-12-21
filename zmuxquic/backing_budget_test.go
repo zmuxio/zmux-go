@@ -74,7 +74,7 @@ func TestQUICFirstReadWithApplicationData(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stream, err := c.AcceptStream(ctx)
+			stream, err := c.AcceptBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,9 +90,9 @@ func TestQUICDefaultBudgetAdmits64FullWindows(t *testing.T) {
 	const sessions = 64
 	const window = 1 << 20
 	cfg := mpConfig()
-	cfg.InitialStreamReceiveWindow = 2 * window
+	cfg.Windows.InitialStreamReceiveWindow = 2 * window
 	// Keep inbound records ordered for the FIN marker below.
-	cfg.MaxLanes = 1
+	cfg.Multipath.MaxLanes = 1
 	e := newEnv(t, cfg)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -114,7 +114,7 @@ func TestQUICDefaultBudgetAdmits64FullWindows(t *testing.T) {
 		}
 	})
 	for i := range sessions {
-		c, err := Dial(ctx, e.ln.Addr().String(), e.cli, nil, mpConfig())
+		c, err := Connect(ctx, e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, mpConfig())
 		if err != nil {
 			t.Fatalf("dial session %d: %v", i, err)
 		}
@@ -126,18 +126,18 @@ func TestQUICDefaultBudgetAdmits64FullWindows(t *testing.T) {
 		servers = append(servers, s)
 		// Open the marker before filling the connection window. Its
 		// preamble uses byte credit, but its later FIN needs none.
-		marker, err := c.OpenUniStreamSync(ctx)
+		marker, err := c.OpenUni(ctx)
 		if err != nil {
 			t.Fatalf("session %d open marker: %v", i, err)
 		}
 		if err := marker.Flush(); err != nil {
 			t.Fatalf("session %d flush marker preamble: %v", i, err)
 		}
-		end, err := s.AcceptUniStream(ctx)
+		end, err := s.AcceptUni(ctx)
 		if err != nil {
 			t.Fatalf("session %d accept marker: %v", i, err)
 		}
-		st, err := c.OpenStreamSync(ctx)
+		st, err := c.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -160,7 +160,7 @@ func TestQUICDefaultBudgetAdmits64FullWindows(t *testing.T) {
 		if n, err := end.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
 			t.Fatalf("session %d received marker: %d, %v", i, n, err)
 		}
-		if got := s.ConnectionStats().RecvBuffered; got != window {
+		if got := s.Stats().RecvBuffered; got != window {
 			t.Fatalf("session %d retained %d bytes, want %d", i, got, window)
 		}
 	}
@@ -175,7 +175,7 @@ func TestQUICDefaultBudgetAdmits64FullWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = path.CloseWithError(0, "") }()
-	pipe, err := ConnPipe(ctx, path)
+	pipe, err := OpenPipe(ctx, path, zmux.OpenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

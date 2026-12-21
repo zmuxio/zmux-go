@@ -24,6 +24,7 @@ import (
 	"github.com/djylb/netx/addrclass"
 	"github.com/djylb/timeshim"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/httpx"
@@ -212,7 +213,7 @@ const (
 // Conn and Pipe are views of the one carrier, valid for as long as it is
 // open: the host closes it through either (Conn's Close, or ClosePipeIO on
 // Pipe). The views forward the capabilities of the carrier's halves
-// (ConnectionStater, CarrierSecure, CloseWriter, Aborter, ...; see
+// (adapter.ConnectionStater, adapter.CarrierSecure, adapter.CloseWriter, adapter.Aborter, ...; see
 // carrierview.go for the complete set and what a view reports for a
 // capability its half lacks), and Unwrap returns the half under a view.
 type Takeover struct {
@@ -295,7 +296,7 @@ func (t *Takeover) Pipe() PipeIO { return t.pipe }
 // single net.Conn (TCP, TLS), sharing Pipe's replay: once the replayed
 // bytes are read, WriteTo and ReadFrom use the connection's own (splice
 // and sendfile where it offers them). It is a view of the connection
-// that forwards its capabilities (ConnectionState, NetConn, CarrierSecure,
+// that forwards its capabilities (ConnectionState, NetConn, adapter.CarrierSecure,
 // CloseWrite, Abort, HandshakeContext, ...), its Close closing the
 // connection once, and Unwrap returns the connection (read through it
 // only once the replayed bytes were read).
@@ -310,12 +311,12 @@ func (t *Takeover) Conn() (net.Conn, bool) {
 // FramingRecords, such as WebSocket), the reader returning the first
 // message again first; false for a byte stream. A half the carrier does
 // not have is nil.
-func (t *Takeover) Messages() (MessageReader, MessageWriter, bool) {
+func (t *Takeover) Messages() (MessageReader, adapter.MessageWriter, bool) {
 	if t.pipe.Framing != FramingRecords {
 		return nil, nil, false
 	}
 	mr, _ := t.pipe.R.(MessageReader)
-	mw, _ := t.pipe.W.(MessageWriter)
+	mw, _ := t.pipe.W.(adapter.MessageWriter)
 	return mr, mw, true
 }
 
@@ -336,7 +337,7 @@ const (
 	// VerdictStall reads and discards what arrives, sends nothing, and
 	// closes the carrier gracefully when the peer ends it or after a
 	// duration between StallMin and StallMax. A stalled carrier keeps its
-	// source's slot (ListenerConfig.MaxPendingPerSource) until it is
+	// source's slot (ListenerConfig.Limits.MaxPendingPerSource) until it is
 	// closed; a source holds at most MaxPendingPerSource - 1 stalled
 	// carriers, and one beyond that is closed at once.
 	VerdictStall
@@ -504,17 +505,23 @@ func (a *Admission) Validate() error {
 	a.once.Do(func() {
 		switch {
 		case a.Refuse != 0 && a.Refuse != VerdictClose && a.Refuse != VerdictFallback && a.Refuse != VerdictStall:
-			a.err = fmt.Errorf("%w: invalid Admission.Refuse verdict", ErrInvalidConfig)
+			a.err = fmt.Errorf("%w: ListenerConfig.Admission.Refuse=%d, use zero, VerdictClose, VerdictFallback or VerdictStall", ErrInvalidConfig, a.Refuse)
 		case a.Decide == nil:
-			a.err = fmt.Errorf("%w: Admission.Decide is nil", ErrInvalidConfig)
-		case a.Peek < 0 || a.MaxPeek < 0 || a.StallMin < 0 || a.StallMax < 0:
-			a.err = fmt.Errorf("%w: negative Admission field", ErrInvalidConfig)
+			a.err = fmt.Errorf("%w: ListenerConfig.Admission.Decide is nil, supply a decision callback", ErrInvalidConfig)
+		case a.Peek < 0:
+			a.err = configNonnegative("ListenerConfig.Admission.Peek", a.Peek)
+		case a.MaxPeek < 0:
+			a.err = configNonnegative("ListenerConfig.Admission.MaxPeek", a.MaxPeek)
+		case a.StallMin < 0:
+			a.err = configNonnegative("ListenerConfig.Admission.StallMin", a.StallMin)
+		case a.StallMax < 0:
+			a.err = configNonnegative("ListenerConfig.Admission.StallMax", a.StallMax)
 		case a.MaxMessage < 0 || a.MaxMessage > MaxRecordSize:
-			a.err = fmt.Errorf("%w: Admission.MaxMessage outside [0, %d]", ErrInvalidConfig, MaxRecordSize)
+			a.err = configRange("ListenerConfig.Admission.MaxMessage", a.MaxMessage, 0, MaxRecordSize)
 		case a.MaxPeek != 0 && a.MaxPeek < a.Peek:
-			a.err = fmt.Errorf("%w: Admission.MaxPeek below Peek", ErrInvalidConfig)
+			a.err = fmt.Errorf("%w: ListenerConfig.Admission.MaxPeek=%d, use zero or at least Peek (%d)", ErrInvalidConfig, a.MaxPeek, a.Peek)
 		case a.StallMin > a.StallMax:
-			a.err = fmt.Errorf("%w: Admission.StallMin above StallMax", ErrInvalidConfig)
+			a.err = fmt.Errorf("%w: ListenerConfig.Admission.StallMin=%v, use at most StallMax (%v)", ErrInvalidConfig, a.StallMin, a.StallMax)
 		}
 		if a.err != nil {
 			return
@@ -529,7 +536,7 @@ func (a *Admission) Validate() error {
 		}
 		r.peekTimeout = setting.Timeout(r.peekTimeout, 0)
 		if r.stallMax == 0 {
-			r.stallMax = drawDuration(30*time.Second, 120*time.Second)
+			r.stallMax = defaultStallMax()
 			r.stallMin = drawDuration(r.stallMax/4, r.stallMax*3/4)
 		}
 		a.r = r
@@ -632,7 +639,7 @@ func (l *Listener) stallDuration(key netip.Prefix) time.Duration {
 // ---- arrivals ----
 
 // Arrival is a carrier that an entry point of a Listener took: it holds a
-// slot of its source (ListenerConfig.MaxPendingPerSource) and a slot of
+// slot of its source (ListenerConfig.Limits.MaxPendingPerSource) and a slot of
 // the listener (MaxPending) from its arrival, before any handshake,
 // through the admission and until the carrier enters a session, is closed
 // or is handed to a fallback. Listener.Serve, HandlePipe and the
@@ -1018,7 +1025,9 @@ func (a *Arrival) AdmitFirst(ctx context.Context, first func(context.Context) (P
 // HandshakeFailed records that the arrival's outer handshake (an HTTP
 // upgrade, a QUIC handshake) failed or timed out, and releases it: with
 // an Admission it counts as AdmissionStats.HandshakeFailed, otherwise as
-// a setup failure.
+// ListenerStats.TimedOut once HandshakeTimeout has passed on the
+// listener's clock and as a setup failure before. The caller need not
+// tell the two apart.
 func (a *Arrival) HandshakeFailed() {
 	a.mu.Lock()
 	owner := a.moveLocked()
@@ -1036,11 +1045,13 @@ func (a *Arrival) HandshakeFailed() {
 	case expired == boundPeek:
 		a.l.st.adm.peekTimedOut.Add(1)
 	case expired == boundFirst:
-		a.l.st.timedOut.Add(1)
+		a.l.st.timedOut.Add(1) // the outer handshake is complete
 	case owner.handoff != nil:
 		owner.handoff.prepare(a.l, false)
 	case a.l.cfg.Admission != nil:
 		a.l.st.adm.handshakeFailed.Add(1)
+	case expired != boundNone:
+		a.l.st.timedOut.Add(1)
 	default:
 		a.l.countSetupFailure()
 	}
@@ -1085,6 +1096,8 @@ func (a *Arrival) begin(p PipeIO, observe bool) (*attachment, error) {
 		owner.done = make(chan struct{})
 	}
 	if owner.pipe.own != nil {
+		// The adapter may have updated carrier metadata between stages.
+		owner.pipe = p
 		return owner, nil
 	}
 	owner.pipe = p
@@ -1092,9 +1105,9 @@ func (a *Arrival) begin(p PipeIO, observe bool) (*attachment, error) {
 	if half == nil {
 		half = p.R
 	}
-	if adapter, ok := half.(interface{ RequestTail() *carrierio.RequestTail }); ok {
+	if request, ok := half.(interface{ RequestTail() *carrierio.RequestTail }); ok {
 		if !safeLog(a.l.cfg.Logger, "request tail", func() {
-			if tail := adapter.RequestTail(); tail != nil {
+			if tail := request.RequestTail(); tail != nil {
 				owner.reserve()
 				tail.Bind(owner.release)
 				owner.head = tail.Accept
@@ -1124,6 +1137,44 @@ func (a *Arrival) accept() {
 	a.mu.Unlock()
 }
 
+type arrivalMode uint8
+
+const (
+	arrivalHandle arrivalMode = iota
+	arrivalPark
+	arrivalTake
+)
+
+// receive owns the setup reference until it transfers it to the caller.
+// Take must wait for the adapter to commit its response before dispatching
+// a request handoff. A completed fallback leaves no work for the caller.
+func (a *Arrival) receive(ctx context.Context, p PipeIO, mode arrivalMode) (*attachment, error) {
+	owner, err := a.begin(p, mode == arrivalTake)
+	if err != nil {
+		return nil, err
+	}
+	result := admissionResult{kind: admissionContinue}
+	err = owner.inspect(ctx, func() error {
+		if err := owner.pipe.validate(); err != nil {
+			a.l.countSetupFailure()
+			return err
+		}
+		if mode != arrivalTake {
+			result = a.admit(ctx, owner, mode == arrivalHandle)
+		}
+		return result.err
+	})
+	if err == nil && result.kind == admissionContinue {
+		return owner, nil
+	}
+	a.settleAbandonment(false)
+	if owner.rollback() {
+		closePipe(owner.pipe)
+	}
+	owner.release()
+	return nil, err
+}
+
 // HandlePipe takes ownership of p and returns after handoff or refusal,
 // with the same setup-only context as Listener.HandlePipe. The first carrier
 // passes the listener's admission (unless it was accepted already; one
@@ -1139,29 +1190,11 @@ func (a *Arrival) accept() {
 // carriers handed on concurrently are each admitted on their own, with a
 // decision each.
 func (a *Arrival) HandlePipe(ctx context.Context, p PipeIO, hint PipeHint) error {
-	owner, err := a.begin(p, false)
-	if err != nil {
+	owner, err := a.receive(ctx, p, arrivalHandle)
+	if owner == nil {
 		return err
 	}
 	defer owner.release()
-	var result admissionResult
-	err = owner.inspect(ctx, func() error {
-		if err := owner.pipe.validate(); err != nil {
-			a.l.countSetupFailure()
-			return err
-		}
-		result = a.admit(ctx, owner, true)
-		return result.err
-	})
-	if err != nil {
-		if owner.rollback() {
-			closePipe(owner.pipe)
-		}
-		return err
-	}
-	if result.kind == admissionFallback {
-		return nil
-	}
 	run, err := a.take(hint, owner)
 	if err != nil {
 		return err
@@ -1179,13 +1212,8 @@ func (a *Arrival) HandlePipe(ctx context.Context, p PipeIO, hint PipeHint) error
 // Take serves an adapter that answers a carrier's request according to
 // whether the listener took it (the exchange carrier).
 func (a *Arrival) Take(ctx context.Context, p PipeIO, hint PipeHint) (run func(context.Context) error, err error) {
-	owner, err := a.begin(p, true)
+	owner, err := a.receive(ctx, p, arrivalTake)
 	if err != nil {
-		return nil, err
-	}
-	if err := owner.inspect(ctx, owner.pipe.validate); err != nil {
-		closePipe(owner.pipe)
-		owner.release()
 		return nil, err
 	}
 	var setup func(context.Context) error
@@ -1258,22 +1286,8 @@ func (a *Arrival) Admit(ctx context.Context, p PipeIO) (PipeIO, bool) {
 		a.Release()
 		return PipeIO{}, false
 	}
-	owner, err := a.begin(p, false)
-	if err != nil {
-		return PipeIO{}, false
-	}
-
-	var result admissionResult
-	err = owner.inspect(ctx, func() error {
-		result = a.admit(ctx, owner, false)
-		return result.err
-	})
-	if err != nil || result.kind != admissionContinue {
-		a.settleAbandonment(false)
-		if owner.rollback() {
-			closePipe(owner.pipe)
-		}
-		owner.release()
+	owner, _ := a.receive(ctx, p, arrivalPark)
+	if owner == nil {
 		return PipeIO{}, false
 	}
 	// Admit is the adapter's first stage. Keep its reservation for Take or
@@ -1458,7 +1472,7 @@ func (a *Arrival) admitPipe(ctx context.Context, owner *attachment) (q PipeIO, p
 		return PipeIO{}, nil, Decision{Verdict: VerdictClose}
 	}
 	info.Framing = p.Framing
-	if early, ok := p.W.(EarlyServerCarrier); ok {
+	if early, ok := p.W.(adapter.EarlyServerCarrier); ok {
 		info.EarlyData = early.UsedEarlyData()
 	}
 	var more peekMore
@@ -1571,11 +1585,11 @@ func (a *Arrival) planPipeDecision(owner *attachment, info *CarrierInfo, d Decis
 // pendingHandshake runs every distinct active handshake once. Async
 // completion signals are checked afterwards by awaitCarrierHandshake.
 func pendingHandshake(p PipeIO) func(context.Context) error {
-	active := func(x any) Handshaker {
+	active := func(x any) adapter.Handshaker {
 		if tc, ok := x.(*tls.Conn); ok && tc.ConnectionState().HandshakeComplete {
 			return nil
 		}
-		h, _ := x.(Handshaker)
+		h, _ := x.(adapter.Handshaker)
 		return h
 	}
 	r, w := unprefixed(p.R), unprefixed(p.W)
@@ -1603,6 +1617,33 @@ func pendingHandshake(p PipeIO) func(context.Context) error {
 // or a failure in the carrier callback.
 type peekMore func(have []byte, need int) (prefix []byte, fired, resumable, failed bool)
 
+// A complete peek and its interrupt compete once, before timer cleanup.
+// Stop may report a queued callback that has not interrupted the carrier yet.
+func (a *Arrival) peekTimer(p PipeIO, deadline time.Time) func() (fired, deadlined bool) {
+	var once sync.Once
+	var fired, deadlined bool
+	expire := func() {
+		fired = true
+		deadlined = a.interruptRead(p)
+	}
+	done := make(chan struct{})
+	t := timeshim.AfterFuncAt(a.l.clk, deadline, func() {
+		defer close(done)
+		once.Do(expire)
+	})
+	return func() (bool, bool) {
+		once.Do(func() {
+			if !a.l.clk.Now().Before(deadline) {
+				expire()
+			}
+		})
+		if !t.Stop() {
+			<-done
+		}
+		return fired, deadlined
+	}
+}
+
 // peekPipe reads p by deadline until have holds n bytes, and returns
 // them (fewer when the carrier ends or ctx ends, which interrupts the
 // read); fired: the deadline passed first.
@@ -1610,34 +1651,24 @@ type peekMore func(have []byte, need int) (prefix []byte, fired, resumable, fail
 // deadline is cleared again, so that prefix, the bytes read, is the carrier's
 // to fall back with; otherwise the carrier is closed.
 func (a *Arrival) peekPipe(ctx context.Context, p PipeIO, have []byte, n int, deadline time.Time, fallbackOnTimeout bool) (prefix []byte, fired, resumable, failed bool) {
-	var deadlined bool
-	done := make(chan struct{})
-	t := timeshim.AfterFuncAt(a.l.clk, deadline, func() {
-		defer close(done)
-		fired = true
-		deadlined = a.interruptRead(p)
-	})
+	finish := a.peekTimer(p, deadline)
 	stop := interruptOnCancel(ctx, func() { a.interruptRead(p) })
 	err := hostCall(a.l.cfg.Logger, "admission read", func() error { prefix = peek(p.R, have, n); return nil })
-	if err != nil {
-		closePipe(p)
-	}
+	fired, deadlined := finish()
 	interrupted := !stop() // ctx ended: the read may have been cut short
-	if t.Stop() {
+	if !fired {
 		if interrupted || err != nil {
 			closePipe(p)
 			return nil, false, false, true
 		}
 		return prefix, false, false, false
 	}
-	<-done // the timer's function has run
 	if err != nil || interrupted {
 		return nil, true, false, false
 	}
-	complete := len(prefix) >= n // the prefix arrived in time after all
-	if deadlined && (complete || fallbackOnTimeout) {
+	if deadlined && fallbackOnTimeout {
 		if d, ok := p.R.(interface{ SetReadDeadline(time.Time) error }); ok && d.SetReadDeadline(time.Time{}) == nil {
-			return prefix, !complete, !complete, false
+			return prefix, true, true, false
 		}
 	}
 	closePipe(p)
@@ -1651,20 +1682,16 @@ func (a *Arrival) peekPipe(ctx context.Context, p PipeIO, have []byte, n int, de
 // MessageReader, or ctx ended, which interrupts the read); an empty first
 // message is failed too.
 func (a *Arrival) peekMessage(ctx context.Context, p PipeIO, limit int, deadline time.Time) (msg ReceivedMessage, tooLong, failed, fired bool) {
-	done := make(chan struct{})
-	t := timeshim.AfterFuncAt(a.l.clk, deadline, func() {
-		defer close(done)
-		a.interruptRead(p)
-	})
+	finish := a.peekTimer(p, deadline)
 	stop := interruptOnCancel(ctx, func() { a.interruptRead(p) })
 	err := hostCall(a.l.cfg.Logger, "admission message", func() error {
 		var readErr error
 		msg, readErr = readMessage(p.R, limit)
 		return readErr
 	})
+	fired, _ = finish()
 	interrupted := !stop() // ctx ended: the read may have been cut short
-	if !t.Stop() {
-		<-done // it fired: the carrier's reads have ended
+	if fired {
 		msg.Release()
 		return ReceivedMessage{}, false, false, true
 	}
@@ -1871,7 +1898,7 @@ func (a *Arrival) stallPipe(ctx context.Context, owner *attachment, variant stri
 			} else {
 				discard(p.R)
 			}
-			if cw, ok := p.W.(CloseWriter); ok {
+			if cw, ok := p.W.(adapter.CloseWriter); ok {
 				_ = cw.CloseWrite()
 			}
 		})
@@ -2294,3 +2321,5 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 	}
 	return false, nil
 }
+
+func defaultStallMax() time.Duration { return drawDuration(30*time.Second, 120*time.Second) }

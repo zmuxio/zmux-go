@@ -117,7 +117,7 @@ func TestHoldPipeCarriesOnlyAllowedFrames(t *testing.T) {
 	a.mp.statusQ, p.mp.statusQ = nil, nil
 	pollAll(t, s, a)
 	pollAll(t, s, p)
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

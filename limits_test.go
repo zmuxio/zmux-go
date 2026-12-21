@@ -16,44 +16,44 @@ import (
 // below 1 ms are configuration errors, not corrected.
 func TestConfigLimitsValidation(t *testing.T) {
 	bad := []Config{
-		{ShapingLimits: localLimits("cap", shaping.Account{Ceiling: shaping.MaxAccountInitial + 1, Initial: shaping.MaxAccountInitial + 1})},
-		{ShapingLimits: localLimits("cap", shaping.Account{Ceiling: 0, PerMB: shaping.MaxAccountRate + 1})},
-		{ShapingLimits: localLimits("cap", shaping.Account{Ceiling: 0, PerSec: math.MaxUint64})},
-		{ShapingLimits: localLimits("open", shaping.Account{Kind: shaping.KindOpen})},
-		{ShapingLimits: localLimits("gated", shaping.Account{Ceiling: 10, Gated: true})},
-		{ShapingLimits: localLimits("w", shaping.Account{Kind: shaping.KindWindow})},
-		{ShapingLimits: shaping.Limits{Require: []shaping.Requirement{{Account: "missing"}}}},
-		{Liveness: Liveness{ProbeInterval: time.Nanosecond}},
-		{Liveness: Liveness{ProbeInterval: 999 * time.Millisecond}},
-		{Liveness: Liveness{StandbyProbe: 500 * time.Millisecond}},
-		{Liveness: Liveness{ProbeJitter: 1}},
-		{Liveness: Liveness{KeepAlivePeriod: time.Nanosecond}},
-		{Liveness: Liveness{KeepAlivePeriod: 999 * time.Millisecond}},
-		{MaxIdleTimeout: time.Nanosecond},
-		{MaxIdleTimeout: 999 * time.Microsecond},
-		{SchedulerParams: SchedulerParams{OverflowDelay: -time.Second}},
+		{Shaping: ShapingConfig{Limits: localLimits("cap", shaping.Account{Ceiling: shaping.MaxAccountInitial + 1, Initial: shaping.MaxAccountInitial + 1})}},
+		{Shaping: ShapingConfig{Limits: localLimits("cap", shaping.Account{Ceiling: 0, PerMB: shaping.MaxAccountRate + 1})}},
+		{Shaping: ShapingConfig{Limits: localLimits("cap", shaping.Account{Ceiling: 0, PerSec: math.MaxUint64})}},
+		{Shaping: ShapingConfig{Limits: localLimits("open", shaping.Account{Kind: shaping.KindOpen})}},
+		{Shaping: ShapingConfig{Limits: localLimits("gated", shaping.Account{Ceiling: 10, Gated: true})}},
+		{Shaping: ShapingConfig{Limits: localLimits("w", shaping.Account{Kind: shaping.KindWindow})}},
+		{Shaping: ShapingConfig{Limits: shaping.Limits{Require: []shaping.Requirement{{Account: "missing"}}}}},
+		{Scheduling: Scheduling{Liveness: Liveness{ProbeInterval: time.Nanosecond}}},
+		{Scheduling: Scheduling{Liveness: Liveness{ProbeInterval: 999 * time.Millisecond}}},
+		{Scheduling: Scheduling{Liveness: Liveness{StandbyProbe: 500 * time.Millisecond}}},
+		{Scheduling: Scheduling{Liveness: Liveness{ProbeJitter: 1}}},
+		{Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: time.Nanosecond}}},
+		{Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: 999 * time.Millisecond}}},
+		{Timeouts: Timeouts{MaxIdleTimeout: time.Nanosecond}},
+		{Timeouts: Timeouts{MaxIdleTimeout: 999 * time.Microsecond}},
+		{Scheduling: Scheduling{OverflowDelay: -time.Second}},
 	}
 	for i := range bad {
 		if _, err := bad[i].coreConfig(core.RoleInitiator, core.RoleInitiator); !errors.Is(err, ErrInvalidConfig) {
-			t.Errorf("%d: %+v: %v", i, bad[i].ShapingLimits, err)
+			t.Errorf("%d: %+v: %v", i, bad[i].Shaping.Limits, err)
 		}
 	}
 	good := []Config{
-		{ShapingLimits: shaping.Limits{
+		{Shaping: ShapingConfig{Limits: shaping.Limits{
 			MaxAddedDelay: time.Second,
 			Accounts: map[string]shaping.Account{
 				"cap":    {Ceiling: shaping.MaxAccountInitial, Initial: shaping.MaxAccountInitial, PerMB: shaping.MaxAccountRate, PerSec: shaping.MaxAccountRate},
 				"window": {Kind: shaping.KindWindow, WindowSeconds: 10},
 			},
 			Require: []shaping.Requirement{{Account: "cap", Classes: []shaping.UnitClass{shaping.ClassCover}}, {Account: "window"}},
-		}},
+		}}},
 
-		{Liveness: Liveness{ProbeInterval: time.Second}},
-		{Liveness: Liveness{KeepAlivePeriod: time.Second}, MaxIdleTimeout: time.Millisecond},
-		{Liveness: Liveness{ProbeInterval: -1, StandbyProbe: -1, ProbeJitter: -1}},
-		{Liveness: Liveness{ProbeJitter: -0.1}},
-		{ShapingLimits: shaping.Limits{NoPadding: true, NoInjection: true, NoPause: true}},
-		{MemoryBudget: NewMemoryBudget(-1), HandshakeTimeout: -1, Liveness: Liveness{KeepAlivePeriod: -1}, MaxIdleTimeout: -1, MaxIncomingStreams: -1, MaxIncomingUniStreams: -1},
+		{Scheduling: Scheduling{Liveness: Liveness{ProbeInterval: time.Second}}},
+		{Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: time.Second}}, Timeouts: Timeouts{MaxIdleTimeout: time.Millisecond}},
+		{Scheduling: Scheduling{Liveness: Liveness{ProbeInterval: -1, StandbyProbe: -1, ProbeJitter: -1}}},
+		{Scheduling: Scheduling{Liveness: Liveness{ProbeJitter: -0.1}}},
+		{Shaping: ShapingConfig{Limits: shaping.Limits{NoPadding: true, NoInjection: true, NoPause: true}}},
+		{MemoryBudget: NewMemoryBudget(-1), Timeouts: Timeouts{HandshakeTimeout: -1, MaxIdleTimeout: -1}, Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}, MaxIncomingStreams: -1, MaxIncomingUniStreams: -1},
 		{MemoryBudget: NewMemoryBudget(-2)},
 	}
 	for i := range good {
@@ -105,7 +105,7 @@ func TestDatagramStreamBytesSetting(t *testing.T) {
 		t.Fatalf("core defaults: %d bytes, %d entries", d.DgramStreamSize, d.DgramStreamQ)
 	}
 	for v, want := range map[int64]uint64{0: 512 << 10, -1: 0, 4096: 4096} {
-		cc, err := (&Config{DatagramStreamBytes: v}).coreConfig(core.RoleInitiator, core.RoleInitiator)
+		cc, err := (&Config{Datagram: DatagramConfig{StreamReceiveBytes: v}}).coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if err != nil {
 			t.Fatalf("%d: %v", v, err)
 		}
@@ -118,7 +118,7 @@ func TestDatagramStreamBytesSetting(t *testing.T) {
 // DatagramStreamQueue: zero is 32, a negative value no per-stream count.
 func TestDatagramStreamQueueSetting(t *testing.T) {
 	for v, want := range map[int]int{0: 32, -1: -1, 7: 7} {
-		cc, err := (&Config{DatagramStreamQueue: v}).coreConfig(core.RoleInitiator, core.RoleInitiator)
+		cc, err := (&Config{Datagram: DatagramConfig{StreamQueue: v}}).coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if err != nil {
 			t.Fatalf("%d: %v", v, err)
 		}
@@ -131,7 +131,7 @@ func TestDatagramStreamQueueSetting(t *testing.T) {
 // A negative MaxIdleTimeout turns the idle timeout off: the parameter is
 // not sent and the local value is none, so only the peer's applies.
 func TestMaxIdleTimeoutOff(t *testing.T) {
-	cc, err := (&Config{MaxIdleTimeout: -1}).coreConfig(core.RoleInitiator, core.RoleInitiator)
+	cc, err := (&Config{Timeouts: Timeouts{MaxIdleTimeout: -1}}).coreConfig(core.RoleInitiator, core.RoleInitiator)
 	if err != nil {
 		t.Fatal(err)
 	}

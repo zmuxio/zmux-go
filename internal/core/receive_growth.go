@@ -60,6 +60,7 @@ func (s *Session) unregisterReceiver() {
 	}
 	b := r.memory.b
 	b.mu.Lock()
+	b.bootstrap -= s.cfg.receiveHold
 	old := b.turns.peak()
 	heap.Remove(&b.turns, r.turnIndex)
 	if len(b.turns) == 0 {
@@ -124,7 +125,7 @@ type windowWait struct {
 func (g windowWait) bounds() (units, spare, covered uint64) {
 	a := g.rx.memory
 	b := a.b
-	if b.over.Load() || (g.dispatch != nil && g.rx.turn == 0) {
+	if b.over.Load() || (g.dispatch != nil && (g.rx.turn == 0 || b.waiters != nil)) {
 		return 0, 0, 0
 	}
 	units = uint64(math.MaxInt64-a.floor) / receiveCreditCost
@@ -140,7 +141,7 @@ func (g windowWait) bounds() (units, spare, covered uint64) {
 	}
 	if g.dispatch != nil && b.Limit() != UnlimitedBudget {
 		private := g.dispatch.availableTo(g.dispatch.available.Load(), nil)
-		keep := max(g.open-min(g.open, private), b.writerReserve())
+		keep := g.open - min(g.open, private)
 		// M is at most 65535. Saturate even for a maximal writer.
 		extra := b.turns.peak() + 1
 		spare = satAdd(keep, extra)
@@ -175,8 +176,8 @@ func (w *BudgetWait) refreshWindows() {
 }
 
 func (b *Budget) retryWindows() {
-	if b.waiters != nil && b.waiters.windows {
-		b.waiters.refreshWindows()
+	if b.observers != nil && b.observers.windows {
+		b.observers.refreshWindows()
 		b.signalRelease()
 	}
 }

@@ -2,7 +2,6 @@ package core
 
 import (
 	"container/list"
-	"errors"
 	"runtime"
 
 	"github.com/zmuxio/zmux-go/internal/shapeacct"
@@ -218,6 +217,7 @@ func (d *dgramState) wakeAll(s *Session) {
 	}
 	d.recvW = nil
 	for _, w := range d.sendW {
+		w.sig.Funding.Cancel()
 		s.wake(w.sig)
 	}
 	d.sendW = nil
@@ -577,7 +577,7 @@ func (s *Session) wakeSendRoom(n int) {
 	}
 	for i := 0; n > 0 && i < len(d.sendW); {
 		w := d.sendW[i]
-		if (w.st == nil || !w.st.appReleased()) && !s.datagramRoom(w.st, w.n) {
+		if w.sig.Funding != nil || (w.st == nil || !w.st.flowEnded()) && !s.datagramRoom(w.st, w.n) {
 			i++
 			continue
 		}
@@ -600,7 +600,7 @@ func (s *Session) dgState() *dgramState {
 			s.datagramMemory = newBudgetAllowance(s.sendMemory.b, 0)
 			s.datagramMemory.kind = datagramAllowance
 		}
-		s.dg = &dgramState{nextSequence: s.cfg.Test.DatagramSequence}
+		s.dg = &dgramState{nextSequence: s.cfg.traceDatagramSequence()}
 		s.updateDatagramReportLimit()
 	}
 	return s.dg
@@ -612,6 +612,44 @@ func (s *Session) MaxDatagramPayload(flowLen int) int {
 		return 0
 	}
 	record, limit, _ := s.datagramCapacity(nil)
+	return s.payloadCeiling(flowLen, record, limit)
+}
+
+// DatagramCeiling uses framing limits, independent of scheduling and MTU.
+func (s *Session) DatagramCeiling(st *Stream, context uint64) int {
+	h := 1
+	if st != nil {
+		if !s.feat.Family || !st.bidi || context > varint.MaxVarint {
+			return 0
+		}
+		h = streamDgramPrefixLen(st, context)
+	}
+	return s.payloadCeiling(h, s.dgRecord, s.dgLimit)
+}
+
+// refreshDatagramCeiling runs on topology or channel changes. The current
+// sequence width and stream prefix are deducted only at query time.
+func (s *Session) refreshDatagramCeiling() {
+	if !s.Established() || s.peerMaxDgram == 0 {
+		return
+	}
+	s.dgRecord, s.dgLimit = 0, 0
+	for _, p := range s.pipes {
+		if p == nil || p.out == nil || p.out.failed || p.mp != nil && p.mp.retired {
+			continue
+		}
+		for _, l := range p.out.lanes {
+			if l.lane == 0 && l.confirmed && !l.shut {
+				s.dgRecord = max(s.dgRecord, s.recMax(l))
+			}
+		}
+		if c := s.channelOf(p); c.Limit > 0 {
+			s.dgLimit = max(s.dgLimit, c.Limit-wire.ChannelDatagramLen(c.HasID, c.ID, 0))
+		}
+	}
+}
+
+func (s *Session) payloadCeiling(flowLen, record, limit int) int {
 	if record == 0 {
 		record = min(int(s.peerMaxRecord), wire.RecordFloor)
 	}
@@ -635,46 +673,18 @@ func (s *Session) datagramPayload(flowLen, record, channel int) int {
 	return max(m, 0)
 }
 
-// PathDatagramPayload reports the largest payload across eligible record
-// and carrier datagram paths.
-func (s *Session) PathDatagramPayload(flowLen int) int {
-	record, _, channel := s.datagramCapacity(nil)
-	return s.datagramPayload(flowLen, record, channel)
-}
-
-// StreamPathDatagramPayload is PathDatagramPayload for a datagram of st
-// with context identifier context (StreamMaxDatagramPayload's prefix).
-func (s *Session) StreamPathDatagramPayload(st *Stream, context uint64) int {
-	if s.StreamMaxDatagramPayload(st, context) == 0 {
-		return 0
-	}
-	record, _, channel := s.datagramCapacity(st)
-	return s.datagramPayload(streamDgramPrefixLen(st, context), record, channel)
-}
-
-// noteDatagramPath reports a change of a session datagram's
-// PathDatagramPayload (EvDatagramPath).
+// noteDatagramPath refreshes admission ceilings and reports changes in usable payload.
 func (s *Session) noteDatagramPath() {
 	if !s.Established() {
 		return
 	}
+	s.refreshDatagramCeiling()
 	s.routeDatagrams()
 	_, path, native, nativeAvailable := s.DatagramPath(nil, 0)
 	if path != s.dgPath || native != s.dgNative || nativeAvailable != s.dgNativeAvailable {
 		s.dgPath, s.dgNative, s.dgNativeAvailable = path, native, nativeAvailable
 		s.emit(Event{Kind: EvDatagramPath, Count: uint64(path), Code: uint64(native), Native: nativeAvailable})
 	}
-}
-
-// StreamMaxDatagramPayload returns the largest datagram payload the peer
-// accepts now on st with context identifier context, 0 when it accepts none
-// there. Before st has its identifier the largest identifier encoding is
-// assumed, so the value only grows once it is assigned.
-func (s *Session) StreamMaxDatagramPayload(st *Stream, context uint64) int {
-	if !s.Established() || !s.feat.Family || !st.bidi || context > varint.MaxVarint {
-		return 0
-	}
-	return s.MaxDatagramPayload(streamDgramPrefixLen(st, context))
 }
 
 func streamDgramPrefixLen(st *Stream, context uint64) int {
@@ -685,13 +695,9 @@ func streamDgramPrefixLen(st *Stream, context uint64) int {
 	return idLen + varint.SizeVarint(context)
 }
 
-// SendDatagram queues a datagram; a full queue drops its oldest entry
+// TrySendDatagram queues a datagram; a full queue drops its oldest entry
 // (never blocks). stream is nil for a session datagram.
-func (s *Session) SendDatagram(st *Stream, context uint64, p []byte) error {
-	return s.SendDatagramWith(st, context, p, DatagramOptions{}, s.now)
-}
-
-func (s *Session) SendDatagramWith(st *Stream, context uint64, p []byte, o DatagramOptions, at Time) error {
+func (s *Session) TrySendDatagram(st *Stream, context uint64, p []byte, o DatagramOptions, at Time) error {
 	_, err := s.AdmitDatagram(DatagramRequest{Stream: st, Context: context, Payload: p, Options: o, At: at})
 	return err
 }
@@ -800,6 +806,7 @@ type DatagramRequest struct {
 	Wait          *Signal
 	WaitDeadline  *Time
 	Funding       **BudgetWait
+	prior         *BudgetWait
 }
 
 // AdmitDatagram decides representation and queues an original in the same owner commit.
@@ -814,32 +821,34 @@ func (s *Session) AdmitDatagram(r DatagramRequest) (DatagramAdmission, error) {
 	if result != DatagramQueued {
 		return result, nil
 	}
+	return s.admitOriginal(r, plan)
+}
+
+func (s *Session) admitOriginal(r DatagramRequest, plan datagramPlan) (DatagramAdmission, error) {
+	s.pruneDatagramHeads()
 	if r.Wait != nil {
-		s.pruneDatagramHeads()
+		s.unlinkDatagramWait(r.Wait)
 		if !s.datagramRoom(r.Stream, len(r.Payload)) {
-			r.Wait.Drain()
-			s.unlinkDatagramWait(r.Wait)
-			d := s.dgState()
-			d.sendW = append(d.sendW, datagramWait{r.Wait, r.Stream, len(r.Payload)})
-			*r.WaitDeadline = plan.deadline
-			return DatagramWaiting, nil
+			return s.waitOriginal(r, plan.deadline)
 		}
+	}
+	d := s.dgState()
+	layout := s.originalLayout(r, plan.prefixLen)
+	if !s.fundWhole(s.datagramMemory, layout.cost(), originalCost, false, r.Funding, r.prior) {
+		if r.Funding != nil && *r.Funding != nil {
+			return s.waitOriginal(r, plan.deadline)
+		}
+		return DatagramRefused, ErrMemoryBudget
+	}
+	data, copied := layout.allocate(s.datagramMemory, plan.prefix[:plan.prefixLen], r.Payload)
+	defer data.unref()
+	if s.originalLate(r.Stream, plan, data) {
+		return DatagramRefused, s.rejectDatagram(DatagramDropDeadline)
 	}
 	if err := s.pinDatagramStream(r.Stream); err != nil {
 		return DatagramRefused, err
 	}
-	s.pruneDatagramHeads()
-	d := s.dgState()
-	data, copied, err := s.allocateDatagram(r, plan.prefix[:plan.prefixLen])
-	if err != nil {
-		if errors.Is(err, ErrMemoryBudget) && r.Funding != nil && *r.Funding != nil {
-			*r.WaitDeadline = plan.deadline
-			return DatagramWaiting, nil
-		}
-		return DatagramRefused, err
-	}
-	defer data.unref()
-	result, err = s.commitDatagramAdmission(r, plan, data, d)
+	result, err := s.commitDatagramAdmission(r, plan, data, d)
 	if result == DatagramQueued && r.PayloadCopied != nil {
 		*r.PayloadCopied += uint64(copied)
 	}
@@ -860,7 +869,7 @@ func (s *Session) planDatagram(r DatagramRequest, largest int) (datagramPlan, Da
 	if s.err != nil {
 		return plan, DatagramRefused, s.err
 	}
-	if st != nil && st.appReleased() {
+	if st != nil && st.flowEnded() {
 		return plan, DatagramRefused, &StreamError{Kind: StreamClosedLocally, StreamID: st.id}
 	}
 	if context > varint.MaxVarint {
@@ -881,6 +890,7 @@ func (s *Session) planDatagram(r DatagramRequest, largest int) (datagramPlan, Da
 		}
 		return plan, DatagramRefused, s.rejectDatagram(DatagramDropDeadline)
 	}
+	plan.deadline = deadline
 	if r.Representation == CapsuleOnly {
 		return plan, DatagramCapsule, nil
 	}
@@ -967,45 +977,55 @@ func (s *Session) pinDatagramStream(st *Stream) error {
 	return nil
 }
 
-func (s *Session) allocateDatagram(r DatagramRequest, prefix []byte) (dgramView, int, error) {
-	st, p, buf, owned := r.Stream, r.Payload, r.Backing, r.Owned
-	if buf != nil {
-		space := s.datagramSendRoom()
-		space = min(space, s.streamSendRoom(st))
-		// Share a backing when it fits. Otherwise use only the bytes
-		// needed by this view, before evicting other flows.
-		if cap(buf.B)+len(prefix) > space && len(p)+len(prefix) <= space {
-			buf, owned = nil, false
+// A paid root needs only a header. Otherwise reserve the exact copy
+// with its descriptor so a refusal cannot leave a caller's root charged.
+type originalLayout struct {
+	root        *Buf
+	size, lead  int
+	copyPayload bool
+}
+
+func (s *Session) originalLayout(r DatagramRequest, header int) originalLayout {
+	buf := r.Backing
+	if r.Owned && buf != nil {
+		a := buf.memory.Load()
+		space := min(s.datagramSendRoom(), s.streamSendRoom(r.Stream))
+		if sameDomain(a, s.datagramMemory) && (a != nil || s.datagramMemory == nil) &&
+			(cap(buf.B)+header <= space || len(r.Payload)+header > space) {
+			return originalLayout{root: buf, size: header}
 		}
-	}
-	if buf != nil && (!sameDomain(buf.memory.Load(), s.datagramMemory) || !buf.charge(s.datagramMemory)) {
-		buf, owned = nil, false
-	}
-	// A copied payload shares its allocation with the prefix.
-	n := len(prefix)
-	if !owned || buf == nil && s.datagramMemory != nil {
-		n += len(p)
-		owned = false
+	} else if r.Owned && s.datagramMemory == nil {
+		return originalLayout{size: header}
 	}
 	lead := 0
-	if !owned && (s.feat.CarrierDatagrams || !s.Established()) {
+	if s.feat.CarrierDatagrams || !s.Established() {
 		lead = wire.ChannelDatagramLen(true, varint.MaxVarint, 0)
 	}
-	storage := s.packetBacking(r, s.datagramMemory, n+lead, false)
-	if storage == nil {
-		return dgramView{}, 0, ErrMemoryBudget
-	}
-	body := storage.B[lead:]
+	return originalLayout{size: lead + header + len(r.Payload), lead: lead, copyPayload: true}
+}
+
+func (l originalLayout) cost() int64 { return int64(l.size) + originalCost }
+
+func (l originalLayout) allocate(a *budgetAllowance, prefix, p []byte) (dgramView, int) {
+	storage := reservedBacking(a, l.size)
+	storage.descriptor = uint16(originalCost)
+	body := storage.B[l.lead:]
 	copy(body, prefix)
 	copied := 0
-	if !owned {
-		p, buf = body[len(prefix):], nil
-		copied = copy(p, r.Payload)
+	if l.copyPayload {
+		copied = copy(body[len(prefix):], p)
+		p = body[len(prefix):]
 	}
-	if buf != nil {
-		buf.Ref()
+	if l.root != nil {
+		l.root.Ref()
 	}
-	return dgramView{head: body[:len(prefix):len(prefix)], payload: p, buf: buf, storage: storage}, copied, nil
+	return dgramView{head: body[:len(prefix):len(prefix)], payload: p, buf: l.root, storage: storage}, copied
+}
+
+func (s *Session) originalLate(st *Stream, plan datagramPlan, data dgramView) bool {
+	o := outDgram{egress: plan.egress, data: data, st: st, n: len(data.payload), opts: plan.options, deadline: plan.deadline, at: s.now}
+	ready, _ := o.ready()
+	return ready && s.Established() && s.datagramPathFor(&o, true).late
 }
 
 func (s *Session) commitDatagramAdmission(r DatagramRequest, plan datagramPlan, data dgramView, d *dgramState) (DatagramAdmission, error) {
@@ -1019,10 +1039,6 @@ func (s *Session) commitDatagramAdmission(r DatagramRequest, plan datagramPlan, 
 	accepted := f != nil && len(f.queue) != 0 && f.queue[len(f.queue)-1].admission == entry.admission
 	if !accepted {
 		return DatagramRefused, DatagramDroppedError{Reason: DatagramDropQueueOverflow}
-	}
-	if len(f.queue) == 1 && f.route.late {
-		s.dropDatagram(f, DatagramDropDeadline)
-		return DatagramRefused, DatagramDroppedError{Reason: DatagramDropDeadline}
 	}
 	s.attachDatagramHandoff(&f.queue[len(f.queue)-1], r)
 	return DatagramQueued, nil
@@ -1134,6 +1150,37 @@ func (s *Session) datagramSendRoom() int {
 	return s.cfg.DatagramSendBytes - s.dg.capsuleBytes - s.dg.sendBytes - s.dg.copyBytes - s.dg.nativeBytes
 }
 
+// Queue room and backing have distinct wake sources. Both wait on
+// flow termination, including a physical offer still in transit.
+func (s *Session) waitOriginal(r DatagramRequest, deadline Time) (DatagramAdmission, error) {
+	if r.Wait != nil {
+		r.Wait.Drain()
+		d := s.dgState()
+		d.sendW = append(d.sendW, datagramWait{r.Wait, r.Stream, len(r.Payload)})
+	}
+	*r.WaitDeadline = deadline
+	return DatagramWaiting, nil
+}
+
+// releaseDatagramWaits unlinks only the closing flow's operations.
+func (s *Session) releaseDatagramWaits(st *Stream) {
+	d := s.dg
+	if d == nil || len(d.sendW) == 0 {
+		return
+	}
+	keep := d.sendW[:0]
+	for _, w := range d.sendW {
+		if w.st != st {
+			keep = append(keep, w)
+			continue
+		}
+		w.sig.Funding.Cancel()
+		s.wake(w.sig)
+	}
+	clear(d.sendW[len(keep):])
+	d.sendW = keep
+}
+
 func (s *Session) unlinkDatagramWait(sig *Signal) {
 	if d := s.dg; d != nil {
 		for i, w := range d.sendW {
@@ -1209,7 +1256,7 @@ func (s *Session) onDatagram(p *Pipe, f *wire.Frame, buf *Buf, ch bool) *wire.Er
 		}
 		return nil
 	}
-	if st == nil || st.discarded || st.rcv.stopped {
+	if st == nil || st.flowEnded() || st.rcv.stopped {
 		s.dropRecv(1)
 		return nil
 	}
@@ -1266,13 +1313,13 @@ func (s *Session) countReceived(ch bool) {
 // order.
 func (s *Session) holdDatagram(id, seq uint64, e receivedDgram, ch bool) {
 	d := s.dg
-	if limit := s.cfg.Test.DatagramHoldCount; limit != nil && d.held.Len() >= *limit {
+	if limit := s.cfg.traceDatagramHoldCount(); limit != nil && d.held.Len() >= *limit {
 		s.dropReceivedDatagram(e)
 		return
 	}
 	// A measured RTT of zero still leaves the opening frame one timer tick to arrive.
 	hold := maxD(s.srtt(), limGranularity)
-	if v := s.cfg.Test.DatagramHoldTime; v > 0 {
+	if v := s.cfg.traceDatagramHoldTime(); v > 0 {
 		hold = v
 	}
 	until := s.now.Add(hold)
@@ -1342,7 +1389,7 @@ func (s *Session) queueDatagram(st *Stream, e receivedDgram) bool {
 		return false
 	}
 	if st != nil {
-		if st.discarded || st.rcv.stopped {
+		if st.flowEnded() || st.rcv.stopped {
 			s.dropReceivedDatagram(e)
 			s.dropRecv(1)
 			return false
@@ -1453,13 +1500,13 @@ func (s *Session) popStreamDatagram(q *streamDgrams) receivedDgram {
 }
 
 // StreamDatagramsEnded reports whether no stream datagram can arrive any
-// more: the session ended (err) or the stream was discarded or its
+// more: the session ended (err), both application directions ended or its
 // receiving part stopped (no error: the flow's end).
 func (s *Session) StreamDatagramsEnded(st *Stream) (bool, error) {
 	if s.err != nil {
 		return true, s.err
 	}
-	return st.discarded || st.hasR && st.rcv.stopped, nil
+	return st.flowEnded() || st.rcv.stopped, nil
 }
 
 // endStreamDgrams ends the datagram flow of a discarded stream. The

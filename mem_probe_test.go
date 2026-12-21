@@ -33,8 +33,8 @@ func TestSessionMemory(t *testing.T) {
 
 	cfg := mpConfig()
 	// Keep early sessions idle even while later sessions are still being set up.
-	cfg.MaxIdleTimeout = -1
-	cfg.Liveness = Liveness{KeepAlivePeriod: -1, ProbeInterval: -1, StandbyProbe: -1}
+	cfg.Timeouts.MaxIdleTimeout = -1
+	cfg.Scheduling.Liveness = Liveness{KeepAlivePeriod: -1, ProbeInterval: -1, StandbyProbe: -1}
 	l := mustNewListener(&ListenerConfig{Config: cfg})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -103,7 +103,11 @@ func TestSessionMemory(t *testing.T) {
 	}
 	before, goroutinesBefore := snapshot()
 	for i := range sessions {
-		client, err := Dial(ctx, "tcp", addr, cfg)
+		openedPipe, err := Dial(ctx, "tcp", addr, DialOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := Start(ctx, openedPipe, RoleClient, cfg)
 		if err != nil {
 			t.Fatalf("session %d dial: %v", i+1, err)
 		}
@@ -113,11 +117,11 @@ func TestSessionMemory(t *testing.T) {
 			t.Fatalf("session %d accept: %v", i+1, err)
 		}
 		sessions[i][1] = server
-		if !client.ConnectionState().Multipath {
+		if !client.Info().Multipath {
 			t.Fatalf("session %d did not negotiate multipath", i+1)
 		}
 
-		out, err := client.OpenStreamSync(ctx)
+		out, err := client.OpenBi(ctx)
 		if err != nil {
 			t.Fatalf("session %d open stream: %v", i+1, err)
 		}
@@ -125,7 +129,7 @@ func TestSessionMemory(t *testing.T) {
 		if wrote, err := out.TryWrite([]byte{1}); err != nil || wrote != 1 {
 			t.Fatalf("session %d write: %d bytes, err %v", i+1, wrote, err)
 		}
-		in, err := server.AcceptStream(ctx)
+		in, err := server.AcceptBi(ctx)
 		if err != nil {
 			t.Fatalf("session %d accept stream: %v", i+1, err)
 		}
@@ -147,7 +151,7 @@ func TestSessionMemory(t *testing.T) {
 		} else {
 			loops.Go(func() {
 				for {
-					st, err := server.AcceptStream(ctx)
+					st, err := server.AcceptBi(ctx)
 					if err != nil {
 						return
 					}

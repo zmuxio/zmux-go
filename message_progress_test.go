@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -46,8 +48,7 @@ func TestMessageProgressSettlement(t *testing.T) {
 					release := sync.OnceFunc(func() { close(w.release) })
 					defer release()
 					p := PipeIO{R: w, W: w, Framing: FramingRecords}
-					cfg := &Config{ReturnBeforeEstablished: true, Accounting: AccountingPolicy{Enabled: true},
-						Shaping: &ShapingPolicy{Factory: (&kindRecorder{padTo: 300}).factory}}
+					cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real), Accounting: AccountingPolicy{Enabled: true}}, Security: SecurityConfig{EarlyData: EarlyData{ReturnBeforeEstablished: true}}, Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: (&kindRecorder{padTo: 300}).factory}}}
 					var c *Conn
 					var finish func()
 					account := "ongoing"
@@ -80,7 +81,7 @@ func TestMessageProgressSettlement(t *testing.T) {
 					case "join":
 						account = "handshake"
 						client := mpConfig()
-						client.Shaping = &ShapingPolicy{Handshake: func(_ *shaping.HandshakeView, u *shaping.UnitPlan) bool { u.Pad = 80; return true }}
+						client.Shaping.Shaper = &ShapingPolicy{Handshake: func(_ *shaping.HandshakeView, u *shaping.UnitPlan) bool { u.Pad = 80; return true }}
 						e := newMemMPEnv(t, client, mpConfig())
 						c = e.client
 						done := make(chan error, 1)
@@ -92,14 +93,14 @@ func TestMessageProgressSettlement(t *testing.T) {
 						}
 					}
 					synctest.Wait()
-					reserved := c.ShapingReadings().Accounts[account].ReservedBytes
+					reserved := c.Shaping().Readings().Accounts[account].ReservedBytes
 					if reserved == 0 {
 						t.Fatal("no increment pending")
 					}
 					release()
 					finish()
 					synctest.Wait()
-					r := c.ShapingReadings().Accounts[account]
+					r := c.Shaping().Readings().Accounts[account]
 					var unresolved uint64
 					switch name {
 					case "unknown":

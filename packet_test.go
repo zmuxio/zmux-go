@@ -14,6 +14,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
@@ -145,7 +147,7 @@ func packetEnv(t *testing.T, dgrams bool) (client, server *Conn) {
 // a first byte so that the stream is announced.
 func openPackets(t *testing.T, ctx context.Context, client, server *Conn) (*Stream, *Stream) {
 	t.Helper()
-	cs, err := client.OpenStreamSync(ctx)
+	cs, err := client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +157,7 @@ func openPackets(t *testing.T, ctx context.Context, client, server *Conn) (*Stre
 	if err := cs.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	ss, err := server.AcceptStream(ctx)
+	ss, err := server.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +166,7 @@ func openPackets(t *testing.T, ctx context.Context, client, server *Conn) (*Stre
 
 func mustPackets(t *testing.T, st *Stream, o *PacketOptions) *PacketStream {
 	t.Helper()
-	p, err := NewPacketStream(st, o)
+	p, err := WrapPacketStream(st, o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +192,7 @@ func TestPacketStreamVectorsOnWire(t *testing.T) {
 		var err error
 		for {
 			var pk Packet
-			pk, err = ps.ReadPacket(ctx, make([]byte, 0, 8))
+			pk, err = ps.ReceivePacket(ctx, make([]byte, 0, 8))
 			if err != nil {
 				break
 			}
@@ -209,7 +211,7 @@ func TestPacketStreamVectorsOnWire(t *testing.T) {
 			_ = ss.Close()
 			continue
 		}
-		if _, err := ps.ReadPacket(ctx, nil); !errors.Is(err, ErrMalformedPacket) {
+		if _, err := ps.ReceivePacket(ctx, nil); !errors.Is(err, ErrMalformedPacket) {
 			t.Errorf("%s: read after the error: %v", c.ID, err)
 		}
 		// The opener sees both parts ended with ZMUX_PACKET_ERROR.
@@ -230,7 +232,7 @@ func TestPacketStreamPolicies(t *testing.T) {
 
 func testPacketStreamPolicies(t *testing.T) {
 	a, b := net.Pipe()
-	cfg := &Config{EnableDatagrams: true}
+	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true}
 	client, server := pair(t, a, b, cfg, cfg)
 	ctx := t.Context()
 	cs, ss := openPackets(t, ctx, client, server)
@@ -243,44 +245,44 @@ func testPacketStreamPolicies(t *testing.T) {
 	small, big := []byte("small"), bytes.Repeat([]byte{0xab}, maxDg+1)
 	read := func(want []byte, cx uint64, dgram bool) {
 		t.Helper()
-		pk, err := r.ReadPacket(ctx, make([]byte, DefaultMaxPacket))
+		pk, err := r.ReceivePacket(ctx, make([]byte, DefaultMaxPacket))
 		if err != nil || !bytes.Equal(pk.Data, want) || pk.ContextID != cx || pk.Datagram != dgram {
 			t.Fatalf("packet %d bytes cx %d datagram %v, %v; want %d bytes cx %d datagram %v",
 				len(pk.Data), pk.ContextID, pk.Datagram, err, len(want), cx, dgram)
 		}
 	}
-	if err := w.WritePacket(ctx, 7, small); err != nil {
+	if err := w.SendPacket(ctx, 7, small, DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	read(small, 7, true)
-	if err := w.WritePacket(ctx, 0, big); err != nil {
+	if err := w.SendPacket(ctx, 0, big, DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	read(big, 0, false)
-	if err := w.WritePacket(ctx, 7, big[:maxDg]); err != nil {
+	if err := w.SendPacket(ctx, 7, big[:maxDg], DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	read(big[:maxDg], 7, true)
-	if err := w.WritePacket(ctx, 0, nil); err != nil {
+	if err := w.SendPacket(ctx, 0, nil, DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	read([]byte{}, 0, true)
-	if err := w.WritePacket(ctx, 0, make([]byte, DefaultMaxPacket+1)); !errors.Is(err, ErrPacketTooLarge) {
+	if err := w.SendPacket(ctx, 0, make([]byte, DefaultMaxPacket+1), DatagramSendOptions{}); !errors.Is(err, ErrPacketTooLarge) {
 		t.Fatalf("above MaxPacket: %v", err)
 	}
 
 	so := mustPackets(t, cs, &PacketOptions{Policy: PacketStreamOnly})
-	if err := so.WritePacket(ctx, 1<<40, small); err != nil {
+	if err := so.SendPacket(ctx, 1<<40, small, DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	read(small, 1<<40, false)
 
 	do := mustPackets(t, cs, &PacketOptions{Policy: PacketDatagramOnly})
 	var tl *DatagramTooLargeError
-	if err := do.WritePacket(ctx, 0, big); !errors.As(err, &tl) {
+	if err := do.SendPacket(ctx, 0, big, DatagramSendOptions{}); !errors.As(err, &tl) {
 		t.Fatalf("DatagramOnly too large: %v", err)
 	}
-	if err := do.WritePacket(ctx, 3, small); err != nil {
+	if err := do.SendPacket(ctx, 3, small, DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	read(small, 3, true)
@@ -295,7 +297,7 @@ func testPacketStreamPolicies(t *testing.T) {
 
 	// The end of the stream at a boundary is io.EOF.
 	_ = w.Close()
-	if _, err := r.ReadPacket(ctx, nil); !errors.Is(err, io.EOF) {
+	if _, err := r.ReceivePacket(ctx, nil); !errors.Is(err, io.EOF) {
 		t.Fatalf("after FIN: %v", err)
 	}
 	_ = r.Close()
@@ -312,21 +314,21 @@ func TestPacketStreamWithoutDatagrams(t *testing.T) {
 	w := mustPackets(t, cs, nil)
 	r := mustPackets(t, ss, nil)
 	for i := range 3 {
-		if err := w.WritePacket(ctx, uint64(i), []byte{byte(i)}); err != nil {
+		if err := w.SendPacket(ctx, uint64(i), []byte{byte(i)}, DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := range 3 {
-		pk, err := r.ReadPacket(ctx, nil)
+		pk, err := r.ReceivePacket(ctx, nil)
 		if err != nil || pk.Datagram || pk.ContextID != uint64(i) || !bytes.Equal(pk.Data, []byte{byte(i)}) {
 			t.Fatalf("packet %d: %+v %v", i, pk, err)
 		}
 	}
 	do := mustPackets(t, cs, &PacketOptions{Policy: PacketDatagramOnly})
-	if err := do.WritePacket(ctx, 0, []byte("x")); !errors.Is(err, ErrNotNegotiated) {
+	if err := do.SendPacket(ctx, 0, []byte("x"), DatagramSendOptions{}); !errors.Is(err, ErrNotNegotiated) {
 		t.Fatalf("DatagramOnly without datagrams: %v", err)
 	}
-	if _, err := NewPacketStream(cs, &PacketOptions{MaxPacket: -1}); !errors.Is(err, ErrInvalidConfig) {
+	if _, err := WrapPacketStream(cs, &PacketOptions{MaxPacket: -1}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("negative MaxPacket: %v", err)
 	}
 	_ = cs.Close()
@@ -339,7 +341,7 @@ func TestPacketStreamWithoutDatagrams(t *testing.T) {
 func TestPacketStreamResumesInterruptedRead(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
-		client, server := bubblePair(t, func() *Config { return &Config{} })
+		client, server := bubblePair(t, bubbleConfig)
 		ctx := t.Context()
 		cs, ss := openPackets(t, ctx, client, server)
 		r := mustPackets(t, ss, nil)
@@ -355,7 +357,7 @@ func TestPacketStreamResumesInterruptedRead(t *testing.T) {
 		readCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		read := make(chan error, 1)
-		go func() { _, err := r.ReadPacket(readCtx, buf); read <- err }()
+		go func() { _, err := r.ReceivePacket(readCtx, buf); read <- err }()
 		synctest.Wait()
 		select {
 		case err := <-read:
@@ -373,7 +375,7 @@ func TestPacketStreamResumesInterruptedRead(t *testing.T) {
 		if _, err := cs.Write(full[6:]); err != nil {
 			t.Fatal(err)
 		}
-		pk, err := r.ReadPacket(ctx, nil)
+		pk, err := r.ReceivePacket(ctx, nil)
 		if err != nil || pk.ContextID != 9 || !bytes.Equal(pk.Data, payload) {
 			t.Fatalf("resumed read: %+v %v", pk, err)
 		}
@@ -396,7 +398,7 @@ func TestPacketStreamConcurrentReadWrite(t *testing.T) {
 	errc := make(chan error, 4)
 	send := func(p *PacketStream) {
 		for i := range n {
-			if err := p.WritePacket(ctx, uint64(i), bytes.Repeat([]byte{byte(i)}, i*37)); err != nil {
+			if err := p.SendPacket(ctx, uint64(i), bytes.Repeat([]byte{byte(i)}, i*37), DatagramSendOptions{}); err != nil {
 				errc <- err
 				return
 			}
@@ -406,7 +408,7 @@ func TestPacketStreamConcurrentReadWrite(t *testing.T) {
 	recv := func(p *PacketStream) {
 		buf := make([]byte, DefaultMaxPacket)
 		for i := 0; ; i++ {
-			pk, err := p.ReadPacket(ctx, buf)
+			pk, err := p.ReceivePacket(ctx, buf)
 			if errors.Is(err, io.EOF) && i == n {
 				errc <- nil
 				return
@@ -428,7 +430,7 @@ func TestPacketStreamConcurrentReadWrite(t *testing.T) {
 	}
 }
 
-// A WritePacket whose ctx ended before the call sends nothing, on either
+// A SendPacket whose ctx ended before the call sends nothing, on either
 // path, and the packet does not go out later.
 func TestPacketStreamCancelledWriteSendsNothing(t *testing.T) {
 	leakcheck.Check(t)
@@ -442,22 +444,22 @@ func TestPacketStreamCancelledWriteSendsNothing(t *testing.T) {
 	stop()
 	for _, pol := range []PacketPolicy{PacketPreferDatagram, PacketStreamOnly, PacketDatagramOnly} {
 		w.policy = pol
-		if err := w.WritePacket(dead, 1, []byte("lost")); !errors.Is(err, context.Canceled) {
+		if err := w.SendPacket(dead, 1, []byte("lost"), DatagramSendOptions{}); !errors.Is(err, context.Canceled) {
 			t.Fatalf("policy %v: %v", pol, err)
 		}
 	}
 	w.policy = PacketPreferDatagram
-	if err := w.WritePacket(ctx, 2, []byte("kept")); err != nil {
+	if err := w.SendPacket(ctx, 2, []byte("kept"), DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	pk, err := r.ReadPacket(ctx, nil)
+	pk, err := r.ReceivePacket(ctx, nil)
 	if err != nil || pk.ContextID != 2 || string(pk.Data) != "kept" {
 		t.Fatalf("first packet %+v %v", pk, err)
 	}
 	if err := cs.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if pk, err := r.ReadPacket(ctx, nil); !errors.Is(err, io.EOF) {
+	if pk, err := r.ReceivePacket(ctx, nil); !errors.Is(err, io.EOF) {
 		t.Fatalf("after the only packet: %+v, %v", pk, err)
 	}
 }
@@ -474,14 +476,14 @@ func TestPacketStreamDatagramsBeforeEOF(t *testing.T) {
 	r := mustPackets(t, ss, nil)
 	const n = 20
 	for i := range n {
-		if err := w.WritePacket(ctx, uint64(i), []byte{byte(i)}); err != nil {
+		if err := w.SendPacket(ctx, uint64(i), []byte{byte(i)}, DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	_ = w.Close()
 	got := 0
 	for {
-		pk, err := r.ReadPacket(ctx, nil)
+		pk, err := r.ReceivePacket(ctx, nil)
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -498,7 +500,7 @@ func TestPacketStreamDatagramsBeforeEOF(t *testing.T) {
 	if got != n {
 		t.Fatalf("got %d of %d datagrams before EOF", got, n)
 	}
-	if _, err := r.ReadPacket(ctx, nil); !errors.Is(err, io.EOF) {
+	if _, err := r.ReceivePacket(ctx, nil); !errors.Is(err, io.EOF) {
 		t.Fatalf("after EOF: %v", err)
 	}
 }

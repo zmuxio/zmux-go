@@ -80,6 +80,7 @@ type recMark struct {
 	firstSeg             int // the Size segment (byte framing) or the first frame segment
 	endSeg               int
 	size                 int    // frames bytes
+	paced                uint32 // encoded DATAGRAM and nonempty STREAM frames, including copies
 	own                  uint32 // confirmed own bytes earned by this complete record
 	coverStart, coverLen uint16 // frame-relative padding range
 	flags                recordFlags
@@ -380,6 +381,7 @@ type writeCtx struct {
 	controlFull        bool // a queued control frame needs another batch
 	capped             bool // nextRecord stopped at recBound while data may wait
 	deliveryRestricted bool
+	streamWrite        bool
 }
 
 // recWriter builds records into a batch.
@@ -417,6 +419,7 @@ type recWriter struct {
 	// bytes (nextRecord); 0: one record.
 	recBound                                             int
 	dataSpent                                            uint64 // stream data bytes charged to the room
+	copied                                               uint64 // the part of dataSpent that redundant copies of data on another pipe took
 	baseFrames, padStart, padLen, lengthStart, lengthLen int
 	// The open record's increment laid out and not paid yet, and the
 	// batch's increments of the open record and of its cover (-1: none).
@@ -428,7 +431,7 @@ type recWriter struct {
 	dataRoom                             int64  // stream data the limiter lets through; <0: no limit
 	gateGen                              uint64 // gate generation the batch follows
 	gateBase                             uint64 // dataSpent when that gate took effect in the batch
-	recordOwn                            uint32
+	recordOwn, recordPaced               uint32
 	open                                 bool
 	datagramPlanning                     bool // a DATAGRAM is opening the next record
 	elicit                               bool // the open record has an ack-eliciting frame
@@ -878,9 +881,14 @@ func (w *recWriter) flushPend(withLen bool) {
 	if p.dg {
 		w.b.arena = wire.AppendDatagramHeader(w.b.arena, p.n, withLen && !p.dgNoLen)
 	} else {
+		w.flags |= flagStream
+		w.streamWrite = true
 		w.b.arena = wire.AppendStreamHeader(w.b.arena, p.id, p.off, p.n, p.fin, withLen)
 	}
 	hl := len(w.b.arena) - a0
+	if p.dg || p.n > 0 {
+		w.recordPaced += uint32(hl + p.n)
+	}
 	if p.finOnly {
 		w.recordOwn += uint32(hl)
 	}
@@ -988,9 +996,10 @@ func (w *recWriter) end() {
 		w.b.n += l
 	}
 	w.markShapeSpans()
-	w.b.recs = append(w.b.recs, recMark{flags: w.flags, firstSeg: first, endSeg: len(w.b.segs), size: w.recBytes, own: w.recordOwn,
+	w.b.recs = append(w.b.recs, recMark{flags: w.flags, firstSeg: first, endSeg: len(w.b.segs), size: w.recBytes, own: w.recordOwn, paced: w.recordPaced,
 		data: w.dataOut && !w.setup, control: w.controlOut && !w.setup, eliciting: w.elicit,
 		coverStart: uint16(w.coverStart), coverLen: uint16(w.coverLen)})
+	w.recordPaced = 0
 	w.recordOwn, w.coverStart, w.coverLen = 0, 0, 0
 	w.dataOut, w.controlOut, w.setup = false, false, false
 	w.flags = 0

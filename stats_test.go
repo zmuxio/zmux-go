@@ -11,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
@@ -25,7 +27,7 @@ func TestStreamAndSessionStats(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
-	cs, err := c.OpenStreamSync(ctx)
+	cs, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +38,7 @@ func TestStreamAndSessionStats(t *testing.T) {
 	if _, err := cs.Write(payload); err != nil {
 		t.Fatal(err)
 	}
-	ss, err := s.AcceptStream(ctx)
+	ss, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,13 +49,13 @@ func TestStreamAndSessionStats(t *testing.T) {
 	if err := cs.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if err := cs.SendDatagram(9, []byte("abcdef")); err != nil {
+	if err := cs.TrySendDatagram(9, []byte("abcdef"), DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, p, err := ss.ReceiveDatagram(ctx); err != nil || string(p) != "abcdef" {
 		t.Fatalf("stream datagram %q %v", p, err)
 	}
-	if err := c.SendDatagram([]byte("1234")); err != nil {
+	if err := c.TrySendDatagram([]byte("1234"), DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if p, err := s.ReceiveDatagram(ctx); err != nil || string(p) != "1234" {
@@ -61,7 +63,7 @@ func TestStreamAndSessionStats(t *testing.T) {
 	}
 	// One writer serves this carrier. Its ping follows the datagram
 	// handoffs and confirms that the send-side accounting has caught up.
-	if _, err := c.Ping(ctx); err != nil {
+	if _, err := c.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -75,12 +77,12 @@ func TestStreamAndSessionStats(t *testing.T) {
 		sent.SendBuffered != 0 || sent.DatagramsSent != 1 || sent.DatagramBytesSent != 6 {
 		t.Fatalf("sender %+v", sent)
 	}
-	st := s.ConnectionStats()
+	st := s.Stats()
 	if st.StreamsActive != 1 || st.RecvBuffered != 6000 || st.BytesRead != 4000 ||
 		st.DatagramBytesReceived != 10 || st.DatagramsReceived != 2 {
 		t.Fatalf("server session %+v", st)
 	}
-	if st := c.ConnectionStats(); st.DatagramBytesSent != 10 || st.DatagramsSent != 2 || st.BytesWritten != 10000 ||
+	if st := c.Stats(); st.DatagramBytesSent != 10 || st.DatagramsSent != 2 || st.BytesWritten != 10000 ||
 		st.PipesActive != 1 || st.PipesAdded != 1 || st.SendBuffered != 0 {
 		t.Fatalf("client session %+v", st)
 	}
@@ -90,17 +92,17 @@ func TestStreamAndSessionStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cs.Close()
-	cs.CancelRead(0)
+	cs.Stop(0)
 	if _, err := io.ReadAll(ss); err != nil {
 		t.Fatal(err)
 	}
 	_ = ss.Close()
-	ss.CancelRead(0)
+	ss.Stop(0)
 	// The peer processes the FIN and STOP before responding on its writer.
-	if _, err := s.Ping(ctx); err != nil {
+	if _, err := s.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := s.ConnectionStats().StreamsActive; n != 0 {
+	if n := s.Stats().StreamsActive; n != 0 {
 		t.Fatalf("%d active streams after release", n)
 	}
 	if got := ss.Stats(); got.BytesRead != 10000 || got.BytesReceived != 10000 || got.RecvBuffered != 0 {
@@ -111,10 +113,10 @@ func TestStreamAndSessionStats(t *testing.T) {
 	}
 
 	// An RTT sample from a QX_PING.
-	if _, err := c.Ping(ctx); err != nil {
+	if _, err := c.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if st := c.ConnectionStats(); st.SmoothedRTT <= 0 || st.LatestRTT <= 0 || st.MinRTT <= 0 {
+	if st := c.Stats(); st.SmoothedRTT <= 0 || st.LatestRTT <= 0 || st.MinRTT <= 0 {
 		t.Fatalf("RTT %v %v %v", st.SmoothedRTT, st.MinRTT, st.LatestRTT)
 	}
 }
@@ -123,24 +125,26 @@ func TestStreamAndSessionStats(t *testing.T) {
 func TestStreamCreditWaits(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
-		client, _ := bubblePair(t, func() *Config { return &Config{MaxIncomingStreams: -1} })
-		if _, err := client.OpenStream(); err == nil {
+		client, _ := bubblePair(t, func() *Config {
+			return &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, MaxIncomingStreams: -1}
+		})
+		if _, err := client.TryOpenBi(); err == nil {
 			t.Fatal("an open without credit succeeded")
 		}
-		if got := client.ConnectionStats().StreamCreditWaits; got != 0 {
+		if got := client.Stats().StreamCreditWaits; got != 0 {
 			t.Fatalf("StreamCreditWaits = %d after an open that did not wait", got)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		opened := make(chan error, 1)
-		go func() { _, err := client.OpenStreamSync(ctx); opened <- err }()
+		go func() { _, err := client.OpenBi(ctx); opened <- err }()
 		synctest.Wait()
 		select {
 		case err := <-opened:
 			t.Fatalf("an open without credit returned: %v", err)
 		default:
 		}
-		if got := client.ConnectionStats().StreamCreditWaits; got != 1 {
+		if got := client.Stats().StreamCreditWaits; got != 1 {
 			t.Fatalf("StreamCreditWaits = %d, want 1", got)
 		}
 		cancel()
@@ -196,18 +200,18 @@ func TestCarrierUnsentCapability(t *testing.T) {
 	c, _ := pair(t, ua, b, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Write([]byte("x")); err != nil { // a write: the driver queries the count
 		t.Fatal(err)
 	}
-	if _, err := c.Ping(ctx); err != nil {
+	if _, err := c.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ps := c.PipeStats(); len(ps) != 1 || ps[0].QueuedBytes != 777 {
+	if ps := c.Observation().PipeStats(); len(ps) != 1 || ps[0].QueuedBytes != 777 {
 		t.Fatalf("pipe stats after write: %+v", ps)
 	}
-	st.CancelWrite(0)
+	st.Reset(0)
 }

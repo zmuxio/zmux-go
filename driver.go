@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/core"
@@ -87,9 +88,16 @@ func (t *pipeDrivers) all(yield func(uint64, *pipeDrv) bool) {
 // goroutine owns its half (the write token) and its batch; halves are
 // closed through hc (lane 0) or their laneOut exactly once each.
 type pipeDrv struct {
-	physical core.CarrierKeys
-	tcp      tcpInfo    // the TCP socket under the carrier, if any
-	opener   LaneOpener // nil: the carrier offers no lanes
+	// Only the active lane-zero read may join a deadline's input cut.
+	readTCP   *net.TCPConn
+	wire      *carrierio.Input
+	wireEnd   uint64
+	wireRaced bool
+	reading   atomic.Bool
+	readHeld  bool
+	physical  core.CarrierKeys
+	tcp       tcpInfo            // the TCP socket under the carrier, if any
+	opener    adapter.LaneOpener // nil: the carrier offers no lanes
 
 	admitted any // the admission value of the carrier that joined it (set once, under the session lock)
 	// Guarded by the session lock.
@@ -212,7 +220,7 @@ type laneOut struct {
 
 func (l *laneOut) abort() {
 	l.abortOnce.Do(func() {
-		if a, ok := l.w.(Aborter); ok {
+		if a, ok := l.w.(adapter.Aborter); ok {
 			safeLog(nil, "lane Abort", func() { a.Abort(net.ErrClosed) })
 		}
 	})
@@ -347,14 +355,14 @@ func carrierInfo(p PipeIO, tcp tcpInfo, lowWater bool) core.CarrierInfo {
 	// Records aligned to TLS records only on a TLS byte stream;
 	// a QUIC stream reports a TLS state for its exporter only.
 	isTLS := tlsRecords(p.W)
-	_, lanes := p.W.(LaneOpener)
+	_, lanes := p.W.(adapter.LaneOpener)
 	if !lanes {
-		_, lanes = p.R.(LaneOpener)
+		_, lanes = p.R.(adapter.LaneOpener)
 	}
-	// Only CloseWriter, or a missing half, ends the peer's read early: a
+	// Only adapter.CloseWriter, or a missing half, ends the peer's read early: a
 	// separate sending half stays open until the whole close
 	// (halfCloser.shutdownWrite).
-	_, half := p.W.(CloseWriter)
+	_, half := p.W.(adapter.CloseWriter)
 	half = half || p.R == nil || p.W == nil
 	info := core.CarrierInfo{HalfClose: half, Framing: core.Framing(p.Framing), TLS: isTLS, MinRTT: tcp.hasMinRTT(),
 		Lanes: lanes, LowWater: lowWater, WriteOverhead: p.WriteOverhead, MaxRecord: carrierRecordLimit(p)}
@@ -370,7 +378,7 @@ func carrierInfo(p PipeIO, tcp tcpInfo, lowWater bool) core.CarrierInfo {
 }
 
 // reportsFailure reports whether p's carrier reports its own failure
-// (FailureReporter): every half p has must report it, since a half that
+// (adapter.FailureReporter): every half p has must report it, since a half that
 // does not (a raw connection) can stall silently beside one that does.
 // One value as both halves counts once.
 func reportsFailure(p PipeIO) bool {
@@ -409,7 +417,7 @@ func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPi
 			a.pd.lowFloor, a.pd.lowSet = uint64(lowWater), uint64(lowWater)
 		}
 		a.info = carrierInfo(p, a.pd.tcp, low)
-		_, reports := p.W.(UnsentReporter)
+		_, reports := p.W.(adapter.UnsentReporter)
 		a.info.Backlog = reports || !a.pd.sharedSocket && a.pd.tcp.countsUnsent()
 		liveness, err := p.Liveness.core()
 		if err != nil {
@@ -430,10 +438,13 @@ func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPi
 			if carrierio.SameHalf(p.R, p.W) {
 				a.pd.recvCarrier = a.pd.sendCarrier
 			} else if receiver := samplerOf(p.R); receiver != nil {
-				a.pd.recvCarrier = carrierstats.Cached(receiver).ID
+				a.pd.recvCarrier = CarrierID(carrierstats.Cached(receiver).ID)
 			}
 		}
-		a.info.ReceiveCarrier, a.info.CounterSampler = a.pd.recvCarrier, a.pd.sampler
+		a.info.ReceiveCarrier = carrierstats.CarrierID(a.pd.recvCarrier)
+		if a.pd.sampler != nil {
+			a.info.CounterSampler, a.info.CounterStart = a.pd.sampler, carrierstats.Cached(a.pd.sampler)
+		}
 		a.pd.maxRec = a.info.MaxRecord
 		return nil
 	})
@@ -445,9 +456,9 @@ func (c *Conn) newPipeDrv(id uint64, p PipeIO) *pipeDrv {
 	pd := &pipeDrv{c: c, id: id, hc: newHalfCloser(p), framing: p.Framing}
 	pd.end = new(pipeEnd)
 	pd.end.drv.Store(pd)
-	if o, ok := p.W.(LaneOpener); ok {
+	if o, ok := p.W.(adapter.LaneOpener); ok {
 		pd.opener = o
-	} else if o, ok := p.R.(LaneOpener); ok {
+	} else if o, ok := p.R.(adapter.LaneOpener); ok {
 		pd.opener = o
 	}
 	if ch := channelOf(p); ch != nil && c.cfg.EnableDatagrams {
@@ -542,6 +553,9 @@ func (c *Conn) startReaderLocked(pd *pipeDrv, held *core.ReaderFlight) {
 	if pd.hc.io.R == nil {
 		return
 	}
+	r := unprefixed(pd.hc.io.R)
+	pd.readTCP, _ = r.(*net.TCPConn)
+	pd.wire = carrierio.InputOf(r)
 	flight := held.Take()
 	c.side.add()
 	pd.gs.add()
@@ -870,7 +884,7 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 			c.locked(func() {
 				if !pd.dead && errors.Is(err, ErrHandshakeFailed) {
 					now := c.clk.now()
-					c.s.CarrierHandshakeFailed(now)
+					c.s.CarrierHandshakeFailed(now, err)
 					c.s.PipeEnded(pd.id, lane, false, false, err, nil, now)
 				}
 			})
@@ -891,6 +905,11 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 	hold := pd.id == 0 && lane == 0
 	var release <-chan struct{}
 	for {
+		// No promise while activation, a host exporter or an early-data
+		// decision can intervene between the read and its publication.
+		if lane == 0 && exp == nil && (!first || pd.id != 0 || c.verdictDone == nil) {
+			pd.reading.Store(true)
+		}
 		var input core.Input
 		var n int
 		var err error
@@ -932,9 +951,10 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 		hsFailed := err != nil && pd.id == 0 && lane == 0 && carrierHandshakeIncomplete(pd.hc.io.pipe())
 		consumed, dead := 0, false
 		slot := c.announceInput()
-		if h := testHookInputAnnounced.Load(); h != nil {
-			(*h)(c, pd.id, input.Len())
+		if lane == 0 {
+			pd.reading.Store(false)
 		}
+		interopInputAnnounced(c, pd.id, input.Len())
 		c.locked(func() {
 			applied := false
 			defer func() {
@@ -944,6 +964,9 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 			}()
 			if pd.dead { // replaced: its ID may already belong to another attachment
 				dead = true
+				if lane == 0 {
+					c.releaseReadLocked(pd)
+				}
 				if account != nil {
 					account.add(tally, true)
 				}
@@ -956,7 +979,7 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 				c.s.CarrierHandshakeDone()
 			}
 			if hsFailed {
-				c.s.CarrierHandshakeFailed(now)
+				c.s.CarrierHandshakeFailed(now, err)
 			}
 			switch {
 			case messages && got:
@@ -1000,9 +1023,15 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 					release = su.hold.release
 				}
 			}
+			if lane == 0 {
+				c.releaseReadLocked(pd)
+			}
 			applied = true
 			c.inputAppliedLocked(slot)
 		})
+		if !messages && !dead && err == nil {
+			br.advance(consumed)
+		}
 		if release != nil {
 			// The peer's parameters are processed: no further read until
 			// BeforeActive released the bootstrap pipe.
@@ -1022,9 +1051,6 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 				closeRead()
 			}
 			return
-		}
-		if !messages {
-			br.advance(consumed)
 		}
 	}
 }
@@ -1076,7 +1102,7 @@ func (c *Conn) writeLoop(start writerStart) {
 	}
 	// The carrier's unsent count: the half's own, else the TCP socket's.
 	var unsentOf func() (uint64, bool)
-	if u, ok := w.(UnsentReporter); ok {
+	if u, ok := w.(adapter.UnsentReporter); ok {
 		unsentOf = u.Unsent
 	} else if lo == nil && pd.tcp.rc != nil && !pd.sharedSocket {
 		unsentOf = pd.tcp.unsent
@@ -1154,6 +1180,7 @@ func (c *Conn) writeLoop(start writerStart) {
 			}
 			stop = !produced && shutdown == nil && (werr != nil || c.closing || pd.retiring || ending)
 			if !stop && !produced && shutdown == nil && !start.writer.poll.Ready.Load() {
+				c.s.ParkWriter(pd.id, lane)
 				start.writer.idleAt = now.Add(core.Duration(writerIdle))
 				start.writer.idle.Value = start.writer
 				c.writerIdle.Set(&start.writer.idle, start.writer.idleAt)
@@ -1284,7 +1311,7 @@ func messageResult(size, envelope, end int, err error) (int, error) {
 }
 
 func writeMessageUnit(w io.Writer, m []byte) (int, error) {
-	mw, ok := w.(MessageWriter)
+	mw, ok := w.(adapter.MessageWriter)
 	if !ok {
 		return 0, errors.New("zmux: Records framing needs a MessageWriter")
 	}
@@ -1293,7 +1320,7 @@ func writeMessageUnit(w io.Writer, m []byte) (int, error) {
 }
 
 // writeBatch hands a batch to the carrier in one call (gather write on a
-// net.Conn or a BuffersWriter).
+// net.Conn or a adapter.BuffersWriter).
 func writeBatch(w io.Writer, framing Framing, b *core.Batch, gather *net.Buffers, progress func(int)) (int, error) {
 	if bw, ok := w.(batchWriter); ok && framing == FramingByteStream {
 		return bw.WriteBatch(b)
@@ -1309,13 +1336,13 @@ func writeBatch(w io.Writer, framing Framing, b *core.Batch, gather *net.Buffers
 		}
 		msgs := b.Messages()
 		n := 0
-		if bw, ok := w.(MessageBatchWriter); ok && !b.NeedsProgress() {
+		if bw, ok := w.(adapter.MessageBatchWriter); ok && !b.NeedsProgress() {
 			for _, m := range msgs {
 				n += len(m)
 			}
 			return messageResult(n, b.EnvelopeSize(), b.EncodedLen(), bw.WriteMessages(msgs))
 		}
-		mw, ok := w.(MessageWriter)
+		mw, ok := w.(adapter.MessageWriter)
 		if !ok {
 			return 0, errors.New("zmux: Records framing needs a MessageWriter")
 		}
@@ -1367,7 +1394,7 @@ func writeBatch(w io.Writer, framing Framing, b *core.Batch, gather *net.Buffers
 		*gather = nil
 		return int(n), err
 	}
-	if bw, ok := w.(BuffersWriter); ok {
+	if bw, ok := w.(adapter.BuffersWriter); ok {
 		return bw.WriteBuffers(bufs)
 	}
 	// Any other writer (a transform) gets one write per batch.
@@ -1689,7 +1716,7 @@ func (c *Conn) releaseOrphansLocked() {
 	for h := c.orphans.head.Swap(nil); h != nil; {
 		next := h.orphanNext
 		h.orphanNext = nil
-		h.released(c.s.Release(h.st))
+		c.s.Release(h.st)
 		h = next
 	}
 }

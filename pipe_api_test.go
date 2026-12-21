@@ -250,7 +250,7 @@ func TestPipeQualityBandReceiveOnly(t *testing.T) {
 	if !ok || before.CarrierSample != nil {
 		t.Fatalf("receive-only pipe stats: ok = %t, sample = %+v", ok, before.CarrierSample)
 	}
-	for _, stats := range e.client.PipeStats() {
+	for _, stats := range e.client.Observation().PipeStats() {
 		if stats.PipeID == p.ID() && stats.CarrierSample != nil {
 			t.Fatalf("receive-only pipe sample in bulk stats = %+v", stats.CarrierSample)
 		}
@@ -483,7 +483,7 @@ func TestJoinReportEventDelivery(t *testing.T) {
 			id  PipeID
 		}
 		traced := make(chan Event, 128)
-		cc.Tracer = &Tracer{Event: func(_ SessionID, ev Event) {
+		cc.Hooks.Tracer = &Tracer{Event: func(_ SessionID, ev Event) {
 			select {
 			case traced <- ev:
 			default:
@@ -493,11 +493,11 @@ func TestJoinReportEventDelivery(t *testing.T) {
 		release := make(chan struct{})
 		cb := func(c *Conn, report JoinReport) {
 			id, err := report.Pipe, report.Err
-			_ = c.ConnectionStats()
+			_ = c.Stats()
 			called <- notice{c: c, id: id, err: err}
 			<-release
 		}
-		cc.JoinReport, sc.JoinReport = cb, cb
+		cc.Hooks.JoinReport, sc.Hooks.JoinReport = cb, cb
 		e := newMPEnv(t, cc, sc)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		confirm := make(chan struct{})
@@ -599,12 +599,12 @@ func TestInboundJoinReportReasons(t *testing.T) {
 		t.Run(why, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := mpConfig()
-				cfg.JoinTimeout = 10 * time.Second
+				cfg.Timeouts.JoinTimeout = 10 * time.Second
 				if why == "timeout" {
-					cfg.JoinTimeout = time.Millisecond
+					cfg.Timeouts.JoinTimeout = time.Millisecond
 				}
 				outcomes := make(chan error, 8)
-				cfg.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
+				cfg.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
 				e := newMemMPEnv(t, mpConfig(), cfg)
 				setup, stop := context.WithCancel(t.Context())
 				if why == "deadline" {
@@ -631,10 +631,10 @@ func TestInboundJoinReportReasons(t *testing.T) {
 				case "timeout":
 					want = ErrJoinTimeout
 				case "evicted":
-					policy := cfg.SessionPolicy
+					policy := cfg.Multipath.policy()
 					policy.Revision++
 					policy.Limits.PendingPeerJoins = 1
-					if err := e.server.SetSessionPolicy(policy); err != nil {
+					if err := e.server.Membership().SetSessionPolicy(policy); err != nil {
 						t.Fatal(err)
 					}
 					pending()
@@ -688,10 +688,10 @@ func TestOutboundJoinReportBeforePipeID(t *testing.T) {
 		}
 		notes := make(chan notice, 1)
 		cfg := mpConfig()
-		cfg.JoinTimeout = time.Second
-		cfg.JoinReport = func(c *Conn, report JoinReport) {
+		cfg.Timeouts.JoinTimeout = time.Second
+		cfg.Hooks.JoinReport = func(c *Conn, report JoinReport) {
 			id, err := report.Pipe, report.Err
-			_ = c.ConnectionStats()
+			_ = c.Stats()
 			notes <- notice{id: id, err: err}
 		}
 		e := newMemMPEnv(t, cfg, mpConfig())
@@ -743,14 +743,14 @@ func TestJoinReportRefusal(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			cc, sc := mpConfig(), mpConfig()
 			in, out := make(chan error, 1), make(chan error, 1)
-			sc.SessionPolicy.AuthorizeJoin = func(context.Context, JoinAuthorization) (JoinVerdict, error) {
+			sc.Multipath.AuthorizeJoin = func(context.Context, JoinAuthorization) (JoinVerdict, error) {
 				if authorized {
 					return JoinPermit, nil
 				}
 				return JoinDeny, nil
 			}
-			sc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; in <- err }
-			cc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; out <- err }
+			sc.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; in <- err }
+			cc.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; out <- err }
 			e := newMemMPEnv(t, cc, sc)
 			a, b := net.Pipe()
 			handled := make(chan error, 1)
@@ -784,7 +784,7 @@ func TestJoinReportHoldsRetirement(t *testing.T) {
 		started, gate := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(gate) })
 		defer release()
-		cc.JoinReport = func(_ *Conn, report JoinReport) {
+		cc.Hooks.JoinReport = func(_ *Conn, report JoinReport) {
 			err := report.Err
 			if err != nil {
 				t.Errorf("join outcome %v", err)
@@ -832,9 +832,9 @@ func TestPipeConfirmationCoreDeadline(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cc, sc := mpConfig(), mpConfig()
-				cc.JoinTimeout = 20 * time.Millisecond
+				cc.Timeouts.JoinTimeout = 20 * time.Millisecond
 				notice := make(chan error, 1)
-				cc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; notice <- err }
+				cc.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; notice <- err }
 				e := newMemMPEnv(t, cc, sc)
 				release := make(chan struct{})
 				defer close(release)
@@ -900,9 +900,9 @@ func TestAddPipeConfirmationContext(t *testing.T) {
 		t.Run(finish, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cc := mpConfig()
-				cc.JoinTimeout = time.Minute
+				cc.Timeouts.JoinTimeout = time.Minute
 				notice := make(chan error, 2)
-				cc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; notice <- err }
+				cc.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; notice <- err }
 				e := newMemMPEnv(t, cc, mpConfig())
 				gate := make(chan struct{})
 				open := sync.OnceFunc(func() { close(gate) })
@@ -989,7 +989,7 @@ func TestJoinRefusalWhileReplyBlocked(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sc := mpConfig()
 		reported := make(chan error, 2)
-		sc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; reported <- err }
+		sc.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; reported <- err }
 		e := newMemMPEnv(t, mpConfig(), sc)
 		setup, cancel := context.WithCancel(t.Context())
 		defer cancel()

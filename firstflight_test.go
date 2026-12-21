@@ -68,7 +68,7 @@ func (r firstFlightMessageReader) ReadMessage(limit int) (ReceivedMessage, error
 
 func holdConfig() *Config {
 	cfg := mpConfig()
-	cfg.EarlyData = EarlyData{HoldFirstFlight: true}
+	cfg.Security.EarlyData = EarlyData{HoldFirstFlight: true}
 	return cfg
 }
 
@@ -101,7 +101,7 @@ func TestHoldFirstFlight(t *testing.T) {
 	wl := &writeLog{c: a, first: make(chan struct{})}
 	c, server := startHeld(t, ctx, PipeIO{R: firstFlightReader{ReadCloser: a, wrote: wl.first}, W: wl}, NetPipe(b), holdConfig())
 	hello := []byte("HELLO, first flight")
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,8 +111,8 @@ func TestHoldFirstFlight(t *testing.T) {
 	if n := len(wl.log()); n != 0 {
 		t.Fatalf("%d writes before the release", n)
 	}
-	c.ReleaseFirstFlight()
-	c.ReleaseFirstFlight()
+	c.Security().ReleaseFirstFlight()
+	c.Security().ReleaseFirstFlight()
 	s := server()
 	if s == nil {
 		_ = c.Close()
@@ -123,7 +123,7 @@ func TestHoldFirstFlight(t *testing.T) {
 	if cls, _ := wire.ClassifyFirstBytes(first, false); cls != wire.FirstRecord || bytes.Contains(first, hello) {
 		t.Fatalf("first write %x", first)
 	}
-	ss, err := s.AcceptStream(ctx)
+	ss, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestHoldFirstFlight(t *testing.T) {
 	if _, err := io.ReadFull(ss, got); err != nil || !bytes.Equal(got, hello) {
 		t.Fatalf("read %q, %v", got, err)
 	}
-	if n := c.ConnectionStats().FirstFlightTimeouts; n != 0 {
+	if n := c.Stats().FirstFlightTimeouts; n != 0 {
 		t.Fatalf("FirstFlightTimeouts %d", n)
 	}
 	// A collected handle resets its stream (doc.go, Ownership): st stays
@@ -149,7 +149,7 @@ func TestHoldFirstFlightMessages(t *testing.T) {
 	r := firstFlightMessageReader{firstFlightReader{ReadCloser: bx, wrote: bx.wrote}}
 	c, server := startHeld(t, ctx, PipeIO{R: r, W: bx, Framing: FramingRecords},
 		PipeIO{R: y, W: y, Framing: FramingRecords}, holdConfig())
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,14 +159,14 @@ func TestHoldFirstFlightMessages(t *testing.T) {
 	if bx.batches.Load() != 0 {
 		t.Fatal("written before the release")
 	}
-	c.ReleaseFirstFlight()
+	c.Security().ReleaseFirstFlight()
 	s := server()
 	if s == nil {
 		_ = c.Close()
 		return
 	}
 	defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
-	if _, err := s.AcceptStream(ctx); err != nil {
+	if _, err := s.AcceptBi(ctx); err != nil {
 		t.Fatal(err)
 	}
 	echoOnce(t, ctx, c, s)
@@ -184,7 +184,7 @@ func TestHoldFirstFlightTimeout(t *testing.T) {
 	defer cancel()
 	a, b := net.Pipe()
 	cfg := holdConfig()
-	cfg.HandshakeTimeout = 200 * time.Millisecond
+	cfg.Timeouts.HandshakeTimeout = 200 * time.Millisecond
 	c, server := startHeld(t, ctx, NetPipe(a), NetPipe(b), cfg)
 	s := server()
 	if s == nil {
@@ -193,7 +193,7 @@ func TestHoldFirstFlightTimeout(t *testing.T) {
 	}
 	defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
 	echoOnce(t, ctx, c, s)
-	if n := c.ConnectionStats().FirstFlightTimeouts; n != 1 {
+	if n := c.Stats().FirstFlightTimeouts; n != 1 {
 		t.Fatalf("FirstFlightTimeouts %d", n)
 	}
 }
@@ -214,7 +214,7 @@ func TestHoldFirstFlightClosed(t *testing.T) {
 	a, b := net.Pipe()
 	defer func() { _ = b.Close() }()
 	cfg := holdConfig()
-	cfg.HandshakeTimeout = time.Hour
+	cfg.Timeouts.HandshakeTimeout = time.Hour
 	c, err := Start(context.Background(), NetPipe(a), RoleClient, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +225,7 @@ func TestHoldFirstFlightClosed(t *testing.T) {
 	if held {
 		t.Fatal("the first flight timer outlived the session")
 	}
-	if n := c.ConnectionStats().FirstFlightTimeouts; n != 0 {
+	if n := c.Stats().FirstFlightTimeouts; n != 0 {
 		t.Fatalf("FirstFlightTimeouts %d", n)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/djylb/netx/wsconn"
 	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/zmuxhttp"
 )
 
@@ -99,11 +100,11 @@ func newDeferEnvOn(t *testing.T, cfg *zmux.Config, limit, maxPending int, adm *z
 				}
 				got.msgs = append(got.msgs, m.TakeBytes())
 			}
-			_ = p.W.(zmux.MessageWriter).WriteMessage([]byte("reply"))
+			_ = p.W.(adapter.MessageWriter).WriteMessage([]byte("reply"))
 			e.taken <- got
 		}
 	}
-	e.l = mustNewListener(&zmux.ListenerConfig{Config: cfg, Admission: adm, Fallback: fallback, MaxPending: maxPending})
+	e.l = mustNewListener(&zmux.ListenerConfig{Config: cfg, Admission: adm, Fallback: fallback, Limits: zmux.ListenerLimits{MaxPending: maxPending}})
 	h, err := NewHandler(e.l, &zmuxhttp.Options{Next: next})
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +152,11 @@ func TestAdmissionDeferredUpgrade(t *testing.T) {
 	e := newDeferEnv(t, 1, 1, nil, nil)
 
 	// Back to zmux.
-	c, err := Dial(ctx, e.u+"/z", nil, mpConfig())
+	openedPipe, err := Dial(ctx, e.u+"/z", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,14 +171,14 @@ func TestAdmissionDeferredUpgrade(t *testing.T) {
 	}
 
 	// Taken over by the host.
-	cli, err := DialPipe(ctx, e.u+"/z", nil)
+	cli, err := Dial(ctx, e.u+"/z", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer zmux.ClosePipeIO(cli)
 	msgs := [][]byte{append(bytes.Clone(takeMark), " handle 7"...), []byte("second"), bytes.Repeat([]byte{9}, 8<<10)}
 	for _, m := range msgs {
-		if err := cli.W.(zmux.MessageWriter).WriteMessage(m); err != nil {
+		if err := cli.W.(adapter.MessageWriter).WriteMessage(m); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -203,7 +208,7 @@ func TestAdmissionDeferredUpgrade(t *testing.T) {
 	}
 
 	// The source's count closes a further zmux carrier.
-	p, err := DialPipe(ctx, e.u+"/z", nil)
+	p, err := Dial(ctx, e.u+"/z", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +245,7 @@ func TestAdmissionDeferredUpgradeEdges(t *testing.T) {
 	ctx := testContext(t)
 	silent := func(t *testing.T, e *deferEnv) zmux.PipeIO {
 		t.Helper()
-		p, err := DialPipe(ctx, e.u+"/z", nil)
+		p, err := Dial(ctx, e.u+"/z", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -249,7 +254,7 @@ func TestAdmissionDeferredUpgradeEdges(t *testing.T) {
 	send := func(t *testing.T, e *deferEnv, m []byte) zmux.PipeIO {
 		t.Helper()
 		p := silent(t, e)
-		if err := p.W.(zmux.MessageWriter).WriteMessage(m); err != nil {
+		if err := p.W.(adapter.MessageWriter).WriteMessage(m); err != nil {
 			t.Fatal(err)
 		}
 		return p
@@ -265,7 +270,7 @@ func TestAdmissionDeferredUpgradeEdges(t *testing.T) {
 		const peek = time.Second
 		cfg := mpConfig()
 		clk := timeshim.NewFake(time.Now())
-		cfg.ClockDomain = zmux.NewClockDomain(clk)
+		cfg.Runtime.ClockDomain = zmux.NewClockDomain(clk)
 		e := newDeferEnvOn(t, cfg, 9, 0, &zmux.Admission{PeekTimeout: peek}, nil)
 		p := silent(t, e)
 		if err := clk.WaitDeadline(ctx, clk.Now().Add(peek)); err != nil {
@@ -300,7 +305,7 @@ func TestAdmissionDeferredUpgradeEdges(t *testing.T) {
 		const hold = time.Second
 		cfg := mpConfig()
 		clk := timeshim.NewFake(time.Now())
-		cfg.ClockDomain = zmux.NewClockDomain(clk)
+		cfg.Runtime.ClockDomain = zmux.NewClockDomain(clk)
 		e := newDeferEnvOn(t, cfg, 9, 0, &zmux.Admission{StallMin: hold, StallMax: hold,
 			Decide: func(_ context.Context, info zmux.CarrierInfo, _ []byte) zmux.Decision {
 				if info.Stage == zmux.StageHead {
@@ -363,16 +368,16 @@ func TestHeadTakeoverUpgradesBeforeHandoff(t *testing.T) {
 			return
 		}
 		defer m.Release()
-		if err = tk.Pipe().W.(zmux.MessageWriter).WriteMessage(m.Bytes()); err != nil {
+		if err = tk.Pipe().W.(adapter.MessageWriter).WriteMessage(m.Bytes()); err != nil {
 			t.Error(err)
 		}
 	})
-	p, err := DialPipe(ctx, e.u+"/z", nil)
+	p, err := Dial(ctx, e.u+"/z", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer zmux.ClosePipeIO(p)
-	if err = p.W.(zmux.MessageWriter).WriteMessage(takeMark); err != nil {
+	if err = p.W.(adapter.MessageWriter).WriteMessage(takeMark); err != nil {
 		t.Fatal(err)
 	}
 	reply, err := p.R.(zmux.MessageReader).ReadMessage(64)

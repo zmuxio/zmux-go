@@ -7,7 +7,7 @@ import "testing"
 // while data written on any lane is unacknowledged.
 func TestMultipathCloseWaitsForLaneData(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.Test.RTT = Second
+
 	s := New(cfg, 0)
 	info := CarrierInfo{Lanes: true}
 	p := s.AttachBootstrap(info, info, nil)

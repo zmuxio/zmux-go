@@ -30,21 +30,21 @@ func TestLocatorUnregisteredBeforeCarrierLayerReturns(t *testing.T) {
 					}
 				}
 				lcfg := &ListenerConfig{Config: mpConfig(), InstanceID: []byte("instance"), WrapPipe: WrapPipeFunc(wrap)}
-				lcfg.Config.ClockDomain = NewClockDomain(timeshim.Real)
+				lcfg.Config.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 				lst := mustNewListener(lcfg)
 				defer func() { _ = lst.Close() }()
 				a, b := net.Pipe()
 				defer func() { _ = a.Close() }()
 				go func() { _ = lst.HandlePipe(t.Context(), NetPipe(b), PipeHint{}) }()
 				ccfg := mpConfig()
-				ccfg.ClockDomain = lcfg.Config.ClockDomain
+				ccfg.Runtime.ClockDomain = lcfg.Config.Runtime.ClockDomain
 				type result struct {
 					c   *Conn
 					err error
 				}
 				dialed := make(chan result, 1)
 				go func() {
-					c, err := Client(t.Context(), a, ccfg)
+					c, err := Start(t.Context(), NetPipe(a), RoleClient, ccfg)
 					dialed <- result{c, err}
 				}()
 

@@ -364,7 +364,8 @@ func (s *Session) retire(p *Pipe, keepBackoff bool) {
 			break
 		}
 	}
-	s.forgetObservedPeerLoss(p)
+	s.forgetPeerLossSequence(p)
+	s.forgetCarrierLoss(p)
 	if s.feedbackQueues == nil && !s.cfg.PathAdvice && len(s.pipes) == 1 {
 		s.pipes[0].mp.quality = nil
 	}

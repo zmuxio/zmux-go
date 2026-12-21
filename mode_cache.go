@@ -402,7 +402,7 @@ func forgetPhysicalFaults(f faultCleanup) {
 // newPhysicalFaultLocked records distinct generations even if different
 // sessions deliver the observations out of order.
 func (cc *CarrierCache) newPhysicalFaultLocked(k CarrierCacheKey, f *core.PhysicalFault) bool {
-	if f == nil || f.CarrierID == (CarrierID{}) || f.Generation == 0 {
+	if f == nil || CarrierID(f.CarrierID) == (CarrierID{}) || f.Generation == 0 {
 		return true
 	}
 	key := physicalFaultKey{k, carrierstats.Weaken(f.CarrierID)}

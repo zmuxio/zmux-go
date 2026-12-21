@@ -68,8 +68,8 @@ func (c *countingCarrier) checkOnce(t *testing.T) {
 func TestFirstRecordTimeoutClosesCarrierOnce(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
 	cfg := mpConfig()
-	cfg.ClockDomain = NewClockDomain(clk)
-	lst := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 10 * time.Millisecond})
+	cfg.Runtime.ClockDomain = NewClockDomain(clk)
+	lst := mustNewListener(&ListenerConfig{Config: cfg, Limits: ListenerLimits{FirstRecordTimeout: 10 * time.Millisecond}})
 	defer func() { _ = lst.Close() }()
 	cc := newCountingCarrier()
 	result := make(chan error, 1)
@@ -95,11 +95,11 @@ func TestHandlePipeClosesOnEveryFailure(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk := timeshim.NewFake(time.Unix(1, 0))
 				cfg := mpConfig()
-				cfg.ClockDomain = NewClockDomain(clk)
-				lcfg := &ListenerConfig{Config: cfg, FirstRecordTimeout: time.Second}
+				cfg.Runtime.ClockDomain = NewClockDomain(clk)
+				lcfg := &ListenerConfig{Config: cfg, Limits: ListenerLimits{FirstRecordTimeout: time.Second}}
 				switch why {
 				case "pending-slots":
-					lcfg.MaxPending = 1
+					lcfg.Limits.MaxPending = 1
 				case "admission":
 					lcfg.Admission = &Admission{PeekTimeout: time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision {
 						return Decision{Verdict: VerdictClose}
@@ -143,10 +143,10 @@ func TestHandlePipeClosesOnEveryFailure(t *testing.T) {
 // off session and its streams working, and refuses new Joins (audit item 7).
 func TestListenerCloseKeepsLiveStreams(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, client, server := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+		clk, client, server := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
-		cs, err := env.client.OpenStream()
+		cs, err := env.client.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -154,7 +154,7 @@ func TestListenerCloseKeepsLiveStreams(t *testing.T) {
 		if _, err := cs.Write(half); err != nil {
 			t.Fatal(err)
 		}
-		ss, err := env.server.AcceptStream(t.Context())
+		ss, err := env.server.AcceptBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,7 +189,7 @@ func TestListenerCloseKeepsLiveStreams(t *testing.T) {
 		if env.client.closingNow() || env.server.closingNow() {
 			t.Fatal("a session ended with the listener")
 		}
-		if _, err := env.client.Ping(t.Context()); err != nil {
+		if _, err := env.client.Observation().Ping(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -199,7 +199,7 @@ func TestListenerCloseKeepsLiveStreams(t *testing.T) {
 // it shares the carrier's closer with the bound and the failure path.
 func TestWrapPipeBoundAndLayerCloseCarrierOnce(t *testing.T) {
 	cfg := mpConfig()
-	lst := mustNewListener(&ListenerConfig{Config: cfg, FirstRecordTimeout: 10 * time.Millisecond,
+	lst := mustNewListener(&ListenerConfig{Config: cfg, Limits: ListenerLimits{FirstRecordTimeout: 10 * time.Millisecond},
 		WrapPipe: WrapPipeFunc(func(ctx context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
 			nc := PipeConn(p)
 			<-ctx.Done()
@@ -253,7 +253,7 @@ func TestHandlePipeHandoff(t *testing.T) {
 	waitHandoff()
 	waitHandoff()
 	stop()
-	if _, err := c.Ping(ctx); err != nil {
+	if _, err := c.Observation().Ping(ctx); err != nil {
 		t.Fatalf("bootstrap after handoff: %v", err)
 	}
 
@@ -277,7 +277,7 @@ func TestHandlePipeHandoff(t *testing.T) {
 	if err := boot.Abort(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Ping(ctx); err != nil {
+	if _, err := c.Observation().Ping(ctx); err != nil {
 		t.Fatalf("joined pipe after handoff: %v", err)
 	}
 }
@@ -303,7 +303,7 @@ func TestHandlePipeReplaySharesClose(t *testing.T) {
 func TestServeCancelAfterHandoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := timeshim.NewFake(time.Unix(1, 0))
-		cfg := &Config{ClockDomain: NewClockDomain(clk)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}
 		ctx := t.Context()
 		ln := netx.NewChanListener(nil, 0)
 		l := mustNewListener(&ListenerConfig{Config: cfg})
@@ -316,7 +316,7 @@ func TestServeCancelAfterHandoff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c, err := Client(ctx, nc, &Config{ClockDomain: cfg.ClockDomain})
+		c, err := Start(ctx, NetPipe(nc), RoleClient, &Config{Runtime: RuntimeConfig{ClockDomain: cfg.Runtime.ClockDomain}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -354,7 +354,7 @@ func TestServeCancelAfterHandoff(t *testing.T) {
 		if cl != core.ClassSession || n == 0 || len(got) < n+3 || got[n+1] != 0x1c || got[n+2] != 0 {
 			t.Fatalf("pending setup read %x", got)
 		}
-		if _, err := c.Ping(ctx); err != nil {
+		if _, err := c.Observation().Ping(ctx); err != nil {
 			t.Fatalf("accepted session: %v", err)
 		}
 	})
@@ -370,7 +370,7 @@ func TestListenerTakeWaitsForJoin(t *testing.T) {
 	a, b := net.Pipe()
 	handed := make(chan error, 1)
 	go func() { handed <- l.HandlePipe(ctx, NetPipe(b), PipeHint{}) }()
-	c, err := Client(ctx, a, mpConfig())
+	c, err := Start(ctx, NetPipe(a), RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +401,7 @@ func TestListenerTakeWaitsForJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop()
-	if _, err := s.Ping(ctx); err != nil {
+	if _, err := s.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -420,7 +420,7 @@ func TestListenerTakeWaitsForJoin(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("runner waited for the entire session")
 	}
-	if _, err := s.Ping(ctx); err != nil {
+	if _, err := s.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
 }

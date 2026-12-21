@@ -19,9 +19,9 @@ const (
 // local clock at the peer's receipt of the acknowledged bytes, the ACK Delay
 // removed; Interval is its duration, on the peer's clock when both
 // acknowledgements carry ACK Time, and BytesPerSecond is Bytes over
-// Interval. A window spans at least one whole round trip and the peer's
-// maximum ACK delay, at most 1 s, and never an idle gap or a stall of a
-// multipath send direction. A single pipe has no stall signal: a pause of
+// Interval. A window spans at least the peer's maximum ACK delay and one
+// whole round trip or 1 s, longer where acknowledgements are rare, and
+// never an idle gap or a stall of a multipath send direction. A single pipe has no stall signal: a pause of
 // its carrier, such as the carrier's own loss recovery, stays within the
 // window and lowers its rate.
 type MeasuredDelivery struct {
@@ -107,14 +107,6 @@ const (
 // It runs synchronously under the session owner and does no I/O.
 func (s *Session) SetDirectionObserver(observe func(pipe uint64, dir Directions, field MeasurementField, lane uint64, measured *MeasuredQuality)) {
 	s.directionObserver = observe
-	clear(s.observedPeerLoss)
-	if observe != nil {
-		for _, p := range s.pipes {
-			if p.in != nil && p.in.quality != nil {
-				s.rememberPeerLoss(p.in.quality.loss)
-			}
-		}
-	}
 }
 
 func (s *Session) publishDirection(p *Pipe, dir Directions, field MeasurementField, lane uint64) {
@@ -216,12 +208,12 @@ func (s *Session) RecordMinimumRTT(id uint64, rtt Duration, at, expires Time) {
 // deliveryWindow accumulates the cumulative acknowledgement point of an
 // outbound pipe into delivery windows. A window opens at one advance of the
 // point and closes at a later one, after a whole round trip of R_p's count
-// and at least the peer's maximum ACK delay, or at the first advance near
-// the 1 s bound when the round trip is longer. The closing advance opens
-// the next window, so consecutive windows share their boundary. An idle
-// pipe, a change of topology or direction generation, a multipath pipe
-// that is not active, a withdrawal and a window past the bound discard the
-// open window: a window never spans a gap or a multipath stall.
+// and at least the peer's maximum ACK delay, or at the first advance
+// past 1 s when the round trip is longer. The closing advance opens the
+// next window, so consecutive windows share their boundary. An idle pipe, a
+// change of topology or direction generation, a multipath pipe that is not
+// active and a withdrawal discard the open window: a window never spans a
+// gap or a multipath stall.
 type deliveryWindow struct {
 	// due: the first advance at or after it is examined; R_p's round end
 	// is examined as well. 0 while no window is open.
@@ -258,9 +250,11 @@ const (
 
 func (w *deliveryWindow) discard() { *w = deliveryWindow{} }
 
-// deliveryWindowMax is the longest delivery window: the longest interval
-// a PIPE_QUALITY entry carries.
-const deliveryWindowMax = wire.MaxQualityIntervalUS * Microsecond
+// deliveryWindowTarget is when a window closes without waiting for a whole
+// round trip, and the longest span a report merges from several windows. It
+// is no bound: where the cumulative point advances more rarely, the next
+// advance closes the window and a report carries it whole.
+const deliveryWindowTarget = Second
 
 // sendGeneration is the generation of p's send direction health.
 func (p *Pipe) sendGeneration() uint64 {
@@ -290,14 +284,10 @@ func (a *ackState) deliveryAdvance(p *Pipe, e wire.AckEntry, now Time, roundEnd 
 	// own clock, free of the acknowledgement's return trip.
 	at := now.Add(-minD(MulD(int64(e.Delay), Microsecond), a.peerDelay))
 	peer, timed := a.ackTime-e.Delay, a.timed && a.ackTime >= e.Delay
-	// The floor keeps a window clear of the peer's acknowledgement
-	// batching; it leaves room for a delayed acknowledgement within the
-	// bound. A window whose round trip outlasts the bound closes at the
-	// first advance past the room the floor leaves.
-	floor := minD(a.peerDelay, deliveryWindowMax/2)
-	limit := deliveryWindowMax - floor
+	// The floor keeps a window clear of the peer's acknowledgement batching.
+	floor := max(a.peerDelay, Microsecond)
 	if !w.open {
-		s.openDelivery(p, at, now, limit, peer, timed, roundEnd, false)
+		s.openDelivery(p, at, now, peer, timed, roundEnd, false)
 		return
 	}
 	// The duration is measured on the peer's clock when both advances carry
@@ -307,34 +297,34 @@ func (a *ackState) deliveryAdvance(p *Pipe, e wire.AckEntry, now Time, roundEnd 
 	if timed && w.timed && peer > w.peer {
 		d = MulD(int64(peer-w.peer), Microsecond)
 	}
-	if d > deliveryWindowMax || w.topology != s.deliveryTopology() || w.generation != p.sendGeneration() {
-		s.openDelivery(p, at, now, limit, peer, timed, roundEnd, false)
+	if w.topology != s.deliveryTopology() || w.generation != p.sendGeneration() {
+		s.openDelivery(p, at, now, peer, timed, roundEnd, false)
 		return
 	}
 	round := ps.re.round > w.round
-	if d >= max(floor, Microsecond) && (round || d >= limit) {
+	if d >= floor && (round || d >= deliveryWindowTarget) {
 		bytes := ps.cum - w.cum
-		s.publishDelivery(p, MeasuredDelivery{Start: w.start, End: at, Interval: d, Bytes: bytes,
-			BytesPerSecond: float64(bytes) * 1e9 / float64(d), Load: s.deliveryLoad(p, w.limits, w.carried)}, now.Add(rateWindow), w.chained)
-		s.openDelivery(p, at, now, limit, peer, timed, roundEnd, true)
+		sample := measuredDelivery(w.start, at, d, bytes)
+		sample.Load = s.deliveryLoad(p, w.limits, w.carried)
+		s.publishDelivery(p, sample, now.Add(rateWindow), w.chained)
+		s.openDelivery(p, at, now, peer, timed, roundEnd, true)
 		return
 	}
 	if round {
 		w.due = now.Add(max(floor-d, 0))
 	} else {
-		w.due = w.opened.Add(limit)
+		w.due = w.opened.Add(max(deliveryWindowTarget, floor))
 	}
 }
 
-// openDelivery opens p's window at an advance received at, arriving now;
-// limit is when, without a round trip, the window closes.
-func (s *Session) openDelivery(p *Pipe, at, now Time, limit Duration, peer uint64, timed, roundEnd, chained bool) {
+// openDelivery opens p's window at an advance received at, arriving now.
+func (s *Session) openDelivery(p *Pipe, at, now Time, peer uint64, timed, roundEnd, chained bool) {
 	ps := &p.out.snd
 	round := ps.re.round
 	if !roundEnd {
 		round++
 	}
-	ps.delivery = deliveryWindow{due: now.Add(limit), start: at, opened: now, peer: peer, cum: ps.cum, round: round,
+	ps.delivery = deliveryWindow{due: now.Add(deliveryWindowTarget), start: at, opened: now, peer: peer, cum: ps.cum, round: round,
 		topology: s.deliveryTopology(), generation: p.sendGeneration(), open: true, timed: timed, chained: chained}
 }
 
@@ -360,12 +350,21 @@ func (s *Session) deliveryLoad(p *Pipe, limits deliveryLimits, carried bool) Loa
 	}
 }
 
+// MeasureDelivery computes delivery rate over a positive interval.
+func MeasureDelivery(start, end Time, bytes uint64) MeasuredDelivery {
+	return measuredDelivery(start, end, end.Sub(start), bytes)
+}
+
+func measuredDelivery(start, end Time, d Duration, bytes uint64) MeasuredDelivery {
+	return MeasuredDelivery{Start: start, End: end, Interval: d, Bytes: bytes, BytesPerSecond: float64(bytes) * 1e9 / float64(d)}
+}
+
 // publishDelivery publishes a closed window to the peer report, the
 // direction's measurement and the candidate cache; chained: it starts where
 // the previous published window of p ended.
 func (s *Session) publishDelivery(p *Pipe, observation MeasuredDelivery, expires Time, chained bool) {
 	if s.feat.PeerQuality {
-		s.queueQuality(p, observation, s.qualityCounters(p, observation), chained)
+		s.queueQuality(p, observation, chained)
 	}
 	q := p.pathQuality()
 	if q == nil {

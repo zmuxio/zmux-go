@@ -19,7 +19,9 @@ func TestGrowthFullBudget(t *testing.T) {
 		cfg.Local.MaxRecordSize = m
 		cfg.Local.InitialMaxData = window
 		cfg.Local.MaxStreamDataBidiRem = window
-		cfg.NoAutotune = !grow
+		if !grow {
+			cfg.StreamWindowCap, cfg.ConnWindowCap = window, window
+		}
 		if grow {
 			cfg.Local.InitialMaxData = m
 		}
@@ -248,7 +250,7 @@ func TestGrowthTurnCapChanges(t *testing.T) {
 	s := admitBudgetSession(t, cfg)
 	s.exchange = awaitingLocal
 	s.loc[0].limit = 1
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil || !s.allocID(st) {
 		t.Fatal(err)
 	}
@@ -352,5 +354,29 @@ func TestGrowthSecondUnreadTurn(t *testing.T) {
 	// Pressure retires the optional position once outstanding credit allows it.
 	if s.conn.funded != w || b.Used() != base || !b.SetLimit(2*base) || b.sequence.Load() != 2 {
 		t.Fatal("replacement did not settle", b.Snapshot())
+	}
+}
+
+func TestGrowthAfterConsumerCancellation(t *testing.T) {
+	s, b := openFundingSession(t, 16<<20)
+	if n, _ := s.receiveGrowth(1, false); n != 1 {
+		t.Fatal(n)
+	}
+	w := s.sendMemory.register(b.room()+1, 1, 0, false)
+	if w.Ready() {
+		t.Fatal("consumer already ready")
+	}
+	n, obs := s.receiveGrowth(1, true)
+	defer obs.Cancel()
+	if n != 0 || obs == nil || obs.Ready() {
+		t.Fatal("growth during shortage")
+	}
+	before := b.Used()
+	w.Cancel()
+	if b.Used() != before || !obs.Ready() {
+		t.Fatal("missing eligibility wake", b.Snapshot())
+	}
+	if n, _ := s.receiveGrowth(1, false); n != 1 {
+		t.Fatal(n)
 	}
 }

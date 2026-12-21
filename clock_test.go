@@ -16,7 +16,7 @@ func fakeConfigs(edit func(*Config)) (*timeshim.Fake, *Config, *Config) {
 	domain := NewClockDomain(clk)
 	mk := func() *Config {
 		c := mpConfig()
-		c.ClockDomain = domain
+		c.Runtime.ClockDomain = domain
 		edit(c)
 		return c
 	}
@@ -43,8 +43,8 @@ func TestFakeClockIdleTimeout(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, sc := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = time.Hour
-			c.Liveness.KeepAlivePeriod = -1
+			c.Timeouts.MaxIdleTimeout = time.Hour
+			c.Scheduling.Liveness.KeepAlivePeriod = -1
 		})
 		e := newMemMPEnv(t, cc, sc)
 		cleanupFakeMPEnv(t, e, clk)
@@ -66,14 +66,14 @@ func TestFakeClockKeepAliveAndProbes(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, sc := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = time.Minute
-			c.Liveness.KeepAlivePeriod = 10 * time.Second
-			c.Liveness.ProbeInterval = 5 * time.Second
+			c.Timeouts.MaxIdleTimeout = time.Minute
+			c.Scheduling.Liveness.KeepAlivePeriod = 10 * time.Second
+			c.Scheduling.Liveness.ProbeInterval = 5 * time.Second
 		})
 		e := newMemMPEnv(t, cc, sc)
 		cleanupFakeMPEnv(t, e, clk)
 		pings := func() (n uint64) {
-			for _, st := range e.client.PipeStats() {
+			for _, st := range e.client.Observation().PipeStats() {
 				n += st.PingsSent
 			}
 			return n
@@ -93,7 +93,7 @@ func TestFakeClockKeepAliveAndProbes(t *testing.T) {
 func TestFakeClockZeroPingRTT(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := timeshim.NewFake(time.Now())
-		cfg := &Config{ClockDomain: NewClockDomain(clk)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}
 		a, b := net.Pipe()
 		client, server := startTestPair(t, a, b, cfg, cfg)
 		t.Cleanup(func() {
@@ -103,7 +103,7 @@ func TestFakeClockZeroPingRTT(t *testing.T) {
 			waitDone(t, client)
 			waitDone(t, server)
 		})
-		rtt, err := client.Ping(t.Context())
+		rtt, err := client.Observation().Ping(t.Context())
 		if err != nil || rtt != 0 {
 			t.Fatalf("ping RTT = %v, %v", rtt, err)
 		}
@@ -112,7 +112,7 @@ func TestFakeClockZeroPingRTT(t *testing.T) {
 		// its own handshake writes, so an ACK RTT sample may or may not be
 		// present. On the frozen clock both an ACK sample and the ping's
 		// are zero, and either one must count as a measured RTT.
-		stats := client.PipeStats()
+		stats := client.Observation().PipeStats()
 		if len(stats) != 1 || !stats[0].HasRTT || (stats[0].RTTSource != "ping" && stats[0].RTTSource != "ack") ||
 			stats[0].SmoothedRTT != 0 ||
 			stats[0].MinRTT != 0 || stats[0].LatestRTT != 0 {
@@ -125,9 +125,9 @@ func TestFakeClockResumeGrace(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		clk, cc, sc := fakeConfigs(func(c *Config) {
-			c.MaxIdleTimeout = -1
-			c.Liveness.KeepAlivePeriod = -1
-			c.ResumeTimeout = 10 * time.Minute
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Scheduling.Liveness.KeepAlivePeriod = -1
+			c.Multipath.ResumeTimeout = 10 * time.Minute
 		})
 		e := newMemMPEnv(t, cc, sc)
 		cleanupFakeMPEnv(t, e, clk)
@@ -142,7 +142,7 @@ func TestFakeClockResumeGrace(t *testing.T) {
 		if e.client.closingNow() {
 			t.Fatalf("closed within the grace period: %v", e.client.closedErr())
 		}
-		if !e.client.ConnectionState().Suspended {
+		if !e.client.Info().Suspended {
 			t.Fatal("session did not suspend")
 		}
 		advanceClock(clk, 2*time.Minute)

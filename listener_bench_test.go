@@ -41,7 +41,7 @@ func BenchmarkListenerConcurrentAccept(b *testing.B) {
 			// would measure the pending-carrier bound, not accepting.
 			srv := make(chan error, 1)
 			go func() { srv <- l.HandlePipe(ctx, NetPipe(sn), hint) }()
-			c, err := Client(ctx, cn, nil)
+			c, err := Start(ctx, NetPipe(cn), RoleClient, nil)
 			if err != nil {
 				b.Error(err)
 				return

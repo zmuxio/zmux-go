@@ -82,7 +82,7 @@ func TestShapingWriteOverheadWrapPipe(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		herr := make(chan error, 1)
 		go func() { herr <- l.HandlePipe(ctx, NetPipe(b), PipeHint{}) }()
-		c, err := Client(ctx, a, nil)
+		c, err := Start(ctx, NetPipe(a), RoleClient, nil)
 		if !tc.ok {
 			if err == nil {
 				_ = c.Close()

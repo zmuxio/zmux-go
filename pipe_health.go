@@ -7,49 +7,49 @@ import (
 )
 
 // PipeHealthState identifies a direction’s service phase.
-type PipeHealthState = core.HealthState
+type PipeHealthState core.HealthState
 
 // Directional pipe service phases.
 const (
-	PipeHealthAbsent      = core.HealthAbsent
-	PipeHealthJoining     = core.HealthJoining
-	PipeHealthUnknown     = core.HealthUnknown
-	PipeHealthUsable      = core.HealthUsable
-	PipeHealthUnavailable = core.HealthUnavailable
-	PipeHealthDraining    = core.HealthDraining
-	PipeHealthEnded       = core.HealthEnded
+	PipeHealthAbsent      = PipeHealthState(core.HealthAbsent)
+	PipeHealthJoining     = PipeHealthState(core.HealthJoining)
+	PipeHealthUnknown     = PipeHealthState(core.HealthUnknown)
+	PipeHealthUsable      = PipeHealthState(core.HealthUsable)
+	PipeHealthUnavailable = PipeHealthState(core.HealthUnavailable)
+	PipeHealthDraining    = PipeHealthState(core.HealthDraining)
+	PipeHealthEnded       = PipeHealthState(core.HealthEnded)
 )
 
 // PipeHealthReason identifies the cause of a directional health transition.
-type PipeHealthReason = core.HealthReason
+type PipeHealthReason core.HealthReason
 
 // Reasons for directional health transitions.
 const (
-	PipeHealthAwaitAttachment  = core.HealthAwaitAttachment
-	PipeHealthObserveJoin      = core.HealthObserveJoin
-	PipeHealthIdle             = core.HealthIdle
-	PipeHealthProbation        = core.HealthProbation
-	PipeHealthRevalidate       = core.HealthRevalidate
-	PipeHealthAckStall         = core.HealthAckStall
-	PipeHealthWriteStall       = core.HealthWriteStall
-	PipeHealthInboundSilence   = core.HealthInboundSilence
-	PipeHealthCarrierError     = core.HealthCarrierError
-	PipeHealthJoinTimeout      = core.HealthJoinTimeout
-	PipeHealthProgress         = core.HealthProgress
-	PipeHealthPlannedDrain     = core.HealthPlannedDrain
-	PipeHealthSessionClosing   = core.HealthSessionClosing
-	PipeHealthCanceled         = core.HealthCanceled
-	PipeHealthTopologyExcluded = core.HealthTopologyExcluded
+	PipeHealthAwaitAttachment  = PipeHealthReason(core.HealthAwaitAttachment)
+	PipeHealthObserveJoin      = PipeHealthReason(core.HealthObserveJoin)
+	PipeHealthIdle             = PipeHealthReason(core.HealthIdle)
+	PipeHealthProbation        = PipeHealthReason(core.HealthProbation)
+	PipeHealthRevalidate       = PipeHealthReason(core.HealthRevalidate)
+	PipeHealthAckStall         = PipeHealthReason(core.HealthAckStall)
+	PipeHealthWriteStall       = PipeHealthReason(core.HealthWriteStall)
+	PipeHealthInboundSilence   = PipeHealthReason(core.HealthInboundSilence)
+	PipeHealthCarrierError     = PipeHealthReason(core.HealthCarrierError)
+	PipeHealthJoinTimeout      = PipeHealthReason(core.HealthJoinTimeout)
+	PipeHealthProgress         = PipeHealthReason(core.HealthProgress)
+	PipeHealthPlannedDrain     = PipeHealthReason(core.HealthPlannedDrain)
+	PipeHealthSessionClosing   = PipeHealthReason(core.HealthSessionClosing)
+	PipeHealthCanceled         = PipeHealthReason(core.HealthCanceled)
+	PipeHealthTopologyExcluded = PipeHealthReason(core.HealthTopologyExcluded)
 )
 
 // PipeHealthProof identifies evidence committed for the current generation.
-type PipeHealthProof = core.HealthProof
+type PipeHealthProof core.HealthProof
 
 // Evidence recorded by a direction's health generation.
 const (
-	PipeHealthProofNone   = core.HealthProofNone
-	PipeHealthProofProbe  = core.HealthProofProbe
-	PipeHealthProofRecord = core.HealthProofRecord
+	PipeHealthProofNone   = PipeHealthProof(core.HealthProofNone)
+	PipeHealthProofProbe  = PipeHealthProof(core.HealthProofProbe)
+	PipeHealthProofRecord = PipeHealthProof(core.HealthProofRecord)
 )
 
 // DirectionHealth reports service ability and stability of one direction.
@@ -123,8 +123,8 @@ func (c *Conn) pipeHealth(h core.PipeHealth) PipeHealth {
 }
 
 func (c clock) directionHealth(h core.DirectionHealth) DirectionHealth {
-	d := DirectionHealth{State: h.State, Reason: h.Reason, CanCarry: h.CanCarry, Settled: h.Settled, Generation: h.Generation, Proof: h.Proof}
-	if h.State != PipeHealthAbsent {
+	d := DirectionHealth{State: PipeHealthState(h.State), Reason: PipeHealthReason(h.Reason), CanCarry: h.CanCarry, Settled: h.Settled, Generation: h.Generation, Proof: PipeHealthProof(h.Proof)}
+	if PipeHealthState(h.State) != PipeHealthAbsent {
 		d.Since = c.wall(h.Since)
 	}
 	if h.Stable {
@@ -132,3 +132,9 @@ func (c clock) directionHealth(h core.DirectionHealth) DirectionHealth {
 	}
 	return d
 }
+
+func (x PipeHealthState) String() string { return core.HealthState(x).String() }
+
+func (x PipeHealthReason) String() string { return core.HealthReason(x).String() }
+
+func (x PipeHealthProof) String() string { return core.HealthProof(x).String() }

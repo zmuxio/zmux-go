@@ -64,7 +64,7 @@ func TestBootstrapClassificationClock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFixture(t)
-				l, err := zmux.NewListener(&zmux.ListenerConfig{HandshakeTimeout: 5 * time.Second, WrapPipe: &f.server, Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(timeshim.Real)}, FirstRecordTimeout: time.Second})
+				l, err := zmux.NewListener(&zmux.ListenerConfig{Limits: zmux.ListenerLimits{HandshakeTimeout: 5 * time.Second, FirstRecordTimeout: time.Second}, WrapPipe: &f.server, Config: &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(timeshim.Real)}}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -95,7 +95,7 @@ func TestBootstrapReplyClock(t *testing.T) {
 		f.server.ShapingBudget = establishBudget()
 		f.server.ShapingBudget.MaxAddedDelay = time.Millisecond
 		f.server.Shaper = func(_ *shaping.HandshakeView, p *shaping.UnitPlan) bool { p.Delay = time.Millisecond; return true }
-		l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: &f.server, Config: &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)}})
+		l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: &f.server, Config: &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}}})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -61,7 +61,7 @@ func TestBootstrapPublicationRequiresBothParameters(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				var attached atomic.Int32
-				l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real), ReturnBeforeEstablished: outcome == "early"}, OnPipeAttached: func(*Conn, *Pipe) { attached.Add(1) }})
+				l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Security: SecurityConfig{EarlyData: EarlyData{ReturnBeforeEstablished: outcome == "early"}}}, OnPipeAttached: func(*Conn, *Pipe) { attached.Add(1) }})
 				defer func() { _ = l.Close() }()
 				a, b := net.Pipe()
 				defer func() { _ = a.Close() }()
@@ -112,9 +112,9 @@ func TestBootstrapAdapterOrigins(t *testing.T) {
 				clk := timeshim.NewFake(time.Unix(1, 0))
 				start := clk.Now()
 				var first time.Time
-				l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(clk)}, FirstRecordTimeout: 3 * time.Second,
-					HandshakeTimeout: 1500 * time.Millisecond,
-					Admission:        &Admission{PeekTimeout: 5 * time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision { clk.Advance(time.Second); return Decision{} }},
+				l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}, Limits: ListenerLimits{FirstRecordTimeout: 3 * time.Second, HandshakeTimeout: 1500 * time.Millisecond},
+
+					Admission: &Admission{PeekTimeout: 5 * time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision { clk.Advance(time.Second); return Decision{} }},
 					WrapPipe: WrapPipeFunc(func(ctx context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
 						first, _ = ctx.Deadline()
 						return p, nil
@@ -184,7 +184,7 @@ func TestBootstrapFirstStreamClock(t *testing.T) {
 	for _, early := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			var first time.Time
-			l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}, FirstRecordTimeout: time.Second,
+			l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}, Limits: ListenerLimits{FirstRecordTimeout: time.Second},
 				WrapPipe: WrapPipeFunc(func(ctx context.Context, p PipeIO, _ PipeHint) (PipeIO, error) {
 					first, _ = ctx.Deadline()
 					return p, nil
@@ -222,18 +222,21 @@ func TestBootstrapFirstStreamClock(t *testing.T) {
 	}
 }
 
-func TestBootstrapDrainingDeadline(t *testing.T) {
+func TestDrainAtEstablishWithoutFirstRecord(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := mustNewListener(&ListenerConfig{HandshakeTimeout: time.Second, Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}, FirstRecordTimeout: 10 * time.Second, WrapPipe: WrapPipeFunc(customEstablish)})
+		l := mustNewListener(&ListenerConfig{WrapPipe: WrapPipeFunc(customEstablish)})
 		defer func() { _ = l.Close() }()
 		l.Drain("")
 		start := time.Now()
 		raw := newCountingCarrier()
 		err := l.HandlePipe(t.Context(), raw.pipe(), PipeHint{})
-		if !errors.Is(err, ErrHandshakeTimeout) || time.Since(start) != time.Second || raw.writes.Load() != 0 {
+		synctest.Wait()
+		if !errors.Is(err, errRefused) || time.Since(start) != 0 || raw.writes.Load() != 2 {
 			t.Errorf("draining after %v: %v, writes %d", time.Since(start), err, raw.writes.Load())
 		}
-		raw.checkOnce(t)
+		_ = raw.Close()
+		synctest.Wait()
+		checkPendingEmpty(t, l)
 	})
 }
 
@@ -243,9 +246,9 @@ func TestBootstrapWithdrawDelayedPlan(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real), Shaping: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+				cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
 					return &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, p *shaping.RecordPlan) { p.Delay = time.Millisecond; p.PadTo = 300 }}
-				}}}
+				}}}}
 				l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(ctx context.Context, _ *SessionRequest) (*Config, error) {
 					if why == "adopted" {
 						return nil, ctx.Err()
@@ -298,7 +301,7 @@ func TestBootstrapWithdrawDelayedPlan(t *testing.T) {
 func TestBootstrapJoinReceiveOnlyTicket(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
-		cfg.Accounting.Enabled = true
+		cfg.Runtime.Accounting.Enabled = true
 		e := newMemMPEnv(t, mpConfig(), cfg)
 		p := e.addPipe(t, PipeOptions{Direction: DirectionSendOnly})
 		synctest.Wait()
@@ -332,9 +335,9 @@ func (p *earlyChannel) ReceiveChannelDatagrams(deliver func([]byte)) func() {
 func TestBootstrapChannelBeforeOffer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := dgramCfg()
-		cfg.DatagramReceiveQueue = 1
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
-		cfg.Accounting.Enabled = true
+		cfg.Datagram.ReceiveQueue = 1
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.Accounting.Enabled = true
 		l := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = l.Close() }()
 		a, b := net.Pipe()
@@ -392,7 +395,7 @@ func TestBootstrapChannelBeforeOffer(t *testing.T) {
 
 func TestBootstrapReceiveRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}})
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}})
 		defer func() { _ = l.Close() }()
 		a, b := net.Pipe()
 		defer func() { _ = a.Close() }()
@@ -430,7 +433,7 @@ func (w countingMessageWriter) WriteMessage(p []byte) error {
 
 func TestBootstrapSplitFraming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}})
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}})
 		defer func() { _ = l.Close() }()
 		const token = "AAAAAAAAAAAAAAAAAAAAAA"
 		r, w := newCountingCarrier(), newCountingCarrier()

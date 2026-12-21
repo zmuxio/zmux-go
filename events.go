@@ -57,7 +57,7 @@ const (
 	// the library will dial for the session: it can rejoin (the peer gave
 	// a Session Locator) with no session controller. It ends at its resume
 	// timeout unless the application adds a pipe (no fields). It is also
-	// logged as a warning (Config.Logger). Applications that resume with
+	// logged as a warning (Config.Hooks.Logger). Applications that resume with
 	// AddPipe can react to EventSessionSuspended. An unread event leaves
 	// the queue when EventSessionResumed occurs.
 	EventResumeUnattended
@@ -87,8 +87,8 @@ const (
 	// EventEpochDeleted reports that an epoch (Epoch), its keys and its
 	// Locators were deleted.
 	EventEpochDeleted
-	// EventDatagramPathChanged reports a new ConnectionState.
-	// PathDatagramPayload (DatagramPayload): the carrier's datagram size
+	// EventDatagramPathChanged reports new session datagram limits.
+	// DatagramPath (DatagramPayload): the carrier's datagram size
 	// changed (path MTU discovery), another pipe carries the datagrams, or
 	// they moved between the carrier's datagrams and records. It is
 	// noticed when the session sends or its pipes change.
@@ -232,7 +232,7 @@ type Event struct {
 	// the pipe failed, else Closed 1).
 	Retired, Failed, Closed uint64
 	// DatagramPayload of EventDatagramPathChanged: the new
-	// PathDatagramPayload of a session datagram.
+	// DatagramPath of a session datagram.
 	DatagramPayload int
 	// NativeDatagramPayload is the event's carrier-channel limit.
 	NativeDatagramPayload int
@@ -360,7 +360,7 @@ func (h *queuedHealth) event(k eventKey) Event {
 	id := PipeID(k.id)
 	return Event{Kind: k.kind, PipeID: id, Direction: k.dir, Health: &PipeHealthChange{
 		Seq: h.seq, PipeID: id, Dir: k.dir, Before: clk.directionHealth(h.before), After: clk.directionHealth(h.after),
-		Reason: h.after.Reason, At: clk.wall(h.at), SinceJoin: time.Duration(h.wait), Err: h.err}}
+		Reason: PipeHealthReason(h.after.Reason), At: clk.wall(h.at), SinceJoin: time.Duration(h.wait), Err: h.err}}
 }
 
 // eventNode is the one unread event of a key, on the queue's list.
@@ -943,7 +943,7 @@ func (c *Conn) pipeStateEvent(e core.Event) {
 // event and needs no bound of its own: its keys are those of the pipes,
 // tiers and candidates the session holds, and a retired pipe's keys leave
 // it for EventPipesRetired. Reading it is optional. Once the session has
-// ended nothing more enters it. It is independent of Config.Tracer, which
+// ended nothing more enters it. It is independent of Config.Hooks.Tracer, which
 // receives every occurrence, on its own backlog, whether or not NextEvent
 // is called. Concurrent callers each receive different events. Calling NextEvent
 // enables path quality advice until StopEvents.

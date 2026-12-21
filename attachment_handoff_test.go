@@ -147,8 +147,8 @@ type notifiedLane struct {
 	taken   chan struct{}
 }
 
-func (r *notifiedLane) CarrierConn() any { _ = r.session.ConnectionStats(); return r.key }
-func (r *notifiedLane) CarrierTaken()    { _ = r.session.ConnectionStats(); close(r.taken) }
+func (r *notifiedLane) CarrierConn() any { _ = r.session.Stats(); return r.key }
+func (r *notifiedLane) CarrierTaken()    { _ = r.session.Stats(); close(r.taken) }
 
 type blockedCloseConn struct {
 	net.Conn
@@ -161,7 +161,7 @@ func (w *blockedCloseConn) Close() error { close(w.entered); <-w.gate; return w.
 // reenter the session. A trusted join preserves the carrier's identity.
 func TestJoinCarrierIdentityOutsideLock(t *testing.T) {
 	cfg := mpConfig()
-	cfg.AllowRecordMode = func(RecordPolicyInput, RecordMode, any) bool { return true }
+	cfg.Security.AllowRecordMode = func(RecordPolicyInput, RecordMode, any) bool { return true }
 	e := newMPEnv(t, cfg, cfg)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -181,7 +181,7 @@ func TestJoinCarrierIdentityOutsideLock(t *testing.T) {
 func TestListenerLaneUnusedHalfHandoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
-		cc.MaxLanes, sc.MaxLanes = 4, 4
+		cc.Multipath.MaxLanes, sc.Multipath.MaxLanes = 4, 4
 		e := newMemMPEnv(t, cc, sc)
 		e.lst.Drain("new sessions only")
 		key := new(int)
@@ -200,6 +200,7 @@ func TestListenerLaneUnusedHalfHandoff(t *testing.T) {
 		if _, err := a.Write(append(varint.AppendVarint(nil, uint64(len(body))), body...)); err != nil {
 			t.Fatal(err)
 		}
+		readParamsRecord(t, d)
 		<-r.taken
 		<-writer.entered
 		synctest.Wait()
@@ -231,7 +232,7 @@ func TestSplitSessionConfigCancellation(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := mpConfig()
-				cfg.ClockDomain = NewClockDomain(timeshim.Real)
+				cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 				entered := make(chan struct{})
 				l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(ctx context.Context, _ *SessionRequest) (*Config, error) {
 					close(entered)
@@ -322,7 +323,7 @@ type cleanupWriter struct {
 
 func (w *cleanupWriter) Write(p []byte) (int, error) { return len(p), nil }
 func (w *cleanupWriter) Close() error {
-	_ = w.session.ConnectionStats()
+	_ = w.session.Stats()
 	close(w.closing)
 	<-w.gate
 	return nil
@@ -400,7 +401,7 @@ func TestTakeWaitsForLaneCloseAndPendingOpen(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-		if _, err := e.client.Ping(ctx); err != nil {
+		if _, err := e.client.Observation().Ping(ctx); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -577,7 +578,7 @@ func TestSplitTokenJoinsRequestTails(t *testing.T) {
 		for _, upFirst := range []bool{false, true} {
 			for _, finishUp := range []bool{false, true} {
 				for _, success := range []bool{false, true} {
-					l := mustNewListener(nil)
+					l := mustNewListener(&ListenerConfig{Config: bubbleConfig()})
 					t.Cleanup(func() { _ = l.Close() })
 					r, up := net.Pipe()
 					w, down := net.Pipe()
@@ -605,7 +606,7 @@ func TestSplitTokenJoinsRequestTails(t *testing.T) {
 						go offerUp()
 					}
 					if success {
-						client, err := Start(t.Context(), PipeIO{R: down, W: up}, RoleClient, nil)
+						client, err := Start(t.Context(), PipeIO{R: down, W: up}, RoleClient, bubbleConfig())
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -713,7 +714,7 @@ func TestAttachmentFallbackCompletion(t *testing.T) {
 func TestAttachmentHoldsSlowDecision(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		gate, entered := make(chan struct{}), make(chan struct{})
-		l := mustNewListener(&ListenerConfig{MaxPending: 1, Admission: &Admission{PeekTimeout: time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision {
+		l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPending: 1}, Admission: &Admission{PeekTimeout: time.Second, Decide: func(context.Context, CarrierInfo, []byte) Decision {
 			close(entered)
 			<-gate
 			return Decision{Verdict: VerdictAccept}
@@ -767,7 +768,7 @@ func TestLaneAbortInterruptsClose(t *testing.T) {
 func TestLaneUsesTargetListenerCutoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
-		cfg.MaxLanes = 4
+		cfg.Multipath.MaxLanes = 4
 		e := newMemMPEnv(t, cfg, cfg)
 		other := mustNewListener(nil)
 		defer func() { _ = other.Close() }()
@@ -783,7 +784,7 @@ func TestLaneUsesTargetListenerCutoff(t *testing.T) {
 				if entry != nil {
 					done <- entry.HandlePipe(t.Context(), PipeIO{R: r}, PipeHint{})
 				} else {
-					done <- HandleLane(t.Context(), PipeIO{R: r})
+					done <- carrierio.RouteLane(t.Context(), PipeIO{R: r})
 				}
 			}()
 			body := wire.AppendPipeLane(nil, laneKey[:], 0, 1)
@@ -802,7 +803,7 @@ func TestLaneUsesTargetListenerCutoff(t *testing.T) {
 // HS-02. The peer receives the session owner’s CONNECTION_CLOSE after the setup context ends.
 func TestBootstrapSetupThroughPhysicalClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		l := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = l.Close() }()
 		ctx, stop := context.WithCancel(t.Context())
@@ -817,7 +818,7 @@ func TestBootstrapSetupThroughPhysicalClose(t *testing.T) {
 		half := &requestHalf{Conn: b}
 		setup := make(chan error, 1)
 		go func() { setup <- arrival.HandlePipe(ctx, PipeIO{R: half, W: half}, PipeHint{}) }()
-		client, err := Client(ctx, a, cfg)
+		client, err := Start(ctx, NetPipe(a), RoleClient, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -856,7 +857,7 @@ func TestHTTPRequestDecisionAfterSetupTimeout(t *testing.T) {
 		gate := make(chan struct{})
 		entered := make(chan struct{})
 		got := make(chan string, 1)
-		l := mustNewListener(&ListenerConfig{MaxPending: 1, Admission: &Admission{Peek: 1, PeekTimeout: time.Second, Decide: func(_ context.Context, info CarrierInfo, _ []byte) Decision {
+		l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPending: 1}, Admission: &Admission{Peek: 1, PeekTimeout: time.Second, Decide: func(_ context.Context, info CarrierInfo, _ []byte) Decision {
 			close(entered)
 			<-gate
 			if info.Request.Body != http.NoBody {
@@ -1065,7 +1066,7 @@ func TestTakeoverWithoutByteTargetStalls(t *testing.T) {
 func TestInboundLaneRetirementAbortsUnusedHalf(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
-		cc.MaxLanes, sc.MaxLanes = 4, 4
+		cc.Multipath.MaxLanes, sc.Multipath.MaxLanes = 4, 4
 		e := newMemMPEnv(t, cc, sc)
 		key := new(int)
 		var laneKey [16]byte
@@ -1114,14 +1115,13 @@ func TestBootstrapPublicationOrdersJoinAndLane(t *testing.T) {
 			t.Run(carrier+"/"+policy, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					cc, sc := mpConfig(), mpConfig()
-					cc.MaxLanes, sc.MaxLanes = 4, 4
+					cc.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+					sc.Runtime.ClockDomain = cc.Runtime.ClockDomain
+					cc.Multipath.MaxLanes, sc.Multipath.MaxLanes = 4, 4
 					outcomes := make(chan error, 2)
-					sc.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
+					sc.Hooks.JoinReport = func(_ *Conn, report JoinReport) { err := report.Err; outcomes <- err }
 					env := newMemMPEnv(t, cc, sc)
 					l := env.lst
-					if policy == "drain" {
-						l.Drain("draining")
-					}
 					a, b := net.Pipe()
 					clientPipe, serverPipe := NetPipe(a), NetPipe(b)
 					if carrier == "split" {
@@ -1175,24 +1175,26 @@ func TestBootstrapPublicationOrdersJoinAndLane(t *testing.T) {
 						default:
 						}
 					}
-					reason := "draining"
+					if policy == "drain" {
+						l.Drain("late")
+					}
+					const reason = "shutting down"
 					if policy == "shutdown" {
-						reason = "shutting down"
-						st, err := env.client.OpenStreamSync(t.Context())
+						st, err := env.client.OpenBi(t.Context())
 						if err != nil {
 							t.Fatal(err)
 						}
 						if _, err := st.Write([]byte("x")); err != nil {
 							t.Fatal(err)
 						}
-						if _, err := env.server.AcceptStream(t.Context()); err != nil {
+						if _, err := env.server.AcceptBi(t.Context()); err != nil {
 							t.Fatal(err)
 						}
 						go func() { _ = l.Shutdown(t.Context(), 0, reason) }()
 						<-l.drain
 					}
-					refused, err := l.publishBootstrap(t.Context(), server, owner, policy == "drain", "draining")
-					if err != nil || refused != (policy != "publish") {
+					refused, err := l.publishBootstrap(t.Context(), server, owner)
+					if err != nil || refused != (policy == "shutdown") {
 						t.Fatalf("publish %t: %v", refused, err)
 					}
 					// Refusal precludes authorization. An inbound report
@@ -1227,7 +1229,7 @@ func TestBootstrapPublicationOrdersJoinAndLane(t *testing.T) {
 // With one pending slot the quota keeps that slot free of stalls.
 func TestTakeoverStatsWriteOnlyWithoutTarget(t *testing.T) {
 	for _, limit := range []int{1, 4} {
-		l := mustNewListener(&ListenerConfig{MaxPending: limit, Admission: &Admission{
+		l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPending: limit}, Admission: &Admission{
 			Decide: func(context.Context, CarrierInfo, []byte) Decision {
 				return Decision{Verdict: VerdictTakeover, Variant: "send"}
 			},
@@ -1289,7 +1291,7 @@ func awaitPublishersBlockedOnSlots(t *testing.T, l *Listener, n int) {
 // withdraw the published session: it is accepted and HandlePipe succeeds.
 func TestBootstrapCancellationAfterPublication(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		l := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = l.Close() }()
 		a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{})
@@ -1304,7 +1306,7 @@ func TestBootstrapCancellationAfterPublication(t *testing.T) {
 		release := sync.OnceFunc(l.pmu.Unlock)
 		defer release()
 		go func() { done <- a.HandlePipe(ctx, NetPipe(y), PipeHint{}) }()
-		client, err := Client(t.Context(), x, cfg)
+		client, err := Start(t.Context(), NetPipe(x), RoleClient, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1355,7 +1357,7 @@ func TestBootstrapCancellationBeforeCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 			cancel()
 			return cfg, nil
@@ -1364,7 +1366,7 @@ func TestBootstrapCancellationBeforeCommit(t *testing.T) {
 		x, y := net.Pipe()
 		done := make(chan error, 1)
 		go func() { done <- l.HandlePipe(ctx, NetPipe(y), PipeHint{}) }()
-		c, err := Client(t.Context(), x, cfg)
+		c, err := Start(t.Context(), NetPipe(x), RoleClient, cfg)
 		if err == nil {
 			err = c.Wait()
 		}
@@ -1432,9 +1434,9 @@ func TestFallbackCancellationBeforeCommit(t *testing.T) {
 func TestAcceptReleasesBootstrapSlotBeforeLaneAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
-		cc.ClockDomain = NewClockDomain(timeshim.Real)
-		sc.ClockDomain = cc.ClockDomain
-		l := mustNewListener(&ListenerConfig{Config: sc, MaxPending: 1})
+		cc.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		sc.Runtime.ClockDomain = cc.Runtime.ClockDomain
+		l := mustNewListener(&ListenerConfig{Config: sc, Limits: ListenerLimits{MaxPending: 1}})
 		defer func() { _ = l.Close() }()
 		a, b := net.Pipe()
 		bootstrap := &requestHalf{Conn: b}
@@ -1445,7 +1447,7 @@ func TestAcceptReleasesBootstrapSlotBeforeLaneAdmission(t *testing.T) {
 		hint := PipeHint{Source: source}
 		setup := make(chan error, 1)
 		go func() { setup <- l.HandlePipe(t.Context(), NetPipe(bootstrap), hint) }()
-		client, err := Client(t.Context(), a, cc)
+		client, err := Start(t.Context(), NetPipe(a), RoleClient, cc)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1506,7 +1508,7 @@ func TestListenerDefaultAcceptBacklog(t *testing.T) {
 // that no one can accept.
 func TestBootstrapPublicationCloseReturnsReservation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		var abandoned atomic.Int32
 		l := mustNewListener(&ListenerConfig{Config: cfg, Backlog: 2, OnAbandon: func(CarrierIdentity, error) { abandoned.Add(1) }})
 		defer func() { _ = l.Close() }()
@@ -1526,7 +1528,7 @@ func TestBootstrapPublicationCloseReturnsReservation(t *testing.T) {
 		for i := range arrivals {
 			x, y := net.Pipe()
 			go func() { done[i] <- arrivals[i].HandlePipe(t.Context(), NetPipe(y), PipeHint{}) }()
-			c, err := Client(t.Context(), x, cfg)
+			c, err := Start(t.Context(), NetPipe(x), RoleClient, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1571,7 +1573,7 @@ func TestBootstrapPublicationCloseReturnsReservation(t *testing.T) {
 // the slot lock, and the reserved session is accepted once they are free.
 func TestBootstrapReservationCountsAgainstBacklog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 		l := mustNewListener(&ListenerConfig{Config: cfg, Backlog: 1})
 		defer func() { _ = l.Close() }()
 		var arrivals [2]*Arrival
@@ -1588,7 +1590,7 @@ func TestBootstrapReservationCountsAgainstBacklog(t *testing.T) {
 		first := make(chan error, 1)
 		x, y := net.Pipe()
 		go func() { first <- arrivals[0].HandlePipe(t.Context(), NetPipe(y), PipeHint{}) }()
-		kept, err := Client(t.Context(), x, cfg)
+		kept, err := Start(t.Context(), NetPipe(x), RoleClient, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1599,7 +1601,7 @@ func TestBootstrapReservationCountsAgainstBacklog(t *testing.T) {
 		x2, y2 := net.Pipe()
 		go func() { second <- arrivals[1].HandlePipe(t.Context(), NetPipe(y2), PipeHint{}) }()
 		gate := newRefusalGate(x2)
-		refused, err := Client(t.Context(), gate, cfg)
+		refused, err := Start(t.Context(), NetPipe(gate), RoleClient, cfg)
 		if err != nil {
 			t.Fatal(err) // the parameters come first
 		}
@@ -1728,7 +1730,7 @@ func TestRefusedBootstrapReleasesSlotInBoundedTime(t *testing.T) {
 	for _, mode := range []string{"peer never closes", "peer never reads"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
+				cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
 				l := mustNewListener(&ListenerConfig{Config: cfg, Backlog: 1})
 				defer func() { _ = l.Close() }()
 				var clients []*Conn
@@ -1758,7 +1760,7 @@ func TestRefusedBootstrapReleasesSlotInBoundedTime(t *testing.T) {
 					}
 					done := make(chan error, 1)
 					go func() { done <- a.HandlePipe(t.Context(), NetPipe(y), PipeHint{}) }()
-					c, err := Client(t.Context(), peer, cfg)
+					c, err := Start(t.Context(), NetPipe(peer), RoleClient, cfg)
 					if err != nil {
 						t.Fatal(err)
 					}

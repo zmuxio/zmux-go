@@ -68,6 +68,7 @@ type mpSend struct {
 	openPipe     uint64     // the pipe of the opening frame or of its latest reinjected copy, when openSet
 	openSet      bool
 	openAcked    bool // the opening frame was acknowledged
+	resetAcked   bool // RESET_STREAM_AT can be acknowledged before its reliable prefix
 	finAcked     bool
 	finResend    bool
 	pickQueued   bool
@@ -160,6 +161,9 @@ func (s *Session) ackLog(ol *outLane, pos uint64) {
 		i++
 	}
 	ol.log.drop(i)
+	if ol.log.n == 0 && ol.frozen == nil && ol.log.optional() {
+		ol.log.release()
+	}
 }
 
 // reinjectPipe marks the unacknowledged information of a pipe for sending
@@ -260,8 +264,13 @@ func (s *Session) acked(d *frameDesc) {
 			s.sched.remove(st)
 		}
 	case dReset:
-		if st := s.streamOf(d); st != nil && st.hasS && st.snd.resetSent {
-			s.sendTerminal(st, sendResetRecvd)
+		if st := s.streamOf(d); st != nil && st.snd.resetSent && !st.sendDone() {
+			if st.snd.resetRel == 0 {
+				s.sendTerminal(st, sendResetRecvd)
+			} else {
+				st.snd.mpState().resetAcked = true
+				s.streamAckProgress(st)
+			}
 		}
 	case dPrio:
 		if st := s.streamOf(d); st != nil && st.ext != nil && st.ext.reqSent == d.val {
@@ -306,11 +315,11 @@ func (s *Session) streamAckProgress(st *Stream) {
 		s.mp.gap -= released
 		s.sendChanged(st)
 	}
-	end := sp.q.end
 	if sp.reset {
-		end = sp.resetRel
-	}
-	if !sp.reset && sp.finSent && m.finAcked && pre >= end {
+		if m.resetAcked && pre >= sp.resetRel {
+			s.sendTerminal(st, sendResetRecvd)
+		}
+	} else if sp.finSent && m.finAcked && pre >= sp.q.end {
 		s.sendTerminal(st, sendDataRecvd)
 	}
 }
@@ -346,7 +355,7 @@ func (s *Session) lost(d *frameDesc) {
 		}
 		s.sched.reinstate(st)
 	case dReset:
-		if st := s.streamOf(d); st != nil && st.hasS && st.snd.reset && st.snd.state != sendResetRecvd {
+		if st := s.streamOf(d); st != nil && st.snd.reset && !st.sendDone() && (st.snd.mps == nil || !st.snd.mps.resetAcked) {
 			s.queueCtl(st, ctlReset)
 		}
 	case dStop:

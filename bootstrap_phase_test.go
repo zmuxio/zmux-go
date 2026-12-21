@@ -3,8 +3,10 @@ package zmux
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -21,7 +23,7 @@ func TestBootstrapZeroClockOrigins(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk := timeshim.NewFake(time.Time{})
-				cfg := &ListenerConfig{HandshakeTimeout: time.Second, Config: &Config{ClockDomain: NewClockDomain(clk)}, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
+				cfg := &ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Second}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 					clk.Advance(time.Second)
 					return &Config{}, nil
 				}}
@@ -61,9 +63,8 @@ func TestFirstStreamZeroClock(t *testing.T) {
 	for _, waiting := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			clk := timeshim.NewFake(time.Time{})
-			l := mustNewListener(&ListenerConfig{HandshakeTimeout: time.Second, Config: &Config{ClockDomain: NewClockDomain(clk)}, FirstRecordTimeout: 5 * time.Second})
+			l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Second, FirstRecordTimeout: 5 * time.Second}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}})
 			defer func() { _ = l.Close() }()
-			l.Drain("") // isolate the read deadline from the refusal linger
 			a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{})
 			if err != nil {
 				t.Fatal(err)
@@ -82,7 +83,7 @@ func TestFirstStreamZeroClock(t *testing.T) {
 					synctest.Wait()
 				}
 				clk.Advance(2 * time.Second)
-				return raw.pipe(), bound.Err()
+				return PipeIO{R: raw}, bound.Err()
 			})
 			if !ok {
 				t.Fatalf("first stream refused: %+v", l.Stats())
@@ -107,7 +108,7 @@ func TestFirstStreamZeroClock(t *testing.T) {
 func TestPairDeadlineBeforeTimerWake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := &skewClock{Fake: timeshim.NewFake(time.Time{})}
-		l := mustNewListener(&ListenerConfig{HandshakeTimeout: time.Second, Config: &Config{ClockDomain: NewClockDomain(clk)}})
+		l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Second}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}})
 		defer func() { _ = l.Close() }()
 		const token = "AAAAAAAAAAAAAAAAAAAAAA"
 		up, down := newCountingCarrier(), newCountingCarrier()
@@ -140,7 +141,7 @@ func TestUpgradeBeforeFirstStream(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk := timeshim.NewFake(time.Time{})
-				cfg := &ListenerConfig{HandshakeTimeout: time.Second, Config: &Config{ClockDomain: NewClockDomain(clk)}, FirstRecordTimeout: 5 * time.Second}
+				cfg := &ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Second, FirstRecordTimeout: 5 * time.Second}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}}
 				if mode != "direct" {
 					cfg.Admission = &Admission{PeekTimeout: 3 * time.Second, Decide: func(_ context.Context, info CarrierInfo, _ []byte) Decision {
 						if mode == "defer" && info.Stage == StageHead {
@@ -164,7 +165,7 @@ func TestUpgradeBeforeFirstStream(t *testing.T) {
 					t.Fatal(err)
 				}
 				start := clk.Now()
-				want := start.Add(cfg.FirstRecordTimeout)
+				want := start.Add(cfg.Limits.FirstRecordTimeout)
 				if mode == "defer" {
 					want = time.Time{}.Add(3 * time.Second)
 				}
@@ -202,9 +203,9 @@ func TestOuterFailureWithdrawsBeforeClose(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk := &skewClock{Fake: timeshim.NewFake(time.Time{})}
-				l := mustNewListener(&ListenerConfig{HandshakeTimeout: time.Millisecond, Config: &Config{ClockDomain: NewClockDomain(clk), Shaping: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+				l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Millisecond}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}, Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
 					return &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, p *shaping.RecordPlan) { p.Delay = 2 * time.Millisecond }}
-				}}}})
+				}}}}})
 				defer func() { _ = l.Close() }()
 				h := &blockedHandshakeClose{newCountingCarrier(), make(chan struct{}), make(chan struct{}), make(chan struct{})}
 				done := make(chan error, 1)
@@ -225,7 +226,11 @@ func TestOuterFailureWithdrawsBeforeClose(t *testing.T) {
 				close(h.release)
 				err := <-done
 				synctest.Wait()
-				if err == nil || h.writes.Load() != 0 || l.Stats().SetupFailures != 1 || l.budget.Used() != 0 {
+				want := ListenerStats{TimedOut: 1, PeakPending: 1}
+				if failure == "failed" {
+					want = ListenerStats{SetupFailures: 1, PeakPending: 1}
+				}
+				if err == nil || h.writes.Load() != 0 || l.Stats() != want || l.budget.Used() != 0 {
 					t.Errorf("setup %v, writes %d, stats %+v, memory %d", err, h.writes.Load(), l.Stats(), l.budget.Used())
 				}
 				h.checkOnce(t)
@@ -238,7 +243,7 @@ func TestOuterFailureWithdrawsBeforeClose(t *testing.T) {
 func TestBootstrapNoWriterRollback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := timeshim.NewFake(time.Unix(1, 0))
-		l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(clk)}, WrapPipe: WrapPipeFunc(customEstablish)})
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}, WrapPipe: WrapPipeFunc(customEstablish)})
 		defer func() { _ = l.Close() }()
 		raw := newCountingCarrier()
 		p := raw.pipe()
@@ -266,8 +271,8 @@ func TestBootstrapResponseUsesSessionDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := timeshim.NewFake(time.Time{}.Add(-2 * time.Second))
 		l := mustNewListener(&ListenerConfig{
-			HandshakeTimeout: 2 * time.Second,
-			Config:           &Config{ClockDomain: NewClockDomain(clk)},
+			Limits: ListenerLimits{HandshakeTimeout: 2 * time.Second},
+			Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}},
 			SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 				return &Config{}, nil
 			},
@@ -276,7 +281,7 @@ func TestBootstrapResponseUsesSessionDeadline(t *testing.T) {
 		a := newAttachment(l, false)
 		defer a.release()
 		a.clock.outerComplete(clk.Now())
-		a.policy.draining = true // no provisional driver needed
+		a.policy.draining = true // a refusal must also commit the response head
 		called := false
 		a.head = func(ctx context.Context) error {
 			called = true
@@ -288,15 +293,27 @@ func TestBootstrapResponseUsesSessionDeadline(t *testing.T) {
 		clk.Advance(time.Second)
 		bp := l.newBootstrap(a)
 		defer bp.discardTest()
-		if err := bp.establish(t.Context(), a, CarrierIdentity{Info: new(CarrierInfo)}); err != nil || !called {
+		if err := bp.establish(t.Context(), a, CarrierIdentity{Info: new(CarrierInfo)}); !errors.Is(err, errRefused) || !called {
 			t.Errorf("head after outer handshake: called %v, err %v", called, err)
 		}
 	})
 }
 
+// lateHandshakeHalf ignores its context and fails after took.
+type lateHandshakeHalf struct {
+	*countingCarrier
+	took time.Duration
+}
+
+func (h *lateHandshakeHalf) HandshakeContext(context.Context) error {
+	time.Sleep(h.took)
+	return io.ErrUnexpectedEOF
+}
+
 // Every setup deadline counts in TimedOut, wherever setup stands when it
-// expires: before the first record, inside a transform's handshake, or in
-// the session handshake.
+// expires: in the outer handshake, before the first record, inside a
+// transform's handshake, or in the session handshake. The listener's clock
+// decides, not the error a handshake ended with.
 func TestSetupDeadlinesCountTimedOut(t *testing.T) {
 	cases := []struct {
 		name string
@@ -304,6 +321,15 @@ func TestSetupDeadlinesCountTimedOut(t *testing.T) {
 		pipe func(*testing.T, *countingCarrier) PipeIO
 		want error
 	}{
+		{"TLS handshake", func(*ListenerConfig) {}, func(t *testing.T, raw *countingCarrier) PipeIO {
+			t.Helper()
+			x, y := net.Pipe()
+			t.Cleanup(func() { _ = y.Close() })
+			return PipeIO{R: tls.Server(x, &tls.Config{}), W: raw}
+		}, errTimedOut},
+		{"late handshake error", func(*ListenerConfig) {}, func(_ *testing.T, raw *countingCarrier) PipeIO {
+			return PipeIO{R: &lateHandshakeHalf{raw, 2 * time.Second}, W: raw}
+		}, errTimedOut},
 		{"first record", func(*ListenerConfig) {}, func(_ *testing.T, raw *countingCarrier) PipeIO { return raw.pipe() }, errTimedOut},
 		{"transform handshake", func(cfg *ListenerConfig) {
 			cfg.WrapPipe = WrapPipeFunc(func(ctx context.Context, _ PipeIO, h PipeHint) (PipeIO, error) {
@@ -325,7 +351,7 @@ func TestSetupDeadlinesCountTimedOut(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				cfg := &ListenerConfig{HandshakeTimeout: time.Second, FirstRecordTimeout: time.Second, Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}}
+				cfg := &ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Second, FirstRecordTimeout: time.Second}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}}
 				tc.cfg(cfg)
 				l := mustNewListener(cfg)
 				defer func() { _ = l.Close() }()

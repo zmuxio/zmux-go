@@ -68,7 +68,7 @@ func TestFundedPeerSlotsRetryAfterBudgetRelease(t *testing.T) {
 		t.Fatalf("published %+v, charged %d", r, b.Used())
 	}
 	st := s.streams[streamID(0, true, false)]
-	st.hasR, st.hasS, st.releasedR, st.releasedS = false, false, true, true
+	st.hasR, st.hasS, st.accepted = false, false, true
 	s.maybeDiscard(st)
 	if s.rem[0].limit != receiveSlotBatch+1 || s.rem[0].slots != receiveSlotBatch || b.Used() != entry {
 		t.Fatalf("drain did not return the paid slot: %+v, charged %d", s.rem[0], b.Used())
@@ -101,7 +101,7 @@ func TestFundedStagedUniFirstAcceptPublishesPartialCredit(t *testing.T) {
 	if s.RaiseIncomingStreams(1, target+1) || s.rem[0].target != 0 || s.rem[1].target != target {
 		t.Fatal("unaffordable explicit raise changed a target")
 	}
-	s.AcceptStream(false)
+	s.TryAccept(false)
 	publishReceiveCredit(s)
 	if r := &s.rem[1]; r.limit != initial+1 || r.slots != initial+1 || !r.activating {
 		t.Fatalf("first accept failed to publish just the affordable slot: %+v", r)
@@ -398,7 +398,7 @@ func TestUnlimitedToFiniteReplacesExpiredCredit(t *testing.T) {
 	if err != nil || st == nil || b.Used() != used {
 		t.Fatalf("existing grant withdrawn or charged: %v", err)
 	}
-	st.hasR, st.hasS, st.releasedR, st.releasedS = false, false, true, true
+	st.hasR, st.hasS, st.accepted = false, false, true
 	s.maybeDiscard(st)
 	publishReceiveCredit(s)
 	if r := s.rem[0]; r.limit != 3 || r.slots != 2 || b.Used() != used {
@@ -415,7 +415,7 @@ func TestUnlimitedToFiniteStagedTargetNeedsFunding(t *testing.T) {
 	if !b.SetLimit(used + 2*receiveSlotCost) {
 		t.Fatal("limit")
 	}
-	s.AcceptStream(false)
+	s.TryAccept(false)
 	publishReceiveCredit(s)
 	if r := s.rem[1]; r.limit != initial+2 || r.slots != initial+2 || !r.activating || b.Used() != used+2*receiveSlotCost {
 		t.Fatalf("staged grant %+v, charged %d", r, b.Used()-used)
@@ -439,7 +439,7 @@ func TestUnlimitedToFiniteBatchesStagedCredit(t *testing.T) {
 	if !cfg.Budget.SetLimit(used + 4*receiveSlotBatch*receiveSlotCost) {
 		t.Fatal("could not restore finite limit")
 	}
-	s.AcceptStream(false)
+	s.TryAccept(false)
 	publishReceiveCredit(s)
 	if r := s.rem[1]; r.limit != cfg.Local.MaxStreamsUni+2*receiveSlotBatch || r.slots != r.limit {
 		t.Fatalf("first grant exceeded a batch: %+v", r)

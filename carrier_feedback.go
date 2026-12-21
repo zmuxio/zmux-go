@@ -4,6 +4,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
@@ -30,7 +31,7 @@ func (e *CarrierFaultError) Unwrap() error { return e.Cause }
 func carrierFaultEvidence(err error) *core.PhysicalFault {
 	if fault, ok := errors.AsType[*CarrierFaultError](err); ok && fault != nil &&
 		fault.CarrierID != (CarrierID{}) && fault.Generation != 0 {
-		return &core.PhysicalFault{CarrierID: fault.CarrierID, Generation: fault.Generation}
+		return &core.PhysicalFault{CarrierID: carrierstats.CarrierID(fault.CarrierID), Generation: fault.Generation}
 	}
 	return nil
 }

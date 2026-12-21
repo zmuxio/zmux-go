@@ -203,8 +203,12 @@ func checkResumedAdmission(t *testing.T, ctx context.Context, client, server *qu
 		<-service.done
 	}()
 	cfg := mpConfig()
-	cfg.CarrierCredential = auth
-	c, err := Client(ctx, client, cfg)
+
+	openedPipe, err := OpenPipe(ctx, client, zmux.OpenRequest{Credential: auth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -38,7 +38,7 @@ func multiSession(t *testing.T, recMax uint64, data int) (*Session, *Pipe) {
 	s.peer.MaxStreamDataBidiRem = 1 << 30
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 30
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

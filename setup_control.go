@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -65,7 +66,7 @@ type SetupControl struct {
 	misuse error
 }
 
-// Clock is the listener's clock (Config.ClockDomain). It judges the setup
+// Clock is the listener's clock (Config.Runtime.ClockDomain). It judges the setup
 // deadlines only, including the one of the context WrapPipe received: a
 // transform that decides at a deadline compares its Now with the
 // context's Deadline rather than waiting for the context to end. The At
@@ -208,7 +209,7 @@ func (s *SetupControl) restore(q PipeIO) PipeIO {
 // Offer returns the session parameters for a transform that carries them
 // in its handshake (seal: message 2), as a record of framing for a
 // session in mode. Its Record is empty when the listener offers none on
-// this carrier (it is draining, the carrier is not bidirectional, the
+// this carrier (the carrier is not bidirectional or the
 // record does not fit its accounting): len(Record()) == 0 means embed
 // nothing. The listener selects the configuration with
 // ListenerConfig.OfferConfig, passing facts as OfferRequest.Layer: what
@@ -232,7 +233,6 @@ func (s *SetupControl) Offer(mode RecordMode, framing Framing, facts any) (*Para
 	if bp.proposed {
 		return nil, errRepeatedOffer
 	}
-	bp.proposed = true
 	// The channel the session will see is the raw carrier's, which the
 	// interrupt still guards.
 	return bp.replyOffer(s.ctx, channelOf(s.restore(s.input)), mode, framing, facts, s)
@@ -309,10 +309,11 @@ func newParameterOffer(record []byte, prepare func() error, commit func(), s *Se
 	return &ParameterOffer{record: record, prepare: sync.OnceValue(prepare), commit: sync.OnceFunc(commit), s: s}
 }
 
-// RefusalError is a transform's refusal of a peer it authenticated
-// (SetupControl.Authenticate) after it carried the session parameters:
-// the listener closes the carrier with an application close of Code and
-// Reason. seal's Gate.Commit returns it to refuse a client.
+// RefusalError refuses a new session with an application close of Code and
+// Reason, which the peer sees if it was sent the session parameters. A
+// transform returns it for a peer it authenticated
+// (SetupControl.Authenticate), seal's Gate.Commit for a client, and
+// ListenerConfig.SessionConfig for the session it was asked about.
 type RefusalError struct {
 	Reason string
 	Code   ApplicationErrorCode
@@ -320,6 +321,14 @@ type RefusalError struct {
 
 func (r *RefusalError) Error() string {
 	return fmt.Sprintf("zmux: refused (code %#x): %s", uint64(r.Code), r.Reason)
+}
+
+// hostRefusal is the close of a RefusalError in err, nil without one.
+func hostRefusal(err error) *closeReason {
+	if r, ok := errors.AsType[*RefusalError](err); ok {
+		return &closeReason{app: true, code: uint64(r.Code), reason: r.Reason}
+	}
+	return nil
 }
 
 // closeReason is the CONNECTION_CLOSE of a refused carrier no session

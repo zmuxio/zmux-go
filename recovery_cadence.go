@@ -144,11 +144,11 @@ func (sc *SessionControl) updateRecoveryLocked() {
 	covered, _ := sc.c.s.Coverage(nil)
 	need := sc.c.s.RequiredDirections() &^ covered
 	reg := sc.ctl.candidates()
-	if need == sc.recoveryNeed && reg == sc.recoveryTable {
+	if Directions(need) == sc.recoveryNeed && reg == sc.recoveryTable {
 		return
 	}
 	previous := sc.recoveryKeysLocked()
-	sc.recoveryNeed, sc.recoveryTable = need, reg
+	sc.recoveryNeed, sc.recoveryTable = Directions(need), reg
 	current := sc.recoveryKeysLocked()
 	for key := range previous {
 		if !current[key] {

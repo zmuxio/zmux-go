@@ -44,23 +44,23 @@ func TestQualityDefaults(t *testing.T) {
 	}
 	a, b := net.Pipe()
 	c, _ := pair(t, a, b, nil, nil)
-	if err := c.SetQualityBand(QualityBand{RTT: time.Millisecond}); err != nil {
+	if err := c.Observation().SetQualityBand(QualityBand{RTT: time.Millisecond}); err != nil {
 		t.Fatal(err)
 	}
 	set := lockedValue(c, c.s.DefaultQualityBand)
 	if set == nil || set.MinInterval != 0 {
 		t.Fatalf("band %+v", set) // kept as set; the core applies the default where it reads it
 	}
-	if got := c.QualityBand(); got != (QualityBand{RTT: time.Millisecond}) {
+	if got := c.Observation().QualityBand(); got != (QualityBand{RTT: time.Millisecond}) {
 		t.Fatalf("QualityBand() = %+v", got)
 	}
-	if err := c.SetCapacityFloor(CapacityFloor{Rate: 1 << 20}); err != nil {
+	if err := c.Observation().SetCapacityFloor(CapacityFloor{Rate: 1 << 20}); err != nil {
 		t.Fatal(err)
 	}
-	if got := c.CapacityFloor(); got != (CapacityFloor{Rate: 1 << 20}) {
+	if got := c.Observation().CapacityFloor(); got != (CapacityFloor{Rate: 1 << 20}) {
 		t.Fatalf("CapacityFloor() = %+v", got)
 	}
-	if err := c.SetQualityBand(QualityBand{}); err != nil {
+	if err := c.Observation().SetQualityBand(QualityBand{}); err != nil {
 		t.Fatal(err)
 	}
 	set = lockedValue(c, c.s.DefaultQualityBand)

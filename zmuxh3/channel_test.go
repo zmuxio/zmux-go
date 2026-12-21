@@ -18,12 +18,12 @@ import (
 
 func dgCfg() *zmux.Config {
 	// These tests exercise the carrier path, without the wall-clock CoDel policy.
-	return &zmux.Config{EnableDatagrams: true, DatagramQueueDelay: -1, PipeAuth: zmux.PipeAuth{PSK: make([]byte, 32), EndToEnd: true}}
+	return &zmux.Config{EnableDatagrams: true, Datagram: zmux.DatagramConfig{QueueDelay: -1}, Multipath: zmux.MultipathConfig{PipeAuth: zmux.PipeAuth{PSK: make([]byte, 32), EndToEnd: true}}}
 }
 
 func waitNativeDatagrams(t *testing.T, ctx context.Context, c *zmux.Conn) {
 	t.Helper()
-	for !c.ConnectionState().NativeDatagramAvailable {
+	for !c.DatagramPath().Native {
 		if _, err := c.NextEvent(ctx); err != nil {
 			t.Fatalf("waiting for native datagrams: %v", err)
 		}
@@ -40,18 +40,18 @@ func roundTrip(t *testing.T, ctx context.Context, c, s *zmux.Conn, tag string) {
 		name     string
 	}{{c, s, "up"}, {s, c, "down"}} {
 		waitNativeDatagrams(t, ctx, direction.from)
-		before := direction.to.ConnectionStats()
+		before := direction.to.Stats()
 		const n = 20
 		for i := range n {
 			want := fmt.Sprintf("%s %s %d", tag, direction.name, i)
-			if err := direction.from.SendDatagramWaitWith(ctx, []byte(want), zmux.DatagramSendOptions{Carrier: zmux.DatagramRequireNative}); err != nil {
+			if err := direction.from.SendDatagramWait(ctx, []byte(want), zmux.DatagramSendOptions{Carrier: zmux.DatagramRequireNative}); err != nil {
 				t.Fatalf("send %q: %v", want, err)
 			}
 			if got, err := direction.to.ReceiveDatagram(ctx); err != nil || string(got) != want {
 				t.Fatalf("receive %q: got %q, %v", want, got, err)
 			}
 		}
-		if got := direction.to.ConnectionStats().DatagramsReceivedChannel - before.DatagramsReceivedChannel; got != n {
+		if got := direction.to.Stats().DatagramsReceivedChannel - before.DatagramsReceivedChannel; got != n {
 			t.Fatalf("%s %s: received %d native datagrams, want %d", tag, direction.name, got, n)
 		}
 	}
@@ -63,7 +63,7 @@ func TestWebTransportChannel(t *testing.T) {
 	tr, url := startWTFixture(t, lst, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	c, sess, err := Dial(ctx, tr, url, nil, dgCfg())
+	c, sess, err := Connect(ctx, tr, url, DialOptions{Header: nil}, dgCfg())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestWebTransportChannel(t *testing.T) {
 	}
 	// A second zmux session on another stream of the same WebTransport
 	// session: the session's datagrams are routed by Pipe Stream ID.
-	p2, err := SessionPipe(ctx, sess)
+	p2, err := OpenPipe(ctx, sess, zmux.OpenRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func startHTTP3PostFixture(t *testing.T) (*zmux.Listener, string, *tls.Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer("", srvTLS, testQUIC(), hh, nil)
+	srv := NewServer("", srvTLS, testQUIC(), hh)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -136,7 +136,7 @@ func TestNextBatchTransportHTTP3PostUsesRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := (zmuxhttp.Streaming{Client: &http.Client{Transport: tr}, URL: "https://" + address + "/"}).Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := (zmuxhttp.Streaming{Client: &http.Client{Transport: tr}, URL: "https://" + address + "/"}).Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,17 +150,17 @@ func TestNextBatchTransportHTTP3PostUsesRecords(t *testing.T) {
 	}
 	echo(t, c, s)
 	for _, pair := range [][2]*zmux.Conn{{c, s}, {s, c}} {
-		if err := pair[0].SendDatagramWait(ctx, []byte("post")); err != nil {
+		if err := pair[0].SendDatagramWait(ctx, []byte("post"), zmux.DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		if got, err := pair[1].ReceiveDatagram(ctx); err != nil || string(got) != "post" {
 			t.Fatalf("datagram = %q, %v", got, err)
 		}
-		err := pair[0].SendDatagramWaitWith(ctx, []byte("native"), zmux.DatagramSendOptions{Carrier: zmux.DatagramRequireNative})
+		err := pair[0].SendDatagramWait(ctx, []byte("native"), zmux.DatagramSendOptions{Carrier: zmux.DatagramRequireNative})
 		if drop, ok := errors.AsType[zmux.DatagramDroppedError](err); !ok || drop.Reason != zmux.DatagramDropNoNativePath {
 			t.Fatalf("native-only POST datagram returned %v", err)
 		}
-		sent, received := pair[0].ConnectionStats(), pair[1].ConnectionStats()
+		sent, received := pair[0].Stats(), pair[1].Stats()
 		if sent.DatagramSendDrops.NoNativePath != 1 {
 			t.Fatalf("native-only POST datagrams dropped: %d, want 1", sent.DatagramSendDrops.NoNativePath)
 		}
@@ -181,7 +181,7 @@ func TestNextBatchTransportHTTP3ChannelFallback(t *testing.T) {
 	defer func() { _ = tr.Close() }()
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
-	p, err := zmuxhttp.Streaming{Client: client, URL: "https://" + address + "/"}.Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := zmuxhttp.Streaming{Client: client, URL: "https://" + address + "/"}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,14 +194,14 @@ func TestNextBatchTransportHTTP3ChannelFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 5 {
-		if err := s.SendDatagramWait(ctx, []byte{byte(i)}); err != nil {
+		if err := s.SendDatagramWait(ctx, []byte{byte(i)}, zmux.DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		if p, err := c.ReceiveDatagram(ctx); err != nil || len(p) != 1 || p[0] != byte(i) {
 			t.Fatalf("%v %v", p, err)
 		}
 	}
-	if st := c.ConnectionStats(); st.DatagramsReceivedChannel != 0 || st.DatagramsReceived != 5 {
+	if st := c.Stats(); st.DatagramsReceivedChannel != 0 || st.DatagramsReceived != 5 {
 		t.Fatalf("%+v", st)
 	}
 	_ = c.Close()

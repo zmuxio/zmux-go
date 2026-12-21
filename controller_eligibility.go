@@ -184,7 +184,7 @@ func (sc *SessionControl) validQualificationLocked(id CandidateID, direction Dir
 		!sc.validQualityReferenceLocked(ref, now) {
 		return false
 	}
-	member := sc.c.s.CandidateIdentity(ref.member)
+	member := sc.c.s.CandidateIdentity(core.MemberID(ref.member))
 	if member == nil || CandidateID(member.Candidate) != id {
 		return false
 	}

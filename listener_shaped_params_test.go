@@ -29,9 +29,9 @@ func shapedParams(t *testing.T, padTo int, floor uint64) (wireLen, padding int) 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cfg := mpConfig()
-	cfg.ClockDomain = NewClockDomain(timeshim.NewFake(time.Unix(1, 0)))
+	cfg.Runtime.ClockDomain = NewClockDomain(timeshim.NewFake(time.Unix(1, 0)))
 	k := &kindRecorder{padTo: padTo}
-	cfg.Shaping = &ShapingPolicy{Factory: k.factory, Budget: func() shaping.Budget { return windowBudget(50000, floor, time.Second) }}
+	cfg.Shaping.Shaper = &ShapingPolicy{Factory: k.factory, Budget: func() shaping.Budget { return windowBudget(50000, floor, time.Second) }}
 	l := mustNewListener(&ListenerConfig{Config: cfg})
 	defer func() { _ = l.Close() }()
 	a, b := tcpPair(t)
@@ -102,7 +102,7 @@ func TestShapedListenerJoinGetsParamsThenReply(t *testing.T) {
 	cfg := mpConfig()
 	var draws, selections atomic.Int32
 	observed := make(chan uint64, 1)
-	cfg.Shaping = &ShapingPolicy{
+	cfg.Shaping.Shaper = &ShapingPolicy{
 		Factory: func(ShapedPipe) shaping.Shaper {
 			return &fnShaper{caps: shaping.CapPlan | shaping.CapBudget, event: func(e *shaping.Event, _ *shaping.Effects) {
 				if e.Kind == shaping.EventStart && e.Pipe != 0 {
@@ -137,7 +137,7 @@ func TestShapedListenerJoinGetsParamsThenReply(t *testing.T) {
 		return a, done, count
 	}
 	a, bootstrapDone, _ := handle()
-	client, err := Client(ctx, a, mpConfig())
+	client, err := Start(ctx, NetPipe(a), RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,11 +210,11 @@ func (c *offerCounter) Write(b []byte) (int, error) {
 
 func TestSharedOfferAndUnclassifiedCloseUseCandidate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &Config{Shaping: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+		cfg := &Config{Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
 			return &fnShaper{caps: shaping.CapPlan, plan: func(v *shaping.RecordView, p *shaping.RecordPlan) {
 				p.PadTo = 300 - int(v.Seq)*100
 			}}
-		}}}
+		}}}}
 		l := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = l.Close() }()
 		a, b := net.Pipe()
@@ -235,19 +235,19 @@ func TestSharedOfferAndUnclassifiedCloseUseCandidate(t *testing.T) {
 func TestSharedOfferPayment(t *testing.T) {
 	for _, refuse := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			cfg := &Config{ClockDomain: NewClockDomain(timeshim.Real)}
-			cfg.Shaping = &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+			cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}
+			cfg.Shaping.Shaper = &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
 				return &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, p *shaping.RecordPlan) {
 					p.PadTo, p.Delay = 512, time.Millisecond
 				}}
 			}}
-			cfg.ShapingLimits = shaping.Limits{Accounts: map[string]shaping.Account{
+			cfg.Shaping.Limits = shaping.Limits{Accounts: map[string]shaping.Account{
 				"cap": {Initial: 33, Ceiling: 33},
 			}, Require: []shaping.Requirement{{Account: "cap", Classes: []shaping.UnitClass{shaping.ClassRecord}}}}
 			l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
 				final := cfg.Clone()
 				if refuse {
-					final.ShapingLimits.Accounts["cap"] = shaping.Account{Initial: 32, Ceiling: 32}
+					final.Shaping.Limits.Accounts["cap"] = shaping.Account{Initial: 32, Ceiling: 32}
 				}
 				return final, nil
 			}})
@@ -278,10 +278,10 @@ func TestSharedOfferPayment(t *testing.T) {
 			}
 			<-bp.offer.write.done
 			synctest.Wait()
-			r := bp.driver.c.ShapingReadings()
+			r := bp.driver.c.Shaping().Readings()
 			if r.ClippedBytes != uint64(512-len(bp.offer.record)) || r.Accounts["handshake"].ConsumedBytes != 7 || r.Accounts["ongoing"].ConsumedBytes != 33 ||
-				r.Accounts["ongoing"].BaselineBytes != uint64(len(bp.offer.record)-33) || r.Local["cap"].ConsumedBytes != 33 || bp.driver.c.ShapingStats().StallSpent != time.Millisecond {
-				t.Fatalf("record %d, readings %+v, stats %+v", len(bp.offer.record), r, bp.driver.c.ShapingStats())
+				r.Accounts["ongoing"].BaselineBytes != uint64(len(bp.offer.record)-33) || r.Local["cap"].ConsumedBytes != 33 || bp.driver.c.Shaping().Stats().StallSpent != time.Millisecond {
+				t.Fatalf("record %d, readings %+v, stats %+v", len(bp.offer.record), r, bp.driver.c.Shaping().Stats())
 			}
 		})
 	}

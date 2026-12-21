@@ -72,7 +72,7 @@ func TestStallCountsPerSource(t *testing.T) {
 			return Decision{Verdict: VerdictFallback, Variant: "targetless"}
 		},
 			StallMin: time.Minute, StallMax: time.Minute}
-		lst := mustNewListener(&ListenerConfig{MaxPendingPerSource: 3, Admission: a})
+		lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 3}, Admission: a})
 		defer func() { _ = lst.Close() }()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -174,7 +174,7 @@ func TestServeConnSource(t *testing.T) {
 		a := &Admission{Peek: 2, Decide: func(context.Context, CarrierInfo, []byte) Decision {
 			return Decision{Verdict: VerdictAccept, Skip: 1}
 		}}
-		lst := mustNewListener(&ListenerConfig{Config: mpConfig(), MaxPendingPerSource: 2, FirstRecordTimeout: 10 * time.Second, Admission: a})
+		lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Limits: ListenerLimits{MaxPendingPerSource: 2, FirstRecordTimeout: 10 * time.Second}, Admission: a})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		defer func() { _ = lst.Close() }()
@@ -242,14 +242,14 @@ func TestCloseEndsFallbackStall(t *testing.T) {
 // prefixes do not, an IPv4-mapped address counts as IPv4, and a prefix
 // length beyond its range is the configuration error.
 func TestSourcePrefixes(t *testing.T) {
-	for _, lc := range []ListenerConfig{{SourcePrefixV4: new(33)}, {SourcePrefixV4: new(-1)}, {SourcePrefixV6: new(129)}, {SourcePrefixV6: new(-1)}} {
+	for _, lc := range []ListenerConfig{{Limits: ListenerLimits{SourcePrefixV4: new(33)}}, {Limits: ListenerLimits{SourcePrefixV4: new(-1)}}, {Limits: ListenerLimits{SourcePrefixV6: new(129)}}, {Limits: ListenerLimits{SourcePrefixV6: new(-1)}}} {
 		if _, err := NewListener(&lc); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("%+v: %v", lc, err)
 		}
 	}
 	stall := func(context.Context, CarrierInfo, []byte) Decision { return Decision{Verdict: VerdictStall} }
 	a := &Admission{Decide: stall, StallMin: time.Second, StallMax: 1 << 40}
-	lst := mustNewListener(&ListenerConfig{MaxPendingPerSource: 2, SourcePrefixV4: new(24), SourcePrefixV6: new(56), Admission: a})
+	lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 2, SourcePrefixV4: new(24), SourcePrefixV6: new(56)}, Admission: a})
 	defer func() { _ = lst.Close() }()
 	ap := netip.MustParseAddrPort
 	for _, g := range [][3]string{
@@ -304,7 +304,7 @@ func TestSourcePrefixes(t *testing.T) {
 // aggregates every source of its family into one, an IPv4-mapped source
 // counts as IPv4, and nil reads back as the default.
 func TestSourcePrefixesHot(t *testing.T) {
-	lst := mustNewListener(&ListenerConfig{MaxPendingPerSource: 2})
+	lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 2}})
 	defer func() { _ = lst.Close() }()
 	if g := lst.Limits(); *g.SourcePrefixV4 != 32 || *g.SourcePrefixV6 != 64 {
 		t.Fatalf("defaults %d %d", *g.SourcePrefixV4, *g.SourcePrefixV6)

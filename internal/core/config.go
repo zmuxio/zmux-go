@@ -1,7 +1,6 @@
 package core
 
 import (
-	"reflect"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/join"
@@ -46,8 +45,6 @@ type Config struct {
 	// ArmHandshake: a listener's provisional session, whose setup judges
 	// the deadline until the session adopts its carrier.
 	HoldHandshake bool
-	// Test hooks; never set from production configuration.
-	Test TestHooks
 	// UniTarget: see StagedUni.
 	UniTarget         uint64
 	joinHold          uint64
@@ -72,6 +69,7 @@ type Config struct {
 // sessionSettings excludes admission reservations, the early-data
 // transcript, and the initial policy (promoted to Session.policy).
 type sessionSettings struct {
+	traceSettings
 	RTTEvidenceValidity, MinRTTEvidenceValidity Duration
 
 	Budget *Budget // session or listener budget
@@ -153,7 +151,6 @@ type sessionSettings struct {
 	// TransportRole is the carrier role used when role negotiation is not in
 	// use (who dialled the bootstrap carrier).
 	TransportRole Role
-	NoAutotune    bool // fixed windows (tests)
 	// WindowPredicate: session window growth waits for the application's
 	// predicate (the driver runs it).
 	WindowPredicate bool
@@ -169,38 +166,10 @@ type sessionSettings struct {
 // RuntimeConfig holds settings still in use after admission. Treat it as read-only outside the session.
 type RuntimeConfig struct {
 	sessionSettings
-	Test *TestHooks
 }
-
-var noTestHooks TestHooks
 
 func (c *Config) runtimeConfig() RuntimeConfig {
-	h := &noTestHooks
-	if !reflect.ValueOf(&c.Test).Elem().IsZero() {
-		hooks := c.Test
-		h = &hooks
-	}
-	return RuntimeConfig{sessionSettings: c.sessionSettings, Test: h}
-}
-
-// TestHooks are the trace runner's deterministic values.
-type TestHooks struct {
-	DatagramHoldCount *int
-	GreaseTLV         *wire.TLV
-	PipeRTT           map[uint64]Duration
-	// EpochLocatorPrefix, when set, makes the Locator of epoch e this prefix and
-	// e in decimal ASCII, for traces.
-	EpochLocatorPrefix []byte
-	DatagramSequence   uint64
-	DatagramHoldTime   Duration
-	PingSeqStart       uint64
-	RTT                Duration
-	PipeCap            int
-	// Seed seeds the session's random source of non-secret draws (probe
-	// jitter); 0: a random seed. Honoured without Enabled.
-	Seed           uint64
-	NoPrefixRepair bool
-	Enabled        bool
+	return RuntimeConfig{sessionSettings: c.sessionSettings}
 }
 
 const defaultDatagramCopyLimit = 2

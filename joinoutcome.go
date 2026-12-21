@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync/atomic"
 	"time"
 )
 
@@ -41,7 +40,7 @@ type ActivePoint struct {
 }
 
 // defaultBeforeActiveTimeout bounds a BeforeActive call when
-// Config.BeforeActiveTimeout is zero.
+// Config.Hooks.BeforeActiveTimeout is zero.
 const defaultBeforeActiveTimeout = 10 * time.Second
 
 // A join owns one immutable result and its absolute confirmation deadline.
@@ -126,15 +125,9 @@ func (o *joinOutcome) reasonDueLocked(err error, due bool) error {
 	return err
 }
 
-// testHookJoinSucceeded, when set, runs under the session lock when a
-// join is settled by its success event, before the verdict (tests).
-var testHookJoinSucceeded atomic.Pointer[func(*joinOutcome)]
-
 func (o *joinOutcome) settleLocked(err error) error {
 	if !o.settled {
-		if h := testHookJoinSucceeded.Load(); h != nil && err == nil {
-			(*h)(o)
-		}
+		interopJoinSucceeded(o, err)
 		err = o.reasonLocked(err)
 		o.finishLocked(err)
 	}
@@ -219,5 +212,5 @@ func (o *joinOutcome) deliver(r JoinReport) {
 			q.waiters = q.waiters[:0]
 		})
 	}
-	safeLog(c.cfg.Logger, "Config.JoinReport", func() { c.cfg.JoinReport(c, r) })
+	safeLog(c.cfg.Logger, "Config.Hooks.JoinReport", func() { c.cfg.JoinReport(c, r) })
 }

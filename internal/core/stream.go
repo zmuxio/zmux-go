@@ -34,7 +34,8 @@ const (
 // Stream is the core state of one stream. All fields are guarded by the
 // session lock; handles in the public package wrap it.
 type Stream struct {
-	sess *Session
+	sess     *Session
+	observer StreamObserver
 	// Rarely used state (priority requests, capacity waiters).
 	ext     *streamExt
 	rsig    *Signal
@@ -57,8 +58,6 @@ type Stream struct {
 	// Life cycle.
 	offered     bool // peer stream offered through accept
 	accepted    bool
-	releasedS   bool // the application gave up the sending part
-	releasedR   bool // the application gave up the receiving part
 	stackReject bool // rejected by the stack, never offered
 	discarded   bool
 	pinned      bool // identifier pinned, opening frame owed
@@ -80,8 +79,10 @@ type Stream struct {
 // streamCounters are the counts of StreamStats that no other field keeps;
 // they are never reset, so a released stream keeps them.
 type streamCounters struct {
-	bytesSent uint64 // payload bytes put into STREAM frames, every copy
-	appRead   uint64 // payload bytes returned to the application
+	acknowledged uint64 // payload acknowledged before freeing the ACK index
+	received     uint64 // payload received before freeing the receipt index
+	bytesSent    uint64 // payload bytes put into STREAM frames, every copy
+	appRead      uint64 // payload bytes returned to the application
 }
 type streamDgramCounters struct {
 	dgSent          uint64
@@ -138,8 +139,6 @@ type streamExt struct {
 	openUrgency    uint8
 	openIncr       bool
 	prioApplied    bool
-
-	capWait bool // in Session.capWaiters (WaitSendCapacity)
 }
 
 func (st *Stream) x() *streamExt {
@@ -241,7 +240,7 @@ type recvPart struct {
 	adv uint64 // advertised limit L
 
 	preSize   uint64
-	blockSeen uint64 // largest STREAM_DATA_BLOCKED limit reported
+	blockSeen blockedLimit
 
 	state recvState
 
@@ -255,8 +254,8 @@ type recvPart struct {
 	drainWait bool
 }
 
-// StreamID returns the identifier and whether it is allocated.
-func (st *Stream) StreamID() (uint64, bool) { return st.id, st.idSet }
+// ID returns the identifier and whether it is allocated.
+func (st *Stream) ID() (uint64, bool) { return st.id, st.idSet }
 
 // Local reports whether the stream was opened locally.
 func (st *Stream) Local() bool { return st.local }
@@ -297,21 +296,36 @@ func isBidiID(id uint64) bool { return id&2 == 0 }
 
 // ---- opening ----
 
-// OpenStream opens a local stream. Once established it reserves
-// stream-count credit and fails with ErrStreamLimit without it; before
-// establishment the stream is provisional.
-func (s *Session) OpenStream(bidi bool) (*Stream, error) {
+// TryOpen checks order and peer slots before funding the empty preamble.
+func (s *Session) TryOpen(bidi bool, sig *Signal, slot **BudgetWait) (*Stream, error) {
+	var prior *BudgetWait
+	if slot != nil {
+		prior, *slot = *slot, nil
+		if sig != nil {
+			sig.Funding = nil
+		}
+		defer func() {
+			if prior != *slot {
+				prior.Recycle()
+			}
+		}()
+	}
+
 	if err := s.openErr(); err != nil {
 		return nil, err
 	}
 	t := typeIndex(bidi)
+	if s.streamQueues != nil && len(s.openW[t]) != 0 && s.openW[t][0] != sig {
+		return nil, ErrStreamLimit
+	}
 	if s.Established() && !s.openRoom(t) {
 		s.markStreamsBlocked(t)
 		return nil, ErrStreamLimit
 	}
 	// Reserve the empty preamble now. A later payload must not consume
 	// the bytes that let the scheduler open the stream and drain it.
-	if a := s.sendMemory; a != nil && !a.adjust(int64(s.openMinimum())) {
+	prior.Claim()
+	if !s.fundWhole(s.sendMemory, int64(s.openMinimum()), 0, false, slot, prior) {
 		return nil, ErrMemoryBudget
 	}
 	st := s.newStream(bidi, true)
@@ -344,10 +358,12 @@ func (s *Session) provisionalStreams() []*Stream {
 }
 
 type streamQueues struct {
-	provisional, capWaiters []*Stream
-	handoffEvents           []HandoffEvent
+	provisional   []*Stream
+	capWaiters    []creditWait
+	handoffEvents []HandoffEvent
 
-	roomWaiters    []*Stream
+	roomWaiters    []roomRequest
+	roomWatch      []*Stream
 	acceptW, openW [2][]*Signal
 	acceptQ        [2]fifo[*Stream]
 }
@@ -364,6 +380,7 @@ func (s *Session) releaseOpeners() {
 	}
 	for i := range s.openW {
 		for _, w := range s.openW[i] {
+			w.Funding.Cancel()
 			s.wake(w)
 		}
 		s.openW[i] = nil
@@ -421,7 +438,7 @@ func (s *Session) wakeOpeners() {
 		return
 	}
 	for t := range 2 {
-		if s.openRoom(t) && len(s.openW[t]) > 0 {
+		if (!s.Established() || s.openRoom(t)) && len(s.openW[t]) > 0 && s.openW[t][0].Funding == nil {
 			s.wake(s.openW[t][0])
 		}
 	}
@@ -519,8 +536,8 @@ func (s *Session) allocID(st *Stream) bool {
 			pre = *st.optional().pre
 		}
 		if s.greaseFirst {
-			if s.cfg.Test.Enabled {
-				pre.Grease = s.cfg.Test.GreaseTLV
+			if s.cfg.traceEnabled() {
+				pre.Grease = s.cfg.traceGreaseTLV()
 			} else {
 				g := randUint64()
 				pre.Grease = &wire.TLV{Type: 0x21 + 0x1f*(g%1000), Value: nil}
@@ -556,7 +573,7 @@ func (s *Session) allocID(st *Stream) bool {
 	s.stats.StreamsOpenedLocal++
 	if s.Established() && s.dg != nil {
 		if f := s.dg.flows[st]; f != nil {
-			f.bindStreamID()
+			f.bindID()
 		}
 	}
 	s.dropProvisional(st)
@@ -601,19 +618,6 @@ func (s *Session) openFunding() uint64 { return s.preambleMax() + s.cfg.slotCost
 const openMinimum = emptyPreambleSize + directionIndexCost
 
 func (s *Session) openMinimum() uint64 { return emptyPreambleSize + s.cfg.slotCost() }
-
-// WaitOpenMemory subscribes an opener refused its empty preamble.
-func (s *Session) WaitOpenMemory() *BudgetWait {
-	a := s.sendMemory
-	if a == nil {
-		return nil
-	}
-	fixed := s.fixedBeside(a)
-	if impossible(s.openMinimum(), fixed, a.b.Limit()) {
-		return nil
-	}
-	return a.subscribe(s.openMinimum(), fixed)
-}
 
 func (s *Session) preambleMax() uint64 {
 	lim := uint64(floorPreamble)
@@ -733,7 +737,7 @@ func (s *Session) Flush(st *Stream) (uint64, error) {
 	case st.opened && sp.sent >= sp.q.end && !sp.cancelledLocally():
 		// Everything written already left (the scheduler sends without a
 		// Flush): a STOP_SENDING or peer reset that came since is reported
-		// by the next operation, as FlushDone does. A local CancelWrite
+		// by the next operation, as FlushDone does. A local Reset
 		// fails the Flush that follows it.
 		return sp.q.end, nil
 	case sp.errState != nil:
@@ -898,6 +902,7 @@ func (st *Stream) releaseIndex() {
 		return
 	}
 	if m := st.snd.mps; m != nil {
+		st.cnt.acknowledged = m.acked.total() - m.acked.covered(0, st.snd.preLen)
 		cost := m.releaseAckPages()
 		m.acked = rangeSet{}
 		m.ackStorage = ackStorage{}

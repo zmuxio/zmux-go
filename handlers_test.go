@@ -19,7 +19,7 @@ import (
 )
 
 func handlerConfig() *Config {
-	return &Config{ClockDomain: NewClockDomain(timeshim.Real), MaxIdleTimeout: -1, Liveness: Liveness{KeepAlivePeriod: -1}}
+	return &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Timeouts: Timeouts{MaxIdleTimeout: -1}, Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: -1}}}
 }
 
 func TestHandlerRegistration(t *testing.T) {
@@ -47,9 +47,9 @@ func TestHandlerRegistration(t *testing.T) {
 					var err error
 					switch i {
 					case 0:
-						_, err = c.AcceptStream(ctx)
+						_, err = c.AcceptBi(ctx)
 					case 1:
-						_, err = c.AcceptUniStream(ctx)
+						_, err = c.AcceptUni(ctx)
 					case 2:
 						_, err = c.NextEvent(ctx)
 					}
@@ -82,7 +82,7 @@ func TestHandlerRegistration(t *testing.T) {
 
 func offerBidi(t *testing.T, c *Conn) *Stream {
 	t.Helper()
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestHandleStreamQueue(t *testing.T) {
 		client, server := bubblePair(t, handlerConfig)
 		first := offerBidi(t, client)
 		reset := offerBidi(t, client)
-		reset.CancelWrite(71)
+		reset.Reset(71)
 		synctest.Wait()
 		got := make(chan *Stream, 4)
 		release := make(chan struct{})
@@ -106,7 +106,7 @@ func TestHandleStreamQueue(t *testing.T) {
 			t.Fatal(err)
 		}
 		in := <-got
-		if testStreamID(t, in) != testStreamID(t, first) {
+		if testPinID(t, in) != testPinID(t, first) {
 			t.Fatal("wrong first stream")
 		}
 		last := offerBidi(t, client)
@@ -120,7 +120,7 @@ func TestHandleStreamQueue(t *testing.T) {
 		}
 		release <- struct{}{}
 		in = <-got
-		if testStreamID(t, in) != testStreamID(t, reset) {
+		if testPinID(t, in) != testPinID(t, reset) {
 			t.Fatal("lost reset stream")
 		}
 		var b [1]byte
@@ -131,7 +131,7 @@ func TestHandleStreamQueue(t *testing.T) {
 		}
 		release <- struct{}{}
 		in = <-got
-		if testStreamID(t, in) != testStreamID(t, last) {
+		if testPinID(t, in) != testPinID(t, last) {
 			t.Fatal("wrong final stream")
 		}
 		close(release)
@@ -180,7 +180,7 @@ func TestSafeContainsLoggerPanic(t *testing.T) {
 
 func panicLoggerConfig() *Config {
 	cfg := handlerConfig()
-	cfg.Logger = slog.New(new(panicLogHandler))
+	cfg.Hooks.Logger = slog.New(new(panicLogHandler))
 	return cfg
 }
 
@@ -197,7 +197,7 @@ func TestHandleStreamPanic(t *testing.T) {
 		if err := server.HandleUniStreams(func(*ReceiveStream) { panic("uni") }, 1); err != nil {
 			t.Fatal(err)
 		}
-		uni, err := client.OpenUniStream()
+		uni, err := client.TryOpenUni()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -229,7 +229,7 @@ func TestHandleUniCredit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, server := bubblePair(t, func() *Config { cfg := handlerConfig(); cfg.MaxIncomingUniStreams = tc.setting; return cfg })
-				if err := server.RaiseIncomingStreams(0, tc.raise); err != nil {
+				if err := server.Tuning().RaiseIncomingStreams(0, tc.raise); err != nil {
 					t.Fatal(err)
 				}
 				if err := server.HandleStreams(func(*Stream) {}, 1); err != nil {
@@ -239,13 +239,13 @@ func TestHandleUniCredit(t *testing.T) {
 				check := func(want int) {
 					synctest.Wait()
 					for len(held) < want {
-						st, err := client.OpenUniStream()
+						st, err := client.TryOpenUni()
 						if err != nil {
 							t.Fatalf("open %d of %d: %v", len(held)+1, want, err)
 						}
 						held = append(held, st)
 					}
-					_, err := client.OpenUniStream()
+					_, err := client.TryOpenUni()
 					if _, ok := errors.AsType[*StreamLimitReachedError](err); !ok {
 						t.Fatalf("expected limit at %d: %v", want, err)
 					}
@@ -413,13 +413,13 @@ func TestHandleStreamsTwoSlots(t *testing.T) {
 		gates := map[StreamID]chan struct{}{}
 		for range 4 {
 			st := offerBidi(t, client)
-			id := testStreamID(t, st)
+			id := testPinID(t, st)
 			ids = append(ids, id)
 			gates[id] = make(chan struct{})
 		}
 		started := make(chan StreamID, 4)
 		err := server.HandleStreams(func(st *Stream) {
-			id := testStreamID(t, st)
+			id := testPinID(t, st)
 			started <- id
 			<-gates[id]
 			if id == ids[0] {
@@ -460,7 +460,7 @@ func TestHandleStreamsTwoSlots(t *testing.T) {
 func TestHandleStreamsCloseAfterClaim(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := bubblePair(t, handlerConfig)
-		first := testStreamID(t, offerBidi(t, client))
+		first := testPinID(t, offerBidi(t, client))
 		offerBidi(t, client)
 		var calls []StreamID
 		var claimed []func()
@@ -468,7 +468,7 @@ func TestHandleStreamsCloseAfterClaim(t *testing.T) {
 		server.locked(func() {
 			h := &server.handlersLocked().bidi
 			h.limit = 1
-			h.call = func(h *handle) { st := newStream(h); calls = append(calls, testStreamID(t, st)) }
+			h.call = func(h *handle) { st := newStream(h); calls = append(calls, testPinID(t, st)) }
 			claimed = server.collectStreamsLocked()
 		})
 		if len(claimed) != 1 {
@@ -487,7 +487,7 @@ func TestHandleStreamsCloseAfterClaim(t *testing.T) {
 func TestPathAdviceEventSubscriptions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg, scfg := mpConfig(), mpConfig()
-		cfg.ClockDomain, scfg.ClockDomain = NewClockDomain(timeshim.Real), NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain, scfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real), NewClockDomain(timeshim.Real)
 		ln := netx.NewChanListener(nil, 0)
 		shape := link{d: time.Millisecond, rate: 20e6, cap: 64 << 10}
 		env := startMPEnv(t, cfg, &ListenerConfig{Config: scfg}, &linkListener{Listener: ln, links: []link{shape}},
@@ -506,7 +506,7 @@ func TestPathAdviceEventSubscriptions(t *testing.T) {
 			t.Helper()
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			if _, err := c.Ping(ctx); err != nil {
+			if _, err := c.Observation().Ping(ctx); err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(100 * time.Millisecond)

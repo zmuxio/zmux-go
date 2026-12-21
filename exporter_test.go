@@ -66,9 +66,7 @@ func kmPair(secret string) (*kmConn, *kmConn) {
 }
 
 func exporterConfig() *Config {
-	return &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true},
-		AllowRecordMode: func(RecordPolicyInput, RecordMode, any) bool { return true },
-		SchedulerParams: SchedulerParams{Probation: -1}}
+	return &Config{Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true}}, Security: SecurityConfig{AllowRecordMode: func(RecordPolicyInput, RecordMode, any) bool { return true }}, Scheduling: Scheduling{Probation: -1}}
 }
 
 // A transform's own exporter keys the session: read once, by the bootstrap
@@ -191,7 +189,7 @@ func TestExporterEarlyJoin(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		cfg := exporterConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		lst := mustNewListener(&ListenerConfig{Config: cfg})
 		defer func() { _ = lst.Close() }()
 		ck, sk := kmPair("s0")
@@ -231,7 +229,7 @@ func TestExporterEarlyJoin(t *testing.T) {
 			t.Fatalf("Bound join: %v", err)
 		}
 		synctest.Wait()
-		if n := len(s.PipeStats()); n != 2 {
+		if n := len(s.Observation().PipeStats()); n != 2 {
 			t.Fatalf("server has %d pipes after the join", n)
 		}
 	})
@@ -385,7 +383,7 @@ func TestExporterSplit(t *testing.T) {
 	}
 }
 
-// Conn.ExportKeyingMaterial: both ends of a TLS carrier and of a
+// Conn.Security().ExportKeyingMaterial: both ends of a TLS carrier and of a
 // transform's exporter obtain the same value; a carrier without an
 // exporter and a zmux label fail.
 func TestConnExportKeyingMaterial(t *testing.T) {
@@ -394,18 +392,18 @@ func TestConnExportKeyingMaterial(t *testing.T) {
 	defer cancel()
 	check := func(name string, c, s *Conn) {
 		t.Helper()
-		ce, err := c.ExportKeyingMaterial("EXPORTER-app", []byte("x"), 32)
+		ce, err := c.Security().ExportKeyingMaterial("EXPORTER-app", []byte("x"), 32)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		se, err := s.ExportKeyingMaterial("EXPORTER-app", []byte("x"), 32)
+		se, err := s.Security().ExportKeyingMaterial("EXPORTER-app", []byte("x"), 32)
 		if err != nil || !bytes.Equal(ce, se) || len(ce) != 32 {
 			t.Fatalf("%s: %x / %x, %v", name, ce, se, err)
 		}
-		if _, err := c.ExportKeyingMaterial(wire.ExporterSession, nil, 32); !errors.Is(err, ErrInvalidConfig) {
+		if _, err := c.Security().ExportKeyingMaterial(wire.ExporterSession, nil, 32); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("%s: zmux label: %v", name, err)
 		}
-		if _, err := c.ExportKeyingMaterial("EXPORTER-app", nil, -1); !errors.Is(err, ErrInvalidConfig) {
+		if _, err := c.Security().ExportKeyingMaterial("EXPORTER-app", nil, -1); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("%s: negative length: %v", name, err)
 		}
 	}
@@ -427,8 +425,8 @@ func TestConnExportKeyingMaterial(t *testing.T) {
 	scfg, ccfg := selfSignedTLS(t)
 	ta, tb := tcpPair(t)
 	tc, ts := tls.Client(ta, ccfg), tls.Server(tb, scfg)
-	go func() { s, _ := Server(ctx, ts, nil); ch <- s }()
-	c, err = Client(ctx, tc, nil)
+	go func() { s, _ := Start(ctx, NetPipe(ts), RoleServer, nil); ch <- s }()
+	c, err = Start(ctx, NetPipe(tc), RoleClient, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +439,7 @@ func TestConnExportKeyingMaterial(t *testing.T) {
 	// No exporter.
 	a, b := net.Pipe()
 	c, _ = pair(t, a, b, nil, nil)
-	if _, err := c.ExportKeyingMaterial("EXPORTER-app", nil, 32); !errors.Is(err, ErrNoExporter) {
+	if _, err := c.Security().ExportKeyingMaterial("EXPORTER-app", nil, 32); !errors.Is(err, ErrNoExporter) {
 		t.Fatalf("plain carrier: %v", err)
 	}
 }
@@ -453,7 +451,7 @@ func TestSessionBinding(t *testing.T) {
 	var prev []byte
 	for range 2 {
 		e := newMPEnv(t, mpConfig(), mpConfig())
-		cb, sb := e.client.SessionBinding(), e.server.SessionBinding()
+		cb, sb := e.client.Security().SessionBinding(), e.server.Security().SessionBinding()
 		if len(cb) != 32 || !bytes.Equal(cb, sb) || bytes.Equal(cb, prev) {
 			t.Fatalf("bindings %x / %x, previous %x", cb, sb, prev)
 		}
@@ -461,7 +459,7 @@ func TestSessionBinding(t *testing.T) {
 	}
 	a, b := net.Pipe()
 	c, _ := pair(t, a, b, nil, nil)
-	if c.SessionBinding() != nil {
+	if c.Security().SessionBinding() != nil {
 		t.Fatal("binding without multipath")
 	}
 }

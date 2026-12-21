@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
@@ -101,19 +102,19 @@ func TestTakeoverDetach(t *testing.T) {
 	if !ok {
 		t.Fatalf("Unwrap is %T", under.Unwrap())
 	}
-	if st := c.(ConnectionStater).ConnectionState(); !st.HandshakeComplete || st.Version != tls.VersionTLS13 {
+	if st := c.(adapter.ConnectionStater).ConnectionState(); !st.HandshakeComplete || st.Version != tls.VersionTLS13 {
 		t.Fatalf("ConnectionState %+v", st)
 	}
 	if nc := c.(interface{ NetConn() net.Conn }).NetConn(); nc != stc.NetConn() {
 		t.Fatal("NetConn is not the connection below TLS")
 	}
-	if !c.(CarrierSecure).CarrierSecure() || !c.(TLSRecordCarrier).TLSRecords() || !IsCarrierSecure(tk.Pipe()) {
+	if !c.(adapter.CarrierSecure).CarrierSecure() || !c.(TLSRecordCarrier).TLSRecords() || !IsCarrierSecure(tk.Pipe()) {
 		t.Fatal("Secure declaration or TLS records lost")
 	}
-	if err := c.(Handshaker).HandshakeContext(context.Background()); err != nil {
+	if err := c.(adapter.Handshaker).HandshakeContext(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := c.(Aborter); !ok {
+	if _, ok := c.(adapter.Aborter); !ok {
 		t.Fatal("no Aborter")
 	}
 	if _, ok := TerminatedTLS(tk.Pipe()); !ok {
@@ -259,7 +260,7 @@ func TestTakeoverMessages(t *testing.T) {
 	if err := mw.WriteMessage([]byte("reply")); err != nil || string(<-m.out) != "reply" {
 		t.Fatal("reply", err)
 	}
-	if cc := tk.Pipe().R.(CarrierConner).CarrierConn(); cc != m {
+	if cc := tk.Pipe().R.(adapter.CarrierConner).CarrierConn(); cc != m {
 		t.Fatal("CarrierConn lost")
 	}
 	if u := tk.Pipe().R.(interface{ Unwrap() io.ReadCloser }).Unwrap(); u != m {

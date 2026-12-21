@@ -21,7 +21,11 @@ func TestCloseDelivery(t *testing.T) {
 			ctx := testContext(t)
 			l := mustNewListener(nil)
 			u := server(t, l, nil)
-			client, err := Dial(ctx, u+"/zmux", nil, nil)
+			openedPipe, err := Dial(ctx, u+"/zmux", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -36,7 +40,7 @@ func TestCloseDelivery(t *testing.T) {
 			}
 			read, accepted := make(chan error, 1), make(chan error, 1)
 			go func() {
-				in, err := srv.AcceptStream(ctx)
+				in, err := srv.AcceptBi(ctx)
 				got := make([]byte, prefix)
 				if err == nil {
 					_, err = io.ReadFull(in, got)
@@ -51,7 +55,7 @@ func TestCloseDelivery(t *testing.T) {
 				}
 				read <- err
 			}()
-			st, err := client.OpenStreamSync(ctx)
+			st, err := client.OpenBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -70,7 +74,7 @@ func TestCloseDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = st.Close()
-			open, err := client.OpenStreamSync(ctx)
+			open, err := client.OpenBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}

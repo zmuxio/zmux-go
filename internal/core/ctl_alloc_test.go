@@ -36,7 +36,7 @@ func TestResetAfterAllocWithoutOpen(t *testing.T) {
 	s.peer.MaxStreamDataBidiRem = 1 << 20
 	s.loc[0].limit = 10
 	s.conn.sendMax = 0
-	st, _ := s.OpenStream(true)
+	st, _ := s.TryOpen(true, nil, nil)
 	_, _ = s.Write(st, []byte("data"), false)
 	if _, err := s.PinID(st); err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestPreambleBlockedReportsAtOnce(t *testing.T) {
 	s.peer.MaxStreamDataBidiRem = 1
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
-	st, _ := s.OpenStream(true)
+	st, _ := s.TryOpen(true, nil, nil)
 	_, _ = s.Write(st, []byte("data"), false)
 	if k := pollKinds(t, s, p, 3); !slices.Contains(k, wire.KindStreamDataBlocked) {
 		t.Fatalf("no STREAM_DATA_BLOCKED: %v (idSet=%v ctl=%b)", k, st.idSet, st.ctl)
@@ -142,7 +142,7 @@ func TestFlushFrames(t *testing.T) {
 		s.peer.MaxStreamDataBidiRem = 1 << 20
 		s.loc[0].limit = 10
 		s.conn.sendMax = 1 << 20
-		st, _ := s.OpenStream(true)
+		st, _ := s.TryOpen(true, nil, nil)
 		if before {
 			_, _ = s.Write(st, []byte("data"), false)
 		}
@@ -195,7 +195,7 @@ func TestRestartPreambleBlocked(t *testing.T) {
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
 	s.earlyHold = &earlyHold{} // carrier early data: the bytes stay for a re-issue
-	st, _ := s.OpenStream(true)
+	st, _ := s.TryOpen(true, nil, nil)
 	if err := s.SetOpenInfo(st, make([]byte, 16)); err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestFlushDoneStopAfterSent(t *testing.T) {
 		s.peer.MaxStreamDataBidiRem = 1 << 20
 		s.loc[0].limit = 10
 		s.conn.sendMax = 1 << 20
-		st, _ := s.OpenStream(true)
+		st, _ := s.TryOpen(true, nil, nil)
 		_, _ = s.Write(st, []byte("data"), false)
 		target, err := s.Flush(st)
 		if err != nil {
@@ -276,7 +276,7 @@ func TestFlushStopBeforeFlushAfterSent(t *testing.T) {
 	s.peer.MaxStreamDataBidiRem = 1 << 20
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
-	st, _ := s.OpenStream(true)
+	st, _ := s.TryOpen(true, nil, nil)
 	_, _ = s.Write(st, []byte("data"), false)
 	pollStream(t, s, p)
 	s.onStopSending(st, 7)
@@ -301,7 +301,7 @@ func TestRestartEarlyRequeuesPriority(t *testing.T) {
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
 	s.earlyHold = &earlyHold{}
-	st, _ := s.OpenStream(true)
+	st, _ := s.TryOpen(true, nil, nil)
 	_, _ = s.Write(st, []byte("data"), false)
 	pollKinds(t, s, p, 2)
 	if err := s.SetPeerPriority(st, 2, false); err != nil {
@@ -319,21 +319,21 @@ func TestRestartEarlyRequeuesPriority(t *testing.T) {
 	}
 }
 
-// A local CancelWrite after everything written was sent fails the Flush
+// A local Reset after everything written was sent fails the Flush
 // that follows it.
-func TestFlushAfterLocalCancelWrite(t *testing.T) {
+func TestFlushAfterLocalReset(t *testing.T) {
 	s, p := channelSession(t, nil, false)
 	s.peer.MaxStreamDataBidiRem = 1 << 20
 	s.loc[0].limit = 10
 	s.conn.sendMax = 1 << 20
-	st, _ := s.OpenStream(true)
+	st, _ := s.TryOpen(true, nil, nil)
 	_, _ = s.Write(st, []byte("data"), false)
 	pollStream(t, s, p)
 	s.Reset(st, 3)
 	_, err := s.Flush(st)
 	var se *StreamError
 	if !errors.As(err, &se) || se.Kind != StreamClosedLocally {
-		t.Fatalf("Flush after CancelWrite: %v", err)
+		t.Fatalf("Flush after Reset: %v", err)
 	}
 }
 

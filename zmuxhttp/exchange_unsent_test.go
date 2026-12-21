@@ -6,13 +6,13 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 )
 
 // unsentOf is w's reported count; w must report one.
 func unsentOf(t *testing.T, w any) uint64 {
 	t.Helper()
-	r, ok := w.(zmux.UnsentReporter)
+	r, ok := w.(adapter.UnsentReporter)
 	if !ok {
 		t.Fatalf("%T is no UnsentReporter", w)
 	}
@@ -50,12 +50,12 @@ func TestExchangeClientUnsent(t *testing.T) {
 	x := &exCfg{AllowInsecure: true, UpPieceSize: piece, Deadline: -1}
 	e := x.exchange(srv.Client(), srv.URL)
 	e.UpRequests = 1 // one piece in flight: the next stays queued
-	p, err := e.Pipe(t.Context())
+	p, err := e.Dial(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
-		p.W.(zmux.Aborter).Abort(nil) // ends the carrier and cancels the held requests
+		p.W.(adapter.Aborter).Abort(nil) // ends the carrier and cancels the held requests
 		_ = p.R.Close()
 	}()
 	if n := unsentOf(t, p.W); n != 0 {
@@ -153,6 +153,6 @@ func TestExchangeServerUnsent(t *testing.T) {
 // exchange carrier backlog-bound (TestPreparePipeBacklogOnly in the root
 // package).
 var (
-	_ zmux.UnsentReporter = (*exClientWriter)(nil)
-	_ zmux.UnsentReporter = (*exServerWriter)(nil)
+	_ adapter.UnsentReporter = (*exClientWriter)(nil)
+	_ adapter.UnsentReporter = (*exServerWriter)(nil)
 )

@@ -15,7 +15,7 @@ func TestPreambleTooLarge(t *testing.T) {
 	c, s := pair(t, a, b, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestPreambleTooLarge(t *testing.T) {
 	if _, err := st.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	in, err := s.AcceptStream(ctx)
+	in, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 // ioProbe records the engine's I/O on a carrier and flags any while the
@@ -65,7 +67,7 @@ func newActiveRig() *activeRig {
 // configure installs the rig on an acceptor configuration. The bootstrap
 // pipe is released at once unless bootHold is set.
 func (r *activeRig) configure(cfg *Config) {
-	cfg.BeforeActive = func(ctx context.Context, p ActivePoint) error {
+	cfg.Hooks.BeforeActive = func(ctx context.Context, p ActivePoint) error {
 		if p.Bootstrap && !r.bootHold {
 			return nil
 		}
@@ -79,8 +81,8 @@ func (r *activeRig) configure(cfg *Config) {
 		r.ctxErr <- ctx.Err()
 		return err
 	}
-	cfg.JoinReport = func(_ *Conn, rep JoinReport) { r.reports <- rep }
-	cfg.SessionPolicy.AuthorizeJoin = func(_ context.Context, a JoinAuthorization) (JoinVerdict, error) {
+	cfg.Hooks.JoinReport = func(_ *Conn, rep JoinReport) { r.reports <- rep }
+	cfg.Multipath.AuthorizeJoin = func(_ context.Context, a JoinAuthorization) (JoinVerdict, error) {
 		r.auths <- a
 		return JoinPermit, nil
 	}
@@ -145,7 +147,7 @@ func TestBeforeActiveHoldsJoinedPipe(t *testing.T) {
 		}
 		probe.writesAtRelease.Store(probe.writes.Load())
 		// The joiner sends right away; the held pipe neither reads nor writes.
-		s, err := e.client.OpenStream()
+		s, err := e.client.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -162,7 +164,7 @@ func TestBeforeActiveHoldsJoinedPipe(t *testing.T) {
 		if rep.Err != nil || !rep.Inbound || rep.Ref != auth.Ref || rep.Admitted != tok || rep.Pipe != cp.ID() {
 			t.Fatalf("report %+v", rep)
 		}
-		got, err := e.server.AcceptStream(t.Context())
+		got, err := e.server.AcceptBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -170,7 +172,7 @@ func TestBeforeActiveHoldsJoinedPipe(t *testing.T) {
 		if _, err := io.ReadFull(got, buf); err != nil || string(buf) != "early" {
 			t.Fatalf("read %q %v", buf, err)
 		}
-		if _, err := e.client.Ping(t.Context()); err != nil {
+		if _, err := e.client.Observation().Ping(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -219,7 +221,7 @@ func TestBeforeActiveErrorRetiresPipe(t *testing.T) {
 		if probe.writes.Load() != before {
 			t.Fatal("a record was written on the refused pipe")
 		}
-		if _, err := e.client.Ping(t.Context()); err != nil {
+		if _, err := e.client.Observation().Ping(t.Context()); err != nil {
 			t.Fatalf("session lost: %v", err)
 		}
 		noReport(t, r)
@@ -233,8 +235,8 @@ func TestBeforeActiveContextBounds(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := newActiveRig()
 				scfg := mpConfig()
-				scfg.JoinTimeout = time.Second
-				scfg.BeforeActiveTimeout = 5 * time.Second
+				scfg.Timeouts.JoinTimeout = time.Second
+				scfg.Hooks.BeforeActiveTimeout = 5 * time.Second
 				r.configure(scfg)
 				r.waitCtx = why == "timeout"
 				e := r.env(t, scfg)
@@ -256,7 +258,7 @@ func TestBeforeActiveContextBounds(t *testing.T) {
 				if rep := <-r.reports; rep.Err != nil || rep.Pipe != cp.ID() {
 					t.Fatalf("report %+v", rep)
 				}
-				if _, err := e.client.Ping(t.Context()); err != nil {
+				if _, err := e.client.Observation().Ping(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 				serverPipe(t, e.server, cp.ID())
@@ -337,7 +339,7 @@ func TestJoinReportReferences(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ccfg := mpConfig()
 		reports := make(chan JoinReport, 8)
-		ccfg.JoinReport = func(_ *Conn, r JoinReport) { reports <- r }
+		ccfg.Hooks.JoinReport = func(_ *Conn, r JoinReport) { reports <- r }
 		e := newMemMPEnv(t, ccfg, mpConfig())
 		seen := map[JoinRef]bool{}
 		for range 2 {
@@ -366,8 +368,8 @@ func TestBeforeActiveBootstrap(t *testing.T) {
 				entered := make(chan ActivePoint, 1)
 				release := make(chan error, 1)
 				scfg := mpConfig()
-				scfg.ClockDomain = NewClockDomain(nil)
-				scfg.BeforeActive = func(_ context.Context, p ActivePoint) error {
+				scfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+				scfg.Hooks.BeforeActive = func(_ context.Context, p ActivePoint) error {
 					holding.Store(true)
 					defer holding.Store(false)
 					entered <- p
@@ -383,10 +385,11 @@ func TestBeforeActiveBootstrap(t *testing.T) {
 				probe := &ioProbe{Conn: b, holding: &holding}
 				go func() { _ = lst.HandlePipe(t.Context(), NetPipe(probe), PipeHint{}) }()
 				ccfg := mpConfig()
+				ccfg.Runtime.ClockDomain = scfg.Runtime.ClockDomain
 				var client *Conn
 				var cerr error
 				done := make(chan struct{})
-				go func() { client, cerr = Client(t.Context(), a, ccfg); close(done) }()
+				go func() { client, cerr = Start(t.Context(), NetPipe(a), RoleClient, ccfg); close(done) }()
 				p := <-entered
 				if !p.Bootstrap || p.Pipe != 0 || p.Ref != 0 || p.Admitted != tok {
 					t.Fatalf("point %+v", p)
@@ -414,7 +417,7 @@ func TestBeforeActiveBootstrap(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer func() { _ = server.Close(); waitDone(t, server) }()
-				if _, err := client.Ping(t.Context()); err != nil {
+				if _, err := client.Observation().Ping(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -448,20 +451,20 @@ func TestBeforeActiveHeldPipeNotPicked(t *testing.T) {
 		r := newActiveRig()
 		scfg := mpConfig()
 		pick := &pipeRecordingPick{offered: map[PipeID]bool{}}
-		scfg.Scheduler = SchedulerCustom(pick)
+		scfg.Scheduling.Scheduler = SchedulerCustom(pick)
 		r.configure(scfg)
 		e := r.env(t, scfg)
 		_, cp, _ := r.join(t, e)
 		<-r.auths
 		<-r.entered
-		s, err := e.server.OpenStream()
+		s, err := e.server.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.Write(make([]byte, 4096)); err != nil {
 			t.Fatal(err)
 		}
-		c, err := e.client.AcceptStream(t.Context())
+		c, err := e.client.AcceptBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -491,12 +494,12 @@ func TestBeforeActiveHeldPipeNotPicked(t *testing.T) {
 func TestJoinReportAttemptCorrelation(t *testing.T) {
 	collect := func(c *Config) chan JoinReport {
 		ch := make(chan JoinReport, 16)
-		c.JoinReport = func(_ *Conn, r JoinReport) { ch <- r }
+		c.Hooks.JoinReport = func(_ *Conn, r JoinReport) { ch <- r }
 		return ch
 	}
 	t.Run("two members", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			clk, client, server := fakeConfigs(func(c *Config) { c.MaxIdleTimeout = -1 })
+			clk, client, server := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
 			reports := collect(client)
 			env := newMemMPEnv(t, client, server)
 			cleanupFakeMPEnv(t, env, clk)
@@ -532,8 +535,8 @@ func TestJoinReportAttemptCorrelation(t *testing.T) {
 	t.Run("recovery redial", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk, client, server := fakeConfigs(func(c *Config) {
-				c.MaxIdleTimeout = -1
-				c.ResumeTimeout = time.Minute
+				c.Timeouts.MaxIdleTimeout = -1
+				c.Multipath.ResumeTimeout = time.Minute
 			})
 			reports := collect(client)
 			env := newMemMPEnv(t, client, server)
@@ -543,9 +546,9 @@ func TestJoinReportAttemptCorrelation(t *testing.T) {
 			for len(reports) > 0 {
 				<-reports // the manual member that set the scene
 			}
-			ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: client.ClockDomain,
-				Candidates: []Candidate{{ID: "c", CacheKey: "c", Kind: CarrierRaw, Attachments: []AttachmentSpec{{Directions: Both}}, Open: testMemberOpener(env)}}})
-			if _, err := ctl.Manage(env.client, SessionTarget{}); err != nil {
+			ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain,
+				Candidates: []Candidate{{ID: "c", CacheKey: "c", Kind: CarrierRaw, Layout: []AttachmentSpec{{Directions: Both}}, Opener: testMemberOpener(env)}}})
+			if _, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			rep := <-reports

@@ -47,7 +47,7 @@ func (s *Session) resolveDatagrams() {
 func (s *Session) activateDatagramStream(f *datagramFlow) bool {
 	st := f.stream
 	if st.idSet {
-		f.bindStreamID()
+		f.bindID()
 		return true
 	}
 	if _, err := s.PinID(st); errors.Is(err, ErrStreamLimit) {
@@ -81,7 +81,7 @@ func (s *Session) provisionalDatagramFits(o *outDgram) bool {
 // bindStreamID consumes the reserved Flow field of datagrams queued before
 // this stream had an ID. Keep the Context and payload at their original
 // addresses, with eight bytes left for the dispatch sequence.
-func (f *datagramFlow) bindStreamID() {
+func (f *datagramFlow) bindID() {
 	id := f.stream.id + 1
 	start := datagramVarintRoom - varint.SizeVarint(id)
 	for i := range f.queue {

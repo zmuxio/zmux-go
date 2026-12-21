@@ -212,7 +212,7 @@ type cwReader struct {
 func (r *cwReader) read() {
 	s := r.m.end[r.i]
 	if r.st == nil {
-		if r.st, _ = s.AcceptStream(true); r.st == nil {
+		if r.st, _ = s.TryAccept(true); r.st == nil {
 			return
 		}
 	}
@@ -356,7 +356,7 @@ func TestCloseWaitReinjectsFailedPipe(t *testing.T) {
 	m.join()
 	m.run(500*Millisecond, func() bool { return false }) // both pipes in use and measured
 	c := m.end[0]
-	st, err := c.OpenStream(true)
+	st, err := c.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +398,7 @@ func cwSimultaneous(t *testing.T, m *cwSim) {
 	var r [2]*cwReader
 	var data [2][]byte
 	for i := range 2 {
-		st, err := m.end[i].OpenStream(true)
+		st, err := m.end[i].TryOpen(true, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -454,7 +454,7 @@ func TestCloseWaitSimultaneousLanes(t *testing.T) {
 	// Data written once lane 0 is acknowledged opens the data lanes.
 	for round := range 2 {
 		for i := range 2 {
-			st, err := m.end[i].OpenStream(true)
+			st, err := m.end[i].TryOpen(true, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -471,4 +471,10 @@ func TestCloseWaitSimultaneousLanes(t *testing.T) {
 		}
 	}
 	cwSimultaneous(t, m)
+}
+
+func (m *cwSim) seed(seeds [2]uint64) {
+	for i, s := range m.end {
+		s.rng = schedulingRand(seeds[i])
+	}
 }

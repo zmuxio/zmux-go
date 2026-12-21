@@ -13,32 +13,32 @@ import (
 func TestRecoverySuppressionCountsDueStartOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fake, client, server := fakeConfigs(func(cfg *Config) {
-			cfg.MaxIdleTimeout = -1
-			cfg.ResumeTimeout = time.Minute
+			cfg.Timeouts.MaxIdleTimeout = -1
+			cfg.Multipath.ResumeTimeout = time.Minute
 		})
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, fake)
 		const id = "repair"
 		opened := make(chan struct{}, 1)
 		candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw,
-			Attachments: testMemberSpec(id, Send).Attachments, Open: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+			Layout: testMemberSpec(id, Send).Attachments, Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 				opened <- struct{}{}
 				<-ctx.Done()
 				return nil, ctx.Err()
 			}}
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: client.ClockDomain,
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: client.Runtime.ClockDomain,
 			Backoff: Backoff{Min: time.Second, Max: time.Second, Jitter: Set(0.0)}})
 		key := candKey(id, candidate)
 		if err := cache.update(key, CacheFailed, CarrierObservation{}); err != nil {
 			t.Fatal(err)
 		}
-		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: client.ClockDomain,
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain,
 			Cache: cache, DialAfter: map[CandidateID]time.Time{id: fake.Now().Add(time.Second)}, Candidates: []Candidate{candidate}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = ctl.Close(); <-ctl.Done() }()
-		if _, err := ctl.Manage(env.client, SessionTarget{}); err != nil {
+		if _, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		dropBootstrapSend(t, env)
@@ -73,7 +73,7 @@ func TestBootstrapSuppressionCountsScheduleOnce(t *testing.T) {
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: domain})
 		opened := make(chan struct{}, 1)
 		candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, CanStart: true,
-			Open: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+			Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 				opened <- struct{}{}
 				<-ctx.Done()
 				return nil, ctx.Err()
@@ -87,7 +87,10 @@ func TestBootstrapSuppressionCountsScheduleOnce(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan error, 1)
-		go func() { _, _, err := ctl.Open(ctx, &Config{ClockDomain: domain}, SessionTarget{}); done <- err }()
+		go func() {
+			_, _, err := ctl.Open(ctx, &Config{Runtime: RuntimeConfig{ClockDomain: domain}}, SessionTarget{})
+			done <- err
+		}()
 		synctest.Wait()
 		for range 3 {
 			ctl.mu.Lock()
@@ -192,7 +195,7 @@ func TestRecoverySuppressionWaitsForRaceStagger(t *testing.T) {
 func TestBootstrapFenceChecksDeadlineAfterKeyGates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, _ := fakeConfigs(func(*Config) {})
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain})
 		key := CarrierCacheKey{Key: "k", Kind: CarrierRaw}
 		token, _, err := cache.admitChecked(key, AttemptGrowth, nil, time.Time{}, nil)
 		if err != nil {
@@ -206,7 +209,7 @@ func TestBootstrapFenceChecksDeadlineAfterKeyGates(t *testing.T) {
 		defer cancel()
 		advanceClock(clk, 2*time.Second)
 		var starts bootstrapStarts
-		if _, err := starts.start(ctx, cfg.ClockDomain, token); controllerReason(err) != BlockCooling {
+		if _, err := starts.start(ctx, cfg.Runtime.ClockDomain, token); controllerReason(err) != BlockCooling {
 			t.Fatalf("fence: %v (%v), want cooling", controllerReason(err), err)
 		}
 	})

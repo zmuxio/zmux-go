@@ -34,7 +34,7 @@ func TestSendAccounting(t *testing.T) {
 			cfg := cwMPConfigs()
 			for i := range cfg {
 				c := &cfg[i]
-				c.Policy, c.Probation, c.Test.Seed = PolicySpreadETA, -1, uint64(i+1)
+				c.Policy, c.Probation = PolicySpreadETA, -1
 				if row.fixed {
 					c.Local.InitialMaxData, c.Local.MaxStreamDataBidiRem, c.Local.MaxStreamDataBidiLoc = 32<<20, 32<<20, 32<<20
 					c.StreamWindowCap, c.ConnWindowCap = 32<<20, 32<<20
@@ -44,6 +44,7 @@ func TestSendAccounting(t *testing.T) {
 				}
 			}
 			m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords, LowWater: true, Backlog: true}, row.fast)
+			m.seed([2]uint64{1, 2})
 			m.established()
 			cold := strings.HasPrefix(row.name, "S-5-auto")
 			carrier := row.name == "S-5-auto-carrier"
@@ -64,7 +65,7 @@ func TestSendAccounting(t *testing.T) {
 			a, b := m.end[0], m.end[1]
 			defer a.finishClose()
 			defer b.finishClose()
-			st, err := a.OpenStream(true)
+			st, err := a.TryOpen(true, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -123,7 +124,7 @@ func TestSendAccounting(t *testing.T) {
 					}
 					if i == 1 {
 						if dst == nil {
-							dst, _ = s.AcceptStream(true)
+							dst, _ = s.TryAccept(true)
 						}
 						if dst != nil {
 							for {

@@ -5,6 +5,18 @@
 // connection authenticates joins, and a client may send its first streams
 // as replayable early data. Native streams open after the QUIC handshake
 // completes.
+//
+// Use zmux.NextProtos("") at both ends for raw QUIC. Serve accepts
+// connections from a listener. ServeConn handles one existing connection.
+// For a fallback, TakeoverConn recovers the connection from the first
+// stream. The wait for that stream uses the remaining first-record or
+// admission peek deadline.
+//
+// OpenPipe leaves ownership of the connection with the caller. A QUIC
+// close discards unacknowledged stream data. Wait for the zmux session's
+// Done channel before closing the underlying connection, and account for
+// any other sessions using it. With QUICConfig, leave connection datagrams
+// to the adapter so it can route them by stream ID.
 package zmuxquic
 
 import (
@@ -19,6 +31,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/carrier"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
@@ -32,7 +45,7 @@ const carrierFailed = quic.StreamErrorCode(zmux.StreamCarrierFailed)
 // stream credit for the lanes the endpoint carries, and a connection window
 // above the stream windows of the lanes that can be blocked at once. It
 // enables QUIC datagrams, the datagram channel of the connection's pipes
-// that sessions with datagrams use (zmux.DatagramChannel); the datagrams of
+// that sessions with datagrams use (adapter.DatagramChannel); the datagrams of
 // a connection carrying pipes belong to zmux. base may be nil.
 func QUICConfig(base *quic.Config) *quic.Config {
 	c := &quic.Config{}
@@ -55,22 +68,21 @@ func QUICConfig(base *quic.Config) *quic.Config {
 	return c
 }
 
-// Dial opens a QUIC connection to addr and starts a zmux client session on
-// its first bidirectional stream, as zmux.DialTLS does over TCP. With
+// Connect opens a QUIC connection to addr and starts a zmux client session on
+// its first bidirectional stream. With
 // cfg.EarlyData.Replayable and Remembered parameters, replayable startup is
 // enabled. Native streams open after handshake completion. The session owns
 // the connection: it is closed once the session
 // has wholly ended (the peer read its CONNECTION_CLOSE and ended its side, or
 // the linger timeout expired), with the session's application error code
 // (0 after any other end). qconf may be nil; QUICConfig sizes it for lanes. With
-// cfg.CarrierCredential, the first stream starts with its prefix, bound to the
+// opts.Credential, the first stream starts with its prefix, bound to the
 // connection's handshake, and 0-RTT is not used.
-func Dial(ctx context.Context, addr string, tlsConf *tls.Config, qconf *quic.Config, cfg *zmux.Config) (*zmux.Conn, error) {
-	var cred zmux.CarrierCredential
+func Connect(ctx context.Context, addr string, tlsConf *tls.Config, qconf *quic.Config, opts zmux.DialOptions, cfg *zmux.Config) (*zmux.Conn, error) {
+	cred := opts.Credential
 	early := false
 	if cfg != nil {
-		cred = cfg.CarrierCredential
-		early = cfg.EarlyData.Replayable && len(cfg.EarlyData.Remembered) > 0 && cred == nil
+		early = cfg.Security.EarlyData.Replayable && len(cfg.Security.EarlyData.Remembered) > 0 && cred == nil
 	}
 	qc, _, err := dialAddr(ctx, addr, tlsConf, QUICConfig(qconf), early)
 	if err != nil {
@@ -102,7 +114,7 @@ func Dial(ctx context.Context, addr string, tlsConf *tls.Config, qconf *quic.Con
 	return c, nil
 }
 
-// closeDialled closes the connection Dial opened, and the one that
+// closeDialled closes the connection Connect opened, and the one that
 // replaced it after a 0-RTT rejection, with code and reason.
 func closeDialled(qc *quic.Conn, sp *qStream, code quic.ApplicationErrorCode, reason string) {
 	sp.mu.Lock()
@@ -125,38 +137,21 @@ func closeCode(err error) (quic.ApplicationErrorCode, string) {
 	return 0, ""
 }
 
-// Client starts a client session on the first bidirectional stream of an
-// established QUIC connection that the caller dialled, as zmux.Client does
-// on a net.Conn, with cfg.CarrierCredential's prefix; the caller keeps ownership
-// of qc and closes it once the session has wholly ended (Wait returned,
-// or Done is closed), not sooner: a QUIC close discards the stream data
-// the peer has not acknowledged, the zmux close included. Its code is the
-// session's: the ErrorCode of the *zmux.ApplicationError that Wait
-// returns, 0 after any other end.
-func Client(ctx context.Context, qc *quic.Conn, cfg *zmux.Config) (*zmux.Conn, error) {
-	p, err := ConnPipe(ctx, qc)
-	if err != nil {
-		return nil, err
-	}
-	if cfg != nil {
-		if err := zmux.PresentPipe(ctx, p, cfg.CarrierCredential); err != nil {
-			p.W.(*qStream).Abort(err)
-			return nil, err
-		}
-	}
-	return zmux.Start(ctx, p, zmux.RoleClient, cfg)
-}
-
-// ConnPipe opens a bidirectional stream of qc as a pipe input (bootstrap
+// OpenPipe opens a bidirectional stream of qc as a pipe input (bootstrap
 // or join), with lanes wired: the lanes the peer opens on qc are accepted
 // while qc is open (one goroutine per connection). The caller keeps
-// ownership of qc, as with Client.
-func ConnPipe(ctx context.Context, qc *quic.Conn) (zmux.PipeIO, error) {
+// ownership of qc. For connection admission, supply req.Credential
+// only on the first stream.
+func OpenPipe(ctx context.Context, qc *quic.Conn, req zmux.OpenRequest) (zmux.PipeIO, error) {
 	pio, err := openPipe(ctx, &qc)
 	if err != nil {
 		return zmux.PipeIO{}, err
 	}
 	clientLanes(qc)
+	if err := zmux.PresentPipe(ctx, pio, req.Credential); err != nil {
+		pio.W.(*qStream).Abort(err)
+		return zmux.PipeIO{}, err
+	}
 	return pio, nil
 }
 
@@ -361,7 +356,7 @@ func (q *qStream) OpenLane(ctx context.Context) (io.WriteCloser, error) {
 	return &laneWriter{s: s, qc: qc}, nil
 }
 
-// SendsEarlyData reports a stream Dial opened in 0-RTT.
+// SendsEarlyData reports a stream Connect opened in 0-RTT.
 func (q *qStream) SendsEarlyData() bool { return q.early }
 
 // EarlyAccepted waits for the handshake's carrier verdict. The handshake
@@ -420,11 +415,11 @@ func (q *qStream) HandshakeComplete() <-chan struct{} {
 }
 
 // ReadEarly reports whether the last Read returned bytes that arrived
-// before the handshake completed (zmux.EarlyServerCarrier).
+// before the handshake completed (adapter.EarlyServerCarrier).
 func (q *qStream) ReadEarly() bool { return q.lastEarly }
 
 // HandshakeFailed is closed when the connection ended; a handshake that
-// completed before is not waited for (zmux.EarlyServerCarrier).
+// completed before is not waited for (adapter.EarlyServerCarrier).
 func (q *qStream) HandshakeFailed() <-chan struct{} {
 	qc, _ := q.cur()
 	return qc.Context().Done()
@@ -669,11 +664,11 @@ func (r *qReader) SetReadDeadline(t time.Time) error {
 // Candidate is a QUIC stream to addr for the session controller, for a client that
 // reaches the server directly: each carrier is the first stream of a new
 // connection (dialed as NewConnPool does, without 0-RTT), which starts with
-// the session's credential and is closed once the pipe has ended, with
+// the request credential and is closed once the pipe has ended, with
 // the session's code.
 func Candidate(addr string, tlsConf *tls.Config, qconf *quic.Config) zmux.Candidate {
-	return zmux.Candidate{Kind: zmux.CarrierQUIC, CanStart: true, Attachments: []zmux.AttachmentSpec{{Directions: zmux.Both}},
-		Open: func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
+	return zmux.Candidate{Kind: zmux.CarrierQUIC, CanStart: true, Layout: []zmux.AttachmentSpec{{Directions: zmux.Both}},
+		Opener: func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
 			p := NewConnPool(addr, tlsConf, qconf, req.Credential, carrier.PoolLimits{MaxPipesPerConnectionLifetime: 1})
 			pipe, err := p.OpenPipe(ctx)
 			return []zmux.PipeIO{pipe}, err
@@ -687,7 +682,7 @@ func Candidate(addr string, tlsConf *tls.Config, qconf *quic.Config) zmux.Candid
 // carrier (zmux.Takeover.Detach): the connection is then the host's too,
 // and zmux accepts none of its further streams.
 func TakeoverConn(t *zmux.Takeover) (*quic.Conn, bool) {
-	cc, ok := t.Pipe().W.(zmux.CarrierConner)
+	cc, ok := t.Pipe().W.(adapter.CarrierConner)
 	if !ok {
 		return nil, false
 	}

@@ -15,7 +15,6 @@ type driverConfig struct {
 	AllowRecordMode               AllowRecordMode
 	BeforeActive                  func(ctx context.Context, p ActivePoint) error
 	BeforeActiveTimeout           time.Duration
-	CarrierCredential             CarrierCredential
 	DatagramLimiter               DatagramLimiter
 	JoinReport                    func(c *Conn, r JoinReport)
 	Logger                        *slog.Logger
@@ -30,29 +29,27 @@ type driverConfig struct {
 
 var defaultDriverConfig = driverConfig{handshake: (*Config)(nil).handshakeTimeout(), join: (*Config)(nil).joinTimeout()}
 
-func compileDriverConfig(cfg *Config) *driverConfig {
+func compileDriverConfig(cfg *Config, handshake, join time.Duration) *driverConfig {
 	d := driverConfig{
-		Accounting:                    cfg.Accounting,
-		AllowRecordMode:               cfg.AllowRecordMode,
-		BeforeActive:                  cfg.BeforeActive,
-		BeforeActiveTimeout:           cfg.BeforeActiveTimeout,
-		CarrierCredential:             cfg.CarrierCredential,
-		DatagramLimiter:               cfg.DatagramLimiter,
+		Accounting:                    cfg.Runtime.Accounting,
+		AllowRecordMode:               cfg.Security.AllowRecordMode,
+		BeforeActive:                  cfg.Hooks.BeforeActive,
+		BeforeActiveTimeout:           cfg.Hooks.BeforeActiveTimeout,
+		DatagramLimiter:               cfg.Datagram.Limiter,
 		EnableDatagrams:               cfg.EnableDatagrams,
-		JoinReport:                    cfg.JoinReport,
-		Logger:                        cfg.Logger,
-		RecordPolicy:                  cfg.RecordPolicy,
-		ShapingPreciseTimer:           cfg.ShapingPreciseTimer,
-		Tracer:                        cfg.Tracer,
-		AllowConnectionWindowIncrease: cfg.AllowConnectionWindowIncrease,
-		Scheduler:                     cfg.Scheduler,
+		JoinReport:                    cfg.Hooks.JoinReport,
+		Logger:                        cfg.Hooks.Logger,
+		RecordPolicy:                  cfg.Security.RecordPolicy,
+		ShapingPreciseTimer:           cfg.Shaping.PreciseTimer,
+		Tracer:                        cfg.Hooks.Tracer,
+		AllowConnectionWindowIncrease: cfg.Hooks.AllowConnectionWindowIncrease,
+		Scheduler:                     cfg.Scheduling.Scheduler,
 	}
 	// Interface and callback fields need not be comparable.
-	if cfg.HandshakeTimeout == 0 && cfg.JoinTimeout == 0 && reflect.ValueOf(&d).Elem().IsZero() {
+	if handshake == defaultDriverConfig.handshake && join == defaultDriverConfig.join && reflect.ValueOf(&d).Elem().IsZero() {
 		return &defaultDriverConfig
 	}
-	d.handshake = cfg.handshakeTimeout()
-	d.join = cfg.joinTimeout()
+	d.handshake, d.join = handshake, join
 	compiled := d
 	return &compiled
 }

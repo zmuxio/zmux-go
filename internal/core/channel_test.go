@@ -62,7 +62,7 @@ func TestChannelSend(t *testing.T) {
 	s.SetChannelSignal(p.id, sig)
 	use := ch.use()
 	s.TakeWakes(nil)
-	if err := s.SendDatagram(nil, 0, []byte("hello")); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("hello"), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if !sig.queued {
@@ -90,7 +90,7 @@ func TestChannelSend(t *testing.T) {
 	}
 	// A datagram the carrier takes counts as sent, its payload in
 	// DatagramBytesSent.
-	if err := s.SendDatagram(nil, 0, []byte("hello")); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("hello"), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	out, _ = s.PollChannel(p.id, use, nil, s.now)
@@ -105,7 +105,7 @@ func TestChannelSend(t *testing.T) {
 
 	// Above the channel's maximum, Pipe Stream ID included: in a record.
 	big := make([]byte, ch.max-3) // Sequence, Flow, type and ID add four bytes.
-	if err := s.SendDatagram(nil, 0, big); err != nil {
+	if err := s.TrySendDatagram(nil, 0, big, DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if out, _ := s.PollChannel(p.id, use, nil, s.now); len(out) != 0 {
@@ -116,7 +116,7 @@ func TestChannelSend(t *testing.T) {
 	}
 	// One byte less fits.
 	s.removeDatagram(s.dg.flows[nil], false)
-	if err := s.SendDatagram(nil, 0, big[1:]); err != nil {
+	if err := s.TrySendDatagram(nil, 0, big[1:], DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if out, _ := s.PollChannel(p.id, use, nil, s.now); len(out) != 1 || len(out[0].Frame) != ch.max {
@@ -135,7 +135,7 @@ func TestChannelSendFallback(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, p := channelSession(t, tc.ch, tc.negotiated)
-			if err := s.SendDatagram(nil, 0, []byte("x")); err != nil {
+			if err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{}, s.Now()); err != nil {
 				t.Fatal(err)
 			}
 			if out, _ := s.PollChannel(p.id, p.chUse, nil, s.now); len(out) != 0 {

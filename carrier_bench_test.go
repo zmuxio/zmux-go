@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/zmuxhttp"
 )
 
@@ -18,14 +19,14 @@ func benchBulk(b *testing.B, c, s *zmux.Conn) {
 	b.Helper()
 	ctx := context.Background()
 	go func() {
-		st, err := s.AcceptStream(ctx)
+		st, err := s.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
 		_, _ = io.Copy(io.Discard, st)
 		_ = st.Close()
 	}()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -86,7 +87,7 @@ func BenchmarkBulkTLS(b *testing.B) {
 			ach <- nil
 			return
 		}
-		ach <- tls.Server(a, scfg)
+		ach <- tls.Server(carrierio.DecoderConn(a), scfg)
 	}()
 	d, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
@@ -97,7 +98,7 @@ func BenchmarkBulkTLS(b *testing.B) {
 		b.Fatal("accept failed")
 	}
 	ccfg.ServerName = "127.0.0.1"
-	cc := tls.Client(d, ccfg)
+	cc := tls.Client(carrierio.DecoderConn(d), ccfg)
 	c, s := startPair(b, zmux.NetPipe(cc), zmux.NetPipe(sc))
 	benchBulk(b, c, s)
 }
@@ -123,7 +124,7 @@ func BenchmarkBulkHTTP2(b *testing.B) {
 	defer func() { _ = lst.Close() }()
 	// The request lives as long as its context: no timeout on it.
 	ctx := b.Context()
-	p, err := zmuxhttp.Streaming{Client: srv.Client(), URL: srv.URL}.Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := zmuxhttp.Streaming{Client: srv.Client(), URL: srv.URL}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		b.Fatal(err)
 	}

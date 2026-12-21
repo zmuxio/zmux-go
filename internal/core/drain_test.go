@@ -22,7 +22,7 @@ func drainSession(t *testing.T, accept bool) (*Session, *Stream) {
 	var st *Stream
 	if accept {
 		var ok bool
-		if st, ok = s.AcceptStream(true); !ok {
+		if st, ok = s.TryAccept(true); !ok {
 			t.Fatal("no stream to accept")
 		}
 	}
@@ -41,7 +41,7 @@ func TestReadDrainAfterPeerClose(t *testing.T) {
 	if s.state != StateClosing || s.drain.left != 1 {
 		t.Fatalf("state %v, %d streams to read", s.state, s.drain.left)
 	}
-	if _, ok := s.AcceptStream(true); ok {
+	if _, ok := s.TryAccept(true); ok {
 		t.Fatal("accept took a stream after the close")
 	}
 	buf := make([]byte, 16)
@@ -94,7 +94,7 @@ func drainEnded(t *testing.T, reset bool) (*Session, *Stream) {
 	} else if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: 1, Fin: true}); err != nil {
 		t.Fatal(err)
 	}
-	st, ok := s.AcceptStream(true)
+	st, ok := s.TryAccept(true)
 	if !ok {
 		t.Fatal("no stream to accept")
 	}

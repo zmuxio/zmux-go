@@ -18,18 +18,9 @@ type ApplicationErrorCode uint64
 type StreamErrorCode uint64
 
 // CancelCause returns an error carrying code, for context.WithCancelCause:
-// Splice and SplicePackets end both streams of both directions with the code
+// helpers.Splice and helpers.SplicePackets end both streams of both directions with the code
 // of a cancellation cause (a *StreamError's ErrorCode, wrapped or not).
 func CancelCause(code StreamErrorCode) error { return &StreamError{ErrorCode: code} }
-
-// spliceCode is the stream code that cause carries (an explicit 0 too), else
-// ZMUX_CANCELLED: a splice abandoned without a code is cancelled.
-func spliceCode(cause error) StreamErrorCode {
-	if se, ok := errors.AsType[*StreamError](cause); ok {
-		return se.ErrorCode
-	}
-	return StreamCancelled
-}
 
 // TransportErrorCode is a transport error code.
 type TransportErrorCode uint64
@@ -120,7 +111,7 @@ func (e *IdleTimeoutError) Is(t error) bool {
 }
 
 // HandshakeTimeoutError reports an incomplete parameter exchange at
-// Config.HandshakeTimeout, or ListenerConfig.HandshakeTimeout inbound. It matches ErrHandshakeTimeout and net.ErrClosed.
+// Config.Timeouts.HandshakeTimeout, or ListenerConfig.Limits.HandshakeTimeout inbound. It matches ErrHandshakeTimeout and net.ErrClosed.
 type HandshakeTimeoutError struct{}
 
 // Error describes the timeout.
@@ -135,7 +126,13 @@ func (e *HandshakeTimeoutError) Is(t error) bool {
 // (TLS, QUIC, a secure carrier Establish) failed before it completed: no
 // session existed and nothing was sent in reply to the peer's early bytes.
 // It matches ErrHandshakeFailed and net.ErrClosed.
-type HandshakeFailedError struct{}
+type HandshakeFailedError struct {
+	// Cause retains the carrier error, including a timeout when available.
+	Cause error
+}
+
+// Unwrap exposes the cause unless doing so would classify session end as a timeout.
+func (e *HandshakeFailedError) Unwrap() error { return unlessTimeout(e.Cause) }
 
 // Error describes the failure.
 func (e *HandshakeFailedError) Error() string { return "zmux: carrier handshake failed" }
@@ -267,7 +264,7 @@ func (e *PreambleTooLargeError) Error() string {
 }
 
 // StreamLimitReachedError reports that no stream credit is available now
-// (OpenStream); OpenStreamSync waits for credit instead.
+// (TryOpenBi); OpenBi waits for credit instead.
 type StreamLimitReachedError struct{}
 
 // Error describes the condition.
@@ -357,13 +354,13 @@ var (
 	// message above its limit.
 	ErrMessageTooLarge = errors.New("zmux: message too large")
 	// ErrJoinPending is returned by joins of a session without join keys yet: a
-	// deferred PSK not supplied (Conn.SetJoinSecret), or an Unmanaged first pipe not
-	// declared (Conn.DeclareEndToEnd). The error returned wraps it and says
+	// deferred PSK not supplied (Conn.Security().SetJoinSecret), or an Unmanaged first pipe not
+	// declared (Conn.Security().DeclareEndToEnd). The error returned wraps it and says
 	// which of the two, or both, is missing.
 	ErrJoinPending = errors.New("zmux: join pending")
 	// ErrConnectionRefused matches a CONNECTION_REFUSED transport close.
 	ErrConnectionRefused = errors.New("zmux: connection refused")
-	// ErrJoinTimeout identifies a join that exceeded Config.JoinTimeout.
+	// ErrJoinTimeout identifies a join that exceeded Config.Timeouts.JoinTimeout.
 	ErrJoinTimeout = core.ErrJoinTimeout
 	// ErrJoinEvicted identifies an authorized join displaced before confirmation.
 	ErrJoinEvicted = errors.New("zmux: unconfirmed join evicted")
@@ -384,13 +381,16 @@ var (
 	ErrTopologyExcluded = errors.New("zmux: carrier direction temporarily excluded")
 	// ErrJoinRefused is returned by AddPipe when the peer's Reply refused the join.
 	ErrJoinRefused = core.ErrJoinRefused
+	// ErrCarrierIO reports a carrier acquisition, accept or presentation I/O
+	// failure. The original network error is available through errors.As.
+	ErrCarrierIO = errors.New("zmux: carrier I/O failed")
 	// ErrCarrierRefused matches an error by which the server or an
 	// intermediary refused a carrier, such as an HTTP status other than 2xx
 	// or a redirect not followed; a carrier choice counts the try as refused.
 	ErrCarrierRefused = errors.New("zmux: carrier refused")
-	// ErrJoinSecretSet is returned by a second Conn.SetJoinSecret.
+	// ErrJoinSecretSet is returned by a second Conn.Security().SetJoinSecret.
 	ErrJoinSecretSet = errors.New("zmux: join secret already set")
-	// ErrNoExporter is returned by Conn.ExportKeyingMaterial when the
+	// ErrNoExporter is returned by Conn.Security().ExportKeyingMaterial when the
 	// bootstrap carrier has no keying material exporter.
 	ErrNoExporter = errors.New("zmux: the carrier has no keying material exporter")
 	// ErrPipeGone is returned by Pipe methods once the session no longer
@@ -443,7 +443,7 @@ func sessionErr(e *core.SessionError) error {
 	case core.CloseHandshakeTimeout:
 		return &HandshakeTimeoutError{}
 	case core.CloseHandshakeFailed:
-		return &HandshakeFailedError{}
+		return &HandshakeFailedError{Cause: e.Cause}
 	case core.CloseResumeTimeout:
 		return &ResumeTimeoutError{LastPipeErr: e.Cause}
 	case core.ClosePipesLost:
@@ -457,13 +457,10 @@ func apiErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	var se *core.SessionError
-	var st *core.StreamError
-	var tl *core.DatagramTooLargeError
-	switch {
-	case errors.As(err, &se):
+	if se, ok := errors.AsType[*core.SessionError](err); ok {
 		return sessionErr(se)
-	case errors.As(err, &st):
+	}
+	if st, ok := errors.AsType[*core.StreamError](err); ok {
 		switch st.Kind {
 		case core.StreamReset, core.StreamStopped:
 			kind := StreamErrorReset
@@ -483,8 +480,14 @@ func apiErr(err error) error {
 		case core.StreamClosedLocally:
 		}
 		return ErrStreamClosed
-	case errors.As(err, &tl):
+	}
+	if drop, ok := errors.AsType[core.DatagramDroppedError](err); ok {
+		return DatagramDroppedError{Reason: DatagramDropReason(drop.Reason)}
+	}
+	if tl, ok := errors.AsType[*core.DatagramTooLargeError](err); ok {
 		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(tl.Max)}
+	}
+	switch {
 	case errors.Is(err, core.ErrNotNegotiated):
 		return ErrNotNegotiated
 	case errors.Is(err, core.ErrNotEstablished):
@@ -506,3 +509,21 @@ func apiErr(err error) error {
 	}
 	return err
 }
+
+// ErrDrainIncomplete reports that Shutdown could not confirm stream
+// completion and local handoff. Wait reports the terminal session cause.
+var ErrDrainIncomplete = errors.New("zmux: incomplete session drain")
+
+// DrainOutcome describes local handoff, independent of peer consumption.
+type DrainOutcome core.DrainOutcome
+
+const (
+	// DrainPending becomes final when the session ends.
+	DrainPending = DrainOutcome(core.DrainPending)
+	// DrainHandedOff confirms local handoff of reliable output and finishes.
+	DrainHandedOff = DrainOutcome(core.DrainHandedOff)
+	// DrainIncomplete indicates an abandoned stream or unsent output.
+	DrainIncomplete = DrainOutcome(core.DrainIncomplete)
+	// DrainUnknown means the carrier handoff could not be confirmed.
+	DrainUnknown = DrainOutcome(core.DrainUnknown)
+)

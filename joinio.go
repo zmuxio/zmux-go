@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/djylb/timeshim"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/core"
@@ -68,7 +70,7 @@ type RecordPolicyInput struct {
 	// HasExporter reports that the carrier has a keying material exporter.
 	HasExporter bool
 	// Secure reports that the carrier declares the Bound contract
-	// (CarrierSecure).
+	// (adapter.CarrierSecure).
 	Secure bool
 	// IsFirstPipe reports that the carrier is the session's first pipe.
 	IsFirstPipe bool
@@ -122,27 +124,14 @@ const (
 // An error or an unrecognized verdict denies the Join.
 type JoinAuthorizer func(context.Context, JoinAuthorization) (JoinVerdict, error)
 
-// CarrierSecure is implemented by a carrier half whose carrier meets the Bound
-// contract (the carrier protects the records end to end: confidentiality and
-// integrity). An exporter alone is no such declaration.
-type CarrierSecure interface{ CarrierSecure() bool }
-
-// CarrierRecordLimit is implemented by a carrier half that bounds a record's
-// plaintext. It is local and applied beside the peer's max_record_size.
-type CarrierRecordLimit interface{ MaxRecord() int }
-
 // CarrierRecordMode is implemented by the halves of a carrier transform that ran an
 // Establish: the first pipe is then on the secure carrier with this mode, and the
 // session's secret comes from the half's exporter.
 type CarrierRecordMode interface{ RecordMode() RecordMode }
 
-// CarrierPeer is implemented by the halves of a carrier transform that authenticated the
-// peer: its value is the session's host value in place of Decision.Value (AdmittedAs).
-type CarrierPeer interface{ CarrierPeer() any }
-
 func carrierPeer(p PipeIO) any {
 	for _, x := range []any{p.W, p.R} {
-		if s, ok := x.(CarrierPeer); ok {
+		if s, ok := x.(adapter.CarrierPeer); ok {
 			if v := s.CarrierPeer(); v != nil {
 				return v
 			}
@@ -155,7 +144,7 @@ func carrierPeer(p PipeIO) any {
 // needs it on both halves.
 func IsCarrierSecure(p PipeIO) bool {
 	decl := func(x any) bool {
-		s, ok := unprefixed(x).(CarrierSecure)
+		s, ok := unprefixed(x).(adapter.CarrierSecure)
 		return ok && s.CarrierSecure()
 	}
 	if p.Carrier == CarrierSplit {
@@ -176,7 +165,7 @@ func secureFirstMode(p PipeIO) (RecordMode, bool) {
 func carrierRecordLimit(p PipeIO) int {
 	lim := p.MaxRecord
 	for _, x := range []any{p.W, p.R} {
-		if s, ok := x.(CarrierRecordLimit); ok {
+		if s, ok := x.(adapter.CarrierRecordLimit); ok {
 			if n := s.MaxRecord(); n > 0 && (lim == 0 || n < lim) {
 				lim = n
 			}
@@ -605,7 +594,15 @@ func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, admitted
 	defer cancel()
 	stopEnd := context.AfterFunc(c.ctx, cancel) // the session's end ends the handshake
 	defer stopEnd()
-	stopCarrier := sync.OnceValue(interruptOnCancel(ctx, func() { closePipe(p) }))
+	// The confirmation and both cancellation callbacks share one verdict.
+	accepted := sync.OnceValue(func() bool {
+		return ctx.Err() == nil && c.clk.source().Now().Before(deadline)
+	})
+	stopCarrier := interruptOnCancel(ctx, func() {
+		if !accepted() {
+			closePipe(p)
+		}
+	})
 	defer stopCarrier()
 	// The setup owner watches the listener and parent. This bound also
 	// interrupts the provisional carrier during the confirmation handshake.
@@ -692,10 +689,14 @@ func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, admitted
 	out.admitted = admitted
 	out.cancellation = func() error { return wait.cancellation(parent) }
 	held := &heldJoin{out: out, p: p, cancel: cancel}
-	stop := interruptOnCancel(ctx, func() { c.locked(func() { _ = out.settleLocked(ctx.Err()) }) })
+	stop := interruptOnCancel(ctx, func() {
+		if !accepted() {
+			c.locked(func() { _ = out.settleLocked(ctx.Err()) })
+		}
+	})
 	defer stop()
 	err := hostCall(c.cfg.Logger, "authorized join", func() error {
-		return c.confirmHello(ctx, p, pj, admitted, wait, held, out, h, stopCarrier)
+		return c.confirmHello(ctx, p, pj, admitted, wait, held, out, h, accepted)
 	})
 	// The arming context, eviction and confirmation race for one result.
 	// Only a successfully written refusal needs a graceful carrier close.
@@ -716,7 +717,7 @@ func (c *Conn) authorizeHello(ctx context.Context, p PipeIO, authorize JoinAutho
 	if allow := c.cfg.AllowRecordMode; allow != nil {
 		allowed = false
 		info := joinCarrierInfo(p, false)
-		safeLog(c.cfg.Logger, "Config.AllowRecordMode", func() { allowed = allow(info, mode, req.Principal) })
+		safeLog(c.cfg.Logger, "Config.Security.AllowRecordMode", func() { allowed = allow(info, mode, req.Principal) })
 	}
 	if !allowed || mode == RecordSealed && sealedLimitErr(p, sealOverhead(p.Framing)) != nil {
 		return errRejected
@@ -738,7 +739,7 @@ func (c *Conn) authorizeHello(ctx context.Context, p PipeIO, authorize JoinAutho
 	return nil
 }
 
-func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, admitted any, wait *attachment, held *heldJoin, out *joinOutcome, h join.Hello, stopCarrier func() bool) error {
+func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, admitted any, wait *attachment, held *heldJoin, out *joinOutcome, h join.Hello, accepted func() bool) error {
 	flight, err := c.takeReceiveFlight(wait, p.R)
 	if err != nil {
 		return err
@@ -841,6 +842,9 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 			return err
 		}
 	}
+	if !accepted() {
+		return ErrJoinTimeout
+	}
 	result, err := pj.Result()
 	if err != nil {
 		return errRejected
@@ -862,11 +866,6 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 	case !dirIn:
 		pd.end.mutableOptions().Direction = DirectionSendOnly
 	}
-	// The handover: from here p is the session's, so the bound must not
-	// close it any more; one that already did failed the join.
-	if !stopCarrier() {
-		return errRefused
-	}
 	shared := wait.boot.takeShared()
 	startLocked := func() {
 		pd.nest, edge = edge, nil // the pipe's end now drops the edge
@@ -887,9 +886,9 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 		if out.settled {
 			return
 		}
-		if !wait.commitCarrier(ctx, func() bool {
+		if !wait.commitCarrier(out.parent, func() bool {
 			c.s.SetNow(c.clk.now())
-			if reason := out.reasonDueLocked(nil, !c.clk.wall(c.s.Now()).Before(out.deadline)); reason != nil {
+			if reason := out.reasonLocked(nil); reason != nil {
 				out.publishLocked(reason)
 				return false
 			}
@@ -959,7 +958,7 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 	return nil
 }
 
-// beforeActive runs Config.BeforeActive outside the session lock with a
+// beforeActive runs Config.Hooks.BeforeActive outside the session lock with a
 // context that ends with the session or the callback's own bound.
 func (c *Conn) beforeActive(p ActivePoint) error {
 	ctx, cancel := context.WithCancel(c.ctx)
@@ -994,7 +993,7 @@ func (c *Conn) beforeActive(p ActivePoint) error {
 		ctx, stop = timeshim.WithTimeout(ctx, c.clk.source(), d)
 		defer stop()
 	}
-	return hostCall(c.cfg.Logger, "Config.BeforeActive", func() error { return c.cfg.BeforeActive(ctx, p) })
+	return hostCall(c.cfg.Logger, "Config.Hooks.BeforeActive", func() error { return c.cfg.BeforeActive(ctx, p) })
 }
 
 // PairedPipe makes one carrier of two unidirectional ones, the local endpoint's
@@ -1025,23 +1024,6 @@ func (e exportResult) ExportKeyingMaterial(label string, ctx []byte, n int) ([]b
 	return e.r.Export(label, ctx, n)
 }
 
-// RecordSealer seals the records one direction of a carrier sends, one AEAD
-// message per record, with nonces of its own.
-type RecordSealer interface {
-	// Overhead is the bytes Seal adds to a plaintext.
-	Overhead() int
-	// Seal appends the sealed plaintext to dst.
-	Seal(dst, plaintext []byte) ([]byte, error)
-}
-
-// RecordOpener opens the records one direction of a carrier receives, as a
-// RecordSealer of the peer sealed them.
-type RecordOpener interface {
-	// OpenInPlace authenticates a ciphertext and leaves its plaintext in
-	// the first len(ciphertext)-16 bytes. An error invalidates the carrier.
-	OpenInPlace(ciphertext []byte) error
-}
-
 // SealRecords returns p as a carrier of Sealed records: a message carrier
 // with one zmux record in each AEAD message, sealed by s and opened by o.
 // mode is what the carrier reports as its RecordMode and exp its exporter
@@ -1050,8 +1032,9 @@ type RecordOpener interface {
 // implementation of Sealed records, for a Join and for an Establish of the
 // secure carrier. It does not check the carrier's record limit against the
 // Sealed floor: CheckSealedCarrier does, before the handshake.
-func SealRecords(p PipeIO, s RecordSealer, o RecordOpener, mode RecordMode, exp KeyingMaterialExporter) PipeIO {
+func SealRecords(p PipeIO, s adapter.RecordSealer, o adapter.RecordOpener, mode RecordMode, exp adapter.KeyingMaterialExporter) PipeIO {
 	r := &sealedReader{lower: carrierHalves{p.R, p.W}, o: o, msgs: p.Framing == FramingRecords, exp: exp, mode: mode}
+	r.input.TCP, _ = unprefixed(p.R).(*net.TCPConn)
 	w := &sealedWriter{lower: carrierHalves{p.R, p.W}, s: s, msgs: p.Framing == FramingRecords, exp: exp, mode: mode}
 	overhead := p.WriteOverhead + s.Overhead()
 	if p.Framing != FramingRecords {
@@ -1105,13 +1088,21 @@ func sealedLimitErr(p PipeIO, seal int) error {
 }
 
 type sealedReader struct {
+	input carrierio.Input
 	err   error
-	o     RecordOpener
-	exp   KeyingMaterialExporter
+	o     adapter.RecordOpener
+	exp   adapter.KeyingMaterialExporter
 	lower carrierHalves
 	head  [sealedLen]byte
 	msgs  bool
 	mode  RecordMode
+}
+
+func (r *sealedReader) CarrierInput() *carrierio.Input {
+	if r.input.TCP != nil {
+		return &r.input
+	}
+	return carrierio.InputOf(unprefixed(r.lower.R))
 }
 
 func (r *sealedReader) Read(_ []byte) (int, error) { return 0, errors.New("zmux: message carrier") }
@@ -1160,7 +1151,7 @@ func (r *sealedReader) ReadMessage(limit int) (ReceivedMessage, error) {
 		}
 		raw = core.GetRecvBuf(n)
 		ciphertext = raw.B[:n:n]
-		read, err := readSealedBytes(r.lower.R, ciphertext)
+		read, err := r.readSealedBytes(ciphertext)
 		if read < n {
 			return r.failRead(&recordReadError{cause: truncatedCiphertext(err), bytes: uint64(sealedLen + read)})
 		}
@@ -1194,7 +1185,7 @@ func (r *sealedReader) failRead(err error) (ReceivedMessage, error) {
 }
 
 func (r *sealedReader) ciphertextLen(limit int) (int, error) {
-	headed, err := readSealedBytes(r.lower.R, r.head[:])
+	headed, err := r.readSealedBytes(r.head[:])
 	if headed < len(r.head) {
 		if headed != 0 {
 			err = &recordReadError{cause: truncatedCiphertext(err), bytes: uint64(headed)}
@@ -1223,10 +1214,10 @@ func checkCiphertextLen(n, limit int) error {
 
 // readSealedBytes preserves a simultaneous terminal error even when the
 // requested region is full. An unfilled region can never be published.
-func readSealedBytes(r io.Reader, dst []byte) (int, error) {
+func (r *sealedReader) readSealedBytes(dst []byte) (int, error) {
 	read := 0
 	for read < len(dst) {
-		n, err := r.Read(dst[read:])
+		n, err := r.input.Read(r.lower.R, dst[read:])
 		if n < 0 || n > len(dst)-read {
 			return read, errors.New("zmux: invalid carrier read count")
 		}
@@ -1261,8 +1252,8 @@ var sealedScratch = sync.Pool{New: func() any { return new(carrierio.FlatBuffer)
 
 type sealedWriter struct {
 	private   carrierio.FlatBuffer // arbitrary RecordSealers never see another session's scratch
-	s         RecordSealer
-	exp       KeyingMaterialExporter
+	s         adapter.RecordSealer
+	exp       adapter.KeyingMaterialExporter
 	closeErr  error // published by closeOnce
 	writeErr  error // sticky, guarded by mu
 	lower     carrierHalves
@@ -1348,7 +1339,7 @@ func (w *sealedWriter) writeRecords(ms [][]byte, batch *core.Batch, progress fun
 		}
 		*scratch = out[:0]
 		if w.msgs {
-			w.writeErr = w.lower.W.(MessageWriter).WriteMessage(slices.Clip(out))
+			w.writeErr = w.lower.W.(adapter.MessageWriter).WriteMessage(slices.Clip(out))
 			if w.writeErr != nil {
 				return w.writeErr
 			}
@@ -1403,7 +1394,7 @@ func (w *sealedWriter) Close() error {
 // cannot, and whose halves are one connection, is left open: closing W would
 // close the receiving direction too (the rule of halfCloser.shutdownWrite).
 func (w *sealedWriter) CloseWrite() error {
-	if cw, ok := w.lower.W.(CloseWriter); ok {
+	if cw, ok := w.lower.W.(adapter.CloseWriter); ok {
 		return cw.CloseWrite()
 	}
 	if carrierio.SameHalf(unprefixed(w.lower.R), unprefixed(w.lower.W)) {
@@ -1414,7 +1405,7 @@ func (w *sealedWriter) CloseWrite() error {
 
 // Abort aborts the carrier where it can.
 func (w *sealedWriter) Abort(err error) {
-	if a, ok := w.lower.W.(Aborter); ok {
+	if a, ok := w.lower.W.(adapter.Aborter); ok {
 		a.Abort(err)
 	}
 }
@@ -1453,7 +1444,7 @@ func (w *sealedWriter) RecordMode() RecordMode { return w.mode }
 
 // CarrierPeer is the value of an exporter that also knows the peer.
 func (w *sealedWriter) CarrierPeer() any {
-	if p, ok := w.exp.(CarrierPeer); ok {
+	if p, ok := w.exp.(adapter.CarrierPeer); ok {
 		return p.CarrierPeer()
 	}
 	return nil

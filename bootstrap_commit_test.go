@@ -43,9 +43,9 @@ func TestJoinWaitsForBootstrapPublication(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			cfg := mpConfig()
-			cfg.ClockDomain = NewClockDomain(timeshim.Real)
+			cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 			var calls atomic.Int32
-			cfg.SessionPolicy.AuthorizeJoin = func(context.Context, JoinAuthorization) (JoinVerdict, error) {
+			cfg.Multipath.AuthorizeJoin = func(context.Context, JoinAuthorization) (JoinVerdict, error) {
 				calls.Add(1)
 				return JoinPermit, nil
 			}
@@ -57,7 +57,7 @@ func TestJoinWaitsForBootstrapPublication(t *testing.T) {
 			defer release()
 			setup := make(chan error, 1)
 			go func() { setup <- l.HandlePipe(t.Context(), NetPipe(w), PipeHint{}) }()
-			client, err := Client(t.Context(), a, cfg)
+			client, err := Start(t.Context(), NetPipe(a), RoleClient, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -105,7 +105,7 @@ func TestSetupCancelAfterReaderHandoff(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}})
+			l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}})
 			defer func() { _ = l.Close() }()
 			a, b := net.Pipe()
 			defer func() { _ = a.Close() }()
@@ -183,9 +183,9 @@ func (*panicEarlyServer) UsedEarlyData() bool                { panic("early verd
 func (*panicEarlyServer) HandshakeComplete() <-chan struct{} { return closedChan }
 
 func delayedBootstrapListener() *Listener {
-	return mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real), Shaping: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
+	return mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Shaping: ShapingConfig{Shaper: &ShapingPolicy{Factory: func(ShapedPipe) shaping.Shaper {
 		return &fnShaper{caps: shaping.CapPlan, plan: func(_ *shaping.RecordView, p *shaping.RecordPlan) { p.Delay = time.Millisecond }}
-	}}}})
+	}}}}})
 }
 
 // Setup can fail to reserve the reader after selecting a session with a
@@ -254,7 +254,7 @@ func (c *stoppingChannel) ReceiveChannelDatagrams(func([]byte)) func() {
 
 func TestProvisionalDriverOwnsPhysicalCleanup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real), EnableDatagrams: true}})
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true}})
 		defer func() { _ = l.Close() }()
 		a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{})
 		if err != nil {
@@ -307,7 +307,7 @@ func TestSetupCancelBeforeSharedDispatch(t *testing.T) {
 		}
 		synctest.Wait()
 		cs := l.registry.snapshot(false)
-		if len(cs) != 1 || cs[0].ConnectionState().Established || w.writes.Load() != 0 {
+		if len(cs) != 1 || cs[0].Info().Established || w.writes.Load() != 0 {
 			t.Fatal("expected an adopted driver with a delayed plan")
 		}
 		cs[0].cancelSetup()
@@ -327,16 +327,16 @@ func TestSetupCancelBeforeSharedDispatch(t *testing.T) {
 func TestBootstrapEarlyHandleReportsOnlyCommittedFeatures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := mpConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		cfg.EnableDatagrams = true
 		cfg.MaxIncomingStreams = -1
 		early := cfg.Clone()
-		early.ReturnBeforeEstablished = true
+		early.Security.EarlyData.ReturnBeforeEstablished = true
 		a, b := net.Pipe()
 		w := &deliverBeforeReturn{Conn: a, release: make(chan struct{})}
 		release := sync.OnceFunc(func() { close(w.release) })
 		defer release()
-		c, err := Client(t.Context(), w, early)
+		c, err := Start(t.Context(), NetPipe(w), RoleClient, early)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -352,24 +352,24 @@ func TestBootstrapEarlyHandleReportsOnlyCommittedFeatures(t *testing.T) {
 		}
 		defer func() { s.Abort(0, ""); _ = s.Wait() }()
 		synctest.Wait()
-		if st := c.ConnectionState(); st.Established || st.Multipath || st.Resume || st.JoinPending || st.PeerIsZmux || c.SessionBinding() != nil || c.ConnectionStats().PipesActive != 0 {
+		if st := c.Info(); st.Established || st.Multipath || st.Resume || st.JoinPending || st.PeerIsZmux || c.Security().SessionBinding() != nil || c.Stats().PipesActive != 0 {
 			t.Fatalf("premature negotiation results: %+v", st)
 		}
 		if path := c.DatagramPath(); path != (DatagramPath{}) {
 			t.Errorf("premature datagram limits: %+v", path)
 		}
-		provisional, err := c.OpenStream()
+		provisional, err := c.TryOpenBi()
 		if err != nil {
 			t.Fatalf("provisional open: %v", err)
 		}
-		defer provisional.CancelRead(0)
-		defer provisional.CancelWrite(0)
-		st, err := c.OpenUniStream()
+		defer provisional.Stop(0)
+		defer provisional.Reset(0)
+		st, err := c.TryOpenUni()
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer st.CancelWrite(0)
-		if id, err := st.StreamID(); !errors.Is(err, ErrNotEstablished) {
+		defer st.Reset(0)
+		if id, err := st.PinID(); !errors.Is(err, ErrNotEstablished) {
 			t.Errorf("premature stream ID %v, error %v", id, err)
 		}
 		ids := &DuplicateOptions{LocalID: []byte("a"), PeerID: []byte("b")}
@@ -380,14 +380,14 @@ func TestBootstrapEarlyHandleReportsOnlyCommittedFeatures(t *testing.T) {
 		if err := c.waitEstablished(t.Context(), nil); err != nil {
 			t.Fatal(err)
 		}
-		_, err = c.OpenStream()
+		_, err = c.TryOpenBi()
 		if _, ok := errors.AsType[*StreamLimitReachedError](err); !ok {
 			t.Fatalf("opening after credit took effect: %v", err)
 		}
-		if c.DatagramPath().MaxPayload == 0 || testStreamID(t, st) == 0 {
+		if c.DatagramPath().MaxPayload == 0 || testPinID(t, st) == 0 {
 			t.Fatal("missing datagram limits or stream ID")
 		}
-		if st := c.ConnectionState(); !st.Established || !st.Multipath || !st.PeerIsZmux || len(c.SessionBinding()) != 32 || !bytes.Equal(c.SessionBinding(), s.SessionBinding()) || c.ConnectionStats().PipesActive != 1 {
+		if st := c.Info(); !st.Established || !st.Multipath || !st.PeerIsZmux || len(c.Security().SessionBinding()) != 32 || !bytes.Equal(c.Security().SessionBinding(), s.Security().SessionBinding()) || c.Stats().PipesActive != 1 {
 			t.Fatalf("missing negotiation results: %+v", st)
 		}
 	})
@@ -407,7 +407,7 @@ func (c *failedBootstrapChannel) Write(p []byte) (int, error) {
 
 func TestProvisionalDriverRegistrationFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real), EnableDatagrams: true}})
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true}})
 		defer func() { _ = l.Close() }()
 		a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{})
 		if err != nil {
@@ -442,7 +442,7 @@ func TestPublicationRefusalReleasesWaitersBeforeLinger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		l := mustNewListener(&ListenerConfig{Config: &Config{ClockDomain: NewClockDomain(timeshim.Real)}})
+		l := mustNewListener(&ListenerConfig{Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}}})
 		defer func() { _ = l.Close() }()
 		a, b := net.Pipe()
 		defer func() { _ = a.Close() }()
@@ -486,7 +486,7 @@ func TestPublicationRefusalReleasesWaitersBeforeLinger(t *testing.T) {
 // A carrier may finish while the clock's timer callback is still pending.
 func TestBootstrapOuterHandshakeDeadline(t *testing.T) {
 	clk := &skewClock{Fake: timeshim.NewFake(time.Unix(1, 0))}
-	l := mustNewListener(&ListenerConfig{HandshakeTimeout: time.Second, Config: &Config{ClockDomain: NewClockDomain(clk)}})
+	l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{HandshakeTimeout: time.Second}, Config: &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}}})
 	defer func() { _ = l.Close() }()
 	h := &handshakeGate{countingCarrier: newCountingCarrier(), handshake: func(context.Context) error {
 		clk.skew.Store(int64(time.Second))
@@ -496,5 +496,54 @@ func TestBootstrapOuterHandshakeDeadline(t *testing.T) {
 	defer closePipe(p)
 	if _, err := l.carrierHandshake(t.Context(), p, clk.Now().Add(time.Second), nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("outer handshake ended at its deadline: %v", err)
+	}
+}
+
+// Deliver a queued expiry synchronously during timer cleanup.
+type cleanupClock struct{ *timeshim.Fake }
+
+func (c cleanupClock) AfterFunc(d time.Duration, f func()) timeshim.Timer {
+	return cleanupTimer{c.Fake.AfterFunc(d, f), func() { c.Advance(d) }}
+}
+
+type cleanupTimer struct {
+	timeshim.Timer
+	expire func()
+}
+
+func (t cleanupTimer) Stop() bool {
+	t.expire()
+	return t.Timer.Stop()
+}
+
+func TestFirstReadBeforeTimerCleanup(t *testing.T) {
+	clk := cleanupClock{timeshim.NewFake(time.Unix(1, 0))}
+	raw := newCountingCarrier()
+	p := raw.pipe()
+	p.R = io.NopCloser(bytes.NewReader(peerParameters(t)))
+	p = owned(p)
+	defer closePipe(p)
+	first, _, err := readFirstWithin(t.Context(), context.Background(), clk, clk.Now().Add(time.Second), boundHandshake.err(), p, dispatchEstablish, &bootstrap{owner: newAttachment(nil, false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.release()
+}
+
+func TestPeekBeforeTimerCleanup(t *testing.T) {
+	clk := cleanupClock{timeshim.NewFake(time.Unix(1, 0))}
+	cfg := mpConfig()
+	cfg.Runtime.ClockDomain = NewClockDomain(clk)
+	l := mustNewListener(&ListenerConfig{Config: cfg})
+	defer func() { _ = l.Close() }()
+	a, err := l.Adapter().Arrive(loop, loop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Release()
+	p := PipeIO{R: io.NopCloser(bytes.NewReader([]byte("abcd")))}
+	prefix, fired, _, failed := a.peekPipe(t.Context(), p, nil, 4, clk.Now().Add(time.Second), false)
+	if fired || failed || string(prefix) != "abcd" {
+		t.Fatalf("prefix %q, fired %v, failed %v", prefix, fired, failed)
 	}
 }

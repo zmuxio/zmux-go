@@ -15,7 +15,7 @@ var connChannels = streamio.NewDatagramRegistry(0, "quic-channel", func(qc *quic
 	return streamio.SupportsDatagrams(qc.ConnectionState())
 })
 
-// ChannelStreamID is the pipe's QUIC stream ID (zmux.DatagramChannel).
+// ChannelStreamID is the pipe's QUIC stream ID (adapter.DatagramChannel).
 func (q *qStream) ChannelStreamID() (uint64, bool) {
 	_, s := q.cur()
 	return uint64(s.StreamID()), true

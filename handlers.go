@@ -35,7 +35,7 @@ func (c *Conn) handlersLocked() *connHandlers {
 // accept order. Each call runs in its own goroutine, with at most maxConcurrent
 // calls outstanding. The callback owns its stream and may retain it after return. A panic cancels
 // both directions with StreamCancelled. Registration is permanent and excludes
-// AcceptStream. Repeated registration and blocked or later AcceptStream calls
+// AcceptBi. Repeated registration and blocked or later AcceptBi calls
 // return ErrHandlerRegistered. Wait does not wait for callbacks.
 func (c *Conn) HandleStreams(f func(*Stream), maxConcurrent int) error {
 	if !c.ok() {
@@ -47,14 +47,14 @@ func (c *Conn) HandleStreams(f func(*Stream), maxConcurrent int) error {
 	return c.registerStreams(true, maxConcurrent, func(h *handle) {
 		st := newStream(h)
 		if hostCall(c.cfg.Logger, "HandleStreams", func() error { f(st); return nil }) != nil {
-			st.CancelRead(StreamCancelled)
-			st.CancelWrite(StreamCancelled)
+			st.Stop(StreamCancelled)
+			st.Reset(StreamCancelled)
 		}
 	})
 }
 
 // HandleUniStreams is HandleStreams for incoming unidirectional streams. It
-// activates staged uni credit as AcceptUniStream does and excludes that method.
+// activates staged uni credit as AcceptUni does and excludes that method.
 // A panic cancels the read direction with StreamCancelled.
 func (c *Conn) HandleUniStreams(f func(*ReceiveStream), maxConcurrent int) error {
 	if !c.ok() {
@@ -66,7 +66,7 @@ func (c *Conn) HandleUniStreams(f func(*ReceiveStream), maxConcurrent int) error
 	return c.registerStreams(false, maxConcurrent, func(h *handle) {
 		st := newReceiveStream(h)
 		if hostCall(c.cfg.Logger, "HandleUniStreams", func() error { f(st); return nil }) != nil {
-			st.CancelRead(StreamCancelled)
+			st.Stop(StreamCancelled)
 		}
 	})
 }
@@ -90,7 +90,7 @@ func (c *Conn) collectStreamsLocked() (work []func()) {
 	for _, bidi := range [...]bool{true, false} {
 		h := c.handlers.stream(bidi)
 		for h.running < h.limit {
-			st, ok := c.s.AcceptStream(bidi)
+			st, ok := c.s.TryAccept(bidi)
 			if !ok {
 				break
 			}

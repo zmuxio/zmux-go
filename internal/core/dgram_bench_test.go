@@ -25,7 +25,7 @@ func BenchmarkDatagramNative(b *testing.B) {
 	b.SetBytes(int64(len(payload)))
 	b.ResetTimer()
 	for i := range b.N {
-		if err := s.SendDatagram(streams[i%len(streams)], 0, payload); err != nil {
+		if err := s.TrySendDatagram(streams[i%len(streams)], 0, payload, DatagramOptions{}, s.Now()); err != nil {
 			b.Fatal(err)
 		}
 		out, _ = s.PollChannel(p.id, ch.use(), out[:0], s.now)

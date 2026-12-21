@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"weak"
 )
@@ -62,6 +63,7 @@ type Sampler struct {
 	firstDone chan struct{}
 	last      Observation
 	baseline  Readout
+	published atomic.Uint64 // counts the changes of last
 	mu        sync.Mutex
 	inFlight  bool
 }
@@ -83,6 +85,7 @@ func cache(conn *byte, source Source, makeRead func() func() Readout) *Sampler {
 			sampler.read = makeRead()
 			sampler.last = Observation{ID: sampler.last.ID, Source: source}
 			sampler.queriedAt, sampler.baseline = time.Time{}, Readout{}
+			sampler.published.Add(1)
 			sampler.mu.Unlock()
 		}
 		return sampler
@@ -175,22 +178,51 @@ func Cached(s *Sampler) Observation {
 }
 
 func Sample(s *Sampler) Observation {
-	return s.sample(time.Now, func(query func()) { go query() })
+	return s.SampleWith(time.Now, func(query func()) { go query() })
 }
 
-func (s *Sampler) sample(now func() time.Time, start func(func())) Observation {
+// SampleWith is Sample on the caller's clock, with start running the query
+// a refresh needs.
+func (s *Sampler) SampleWith(now func() time.Time, start func(func())) Observation {
+	last, _ := s.refresh(now, start)
+	return last
+}
+
+// Refresh requests a sample like Sample and returns how long to wait before
+// the next request: a caller that keeps the time itself need not ask the
+// sampler in between.
+func Refresh(s *Sampler) time.Duration {
+	return s.RefreshWith(time.Now, func(query func()) { go query() })
+}
+
+// RefreshWith is Refresh with the arguments of SampleWith.
+func (s *Sampler) RefreshWith(now func() time.Time, start func(func())) time.Duration {
+	_, wait := s.refresh(now, start)
+	return wait
+}
+
+// Published changes whenever the observation Cached returns does. Reading it
+// takes no lock.
+func (s *Sampler) Published() uint64 { return s.published.Load() }
+
+func (s *Sampler) refresh(now func() time.Time, start func(func())) (last Observation, wait time.Duration) {
 	s.mu.Lock()
-	last := s.last
-	if s.inFlight || !s.queriedAt.IsZero() && (s.last.Source == SourceWindowsSIOTCPInfo ||
-		s.last.Source == SourceUnknown || now().Sub(s.queriedAt) < time.Second) {
+	last = s.last
+	if s.inFlight || !s.queriedAt.IsZero() && (s.last.Source == SourceWindowsSIOTCPInfo || s.last.Source == SourceUnknown) {
 		s.mu.Unlock()
-		return last
+		return last, time.Second
+	}
+	if !s.queriedAt.IsZero() {
+		if age := now().Sub(s.queriedAt); age < time.Second {
+			s.mu.Unlock()
+			return last, time.Second - max(age, 0)
+		}
 	}
 	s.inFlight = true
 	read, source := s.read, s.last.Source
 	s.mu.Unlock()
 	start(func() { s.query(now, read, source) })
-	return last
+	return last, time.Second
 }
 
 func (s *Sampler) query(now func() time.Time, read func() Readout, source Source) {
@@ -248,6 +280,7 @@ func (s *Sampler) query(now func() time.Time, read func() Readout, source Source
 		s.last.LossVersion++
 	}
 	s.last.At, s.last.Readout = at, next
+	s.published.Add(1)
 }
 
 // Extend a wrap only when a rollback crosses the 32-bit boundary with

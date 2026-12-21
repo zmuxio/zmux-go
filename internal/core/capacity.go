@@ -5,7 +5,7 @@ import (
 	"slices"
 )
 
-// CapacityLimits contains the resolved local limits. Protocol parameters
+// CapacityLimits preserves zero for automatic LocalCarriers. Protocol parameters
 // retain the initial attachment envelope across policy updates.
 type CapacityLimits struct {
 	SteadyAttachments int
@@ -16,9 +16,9 @@ type CapacityLimits struct {
 
 const (
 	DefaultJoinHeadroom = 8
-	// The replay window is twice the envelope. Replay comparisons add
+	// MaxAttachmentEnvelope allows a replay window twice its size. Comparisons add
 	// twice the window to a protocol PipeID.
-	maxAttachmentEnvelope = min(math.MaxInt/2, (1<<62-1)/4)
+	MaxAttachmentEnvelope = min(math.MaxInt/2, (1<<62-1)/4)
 )
 
 func DefaultCapacityLimits() CapacityLimits {
@@ -33,19 +33,16 @@ func (l CapacityLimits) Resolve() (CapacityLimits, bool) {
 	if l.PendingPeerJoins == 0 {
 		l.PendingPeerJoins = DefaultMaxUnconfirmed
 	}
-	if l.LocalCarriers == 0 && l.validEnvelope() {
-		l.LocalCarriers = 2 * l.Envelope()
-	}
 	return l, l.Valid()
 }
 
 func (l CapacityLimits) validEnvelope() bool {
-	return l.SteadyAttachments > 0 && l.SteadyAttachments <= maxAttachmentEnvelope &&
-		l.JoinHeadroom >= 0 && l.JoinHeadroom <= maxAttachmentEnvelope-l.SteadyAttachments
+	return l.SteadyAttachments > 0 && l.SteadyAttachments <= MaxAttachmentEnvelope &&
+		l.JoinHeadroom >= 0 && l.JoinHeadroom <= MaxAttachmentEnvelope-l.SteadyAttachments
 }
 
 func (l CapacityLimits) Valid() bool {
-	return l.validEnvelope() && l.LocalCarriers > 0 && l.PendingPeerJoins > 0
+	return l.validEnvelope() && l.LocalCarriers >= 0 && l.PendingPeerJoins > 0
 }
 
 func (l CapacityLimits) Envelope() int { return l.SteadyAttachments + l.JoinHeadroom }
@@ -60,6 +57,14 @@ type SessionPolicy struct {
 }
 
 func (s *Session) SessionPolicy() SessionPolicy { return s.policy }
+
+// CarrierLimit resolves automatic capacity against the immutable opening envelope.
+func (s *Session) CarrierLimit() int {
+	if n := s.policy.Limits.LocalCarriers; n != 0 {
+		return n
+	}
+	return 2 * s.envelope
+}
 
 func (s *Session) AuthGeneration() uint64 { return s.authGeneration }
 

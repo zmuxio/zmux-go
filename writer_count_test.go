@@ -34,17 +34,17 @@ func TestWriterSamplesOnlyForPublishedWork(t *testing.T) {
 		raw, peer := net.Pipe()
 		w := &countedWriterConn{Conn: raw}
 		clk := timeshim.NewFake(time.Now())
-		cfg := &Config{ClockDomain: NewClockDomain(clk), MaxIdleTimeout: -1}
-		cfg.Liveness.KeepAlivePeriod = -1
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}, Timeouts: Timeouts{MaxIdleTimeout: -1}}
+		cfg.Scheduling.Liveness.KeepAlivePeriod = -1
 		client, server := pair(t, w, peer, cfg, cfg)
-		out, err := client.OpenStreamSync(t.Context())
+		out, err := client.OpenBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := out.Write([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		in, err := server.AcceptStream(t.Context())
+		in, err := server.AcceptBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}

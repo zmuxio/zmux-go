@@ -10,7 +10,7 @@ func (s *Session) CanAcquireCarriers(keys CarrierKeys) bool {
 			needed++
 		}
 	}
-	return needed <= s.policy.Limits.LocalCarriers-s.CarrierCount() || needed == 0
+	return needed <= s.CarrierLimit()-s.CarrierCount() || needed == 0
 }
 
 func (s *Session) AcquireCarriers(keys CarrierKeys) {

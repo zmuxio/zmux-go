@@ -115,7 +115,7 @@ func TestEchoOverTheChannel(t *testing.T) {
 	ready := func(c *zmux.Conn) error {
 		// A reliable echo proves that the server accepted the session and
 		// processed our parameters before we send the first datagram.
-		stream, err := c.OpenStreamSync(ctx)
+		stream, err := c.OpenBi(ctx)
 		if err != nil {
 			return err
 		}

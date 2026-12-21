@@ -188,7 +188,7 @@ func TestAddPipeWaitsAttached(t *testing.T) {
 				if got := <-joined; !errors.Is(got.err, context.Canceled) {
 					t.Fatalf("canceled join returned %v", got.err)
 				}
-				if _, err := e.client.Ping(ctx); err != nil {
+				if _, err := e.client.Observation().Ping(ctx); err != nil {
 					t.Fatalf("session after canceled join: %v", err)
 				}
 				return

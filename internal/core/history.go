@@ -145,6 +145,11 @@ func (q *historyLog) drop(n int) {
 	q.growth.adjust(-freed)
 }
 
+// A minimum page on a prepaid path has no shared charge.
+func (q *historyLog) optional() bool {
+	return q.historyStore != nil && q.growth != nil && (q.base == q.growth || q.pages > 1 || len(q.remap) > 2*fifoPage)
+}
+
 func (q *historyLog) release() {
 	if q.historyStore == nil {
 		return

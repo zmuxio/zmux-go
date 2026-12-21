@@ -85,6 +85,12 @@ func recvClass(n int) *recvBin {
 	return recvBins[i]
 }
 
+// IdleHeader is true only for the reader's private prepaid scratch.
+// A published or separately charged allocation must go through Unref.
+func (b *Buf) IdleHeader() bool {
+	return len(b.B) == RecvIdleSize && b.Refs() == 1 && b.memory.Load() == nil
+}
+
 // GetRecvBuf returns an exclusively held block from the shared receive allocator.
 func GetRecvBuf(n int) *Buf {
 	bin := recvClass(n)

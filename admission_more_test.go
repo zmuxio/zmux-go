@@ -121,7 +121,7 @@ func admitOnce(t *testing.T, adm *Admission, p func() (PipeIO, func()), seen *[]
 		return decide(ctx, info, prefix)
 	}
 	cfg := mpConfig()
-	cfg.ClockDomain = NewClockDomain(timeshim.Real)
+	cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 	lst := mustNewListener(&ListenerConfig{Config: cfg, Admission: adm})
 	defer func() { _ = lst.Close() }()
 	q, peer := p()

@@ -1,5 +1,7 @@
 package core
 
+import "github.com/zmuxio/zmux-go/varint"
+
 // Pacing: which pipes the carrier queue limiter paces, and its inputs
 // from the sends and acknowledgements of a pipe.
 
@@ -164,16 +166,29 @@ func (s *Session) paceAck(p *Pipe, ev *limAck) {
 	}
 }
 
-// paceSent: bytes were handed to p's carrier; the bucket pays for all of
-// them, though only data waits for it.
-func (s *Session) paceSent(p *Pipe, bytes uint64) {
+// paceSent charges one physical write. Only data can borrow future credit.
+func (s *Session) paceSent(p *Pipe, b *Batch) {
 	l := p.out.snd.lim
 	if l == nil {
 		return
 	}
 	pp := s.limParams()
 	srtt, rate := s.srttOf(p), p.out.snd.re.value()
-	l.settle(s.now, bytes, rate, srtt, &pp)
+	l.settle(s.now, 0, rate, srtt, &pp)
+	left := l.tokens - float64(b.pos)
+	if left < 1 {
+		// Control can spend surplus, but must leave the admission byte
+		// alone and cannot change an existing deficit.
+		var paced uint64
+		for i := range b.recs {
+			r := &b.recs[i]
+			if r.paced != 0 {
+				paced += uint64(r.paced) + uint64(varint.SizeVarint(uint64(r.size)))
+			}
+		}
+		left = min(1, l.tokens-float64(paced))
+	}
+	l.tokens = left
 	in := s.limInFlight(p)
 	l.refresh(s.now, in, rate, srtt, &pp)
 	s.trackPace(p, l)

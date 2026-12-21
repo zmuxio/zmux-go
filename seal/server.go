@@ -127,7 +127,7 @@ type ServerConfig struct {
 	// queries other systems waits until the handshake completes (Gate.Commit).
 	AppData AppDataSource
 	// AllowRecordMode is the check of a Hello's mode, with the Establish's Peer as its
-	// peer. nil: only Sealed. Joins have their own check, Config.AllowRecordMode.
+	// peer. nil: only Sealed. Joins have their own check, Config.Security.AllowRecordMode.
 	AllowRecordMode zmux.AllowRecordMode
 	// Shaper is asked for the plan of each handshake message; nil: none. It is
 	// called from concurrent handshakes. The Reply plan covers the whole
@@ -343,7 +343,7 @@ func (c *ServerConfig) wrapPipe(ctx context.Context, p zmux.PipeIO, hint zmux.Pi
 		var err error
 		// A carrier without the Bound contract has no Binding to check it
 		// with, which ends as auth. Its early data never reaches this point
-		// before the carrier is complete (zmux.EarlyServerCarrier).
+		// before the carrier is complete (adapter.EarlyServerCarrier).
 		if binding, err = readBinding(ctx, p, false); err != nil {
 			return reject(fmt.Errorf("%w: %w", errBinding, err))
 		}

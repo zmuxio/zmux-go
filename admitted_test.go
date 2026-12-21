@@ -39,7 +39,7 @@ func TestAdmittedValue(t *testing.T) {
 		go func() { _ = lst.HandlePipe(ctx, NetPipe(b), PipeHint{Admitted: "caller"}) }()
 		return a
 	}
-	cli, err := Client(ctx, carrier(), mpConfig())
+	cli, err := Start(ctx, NetPipe(carrier()), RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestAdmittedValue(t *testing.T) {
 	defer func() { _ = plain.Close() }()
 	a, b := net.Pipe()
 	go func() { _ = plain.HandlePipe(ctx, NetPipe(b), PipeHint{Admitted: "caller"}) }()
-	c2, err := Client(ctx, a, mpConfig())
+	c2, err := Start(ctx, NetPipe(a), RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,9 +1,39 @@
 package zmux
 
 import (
+	"context"
 	"crypto/tls"
 	"io"
+	"net"
+
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 )
+
+// ServeTLS serves a raw listener with TLS. It has the ownership and
+// cancellation rules of Serve. Configure cfg before calling ServeTLS.
+func (l *Listener) ServeTLS(ctx context.Context, ln net.Listener, cfg *tls.Config) error {
+	if !l.ok() || ln == nil {
+		if ln != nil {
+			_ = ln.Close()
+		}
+		return net.ErrClosed
+	}
+	return l.Serve(ctx, tls.NewListener(UnderTLS(ln), cfg))
+}
+
+// UnderTLS places the input observer below a TLS decoder built by the host.
+// Pass plaintext listeners directly to Serve.
+func UnderTLS(ln net.Listener) net.Listener { return tlsBase{ln} }
+
+type tlsBase struct{ net.Listener }
+
+func (l tlsBase) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return c, err
+	}
+	return carrierio.DecoderConn(c), nil
+}
 
 // TLSRecordCarrier is a sending half whose bytes go into a TLS record layer on a byte
 // stream, so that records are aligned to TLS records. A *tls.Conn is one
@@ -20,7 +50,7 @@ func tlsRecords(w io.Writer) bool {
 	return false
 }
 
-// SecureTLS returns c as a carrier that declares the Bound contract (CarrierSecure): the
+// SecureTLS returns c as a carrier that declares the Bound contract (adapter.CarrierSecure): the
 // host states that this TLS connection ends at the peer, with no proxy that terminates it.
 // It is for a connection the host dialled or accepted directly; renegotiation stays off,
 // the default of crypto/tls. The declaration is judged again after the handshake: TLS 1.3,
@@ -32,6 +62,8 @@ func SecureTLS(c *tls.Conn) PipeIO {
 
 type secureTLSConn struct{ *tls.Conn }
 
+func (c *secureTLSConn) CarrierInput() *carrierio.Input { return carrierio.InputOf(c.Conn) }
+
 // CarrierSecure declares the contract; before the handshake it is only the host's word.
 func (c *secureTLSConn) CarrierSecure() bool {
 	st := c.ConnectionState()
@@ -39,7 +71,7 @@ func (c *secureTLSConn) CarrierSecure() bool {
 }
 
 // BoundTLS reports whether a completed TLS handshake can carry the Bound contract
-// (CarrierSecure): TLS 1.3, or TLS 1.2 that did not resume. A missing extended master
+// (adapter.CarrierSecure): TLS 1.3, or TLS 1.2 that did not resume. A missing extended master
 // secret fails the export.
 func BoundTLS(st tls.ConnectionState) bool {
 	return st.HandshakeComplete && (st.Version >= tls.VersionTLS13 || st.Version == tls.VersionTLS12 && !st.DidResume)

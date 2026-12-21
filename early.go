@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/labels"
 	"github.com/zmuxio/zmux-go/internal/wire"
@@ -34,30 +35,13 @@ type EarlyClientCarrier interface {
 	RestartEarly(ctx context.Context) (PipeIO, error)
 }
 
-// EarlyServerCarrier is the optional capability of a server carrier that
-// accepted early data, on the W half: with EarlyData.Replayable, streams
-// that arrived in the carrier's early data report Stream.Replayable.
-//
-// zmux reads nothing of a carrier whose half has HandshakeComplete before
-// that channel is closed (the carrier-handshake completion rule): the carrier holds its early bytes within its own early-data
-// limit until then. A carrier may add HandshakeFailed() <-chan struct{},
-// closed when the handshake can no longer complete, so that the wait ends
-// at once rather than at the listener's HandshakeTimeout, and ReadEarly() bool,
-// which reports whether what the last Read returned arrived before
-// completion; without it only what the first Read returns counts as early
-// data.
-type EarlyServerCarrier interface {
-	UsedEarlyData() bool
-	HandshakeComplete() <-chan struct{}
-}
-
 // handshakeCarrier is a carrier half whose own handshake may still run.
 type handshakeCarrier interface {
 	HandshakeComplete() <-chan struct{}
 }
 
 // earlyReader reports whether the last Read returned early bytes
-// (EarlyServerCarrier).
+// (adapter.EarlyServerCarrier).
 type earlyReader interface {
 	ReadEarly() bool
 }
@@ -194,7 +178,8 @@ func (e *earlyEnd) ended() bool {
 
 // RememberedParameters returns the plain QMux peer's parameters for a
 // later carrier resumption. Store them with that resumption context.
-func (c *Conn) RememberedParameters() []byte {
+func (view Security) RememberedParameters() []byte {
+	c := view.c
 	if !c.ok() {
 		return nil
 	}
@@ -231,8 +216,8 @@ func (c *Conn) watchEarly(p PipeIO, ec EarlyClientCarrier) {
 // earlyIn is the bootstrap carrier of a server whose streams arriving in
 // carrier early data are replayable. The session is marked (CarrierEarlyIn)
 // before the bootstrap reader starts, so no early stream is missed.
-func earlyIn(p PipeIO) (EarlyServerCarrier, bool) {
-	es, ok := p.W.(EarlyServerCarrier)
+func earlyIn(p PipeIO) (adapter.EarlyServerCarrier, bool) {
+	es, ok := p.W.(adapter.EarlyServerCarrier)
 	return es, ok && es.UsedEarlyData()
 }
 

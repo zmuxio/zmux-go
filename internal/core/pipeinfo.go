@@ -336,6 +336,12 @@ func (s *Session) syncUnsent(st *Stream) {
 	}
 	s.conn.preQueued += pre - uint64(sp.preQueued)
 	sp.preQueued = uint16(pre)
+	waiting := s.streamQueues != nil && len(s.roomWaiters) != 0
+	if waiting && cl.held > max(sp.unsentC, uint64(smallHeld)) {
+		if head, _ := s.roomOrder(); head != nil && head.st != st {
+			head.bypassed = true
+		}
+	}
 	if sp.big {
 		s.conn.bigCount--
 	} else {
@@ -346,10 +352,14 @@ func (s *Session) syncUnsent(st *Stream) {
 	} else {
 		s.conn.smallHeld += cl.held
 	}
-	recheck := cl.held < sp.unsentC || sp.big && !sp.wwait
+	recheck := cl.held < sp.unsentC
+	endTurn := waiting && (!sp.wwait || cl.held > sp.unsentC)
 	s.unsent = s.unsent - sp.unsentC + cl.held
 	sp.unsentC, sp.big = cl.held, cl.big
-	if recheck && s.streamQueues != nil && len(s.roomWaiters) != 0 {
+	if endTurn {
+		s.endRoomTurn(st)
+	}
+	if recheck && s.streamQueues != nil && (len(s.roomWaiters) != 0 || len(s.roomWatch) != 0) {
 		s.wakeRoomWaiters()
 	}
 	if st.optional().pkt != nil {
@@ -426,7 +436,7 @@ func (s *Session) StreamInfo(st *Stream) StreamInfo {
 		in.BytesWritten = sp.appWritten
 		if m := sp.mps; s.feat.Multipath {
 			if m != nil {
-				in.BytesAcknowledged = m.acked.total() - m.acked.covered(0, sp.preLen)
+				in.BytesAcknowledged = c.acknowledged + m.acked.total() - m.acked.covered(0, sp.preLen)
 				if m.bind.set {
 					in.Pipe, in.PipeBound = m.bind.pipe, true
 				}
@@ -451,11 +461,18 @@ func (s *Session) StreamInfo(st *Stream) StreamInfo {
 			// Nothing counts before a peer stream's preamble.
 		case r.stopped:
 			in.BytesReceived = r.highest - min64(r.highest, r.preSize)
+		case st.discarded:
+			in.BytesReceived = c.received
 		default:
-			in.BytesReceived = r.arrived.total() - r.arrived.covered(0, r.preSize)
+			in.BytesReceived = st.receivedBytes()
 		}
 	}
 	return in
+}
+
+func (st *Stream) receivedBytes() uint64 {
+	r := &st.rcv
+	return r.arrived.total() - r.arrived.covered(0, r.preSize)
 }
 
 // mulDivCeil is ceil(a x b / d) for d > 0 without overflowing the product;

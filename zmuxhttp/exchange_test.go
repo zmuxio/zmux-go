@@ -115,7 +115,7 @@ func TestHTTPExchangeConfigAuth(t *testing.T) {
 		if _, err := cfg.handler(nil, nil); !errors.Is(err, zmux.ErrInvalidConfig) {
 			t.Fatalf("handler %+v: %v", cfg, err)
 		}
-		if _, err := cfg.exchange(nil, "http://x/").Pipe(context.Background()); !errors.Is(err, zmux.ErrInvalidConfig) {
+		if _, err := cfg.exchange(nil, "http://x/").Dial(context.Background()); !errors.Is(err, zmux.ErrInvalidConfig) {
 			t.Fatalf("pipe %+v: %v", cfg, err)
 		}
 	}
@@ -147,7 +147,7 @@ func newExEnv(t *testing.T, ccfg, scfg *exCfg, front func(origin string) string)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	// ctx ends when this returns: it bounds the setting up only.
-	p, err := ccfg.exchange(&http.Client{Transport: e.tr}, u).Pipe(ctx)
+	p, err := ccfg.exchange(&http.Client{Transport: e.tr}, u).Dial(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,14 +190,14 @@ func (e *exEnv) echoErr(n int, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	go func() {
-		st, err := e.server.AcceptStream(ctx)
+		st, err := e.server.AcceptBi(ctx)
 		if err == nil {
 			_ = st.SetDeadline(time.Now().Add(timeout))
 			_, _ = io.Copy(st, st)
 			_ = st.Close()
 		}
 	}()
-	st, err := e.client.OpenStreamSync(ctx)
+	st, err := e.client.OpenBi(ctx)
 	if err != nil {
 		return err
 	}
@@ -240,7 +240,7 @@ func TestHTTPExchangeEcho(t *testing.T) {
 // that is malformed fails its carrier.
 func TestHTTPExchangeServerRules(t *testing.T) {
 	leakcheck.Check(t)
-	lst := mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), FirstRecordTimeout: 10 * time.Second})
+	lst := mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), Limits: zmux.ListenerLimits{FirstRecordTimeout: 10 * time.Second}})
 	defer func() { _ = lst.Close() }()
 	cfg := &exCfg{PSK: []byte("k"), DownWindow: 4, HoldTime: 50 * time.Millisecond}
 	h := newExHandler(t, lst, nil, cfg)
@@ -359,7 +359,7 @@ func TestHTTPExchangeInterop(t *testing.T) {
 				}
 				go func() {
 					for {
-						st, err := c.AcceptStream(ctx)
+						st, err := c.AcceptBi(ctx)
 						if err != nil {
 							return
 						}
@@ -382,7 +382,7 @@ func TestHTTPExchangeInterop(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		p, err := cfg.exchange(nil, os.Getenv("ZMUX_EXCHANGE_URL")).Pipe(ctx)
+		p, err := cfg.exchange(nil, os.Getenv("ZMUX_EXCHANGE_URL")).Dial(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -391,7 +391,7 @@ func TestHTTPExchangeInterop(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = c.Close() }()
-		st, err := c.OpenStreamSync(ctx)
+		st, err := c.OpenBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -531,7 +531,7 @@ func TestHTTPExchangeBodyLimits(t *testing.T) {
 		defer func() { srv.Close(); _ = h.Close(); _ = lst.Close() }()
 		tr := &http.Transport{}
 		defer tr.CloseIdleConnections()
-		p, err := (&exCfg{UpPieceSize: 2 << 20, Coalesce: -1, AllowInsecure: true, Deadline: time.Second}).exchange(&http.Client{Transport: tr}, srv.URL).Pipe(ctx)
+		p, err := (&exCfg{UpPieceSize: 2 << 20, Coalesce: -1, AllowInsecure: true, Deadline: time.Second}).exchange(&http.Client{Transport: tr}, srv.URL).Dial(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -549,7 +549,7 @@ func TestHTTPExchangeBodyLimits(t *testing.T) {
 		defer srv.Close()
 		tr := &http.Transport{}
 		defer tr.CloseIdleConnections()
-		p, err := (&exCfg{DownPieceSize: 16 << 10, AllowInsecure: true}).exchange(&http.Client{Transport: tr}, srv.URL).Pipe(ctx)
+		p, err := (&exCfg{DownPieceSize: 16 << 10, AllowInsecure: true}).exchange(&http.Client{Transport: tr}, srv.URL).Dial(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -583,7 +583,7 @@ func TestHTTPExchangeSplitTargets(t *testing.T) {
 	tr := &http.Transport{MaxIdleConnsPerHost: 8}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	p, err := (&exCfg{DownURL: down.URL + "/down/{instance}/{nonce}", AllowInsecure: true}).exchange(&http.Client{Transport: tr}, up.URL+"/up/{instance}").Pipe(context.Background())
+	p, err := (&exCfg{DownURL: down.URL + "/down/{instance}/{nonce}", AllowInsecure: true}).exchange(&http.Client{Transport: tr}, up.URL+"/up/{instance}").Dial(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,7 +734,8 @@ func TestHTTPExchangeTruncatedFallback(t *testing.T) {
 // carrier waits for is still taken.
 func TestHTTPExchangeOutOfOrderCost(t *testing.T) {
 	leakcheck.Check(t)
-	lst := mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), FirstRecordTimeout: 10 * time.Second})
+	// The first record stays missing for the whole test, however slow the host.
+	lst := mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), Limits: zmux.ListenerLimits{FirstRecordTimeout: time.Hour}})
 	defer func() { _ = lst.Close() }()
 	h := newExHandler(t, lst, nil, &exCfg{PSK: []byte("k"), UpStoreLimit: 1})
 	defer func() { _ = h.Close() }()
@@ -776,7 +777,7 @@ func TestHTTPExchangeOutOfOrderCost(t *testing.T) {
 func TestHTTPExchangePendingShare(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		leakcheck.Check(t)
-		lst := mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), MaxPendingPerSource: 2, FirstRecordTimeout: 10 * time.Second})
+		lst := mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), Limits: zmux.ListenerLimits{MaxPendingPerSource: 2, FirstRecordTimeout: 10 * time.Second}})
 		defer func() { _ = lst.Close() }()
 		h := newExHandler(t, lst, nil, &exCfg{PSK: []byte("k")})
 		defer func() { _ = h.Close() }()
@@ -935,7 +936,7 @@ func (c *exchangeReadClock) Now() time.Time { return c.Fake.Now().Add(time.Durat
 func TestHTTPExchangeReadDeadlineBeforeWake(t *testing.T) {
 	clk := &exchangeReadClock{Fake: timeshim.NewFake(time.Time{})}
 	cfg := mpConfig()
-	cfg.ClockDomain = zmux.NewClockDomain(clk)
+	cfg.Runtime.ClockDomain = zmux.NewClockDomain(clk)
 	lst := mustNewListener(&zmux.ListenerConfig{Config: cfg})
 	defer func() { _ = lst.Close() }()
 	h := newExHandler(t, lst, nil, &exCfg{PSK: make([]byte, 32)})
@@ -968,7 +969,7 @@ func TestHTTPExchangeReadDeadlineLateTimer(t *testing.T) {
 	leakcheck.Check(t)
 	clk := &lateClock{stopping: make(chan struct{}), release: make(chan struct{})}
 	cfg := mpConfig()
-	cfg.ClockDomain = zmux.NewClockDomain(clk)
+	cfg.Runtime.ClockDomain = zmux.NewClockDomain(clk)
 	lst := mustNewListener(&zmux.ListenerConfig{Config: cfg})
 	defer func() { _ = lst.Close() }()
 	h := newExHandler(t, lst, nil, &exCfg{PSK: make([]byte, 32)})
@@ -1028,7 +1029,7 @@ func TestHTTPExchangeClosedEndsUnreachable(t *testing.T) {
 		answer()
 	}))
 	defer srv.Close()
-	p, err := Exchange{URL: srv.URL, Config: ExchangeConfig{AllowInsecure: true}, Deadline: -1}.Pipe(ctx)
+	p, err := Exchange{URL: srv.URL, Config: ExchangeConfig{AllowInsecure: true}, Deadline: -1}.Dial(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

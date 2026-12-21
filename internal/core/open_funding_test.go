@@ -34,7 +34,7 @@ func TestWindowGrowthLeavesTheNextLocalStreamFunded(t *testing.T) {
 	if room := budget.room(); room < s.openFunding() {
 		t.Fatalf("growth left %d bytes, an open needs %d", room, s.openFunding())
 	}
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatalf("open after growth: %v", err)
 	}
@@ -51,10 +51,10 @@ func TestABidirectionalOpenerRetriesAfterTheBudgetReleases(t *testing.T) {
 	if !budget.TryCharge(other) {
 		t.Fatal("could not take the rest of the budget")
 	}
-	if _, err := s.OpenStream(true); !errors.Is(err, ErrMemoryBudget) {
+	if _, err := s.TryOpen(true, nil, nil); !errors.Is(err, ErrMemoryBudget) {
 		t.Fatalf("open during the shortage: %v", err)
 	}
-	wait := s.WaitOpenMemory()
+	wait := waitOpen(t, s)
 	defer wait.Cancel()
 	released := wait.Done()
 	select {
@@ -72,7 +72,7 @@ func TestABidirectionalOpenerRetriesAfterTheBudgetReleases(t *testing.T) {
 	if budget.TryCharge(1) || !wait.Claim() {
 		t.Fatal("open grant was not locked")
 	}
-	if _, err := s.OpenStream(true); err != nil {
+	if _, err := s.TryOpen(true, nil, nil); err != nil {
 		t.Fatalf("open after the release: %v", err)
 	}
 }
@@ -82,7 +82,7 @@ func TestOpenFundingSurvivesFullBudget(t *testing.T) {
 	s.feat.Preamble = true
 	s.exchange = awaitingLocal
 	s.loc[0].limit = 1
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestFixedSendIndexLifecycle(t *testing.T) {
 	cfg.Budget = b
 	s := admitBudgetSession(t, cfg)
 	before := b.Snapshot()
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil || b.Snapshot().LiveUniqueBacking != before.LiveUniqueBacking+openMinimum {
 		t.Fatal("local open", err, b.Snapshot())
 	}

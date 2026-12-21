@@ -443,7 +443,7 @@ func TestJoinAuthFailedHostilePeer(t *testing.T) {
 	const attempts = 40
 	traced := make(chan Event, attempts)
 	scfg := deferredConfig()
-	scfg.Tracer = &Tracer{Event: func(_ SessionID, ev Event) {
+	scfg.Hooks.Tracer = &Tracer{Event: func(_ SessionID, ev Event) {
 		if ev.Kind == EventJoinAuthFailed {
 			traced <- ev
 		}
@@ -467,7 +467,7 @@ func TestJoinAuthFailedHostilePeer(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("tracer after join %d: %v", i+1, ctx.Err())
 		}
-		if n := e.server.ConnectionStats().JoinAuthFailures; n != uint64(i+1) {
+		if n := e.server.Stats().JoinAuthFailures; n != uint64(i+1) {
 			t.Fatalf("auth failures %d after join %d", n, i+1)
 		}
 	}

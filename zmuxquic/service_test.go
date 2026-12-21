@@ -82,7 +82,11 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 	if _, err := AdoptConn(ctx, l, peer); err == nil {
 		t.Fatal("registered two receivers for one connection")
 	}
-	c, err := Client(ctx, qc, mpConfig())
+	openedPipe, err := OpenPipe(ctx, qc, zmux.OpenRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +156,11 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 	if _, err := AdoptConn(ctx, l, otherPeer); err != nil {
 		t.Fatal(err)
 	}
-	otherClient, err := Client(ctx, other, mpConfig())
+	openedPipe2, err := OpenPipe(ctx, other, zmux.OpenRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherClient, err := zmux.Start(ctx, openedPipe2, zmux.RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +186,7 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	lanes.Wait()
-	if stats := s.PipeStats(); len(stats) != 1 || stats[0].LanesIn < 2 {
+	if stats := s.Observation().PipeStats(); len(stats) != 1 || stats[0].LanesIn < 2 {
 		t.Fatalf("server did not receive authenticated lanes after admission stopped: %+v", stats)
 	}
 	_ = c.Close()

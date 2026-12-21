@@ -32,7 +32,7 @@ func TestDriverPanicClosesSession(t *testing.T) {
 		t.Fatalf("%d of 1 datagram", got)
 	}
 	close(pa.armed)
-	_ = c.SendDatagram([]byte("boom"))
+	_ = c.TrySendDatagram([]byte("boom"), DatagramSendOptions{})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan struct{})

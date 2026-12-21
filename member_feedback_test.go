@@ -26,7 +26,7 @@ func (sc *SessionControl) memberRead(t *testing.T, member MemberID) MemberSnapsh
 func newTestController(t *testing.T, name string, env *mpEnv, cache *CarrierCache) *SessionController {
 	t.Helper()
 	opts := ControllerOptions{Domain: name, ClockDomain: env.client.clk.domain, Candidates: []Candidate{
-		{ID: "repair", CacheKey: "repair", Attachments: testMemberSpec("", Both).Attachments, Kind: CarrierRaw, Open: testMemberOpener(env)},
+		{ID: "repair", CacheKey: "repair", Layout: testMemberSpec("", Both).Attachments, Kind: CarrierRaw, Opener: testMemberOpener(env)},
 	}, Cache: cache}
 	ctl, err := NewSessionController(opts)
 	if err != nil {
@@ -45,16 +45,19 @@ func installTestController(t *testing.T, name string, env *mpEnv, cache *Carrier
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Bootstrap ACKs can still publish RTT and minimum RTT after Manage.
+	// Finish those reads before the caller supplies its own observations.
+	synctest.Wait()
 	return sc
 }
 
 func TestQualityWithdrawalIsFieldSpecific(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, client, server := fakeConfigs(func(cfg *Config) { cfg.MaxIdleTimeout = -1 })
+		clk, client, server := fakeConfigs(func(cfg *Config) { cfg.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		sc := installTestController(t, "withdraw", env, nil)
-		id, err := env.client.MemberOf(0)
+		id, err := env.client.Membership().MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
 		}

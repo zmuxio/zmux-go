@@ -17,7 +17,6 @@ import (
 	"github.com/djylb/timeshim"
 
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
-	"github.com/zmuxio/zmux-go/zmuxtest"
 )
 
 // mpEnv is a listener on TCP (newMPEnv) or in memory (newMemMPEnv, for
@@ -32,8 +31,7 @@ type mpEnv struct {
 }
 
 func mpConfig() *Config {
-	return &Config{SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{PSK: bytes.Repeat([]byte{7}, 32), EndToEnd: true},
-		SchedulerParams: SchedulerParams{Probation: -1}}
+	return &Config{Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{PSK: bytes.Repeat([]byte{7}, 32), EndToEnd: true}}, Scheduling: Scheduling{Probation: -1}}
 }
 
 func newMPEnv(t testing.TB, ccfg, scfg *Config) *mpEnv {
@@ -66,11 +64,11 @@ func newMemMPEnv(t *testing.T, ccfg, scfg *Config) *mpEnv {
 
 func newMemMPEnvOn(t *testing.T, ccfg *Config, lcfg *ListenerConfig) *mpEnv {
 	t.Helper()
-	if ccfg.ClockDomain == nil {
-		ccfg.ClockDomain = NewClockDomain(timeshim.Real)
+	if ccfg.Runtime.ClockDomain == nil {
+		ccfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 	}
-	if lcfg.Config.ClockDomain == nil {
-		lcfg.Config.ClockDomain = ccfg.ClockDomain
+	if lcfg.Config.Runtime.ClockDomain == nil {
+		lcfg.Config.Runtime.ClockDomain = ccfg.Runtime.ClockDomain
 	}
 	ln := netx.NewChanListener(nil, 0)
 	return startMPEnv(t, ccfg, lcfg, ln,
@@ -107,7 +105,7 @@ func startMPEnv(t testing.TB, ccfg *Config, lcfg *ListenerConfig, ln net.Listene
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.client, err = Client(dctx, nc, ccfg)
+	e.client, err = Start(dctx, NetPipe(nc), RoleClient, ccfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,28 +123,6 @@ func startMPEnv(t testing.TB, ccfg *Config, lcfg *ListenerConfig, ln net.Listene
 		cancel()
 	})
 	return e
-}
-
-// addRelayedPipe attaches a client pipe through an in-memory
-// zmuxtest.Relay to e's listener, so a test can script its faults:
-// Blackhole drops its bytes without ending it, CutAll then fails it.
-// Usable in a testing/synctest bubble with newMemMPEnv.
-func (e *mpEnv) addRelayedPipe(t testing.TB, o PipeOptions) (*Pipe, *zmuxtest.Relay) {
-	t.Helper()
-	ln := netx.NewChanListener(nil, 0)
-	rl := zmuxtest.NewRelayOn(ln, e.dial, zmuxtest.RelayOptions{})
-	t.Cleanup(func() { _ = rl.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	nc, err := ln.Dial(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := e.client.AddPipe(ctx, NetPipe(nc), o)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p, rl
 }
 
 func (e *mpEnv) addPipe(t testing.TB, o PipeOptions) *Pipe {
@@ -170,7 +146,7 @@ func TestMultipathTransferAndFailover(t *testing.T) {
 	signalPlaced := sync.OnceFunc(func() { close(placed) })
 	var secondBytes uint64 // only the tracer callback updates it
 	cfg := mpConfig()
-	cfg.Tracer = &Tracer{StreamEvents: true, Event: func(_ SessionID, ev Event) {
+	cfg.Hooks.Tracer = &Tracer{StreamEvents: true, Event: func(_ SessionID, ev Event) {
 		if ev.Kind == EventStreamPlaced && ev.PipeID != 0 {
 			secondBytes += ev.StreamLength
 			if secondBytes >= 1<<16 {
@@ -179,11 +155,13 @@ func TestMultipathTransferAndFailover(t *testing.T) {
 		}
 	}}
 	e := newMPEnv(t, cfg, mpConfig())
-	if st := e.client.ConnectionState(); !st.Multipath {
+	if st := e.client.Info(); !st.Multipath {
 		t.Fatal("multipath not negotiated")
 	}
 	p2 := e.addPipe(t, PipeOptions{})
-	e.client.SetScheduler(SchedulerSpreadRoundRobin())
+	if err := e.client.Tuning().SetScheduler(DirectionSendOnly, SchedulerSpreadRoundRobin()); err != nil {
+		t.Fatal(err)
+	}
 
 	payload := make([]byte, 4<<20)
 	_, _ = rand.Read(payload)
@@ -191,7 +169,7 @@ func TestMultipathTransferAndFailover(t *testing.T) {
 	defer cancel()
 	done := make(chan []byte, 1)
 	go func() {
-		s, err := e.server.AcceptStream(ctx)
+		s, err := e.server.AcceptBi(ctx)
 		if err != nil {
 			done <- nil
 			return
@@ -199,7 +177,7 @@ func TestMultipathTransferAndFailover(t *testing.T) {
 		b, _ := io.ReadAll(s)
 		done <- b
 	}()
-	s, err := e.client.OpenStreamSync(ctx)
+	s, err := e.client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,22 +200,22 @@ func TestMultipathTransferAndFailover(t *testing.T) {
 		t.Fatalf("received %d bytes, want %d intact", len(got), len(payload))
 	}
 	var used int
-	for _, ps := range e.client.PipeStats() {
+	for _, ps := range e.client.Observation().PipeStats() {
 		if ps.BytesSent > 1<<16 {
 			used++
 		}
 	}
 	if used < 1 {
-		t.Fatalf("no pipe carried data: %+v", e.client.PipeStats())
+		t.Fatalf("no pipe carried data: %+v", e.client.Observation().PipeStats())
 	}
 	// The abort is one failure of the two attachments; whatever it
 	// reinjected went again as copies of the stream.
-	cs := e.client.ConnectionStats()
+	cs := e.client.Stats()
 	if cs.PipesAdded != 2 || cs.PipeFailures != 1 || cs.Reinjections > 1 {
 		t.Fatalf("added %d, failures %d, reinjections %d", cs.PipesAdded, cs.PipeFailures, cs.Reinjections)
 	}
 	// What went again earned nothing the second time.
-	if m := e.client.ShapingMeters(); m.EarnedBytes == 0 || m.EarnedBytes+cs.BytesReinjected+cs.BytesRedundant > cs.BytesSent {
+	if m := e.client.Shaping().Meters(); m.EarnedBytes == 0 || m.EarnedBytes+cs.BytesReinjected+cs.BytesRedundant > cs.BytesSent {
 		t.Fatalf("earned %d of %d sent, %d again, %d copies", m.EarnedBytes, cs.BytesSent, cs.BytesReinjected, cs.BytesRedundant)
 	}
 	if st, ok := p2.Stats(); ok && (st.FailureCount != 1 || st.Failure == nil) {
@@ -285,10 +263,10 @@ func TestMultipathEventsAndStats(t *testing.T) {
 	if st := pipeStat(t, p); st.PingsSent == 0 || st.PingsAnswered == 0 || st.PingsAnswered > st.PingsSent {
 		t.Fatalf("probe counters: %+v", st)
 	}
-	if cs := e.client.ConnectionStats(); cs.PipesActive != 2 || cs.PipesAdded != 2 {
+	if cs := e.client.Stats(); cs.PipesActive != 2 || cs.PipesAdded != 2 {
 		t.Fatalf("pipes active %d, added %d, want 2, 2", cs.PipesActive, cs.PipesAdded)
 	}
-	for _, ps := range e.server.PipeStats() {
+	for _, ps := range e.server.Observation().PipeStats() {
 		if ps.PipeID != 0 && ps.Local {
 			t.Fatalf("the acceptor reports the peer's join as its own: %+v", ps)
 		}
@@ -332,7 +310,7 @@ func TestStreamPipeBound(t *testing.T) {
 	e := newMPEnv(t, mpConfig(), mpConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s, err := e.client.OpenStreamSync(ctx)
+	s, err := e.client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +320,7 @@ func TestStreamPipeBound(t *testing.T) {
 	if _, err := s.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	peer, err := e.server.AcceptStream(ctx)
+	peer, err := e.server.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +330,7 @@ func TestStreamPipeBound(t *testing.T) {
 	if st := s.Stats(); !st.PipeBound || st.PipeID != 0 {
 		t.Fatalf("binding after delivery: %+v", st)
 	}
-	s.CancelWrite(0)
+	s.Reset(0)
 }
 
 // TestClearRedundant checks that ClearRedundant hands a stream's
@@ -366,12 +344,12 @@ func TestClearRedundant(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	redundant := func() (n uint64) {
-		for _, ps := range e.client.PipeStats() {
+		for _, ps := range e.client.Observation().PipeStats() {
 			n += ps.BytesRedundant
 		}
 		return n
 	}
-	s, err := e.client.OpenStreamSync(ctx)
+	s, err := e.client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +357,7 @@ func TestClearRedundant(t *testing.T) {
 	s.SetRedundant(false)
 	rs := make(chan *Stream, 1)
 	go func() {
-		r, err := e.server.AcceptStream(ctx)
+		r, err := e.server.AcceptBi(ctx)
 		if err != nil {
 			rs <- nil
 			return
@@ -416,8 +394,8 @@ func TestClearRedundant(t *testing.T) {
 		}
 		exchange(r)
 	}
-	s.CancelWrite(0)
-	r.CancelRead(0)
+	s.Reset(0)
+	r.Stop(0)
 }
 
 // TestPipeStatsAbsentDirection checks the Go form of an absent direction:
@@ -434,7 +412,7 @@ func TestPipeStatsAbsentDirection(t *testing.T) {
 	var peer PipeStats
 	for {
 		var found bool
-		for _, ps := range e.server.PipeStats() {
+		for _, ps := range e.server.Observation().PipeStats() {
 			if ps.PipeID == p.ID() && ps.Inbound == InboundOpen && ps.BytesReceived > 0 {
 				peer, found = ps, true
 			}
@@ -563,7 +541,7 @@ func TestPriorityChangedSource(t *testing.T) {
 	if ev := next(e.server, 6); ev.Source != "peer" {
 		t.Fatalf("the peer's request reported as %q", ev.Source)
 	}
-	for _, ps := range e.server.PipeStats() {
+	for _, ps := range e.server.Observation().PipeStats() {
 		if ps.PipeID == p.ID() && ps.SendPrioritySource != "peer" {
 			t.Fatalf("stats say %q", ps.SendPrioritySource)
 		}

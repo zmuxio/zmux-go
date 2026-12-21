@@ -126,7 +126,11 @@ func (s *Session) fundObservation(cost uint64) bool {
 	if b := s.cfg.Budget; b != nil {
 		b.mu.Lock()
 		// Optional evidence must not consume the next receive turn or writer grant.
-		spare := satAdd(b.writerReserve(), b.turns.peak()+1)
+		if b.waiters != nil || b.over.Load() {
+			b.unlock()
+			return false
+		}
+		spare := b.turns.peak() + 1
 		_, ok := b.reserveLocked(cost, 1, 0, 0, spare)
 		b.unlock()
 		if !ok {

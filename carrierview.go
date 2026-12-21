@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/core"
@@ -26,18 +27,18 @@ import (
 // A view implements every capability of its set whether or not the half it
 // views does; where that half lacks one, the method reports the absence in
 // the capability's own terms: no TLS (a zero ConnectionState), false
-// (CarrierSecure, ReportsFailure, TLSRecords), nil (CarrierConn, PhysicalCarrier,
-// CarrierPeer, HandshakeContext), 0 (MaxRecord: no bound), not known
+// (adapter.CarrierSecure, ReportsFailure, TLSRecords), nil (CarrierConn, PhysicalCarrier,
+// adapter.CarrierPeer, HandshakeContext), 0 (MaxRecord: no bound), not known
 // (Unsent), errors.ErrUnsupported (CloseWrite,
 // ExportKeyingMaterial), a zero CarrierHalfSource (LaneSource), nothing to
 // do (RecordCloseCode, CarrierTaken).
 // Abort closes the connection (below TLS for a TLS connection), and
 // WriteBuffers and WriteMessages write one buffer or message at a time.
-// The framing capabilities (MessageReader, MessageWriter) are a view's
+// The framing capabilities (MessageReader, adapter.MessageWriter) are a view's
 // own, by the carrier's framing. Capabilities that run zmux sessions on
-// a carrier (LaneOpener, DatagramChannel and its optional capabilities,
-// EarlyClientCarrier, EarlyServerCarrier, CarrierRecordMode, RecordSealer,
-// RecordOpener) are not forwarded: a replayed carrier that zmux goes on
+// a carrier (adapter.LaneOpener, adapter.DatagramChannel and its optional capabilities,
+// EarlyClientCarrier, adapter.EarlyServerCarrier, CarrierRecordMode, adapter.RecordSealer,
+// adapter.RecordOpener) are not forwarded: a replayed carrier that zmux goes on
 // with has its own sending half, where they are found, and a taken-over one
 // reaches them through Unwrap, which returns the half under a view.
 // Reading through Unwrap before the replayed bytes were read skips them.
@@ -74,18 +75,20 @@ func (c halfCaps) caps() halfCaps { return c }
 
 func (c halfCaps) viewedHalf() any { return c.h }
 
-// ConnectionState is the viewed half's (ConnectionStater).
+func (c halfCaps) CarrierInput() *carrierio.Input { return carrierio.InputOf(c.h) }
+
+// ConnectionState is the viewed half's (adapter.ConnectionStater).
 func (c halfCaps) ConnectionState() tls.ConnectionState {
-	if s, ok := c.h.(ConnectionStater); ok {
+	if s, ok := c.h.(adapter.ConnectionStater); ok {
 		return s.ConnectionState()
 	}
 	return tls.ConnectionState{}
 }
 
-// HandshakeContext runs the viewed half's handshake (Handshaker); nil at
+// HandshakeContext runs the viewed half's handshake (adapter.Handshaker); nil at
 // once without one.
 func (c halfCaps) HandshakeContext(ctx context.Context) error {
-	if h, ok := c.h.(Handshaker); ok {
+	if h, ok := c.h.(adapter.Handshaker); ok {
 		return h.HandshakeContext(ctx)
 	}
 	return nil
@@ -100,21 +103,21 @@ func (c halfCaps) ExportKeyingMaterial(label string, context []byte, length int)
 	return nil, errors.ErrUnsupported
 }
 
-// CarrierSecure is the viewed half's declaration (CarrierSecure).
+// CarrierSecure is the viewed half's declaration (adapter.CarrierSecure).
 func (c halfCaps) CarrierSecure() bool {
-	s, ok := c.h.(CarrierSecure)
+	s, ok := c.h.(adapter.CarrierSecure)
 	return ok && s.CarrierSecure()
 }
 
-// ReportsFailure is the viewed half's (FailureReporter).
+// ReportsFailure is the viewed half's (adapter.FailureReporter).
 func (c halfCaps) ReportsFailure() bool {
-	f, ok := c.h.(FailureReporter)
+	f, ok := c.h.(adapter.FailureReporter)
 	return ok && f.ReportsFailure()
 }
 
-// CarrierConn is the viewed half's carrier connection (CarrierConner).
+// CarrierConn is the viewed half's carrier connection (adapter.CarrierConner).
 func (c halfCaps) CarrierConn() any {
-	if cc, ok := c.h.(CarrierConner); ok {
+	if cc, ok := c.h.(adapter.CarrierConner); ok {
 		return cc.CarrierConn()
 	}
 	return nil
@@ -135,30 +138,30 @@ func (c halfCaps) RecordCloseCode(code ApplicationErrorCode, reason string) {
 	}
 }
 
-// MaxRecord is the viewed half's record bound (CarrierRecordLimit).
+// MaxRecord is the viewed half's record bound (adapter.CarrierRecordLimit).
 func (c halfCaps) MaxRecord() int {
-	if l, ok := c.h.(CarrierRecordLimit); ok {
+	if l, ok := c.h.(adapter.CarrierRecordLimit); ok {
 		return l.MaxRecord()
 	}
 	return 0
 }
 
-// CarrierPeer is the viewed half's authenticated peer (CarrierPeer).
+// CarrierPeer is the viewed half's authenticated peer (adapter.CarrierPeer).
 func (c halfCaps) CarrierPeer() any {
-	if p, ok := c.h.(CarrierPeer); ok {
+	if p, ok := c.h.(adapter.CarrierPeer); ok {
 		return p.CarrierPeer()
 	}
 	return nil
 }
 
 // CarrierTaken tells the viewed half that the listener took the carrier
-// (CarrierTaker).
+// (adapter.CarrierTaker).
 func (c halfCaps) CarrierTaken() {
 	if c.taken != nil {
 		c.taken()
 		return
 	}
-	if t, ok := c.h.(CarrierTaker); ok {
+	if t, ok := c.h.(adapter.CarrierTaker); ok {
 		t.CarrierTaken()
 	}
 }
@@ -179,21 +182,21 @@ func (c sendCaps) LaneSource() CarrierHalfSource {
 	return CarrierHalfSource{}
 }
 
-// CloseWrite half-closes the viewed half (CloseWriter).
+// CloseWrite half-closes the viewed half (adapter.CloseWriter).
 func (c sendCaps) CloseWrite() error {
-	if cw, ok := c.h.(CloseWriter); ok {
+	if cw, ok := c.h.(adapter.CloseWriter); ok {
 		return cw.CloseWrite()
 	}
 	return errors.ErrUnsupported
 }
 
-// Abort aborts the viewed half (Aborter); without one it closes the
+// Abort aborts the viewed half (adapter.Aborter); without one it closes the
 // connection below TLS for a TLS connection, else the half.
 func (c sendCaps) Abort(cause error) {
 	switch x := c.h.(type) {
-	case Aborter:
+	case adapter.Aborter:
 		x.Abort(cause)
-	case NetConner:
+	case adapter.NetConner:
 		_ = x.NetConn().Close()
 	default:
 		c.o.closeW()
@@ -204,9 +207,9 @@ func (c sendCaps) Abort(cause error) {
 // record layer (TLSRecordCarrier, or a *tls.Conn).
 func (c sendCaps) TLSRecords() bool { return tlsRecords(c.writer()) }
 
-// Unsent is the viewed half's (UnsentReporter).
+// Unsent is the viewed half's (adapter.UnsentReporter).
 func (c sendCaps) Unsent() (uint64, bool) {
-	if u, ok := c.h.(UnsentReporter); ok {
+	if u, ok := c.h.(adapter.UnsentReporter); ok {
 		return u.Unsent()
 	}
 	return 0, false
@@ -224,9 +227,9 @@ func (c sendCaps) CarrierSampler() *carrierstats.Sampler {
 }
 
 // WriteBuffers writes through the viewed half's WriteBuffers
-// (BuffersWriter), else one Write per buffer.
+// (adapter.BuffersWriter), else one Write per buffer.
 func (c sendCaps) WriteBuffers(bufs [][]byte) (int, error) {
-	if b, ok := c.h.(BuffersWriter); ok {
+	if b, ok := c.h.(adapter.BuffersWriter); ok {
 		return b.WriteBuffers(bufs)
 	}
 	n := 0
@@ -412,7 +415,7 @@ func (p *prefixedConn) Close() error { p.o.closeAll(); return nil }
 // NetConn is the connection below the viewed one (as a TLS connection's
 // NetConn), or the viewed connection itself when it names none.
 func (p *prefixedConn) NetConn() net.Conn {
-	if n, ok := p.Conn.(NetConner); ok {
+	if n, ok := p.Conn.(adapter.NetConner); ok {
 		return n.NetConn()
 	}
 	return p.Conn
@@ -554,13 +557,13 @@ func (w *ownedMessageWriter) Write(_ []byte) (int, error) {
 }
 func (w *ownedMessageWriter) Close() error { w.o.closeW(); return nil }
 func (w *ownedMessageWriter) WriteMessage(b []byte) error {
-	return w.h.(MessageWriter).WriteMessage(b)
+	return w.h.(adapter.MessageWriter).WriteMessage(b)
 }
 
 // WriteMessages writes through the half's WriteMessages
-// (MessageBatchWriter), else one WriteMessage per message.
+// (adapter.MessageBatchWriter), else one WriteMessage per message.
 func (w *ownedMessageWriter) WriteMessages(msgs [][]byte) error {
-	if b, ok := w.h.(MessageBatchWriter); ok {
+	if b, ok := w.h.(adapter.MessageBatchWriter); ok {
 		return b.WriteMessages(msgs)
 	}
 	for _, m := range msgs {

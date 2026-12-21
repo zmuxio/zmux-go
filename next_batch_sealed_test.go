@@ -279,10 +279,10 @@ func TestMessageDriverConsumesRecordBeforeEnd(t *testing.T) {
 		}
 		started := make(chan result, 1)
 		go func() {
-			server, err := startServerNoListener(t.Context(), PipeIO{R: peer, W: peer, Framing: FramingRecords}, &Config{})
+			server, err := startServerNoListener(t.Context(), PipeIO{R: peer, W: peer, Framing: FramingRecords}, bubbleConfig())
 			started <- result{server, err}
 		}()
-		client, err := Start(t.Context(), PipeIO{R: reader, W: local, Framing: FramingRecords}, RoleClient, &Config{})
+		client, err := Start(t.Context(), PipeIO{R: reader, W: local, Framing: FramingRecords}, RoleClient, bubbleConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -293,7 +293,7 @@ func TestMessageDriverConsumesRecordBeforeEnd(t *testing.T) {
 		}
 		defer func() { _ = server.conn.Close() }()
 		synctest.Wait()
-		count := client.ConnectionStats().RecordsReceived
+		count := client.Stats().RecordsReceived
 		if count == 0 {
 			t.Fatal("client did not receive the peer's parameters")
 		}
@@ -302,7 +302,7 @@ func TestMessageDriverConsumesRecordBeforeEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if got := client.ConnectionStats().RecordsReceived; got != count+1 {
+		if got := client.Stats().RecordsReceived; got != count+1 {
 			t.Fatalf("records received = %d, want %d", got, count+1)
 		}
 	})

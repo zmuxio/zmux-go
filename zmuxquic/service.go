@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"sync"
 
+	"github.com/zmuxio/zmux-go/carrier"
+
 	"github.com/quic-go/quic-go"
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/internal/labels"
@@ -299,7 +301,7 @@ func acceptLanes(ctx context.Context, qc *quic.Conn, a *zmux.Arrival) {
 			if a != nil {
 				_ = a.HandlePipe(ctx, p, zmux.PipeHint{})
 			} else {
-				_ = zmux.HandleLane(ctx, p)
+				_ = carrier.HandleLane(ctx, p)
 			}
 		})
 	}

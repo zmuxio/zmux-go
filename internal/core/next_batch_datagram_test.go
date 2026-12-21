@@ -14,7 +14,7 @@ func TestNextBatchE1SequenceWidthsAndExhaustion(t *testing.T) {
 	s, p := channelSession(t, ch, true)
 	for _, seq := range []uint64{0, 63, 64, 16383, 16384, 1<<30 - 1, 1 << 30, varint.MaxVarint} {
 		s.dgState().nextSequence = seq
-		if err := s.SendDatagram(nil, 0, []byte("x")); err != nil {
+		if err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if s.dg.nextSequence != seq {
@@ -33,7 +33,7 @@ func TestNextBatchE1SequenceWidthsAndExhaustion(t *testing.T) {
 			t.Fatalf("sequence %d: data %x", seq, f.Data)
 		}
 	}
-	err := s.SendDatagram(nil, 0, []byte("exhausted"))
+	err := s.TrySendDatagram(nil, 0, []byte("exhausted"), DatagramOptions{}, s.Now())
 	if drop, ok := errors.AsType[DatagramDroppedError](err); !ok || drop.Reason != DatagramDropSequenceExhausted || s.MaxDatagramPayload(1) != 0 {
 		t.Fatalf("exhausted sequence space: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestNextBatchE4QueuedDatagramExpiresWithoutWriteOpportunity(t *testing.T) {
 	s, p := channelSession(t, nil, false)
 	s.SetWritable(p.id, 0, false, 0)
 	o := DatagramOptions{DeadlineMode: DatagramDeadlineAfter, TTL: 8 * Millisecond}
-	if err := s.SendDatagramWith(nil, 0, []byte("expires"), o, 0); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("expires"), o, 0); err != nil {
 		t.Fatal(err)
 	}
 	if at := s.NextTimeout(); at != 8*Time(Millisecond) {
@@ -111,7 +111,7 @@ func queueDatagramReplica(t *testing.T) (*Session, *Pipe, *Pipe) {
 	second.out.lanes[0].confirmed = true
 	second.chUse = ChannelUse{Limit: 1000, Room: 1000}
 	opts := DatagramOptions{Copy: DatagramDuplicate, Copies: 2}
-	if err := s.SendDatagramWith(nil, 0, []byte("one"), opts, 0); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("one"), opts, 0); err != nil {
 		t.Fatal(err)
 	}
 	return s, first, second
@@ -158,7 +158,7 @@ func TestDatagramAdmissionDistinguishesDeadlineAndRepresentation(t *testing.T) {
 	s, p := channelSession(t, &testChannel{max: 1200}, true)
 	s.roleKnown = true
 	s.loc[0].limit = 4
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,8 +168,8 @@ func TestDatagramAdmissionDistinguishesDeadlineAndRepresentation(t *testing.T) {
 		t.Fatalf("zero TTL: admission %v, error %v, pinned %v", got, err, st.idSet)
 	}
 	req.Options.TTL = Duration(Never)
-	if got, err := s.AdmitDatagram(req); got != DatagramRefused || !errors.Is(err, ErrInvalid) || st.idSet {
-		t.Fatalf("overflow TTL: admission %v, error %v, pinned %v", got, err, st.idSet)
+	if got, err := req.Options.ResolveDeadline(1); got != Never || err != nil {
+		t.Fatalf("overflow TTL: deadline %v, error %v", got, err)
 	}
 	req.Options = DatagramOptions{Carrier: DatagramRequireNative}
 	req.Representation = CapsuleOnly

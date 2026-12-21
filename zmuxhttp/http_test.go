@@ -58,7 +58,7 @@ func TestServerTCPCarrierSample(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			p, err := Streaming{Client: srv.Client(), URL: srv.URL}.Pipe(ctx, zmux.DirectionBidirectional)
+			p, err := Streaming{Client: srv.Client(), URL: srv.URL}.Dial(ctx, zmux.DirectionBidirectional)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -79,7 +79,7 @@ func TestServerTCPCarrierSample(t *testing.T) {
 				waitDone(t, s)
 			}()
 
-			stats := s.PipeStats()
+			stats := s.Observation().PipeStats()
 			if len(stats) != 1 {
 				t.Fatalf("server pipes = %d, want 1", len(stats))
 			}
@@ -117,9 +117,9 @@ func TestHTTPCarriers(t *testing.T) {
 			var p zmux.PipeIO
 			var err error
 			if mode == "duplex" {
-				p, err = Streaming{Client: srv.Client(), URL: srv.URL, CarrierCredential: auth}.Pipe(ctx, zmux.DirectionBidirectional)
+				p, err = Streaming{Client: srv.Client(), URL: srv.URL, Credential: auth}.Dial(ctx, zmux.DirectionBidirectional)
 			} else {
-				p, err = Split{Client: srv.Client(), URL: srv.URL, CarrierCredential: auth}.Pipe(ctx)
+				p, err = Split{Client: srv.Client(), URL: srv.URL, Credential: auth}.Dial(ctx)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -139,13 +139,13 @@ func TestHTTPCarriers(t *testing.T) {
 				waitDone(t, s)
 			}()
 			go func() {
-				st, err := s.AcceptStream(ctx)
+				st, err := s.AcceptBi(ctx)
 				if err == nil {
 					_, _ = io.Copy(st, st)
 					_ = st.Close()
 				}
 			}()
-			st, err := c.OpenStreamSync(ctx)
+			st, err := c.OpenBi(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,7 +158,11 @@ func TestHTTPCarriers(t *testing.T) {
 			}
 			// A downlink joined over two requests.
 			if mode == "duplex" {
-				if _, err := (Split{Client: srv.Client(), URL: srv.URL, CarrierCredential: auth}).Join(ctx, c, zmux.PipeOptions{Direction: zmux.DirectionReceiveOnly}); err != nil {
+				openedPipe, err := (Split{Client: srv.Client(), URL: srv.URL, Credential: auth}).Dial(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.AddPipe(ctx, openedPipe, zmux.PipeOptions{Direction: zmux.DirectionReceiveOnly}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -175,7 +179,7 @@ func TestHTTPPipeSendOnlyStatus(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p, err := Streaming{Client: srv.Client(), URL: srv.URL}.Pipe(ctx, zmux.DirectionSendOnly)
+	p, err := Streaming{Client: srv.Client(), URL: srv.URL}.Dial(ctx, zmux.DirectionSendOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,8 +259,8 @@ func TestBodyPipe(t *testing.T) {
 func TestSplitJoinHandlerLifetime(t *testing.T) {
 	t.Parallel()
 	scfg, ccfg := atkConfig(), atkConfig()
-	ccfg.HandshakeTimeout = atkHandshake
-	lst := mustNewListener(&zmux.ListenerConfig{Config: scfg, HandshakeTimeout: atkHandshake})
+	ccfg.Timeouts.HandshakeTimeout = atkHandshake
+	lst := mustNewListener(&zmux.ListenerConfig{Config: scfg, Limits: zmux.ListenerLimits{HandshakeTimeout: atkHandshake}})
 	defer func() { _ = lst.Close() }()
 	hh, err := NewHandler(lst, nil)
 	if err != nil {
@@ -276,7 +280,7 @@ func TestSplitJoinHandlerLifetime(t *testing.T) {
 	defer srv.CloseClientConnections()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	p0, err := Streaming{Client: srv.Client(), URL: srv.URL}.Pipe(ctx, zmux.DirectionBidirectional)
+	p0, err := Streaming{Client: srv.Client(), URL: srv.URL}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +297,11 @@ func TestSplitJoinHandlerLifetime(t *testing.T) {
 	mu.Lock()
 	before := len(cancels)
 	mu.Unlock()
-	p, err := Split{Client: srv.Client(), URL: srv.URL}.Join(ctx, c, zmux.PipeOptions{})
+	openedPipe2, err := Split{Client: srv.Client(), URL: srv.URL}.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := c.AddPipe(ctx, openedPipe2, zmux.PipeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +340,7 @@ func settledCall() *httpCall {
 // A send-only joiner can finish its downlink before the origin reads the
 // Confirm on the uplink. Cancel the GET as the origin writes its Reply.
 func TestSplitJoinDownlinkEndsBeforeConfirm(t *testing.T) {
-	lst := mustNewListener(&zmux.ListenerConfig{Config: atkConfig(), HandshakeTimeout: atkHandshake})
+	lst := mustNewListener(&zmux.ListenerConfig{Config: atkConfig(), Limits: zmux.ListenerLimits{HandshakeTimeout: atkHandshake}})
 	defer func() { _ = lst.Close() }()
 	h, err := NewHandler(lst, nil)
 	if err != nil {
@@ -350,12 +358,12 @@ func TestSplitJoinDownlinkEndsBeforeConfirm(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	base, err := (Streaming{Client: srv.Client(), URL: srv.URL}).Pipe(ctx, zmux.DirectionBidirectional)
+	base, err := (Streaming{Client: srv.Client(), URL: srv.URL}).Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ccfg := atkConfig()
-	ccfg.HandshakeTimeout = atkHandshake
+	ccfg.Timeouts.HandshakeTimeout = atkHandshake
 	c, err := zmux.Start(ctx, base, zmux.RoleClient, ccfg)
 	if err != nil {
 		t.Fatal(err)
@@ -366,7 +374,11 @@ func TestSplitJoinDownlinkEndsBeforeConfirm(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close(); waitDone(t, s) }()
-	p, err := (Split{Client: srv.Client(), URL: srv.URL}).Join(ctx, c, zmux.PipeOptions{Direction: zmux.DirectionSendOnly})
+	openedPipe3, err := (Split{Client: srv.Client(), URL: srv.URL}).Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := c.AddPipe(ctx, openedPipe3, zmux.PipeOptions{Direction: zmux.DirectionSendOnly})
 	if err != nil {
 		t.Fatal(err)
 	}

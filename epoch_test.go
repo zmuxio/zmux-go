@@ -16,21 +16,21 @@ func TestEpochAdvanceThenJoin(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
-		sc.EpochPeriod = -1
-		cc.EpochAfterFirstPipe, sc.EpochAfterFirstPipe = SwitchOff, SwitchOff
+		sc.Security.EpochPolicy.Period = -1
+		cc.Security.EpochPolicy.AfterFirstPipe, sc.Security.EpochPolicy.AfterFirstPipe = SwitchOff, SwitchOff
 		e := newMemMPEnv(t, cc, sc)
 		first := e.addPipe(t, PipeOptions{}) // RecordSealed: the exchange's pipe
-		if err := e.client.AdvanceEpoch(); err != nil {
+		if err := e.client.Security().AdvanceEpoch(); err != nil {
 			t.Fatal(err)
 		}
 		waitEpochCommit(t, e.client, e.server)
-		if got := e.client.Epoch(); got != 1 {
+		if got := e.client.Security().Epoch(); got != 1 {
 			t.Fatalf("initiator joins use epoch %d after commit, want 1", got)
 		}
-		before := e.server.ConnectionStats().JoinAuthFailures
+		before := e.server.Stats().JoinAuthFailures
 		// A Join in the new epoch is evidence that the responder can use it.
 		second := e.addPipe(t, PipeOptions{})
-		if got := e.server.Epoch(); got != 1 {
+		if got := e.server.Security().Epoch(); got != 1 {
 			t.Fatalf("responder joins use epoch %d after receiving a new-epoch Join, want 1", got)
 		}
 		for _, tc := range []struct {
@@ -48,17 +48,17 @@ func TestEpochAdvanceThenJoin(t *testing.T) {
 				}
 			}
 		}
-		if got := e.server.ConnectionStats().JoinAuthFailures; got != before {
+		if got := e.server.Stats().JoinAuthFailures; got != before {
 			t.Fatalf("%d join authentication failures after the exchange", got-before)
 		}
 		// The next exchange waits for the retention of epoch 0 (three maximum
 		// join deadlines, the conformance traces cover it); joins go on meanwhile.
-		if err := e.client.AdvanceEpoch(); err != nil {
+		if err := e.client.Security().AdvanceEpoch(); err != nil {
 			t.Fatal(err)
 		}
 		e.addPipe(t, PipeOptions{KeyGroup: 1})
-		if e.client.Epoch() != 1 || e.server.Epoch() != 1 {
-			t.Fatalf("epochs %d %d during the retention", e.client.Epoch(), e.server.Epoch())
+		if e.client.Security().Epoch() != 1 || e.server.Security().Epoch() != 1 {
+			t.Fatalf("epochs %d %d during the retention", e.client.Security().Epoch(), e.server.Security().Epoch())
 		}
 	})
 }
@@ -72,7 +72,7 @@ func TestEpochAfterFirstPipe(t *testing.T) {
 		for _, off := range []bool{false, true} {
 			ccfg, scfg := mpConfig(), mpConfig()
 			if off {
-				ccfg.EpochAfterFirstPipe, scfg.EpochAfterFirstPipe = SwitchOff, SwitchOff
+				ccfg.Security.EpochPolicy.AfterFirstPipe, scfg.Security.EpochPolicy.AfterFirstPipe = SwitchOff, SwitchOff
 			}
 			e := newMemMPEnv(t, ccfg, scfg)
 			e.addPipe(t, PipeOptions{})
@@ -85,8 +85,8 @@ func TestEpochAfterFirstPipe(t *testing.T) {
 				e.addPipe(t, PipeOptions{})
 				want = 1
 			}
-			if e.client.Epoch() != want || e.server.Epoch() != want {
-				t.Fatalf("off=%v: epochs %d %d, want %d", off, e.client.Epoch(), e.server.Epoch(), want)
+			if e.client.Security().Epoch() != want || e.server.Security().Epoch() != want {
+				t.Fatalf("off=%v: epochs %d %d, want %d", off, e.client.Security().Epoch(), e.server.Security().Epoch(), want)
 			}
 		}
 	})
@@ -120,10 +120,10 @@ func TestEpochAfterResume(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ccfg, scfg := mpConfig(), mpConfig()
-				ccfg.EpochAfterFirstPipe, scfg.EpochAfterFirstPipe = SwitchOff, SwitchOff
-				ccfg.ResumeTimeout, scfg.ResumeTimeout = 10*time.Second, 10*time.Second
+				ccfg.Security.EpochPolicy.AfterFirstPipe, scfg.Security.EpochPolicy.AfterFirstPipe = SwitchOff, SwitchOff
+				ccfg.Multipath.ResumeTimeout, scfg.Multipath.ResumeTimeout = 10*time.Second, 10*time.Second
 				if tc.off {
-					ccfg.EpochAfterResume, scfg.EpochAfterResume = SwitchOff, SwitchOff
+					ccfg.Security.EpochPolicy.AfterResume, scfg.Security.EpochPolicy.AfterResume = SwitchOff, SwitchOff
 				}
 				e := newMemMPEnv(t, ccfg, scfg)
 				p := e.addPipe(t, PipeOptions{})
@@ -135,12 +135,12 @@ func TestEpochAfterResume(t *testing.T) {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				if !e.client.ConnectionState().Suspended {
+				if !e.client.Info().Suspended {
 					t.Fatal("loss of both attachments did not suspend the session")
 				}
 				e.addPipe(t, PipeOptions{})
 				synctest.Wait()
-				if e.client.ConnectionState().Suspended {
+				if e.client.Info().Suspended {
 					t.Fatal("confirmed Join did not resume the session")
 				}
 				if !tc.off {
@@ -149,7 +149,7 @@ func TestEpochAfterResume(t *testing.T) {
 					// evidence to switch even before its delayed ACK.
 					e.addPipe(t, PipeOptions{})
 				}
-				if c, s := e.client.Epoch(), e.server.Epoch(); c != tc.want || s != tc.want {
+				if c, s := e.client.Security().Epoch(), e.server.Security().Epoch(); c != tc.want || s != tc.want {
 					t.Fatalf("epochs %d and %d after resumption, want %d", c, s, tc.want)
 				}
 			})
@@ -161,9 +161,9 @@ func TestEpochAfterResume(t *testing.T) {
 func TestIdleWriterEpochExchange(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
-		cc.EpochAfterFirstPipe, sc.EpochAfterFirstPipe = SwitchOff, SwitchOff
-		cc.Liveness = Liveness{ProbeInterval: -1, StandbyProbe: -1}
-		sc.Liveness = cc.Liveness
+		cc.Security.EpochPolicy.AfterFirstPipe, sc.Security.EpochPolicy.AfterFirstPipe = SwitchOff, SwitchOff
+		cc.Scheduling.Liveness = Liveness{ProbeInterval: -1, StandbyProbe: -1}
+		sc.Scheduling.Liveness = cc.Scheduling.Liveness
 		e := newMemMPEnv(t, cc, sc)
 		p := e.addPipe(t, PipeOptions{})
 		synctest.Wait()
@@ -175,12 +175,12 @@ func TestIdleWriterEpochExchange(t *testing.T) {
 			}
 		})
 		start := time.Now()
-		if err := e.client.AdvanceEpoch(); err != nil {
+		if err := e.client.Security().AdvanceEpoch(); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if !time.Now().Equal(start) || e.client.Epoch() != 1 {
-			t.Fatalf("epoch %d after %v", e.client.Epoch(), time.Since(start))
+		if !time.Now().Equal(start) || e.client.Security().Epoch() != 1 {
+			t.Fatalf("epoch %d after %v", e.client.Security().Epoch(), time.Since(start))
 		}
 	})
 }

@@ -10,7 +10,7 @@ import (
 
 func TestServeClosesMissingFirstStream(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1, 0))
-	cfg := &zmux.Config{ClockDomain: zmux.NewClockDomain(clk)} // the default 10s handshake
+	cfg := &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(clk)}} // the default 10s handshake
 	l, addr, client, ctx := serveAdmissionFixture(t, cfg, nil)
 	qc, err := dialLoopback(ctx, addr, client, QUICConfig(nil), false)
 	if err != nil {

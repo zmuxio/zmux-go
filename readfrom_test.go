@@ -26,14 +26,14 @@ func readFromPair(t *testing.T, scfg *Config) (*Stream, *Stream) {
 	c, s := pair(t, a, b, nil, scfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
-	src, err := c.OpenStreamSync(ctx)
+	src, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := src.Write([]byte{0}); err != nil { // makes the stream visible
 		t.Fatal(err)
 	}
-	dst, err := s.AcceptStream(ctx)
+	dst, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestReadFromData(t *testing.T) {
 	for name, mk := range readers {
 		t.Run(name, func(t *testing.T) {
 			// A small window makes ReadFrom wait for stream credit.
-			src, dst := readFromPair(t, &Config{InitialStreamReceiveWindow: 16 << 10})
+			src, dst := readFromPair(t, &Config{Windows: Windows{InitialStreamReceiveWindow: 16 << 10}})
 			want, _ := io.ReadAll(mk())
 			done := make(chan []byte)
 			go func() {
@@ -162,11 +162,11 @@ func TestReadFromInterrupted(t *testing.T) {
 			waitTestSignal(t, entered, "ReadFrom reader")
 			switch tc {
 			case "cancelwrite":
-				src.CancelWrite(7)
+				src.Reset(7)
 			case "close":
 				_ = src.Close()
 			case "stopsending":
-				dst.CancelRead(9)
+				dst.Stop(9)
 				var stop *StreamError
 				if err := waitStreamStop(ctx, src); !errors.As(err, &stop) || !stop.Remote || stop.ErrorCode != 9 {
 					t.Fatalf("STOP_SENDING: %v", err)
@@ -233,14 +233,14 @@ func BenchmarkReadFromTCP(b *testing.B) {
 	a, s := tcpPair(b)
 	c, srv := pair(b, a, s, nil, nil)
 	go func() {
-		st, err := srv.AcceptStream(context.Background())
+		st, err := srv.AcceptBi(context.Background())
 		if err != nil {
 			return
 		}
 		_, _ = io.Copy(io.Discard, st)
 		_ = st.Close()
 	}()
-	st, _ := c.OpenStreamSync(context.Background())
+	st, _ := c.OpenBi(context.Background())
 	chunk := make([]byte, 1<<20)
 	r := bytes.NewReader(chunk)
 	b.SetBytes(int64(len(chunk)))

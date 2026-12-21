@@ -1,3 +1,5 @@
+//go:build zmux_interop
+
 package conformance
 
 import (
@@ -636,7 +638,7 @@ func (r *runner) handshakeFailed(st map[string]any) error {
 		return fmt.Errorf("pipe %v has no pending handshake", st["pipe"])
 	}
 	p.hsPending, p.held = false, nil
-	r.s.CarrierHandshakeFailed(r.now)
+	r.s.CarrierHandshakeFailed(r.now, nil)
 	r.drainEvents()
 	return nil
 }

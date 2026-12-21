@@ -5,6 +5,18 @@ import (
 	"math/bits"
 )
 
+// blockedLimit stores one plus the largest peer report. Zero means unseen,
+// including before the first report of a zero limit. Wire limits fit in 62 bits.
+type blockedLimit uint64
+
+func (b *blockedLimit) repeated(limit uint64) bool {
+	if uint64(*b) > limit {
+		return true
+	}
+	*b = blockedLimit(limit + 1)
+	return false
+}
+
 // connFlow is the session-level flow control.
 type connFlow struct {
 	preQueued uint64
@@ -33,8 +45,8 @@ type connFlow struct {
 	buffered  uint64 // unread buffered bytes
 	turnWait  *BudgetWait
 	held      uint64 // received at or above the cap, credit not released
-	blockSeen uint64 // largest DATA_BLOCKED limit reported
-	peerBlock bool   // DATA_BLOCKED at the current limit received
+	blockSeen blockedLimit
+	peerBlock bool // DATA_BLOCKED at the current limit received
 }
 
 func (c *connFlow) initRecv(w uint64) {
@@ -190,7 +202,7 @@ func (s *Session) nextReceiveCredit() uint64 {
 	return max64(v, c.adv)
 }
 
-func (r *recvPart) blockedAtLimit() bool { return r.blockSeen != 0 && r.blockSeen == r.adv }
+func (r *recvPart) blockedAtLimit() bool { return r.blockSeen == blockedLimit(r.adv+1) }
 
 // streamCreditChanged queues MAX_STREAM_DATA when due.
 func (s *Session) streamCreditChanged(st *Stream) {
@@ -205,6 +217,9 @@ func (s *Session) streamCreditChanged(st *Stream) {
 
 // queueCtl marks a pending control frame of st.
 func (s *Session) queueCtl(st *Stream, bit uint8) {
+	if st.discarded || st.cancelled {
+		return
+	}
 	credit := st.inCtl && st.ctl&ctlMaxStreamData != 0
 	st.ctl |= bit
 	if st.ctlWaits() {

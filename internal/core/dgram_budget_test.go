@@ -126,7 +126,7 @@ func TestDatagramBackingOwnership(t *testing.T) {
 	if !ok || &got[0] != &e.data[0] || &got[0] == &payload[0] || s.datagramMemory.charged() != 0 {
 		t.Fatal("private input did not transfer")
 	}
-	if err := s.SendDatagram(nil, 0, payload); err != nil {
+	if err := s.TrySendDatagram(nil, 0, payload, DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	held := s.datagramMemory.charged()
@@ -152,18 +152,18 @@ func TestPacketSessionProtectedBytes(t *testing.T) {
 	defer s.finishClose()
 	s.cfg.DatagramSendBytes = 1500
 	tryPacket(t, s, st, CapsuleOnly, 1000)
-	_, wait, err := s.WritePacket(DatagramRequest{
+	_, wait, err := s.SendPacket(DatagramRequest{
 		Stream: st, Payload: make([]byte, 100), At: s.now, Representation: CapsuleOnly,
 	}, true)
 	if err != nil || wait == nil {
 		t.Fatalf("blocking capsule: %v, %v", wait, err)
 	}
-	if err := s.SendDatagram(nil, 0, make([]byte, 100)); err != nil {
+	if err := s.TrySendDatagram(nil, 0, make([]byte, 100), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	tryPacket(t, s, st, CapsuleOnly, 200)
 	// Even dropping both eligible entries would leave only 400 bytes.
-	err = s.SendDatagram(nil, 0, make([]byte, 500))
+	err = s.TrySendDatagram(nil, 0, make([]byte, 500), DatagramOptions{}, s.Now())
 	if !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) ||
 		s.dg.sendBytes != 100 || s.dg.capsuleBytes != 1300 || s.PacketStats(st).DroppedOverflow != 0 {
 		t.Fatalf("refusal changed existing entries: %v, %+v", err, s.PacketStats(st))
@@ -189,7 +189,7 @@ func TestPacketSessionProtectedSlots(t *testing.T) {
 	s.cfg.DgramSendQ = 1
 	tryPacket(t, s, st, CapsuleOnly, 1000)
 	tryPacket(t, s, st, CapsuleOnly, 20)
-	if err := s.SendDatagram(nil, 0, []byte{0}); !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) ||
+	if err := s.TrySendDatagram(nil, 0, []byte{0}, DatagramOptions{}, s.Now()); !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) ||
 		s.dg.capsuleCount != 2 || s.datagramSendSlots() != -1 {
 		t.Fatalf("protected slot: %v, %d capsules", err, s.dg.capsuleCount)
 	}
@@ -204,7 +204,7 @@ func TestPacketSessionStreamBeforeGlobalOrder(t *testing.T) {
 	defer s.finishClose()
 	s.cfg.DatagramSendBytes = 1300
 	tryPacket(t, s, st, CapsuleOnly, 1000)
-	if err := s.SendDatagram(nil, 0, make([]byte, 100)); err != nil {
+	if err := s.TrySendDatagram(nil, 0, make([]byte, 100), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	tryPacket(t, s, st, CapsuleOnly, 200)

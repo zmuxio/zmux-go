@@ -50,7 +50,9 @@ func (s *Session) releaseProvisional() {
 		sp.q.release(min64(sp.sent, sp.q.end))
 		s.syncUnsent(st)
 		s.sendChanged(st)
-		if sp.finSent && sp.state == sendDataSent && !sp.reset {
+		if sp.resetSent {
+			s.sendTerminal(st, sendResetRecvd)
+		} else if sp.finSent && sp.state == sendDataSent && !sp.reset {
 			s.sendTerminal(st, sendDataRecvd)
 		}
 	}
@@ -292,10 +294,10 @@ func (s *Session) CarrierHandshakeDone() { s.carrierEarlyIn = false }
 // the session ends with the local reason HANDSHAKE_FAILED. It does nothing
 // once the peer's parameters were processed, which needs a complete
 // carrier.
-func (s *Session) CarrierHandshakeFailed(now Time) {
+func (s *Session) CarrierHandshakeFailed(now Time, cause error) {
 	s.SetNow(now)
 	if s.hasPeer() || s.state >= StateClosing {
 		return
 	}
-	s.closeWith(&SessionError{Kind: CloseHandshakeFailed}, nil)
+	s.closeWith(&SessionError{Kind: CloseHandshakeFailed, Cause: cause}, nil)
 }

@@ -50,7 +50,7 @@ func TestGoroutineLabels(t *testing.T) {
 	}()
 	tr := &Transport{TLSClientConfig: cliTLS}
 	defer func() { _ = tr.Close() }()
-	c, sess, err := Dial(ctx, tr, "https://"+pc.LocalAddr().String()+"/zmux", nil, cfg())
+	c, sess, err := Connect(ctx, tr, "https://"+pc.LocalAddr().String()+"/zmux", DialOptions{Header: nil}, cfg())
 	if err != nil {
 		t.Fatal(err)
 	}

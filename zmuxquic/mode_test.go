@@ -18,7 +18,7 @@ func TestQUICJoinModes(t *testing.T) {
 	}{{zmux.RecordBound, true}, {zmux.RecordSealed, false}} {
 		t.Run(tc.mode.String(), func(t *testing.T) {
 			scfg := mpConfig()
-			scfg.AllowRecordMode = func(_ zmux.RecordPolicyInput, m zmux.RecordMode, _ any) bool { return m == tc.mode }
+			scfg.Security.AllowRecordMode = func(_ zmux.RecordPolicyInput, m zmux.RecordMode, _ any) bool { return m == tc.mode }
 			e := newEnv(t, scfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -58,11 +58,11 @@ func TestQUICJoinModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			echo(t, c, s, 1<<20)
-			if n := len(c.PipeStats()); n != 2 {
+			if n := len(c.Observation().PipeStats()); n != 2 {
 				t.Fatalf("%d pipes", n)
 			}
 			lanes := func() (n uint64) {
-				for _, ps := range c.PipeStats() {
+				for _, ps := range c.Observation().PipeStats() {
 					if ps.PipeID != 0 {
 						n = max(n, ps.LanesOut)
 					}

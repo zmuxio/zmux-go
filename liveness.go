@@ -9,7 +9,7 @@ import (
 )
 
 // Liveness are the settings that judge whether a session and its pipes are
-// alive: Config.Liveness, and Conn.SetLiveness while the session runs. The
+// alive: Config.Scheduling.Liveness, and Conn.Tuning().SetLiveness while the session runs. The
 // zero value of each field is its default and a negative value its off
 // setting where it has one; other values outside a field's range are
 // invalid (ErrInvalidConfig).
@@ -35,7 +35,7 @@ type Liveness struct {
 	// its removal fail it (and the inbound silence of a receive-only pipe
 	// that is not the last one); otherwise at least 1 s, and any larger
 	// value is safe (deadlines saturate). A pipe whose carrier reports its
-	// own failure (FailureReporter, such as StreamPipe) has it off unless
+	// own failure (adapter.FailureReporter, such as StreamPipe) has it off unless
 	// its own PipeLiveness.DeadTimeout is set.
 	DeadTimeout time.Duration
 	// StandbyProbe is the probe interval of standby pipes and of pipes of
@@ -58,19 +58,20 @@ type Liveness struct {
 
 // core validates l and resolves it for the core, zero fields to the
 // defaults.
-func (l *Liveness) core() (core.Liveness, error) {
+func (l *Liveness) core() (core.Liveness, error) { return l.coreAt("Liveness") }
+func (l *Liveness) coreAt(path string) (core.Liveness, error) {
 	d := core.DefaultConfig()
 	cl := d.Liveness()
 	switch {
 	case l.KeepAlivePeriod < 0:
 		cl.KeepAlive = 0
 	case l.KeepAlivePeriod > 0 && l.KeepAlivePeriod < time.Second:
-		return cl, fmt.Errorf("%w: Liveness.KeepAlivePeriod %v below 1 s", ErrInvalidConfig, l.KeepAlivePeriod)
+		return cl, fmt.Errorf("%w: %s.KeepAlivePeriod=%v, use zero, a negative duration or at least 1 s", ErrInvalidConfig, path, l.KeepAlivePeriod)
 	case l.KeepAlivePeriod > 0:
 		cl.KeepAlive = core.Duration(l.KeepAlivePeriod)
 	}
 	pl := PipeLiveness{SuspectFloor: l.SuspectFloor, DeadTimeout: l.DeadTimeout, ProbeInterval: l.ProbeInterval, ProbeJitter: l.ProbeJitter}
-	p, err := pl.core()
+	p, err := pl.coreAt(path)
 	if err != nil {
 		return cl, err
 	}
@@ -80,7 +81,7 @@ func (l *Liveness) core() (core.Liveness, error) {
 	if p.DeadTimeout != 0 {
 		cl.DeadTimeout = p.DeadTimeout
 	}
-	if err := checkProbeInterval(l.StandbyProbe, "Liveness.StandbyProbe"); err != nil {
+	if err := checkProbeInterval(l.StandbyProbe, path+".StandbyProbe"); err != nil {
 		return cl, err
 	}
 	switch {
@@ -108,7 +109,8 @@ func (l *Liveness) core() (core.Liveness, error) {
 // defaults are filled in, a setting that is off is negative (a jitter of
 // 0 and a DeadTimeout that is off included), and a derived DeadTimeout is zero, so that SetLiveness with
 // the result changes nothing.
-func (c *Conn) Liveness() Liveness {
+func (view Tuning) Liveness() Liveness {
+	c := view.c
 	if !c.ok() {
 		return Liveness{}
 	}
@@ -140,7 +142,8 @@ func (c *Conn) Liveness() Liveness {
 // DeadTimeout it turned suspect under. A pipe's own settings
 // (PipeOptions.Liveness, PipeUpdate.Liveness) keep winning; every other
 // pipe, and those joined later, follow the new values. Nothing is sent.
-func (c *Conn) SetLiveness(l Liveness) error {
+func (view Tuning) SetLiveness(l Liveness) error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -162,7 +165,7 @@ type PipeLiveness struct {
 	SuspectFloor time.Duration
 	// DeadTimeout is at least 1 s; a negative value turns stall-based
 	// failure of the pipe off, as for Liveness.DeadTimeout. Zero follows
-	// the carrier (off when it reports its own failure, FailureReporter),
+	// the carrier (off when it reports its own failure, adapter.FailureReporter),
 	// else the session's; a nonzero value overrides both.
 	DeadTimeout time.Duration
 	// ProbeInterval is the probe interval of the pipe while it is idle,
@@ -193,21 +196,19 @@ func (l PipeLiveness) withOverride(override PipeLiveness) PipeLiveness {
 
 // core validates l and resolves it for the core: 0 the session's, a
 // negative interval or DeadTimeout off (-1), a negative jitter 0.
-func (l PipeLiveness) core() (core.PipeLiveness, error) {
+func (l PipeLiveness) core() (core.PipeLiveness, error) { return l.coreAt("PipeLiveness") }
+func (l PipeLiveness) coreAt(path string) (core.PipeLiveness, error) {
 	var cl core.PipeLiveness
-	if l.SuspectFloor < 0 {
-		return cl, fmt.Errorf("%w: negative SuspectFloor", ErrInvalidConfig)
-	}
 	if l.SuspectFloor != 0 && l.SuspectFloor < 50*time.Millisecond {
-		return cl, fmt.Errorf("%w: SuspectFloor below 50 ms", ErrInvalidConfig)
+		return cl, fmt.Errorf("%w: %s.SuspectFloor=%v, use zero or at least 50 ms", ErrInvalidConfig, path, l.SuspectFloor)
 	}
-	if l.DeadTimeout > 0 && l.DeadTimeout < time.Second {
-		return cl, fmt.Errorf("%w: DeadTimeout below 1 s", ErrInvalidConfig)
-	}
-	if err := checkProbeInterval(l.ProbeInterval, "ProbeInterval"); err != nil {
+	if err := checkProbeInterval(l.DeadTimeout, path+".DeadTimeout"); err != nil {
 		return cl, err
 	}
-	if err := checkProbeJitter(l.ProbeJitter, "ProbeJitter"); err != nil {
+	if err := checkProbeInterval(l.ProbeInterval, path+".ProbeInterval"); err != nil {
+		return cl, err
+	}
+	if err := checkProbeJitter(l.ProbeJitter, path+".ProbeJitter"); err != nil {
 		return cl, err
 	}
 	cl.SuspectFloor, cl.DeadTimeout = core.Duration(l.SuspectFloor), core.Duration(max(l.DeadTimeout, -1))
@@ -223,10 +224,11 @@ func (l PipeLiveness) core() (core.PipeLiveness, error) {
 // value at or below the current one leaves that type as it is, so 0
 // raises nothing. While the unidirectional credit is still staged
 // (MaxIncomingUniStreams zero), uni raises the value the first
-// AcceptUniStream or HandleUniStreams moves it to. After GOAWAY no credit is sent. A negative
+// AcceptUni or HandleUniStreams moves it to. After GOAWAY no credit is sent. A negative
 // value, one above MaxStreamCredit or a raise that the listener's memory
 // budget cannot cover returns ErrInvalidConfig and changes neither limit.
-func (c *Conn) RaiseIncomingStreams(bidi, uni int64) error {
+func (view Tuning) RaiseIncomingStreams(bidi, uni int64) error {
+	c := view.c
 	if !c.ok() {
 		return net.ErrClosed
 	}
@@ -242,6 +244,16 @@ func (c *Conn) RaiseIncomingStreams(bidi, uni int64) error {
 }
 
 // PipePathQualityReason is the evidence for EventPipePathQuality.
+//
+// Assign the same nonzero PipeOptions.FateGroup to connections sharing a
+// path, including replacements. Subscribe with Conn.HandleEvents, Conn.NextEvent
+// or a tracer. Quality advice alone does not declare a pipe dead.
+//
+// A healthy sibling or a local stall suggests replacing this connection.
+// When all observed siblings deteriorate, let ETA shift traffic away or
+// set SendStandby if another path is healthy. Wait for more evidence on
+// Unknown. On Restored, cancel pending replacement and clear any standby
+// override made for this episode.
 type PipePathQualityReason uint8
 
 const (

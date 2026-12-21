@@ -30,7 +30,7 @@ func TestUnauthenticatedPanicStalls(t *testing.T) {
 		f := newFixture(t)
 		f.server.Gate = panickyCredential{f.server.Gate}
 		got := make(chan zmux.RejectInfo, 1)
-		l, err := zmux.NewListener(&zmux.ListenerConfig{HandshakeTimeout: stallBound, Config: &zmux.Config{}, WrapPipe: &f.server,
+		l, err := zmux.NewListener(&zmux.ListenerConfig{Limits: zmux.ListenerLimits{HandshakeTimeout: stallBound}, Config: &zmux.Config{}, WrapPipe: &f.server,
 			OnReject: func(i zmux.RejectInfo) zmux.RejectAction { got <- i; return zmux.RejectStall }})
 		if err != nil {
 			t.Fatal(err)
@@ -68,7 +68,7 @@ func TestNoSessionBeforeMessage3(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
 		var selected, held atomic.Bool
-		l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: &f.server,
+		l, err := zmux.NewListener(&zmux.ListenerConfig{Config: bubbleConfig(), WrapPipe: &f.server,
 			SessionConfig: func(_ context.Context, r *zmux.SessionRequest) (*zmux.Config, error) {
 				selected.Store(true)
 				return r.Offered, nil
@@ -95,7 +95,7 @@ func TestNoSessionBeforeMessage3(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c, err := zmux.Start(t.Context(), p, zmux.RoleClient, nil)
+		c, err := zmux.Start(t.Context(), p, zmux.RoleClient, bubbleConfig())
 		if err != nil {
 			t.Fatal(err)
 		}

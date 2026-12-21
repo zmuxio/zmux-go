@@ -5,67 +5,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/labels"
 )
 
-// DatagramChannel is the datagram channel of a pipe's carrier, an optional
-// capability of a PipeIO half: an unreliable datagram
-// service of the carrier besides the reliable stream that is the pipe, such
-// as QUIC DATAGRAM frames on a QUIC connection or the datagrams of a
-// WebTransport session. When both endpoints negotiate it, a session sends
-// a DATAGRAM frame that fits the channel on it instead of in a record, so
-// that a lost carrier packet loses that datagram instead of delaying every
-// later one; nothing changes for the application. A session uses the
-// channel only when it enables datagrams.
-type DatagramChannel interface {
-	// ChannelStreamID returns the Pipe Stream ID that starts the pipe's
-	// channel datagrams: the carrier stream ID of the pipe on channels
-	// shared by the streams of a connection (QUIC, WebTransport); ok is
-	// false on a channel of the pipe's own stream.
-	ChannelStreamID() (id uint64, ok bool)
-	// ChannelDatagramCapacity returns the structural payload limit and
-	// the room available now, both including any Pipe Stream ID. A limit
-	// of zero disables the channel. A negative limit means setup has not
-	// determined the capacity yet. Only the room changes with path MTU.
-	// The driver reads this snapshot outside the session lock.
-	ChannelDatagramCapacity() (limit, room int)
-	// SendChannelDatagram sends one channel datagram. It may block while
-	// the carrier's own queue is full: a goroutine of the pipe calls it,
-	// and the session's datagram queue drops its oldest datagrams
-	// meanwhile. It retains nothing of b once it returns.
-	SendChannelDatagram(b []byte) error
-	// ReceiveChannelDatagrams starts handing the channel datagrams received
-	// for the pipe, Pipe Stream ID removed, to deliver, one call at a time,
-	// until stop is called. deliver takes the argument over: the channel
-	// does not reuse its bytes. It does not wait for the session's lock.
-	// Registration runs outside the session lock, before the first record
-	// can advertise this channel. A shared carrier can register during
-	// classification. It must return promptly. A panic fails the pipe.
-	ReceiveChannelDatagrams(deliver func(frame []byte)) (stop func())
-}
-
-// DatagramDeadlineSender lets a channel apply a deadline while waiting for
-// space to accept a datagram. The deadline uses the session's clock.
-type DatagramDeadlineSender interface {
-	carrierio.DatagramDeadlineSender
-}
-
-// DatagramCapacityNotifier optionally signals invalidation of a channel's
-// capacity snapshot. The channel returned for a generation closes when that
-// generation changes. It must return a new channel after invalidation.
-type DatagramCapacityNotifier interface {
-	carrierio.DatagramCapacityNotifier
-}
-
 // channelOf returns the datagram channel of a carrier, if a half offers
 // one.
-func channelOf(p PipeIO) DatagramChannel {
-	if ch, ok := p.W.(DatagramChannel); ok {
+func channelOf(p PipeIO) adapter.DatagramChannel {
+	if ch, ok := p.W.(adapter.DatagramChannel); ok {
 		return ch
 	}
-	if ch, ok := unprefixed(p.R).(DatagramChannel); ok {
+	if ch, ok := unprefixed(p.R).(adapter.DatagramChannel); ok {
 		return ch
 	}
 	return nil
@@ -89,7 +41,7 @@ type pendingChannel struct {
 	dropped RecordTotals
 }
 
-func (r *pendingChannel) register(ch DatagramChannel, cc *core.Config) error {
+func (r *pendingChannel) register(ch adapter.DatagramChannel, cc *core.Config) error {
 	r.budget, r.limit, r.room = cc.Budget, cc.DgramRecvQ, cc.DgramRecvSize
 	return hostCall(nil, "DatagramChannel.ReceiveChannelDatagrams", func() error {
 		r.stop = ch.ReceiveChannelDatagrams(r.receive)
@@ -163,7 +115,7 @@ func (bp *bootstrap) transferChannel(pd *pipeDrv) {
 
 // Only a carrier with an enabled datagram channel needs this state.
 type pipeChannel struct {
-	ch               DatagramChannel
+	ch               adapter.DatagramChannel
 	pending          *pendingChannel
 	sig              *core.Signal
 	end              chan struct{}

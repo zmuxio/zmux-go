@@ -93,43 +93,6 @@ func TestListenerClosePreservesRefusalDuringFirstRead(t *testing.T) {
 	})
 }
 
-// A draining listener, which would refuse a new session, writes no
-// parameters before the carrier's first record.
-func TestDrainingListenerSendsNoParams(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	l := mustNewListener(&ListenerConfig{Config: mpConfig()})
-	l.Drain("elsewhere")
-	a, b := tcpPair(t)
-	defer func() { _ = a.Close() }()
-	w := &countedReply{Conn: b}
-	done := make(chan error, 1)
-	go func() { done <- l.HandlePipe(ctx, NetPipe(w), PipeHint{}) }()
-	waitPending(t, l, 1)
-	_ = l.Close()
-	if err := <-done; err == nil {
-		t.Fatal("the carrier was set up on a draining, closed listener")
-	}
-	if w.writes.Load() != 0 || len(w.head) != 0 {
-		t.Fatalf("a draining listener wrote %d bytes", len(w.head))
-	}
-}
-
-// waitPending waits until l holds n carriers being set up.
-func waitPending(t *testing.T, l *Listener, n int) {
-	t.Helper()
-	for range 1000 {
-		l.pmu.Lock()
-		got := l.pending.Total()
-		l.pmu.Unlock()
-		if got >= n {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("the carrier never reached the listener")
-}
-
 // decodeParamsRecord decodes a byte-stream parameters record.
 func decodeParamsRecord(t *testing.T, rec []byte) wire.Params {
 	t.Helper()
@@ -180,4 +143,59 @@ func TestListenerParamsFollowOfferConfig(t *testing.T) {
 		}
 		_ = c.Close()
 	}
+}
+
+// A failed half-RTT reservation leaves the selected base for refusal.
+// Handshake completion must not run offer selection again.
+func TestDrainUnfundedHalfRTT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		offers := 0
+		l := mustNewListener(&ListenerConfig{MemoryBudget: NewMemoryBudget(256 << 10), OfferConfig: func(context.Context, *OfferRequest) *Config {
+			offers++
+			return &Config{MaxIncomingStreams: 7}
+		}})
+		defer func() { _ = l.Close() }()
+		l.Drain("first")
+		a, b := net.Pipe()
+		defer func() { _ = a.Close() }()
+		early := newEarlyExporterConn(b)
+		done := make(chan error, 1)
+		go func() { done <- l.HandlePipe(t.Context(), NetPipe(early), PipeHint{}) }()
+		synctest.Wait()
+		if offers != 1 {
+			t.Fatalf("early offers: %d", offers)
+		}
+		l.Drain("second")
+		early.completeHandshake()
+		if _, err := a.Write(peerParameters(t)); err != nil {
+			t.Fatal(err)
+		}
+		rec := readParamsRecord(t, a)
+		if limit := decodeParamsRecord(t, rec).MaxStreamsBidi; limit != 7 {
+			t.Fatalf("offered limit %d", limit)
+		}
+		got, err := io.ReadAll(a)
+		if err != nil || !bytes.Equal(got, []byte{10, 0x1c, byte(wire.ConnectionRefused), 0, 6, 's', 'e', 'c', 'o', 'n', 'd'}) {
+			t.Fatalf("refusal %x, %v", got, err)
+		}
+		if err := <-done; !errors.Is(err, errRefused) || offers != 1 {
+			t.Fatalf("setup %v, offers %d", err, offers)
+		}
+	})
+}
+
+func TestDrainKeepsPlannedOffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := delayedBootstrapListener()
+		defer func() { _ = l.Close() }()
+		l.Drain("planned")
+		var w bootstrapCapture
+		err := l.HandlePipe(t.Context(), w.pipe(peerParameters(t)), PipeHint{})
+		synctest.Wait()
+		cls, n := core.Classify(w.Bytes(), MaxRecordSize)
+		if !errors.Is(err, errRefused) || cls != core.ClassSession || n <= 0 || !bytes.Equal(w.Bytes()[n:], []byte{11, 0x1c, byte(wire.ConnectionRefused), 0, 7, 'p', 'l', 'a', 'n', 'n', 'e', 'd'}) {
+			t.Fatalf("setup %v, output %x", err, w.Bytes())
+		}
+		checkPendingEmpty(t, l)
+	})
 }

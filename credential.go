@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+
+	"github.com/zmuxio/zmux-go/adapter"
 )
 
 // CarrierCredential is what a client presents on a carrier it opens, for the
@@ -13,9 +15,8 @@ import (
 // address and TLS the carrier's completed handshake (nil without TLS);
 // StageHead is set for Header. admit.PrefixAuth is a CarrierCredential.
 //
-// The adapters present it: zmux.Client, Dial and DialTLS take
-// Config.CarrierCredential, as the QUIC, WebSocket and WebTransport dialers of
-// the sub-modules do; zmuxhttp.Streaming and zmuxhttp.Split take one; PresentPipe
+// Dial and DialTLS take DialOptions.Credential. Each adapter presents the
+// credential when opening the carrier. PresentPipe
 // presents it on any other byte-stream pipe. Methods are called
 // concurrently.
 type CarrierCredential interface {
@@ -35,7 +36,8 @@ type CarrierCredential interface {
 // connection is first handshaken (HandshakeContext, bounded by ctx), so
 // that its state can bind the prefix. A binary message carrier sends a
 // prefix as its own message. A carrier decided on its request head instead
-// presents c in the request (Header).
+// presents c in the request (Header). The caller retains ownership on every
+// return. An incomplete handshake prevents presentation, even for a custom credential.
 func PresentPipe(ctx context.Context, p PipeIO, c CarrierCredential) error {
 	if c == nil {
 		return nil
@@ -43,14 +45,20 @@ func PresentPipe(ctx context.Context, p PipeIO, c CarrierCredential) error {
 	if p.W == nil {
 		return fmt.Errorf("%w: a credential prefix needs a write half", ErrInvalidConfig)
 	}
-	if h, ok := p.W.(interface{ HandshakeContext(context.Context) error }); ok {
+	if err := p.validate(); err != nil {
+		return err
+	}
+	if h, ok := p.W.(adapter.Handshaker); ok {
 		if err := h.HandshakeContext(ctx); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrHandshakeFailed, err)
 		}
 	}
 	info := &CarrierInfo{Framing: p.Framing}
-	if ep, ok := p.W.(EarlyClientCarrier); ok {
-		info.EarlyData = ep.SendsEarlyData()
+	if carrierHandshakeIncomplete(p) {
+		return ErrHandshakeFailed
+	}
+	if ep, ok := p.W.(interface{ SendsEarlyData() bool }); ok && ep.SendsEarlyData() {
+		return ErrHandshakeFailed
 	}
 	if cs, ok := TerminatedTLS(p); ok {
 		info.TLS = &cs
@@ -66,15 +74,11 @@ func PresentPipe(ctx context.Context, p PipeIO, c CarrierCredential) error {
 		return nil
 	}
 	if p.Framing == FramingRecords {
-		w, ok := p.W.(MessageWriter)
-		if !ok {
-			return fmt.Errorf("%w: a binary credential prefix needs a message writer", ErrInvalidConfig)
-		}
-		return w.WriteMessage(b)
+		return carrierIOError(p.W.(adapter.MessageWriter).WriteMessage(b))
 	}
 	n, err := p.W.Write(b)
 	if err == nil && n != len(b) {
-		return io.ErrShortWrite
+		return carrierIOError(io.ErrShortWrite)
 	}
-	return err
+	return carrierIOError(err)
 }

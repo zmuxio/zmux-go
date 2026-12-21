@@ -22,11 +22,11 @@ func TestChunkRelayWithoutCopy(t *testing.T) {
 	defer cancel()
 	// c1 -> s1 relays -> c2 -> s2.
 	go func() {
-		in, err := s1.AcceptStream(ctx)
+		in, err := s1.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
-		out, err := c2.OpenStreamSync(ctx)
+		out, err := c2.OpenBi(ctx)
 		if err != nil {
 			return
 		}
@@ -45,7 +45,7 @@ func TestChunkRelayWithoutCopy(t *testing.T) {
 			}
 		}
 	}()
-	src, err := c1.OpenStreamSync(ctx)
+	src, err := c1.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestChunkRelayWithoutCopy(t *testing.T) {
 		_, _ = src.Write(msg)
 		_ = src.Close()
 	}()
-	dst, err := s2.AcceptStream(ctx)
+	dst, err := s2.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,10 +74,10 @@ func TestChunkRelayWithoutCopy(t *testing.T) {
 func TestPreambleAndCapacity(t *testing.T) {
 	leakcheck.Check(t)
 	a, b := tcpPair(t)
-	c, s := pair(t, a, b, nil, &Config{InitialStreamReceiveWindow: 16 << 10})
+	c, s := pair(t, a, b, nil, &Config{Windows: Windows{InitialStreamReceiveWindow: 16 << 10}})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestPreambleAndCapacity(t *testing.T) {
 	if _, err := st.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	ss, err := s.AcceptStream(ctx)
+	ss, err := s.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

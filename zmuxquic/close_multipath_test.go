@@ -33,8 +33,8 @@ func multipathCloseOnce(t *testing.T) int {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	e := newEnv(t, &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 8}}, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32)}})
-	client, err := Dial(ctx, e.ln.Addr().String(), e.cli, nil, &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 8}}, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32)}})
+	e := newEnv(t, &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 8, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32)}}})
+	client, err := Connect(ctx, e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 8, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func multipathCloseOnce(t *testing.T) int {
 	}
 	got := make(chan int, 1)
 	go func() {
-		in, err := client.AcceptStream(ctx)
+		in, err := client.AcceptBi(ctx)
 		if err != nil {
 			got <- -1
 			return
@@ -52,7 +52,7 @@ func multipathCloseOnce(t *testing.T) int {
 		b, _ := io.ReadAll(in)
 		got <- len(b)
 	}()
-	st, err := server.OpenStreamSync(ctx)
+	st, err := server.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

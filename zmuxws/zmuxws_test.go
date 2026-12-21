@@ -18,16 +18,19 @@ import (
 	"time"
 
 	"github.com/djylb/netx/wsconn"
+	"github.com/djylb/netx/wsconn/wshttp"
 	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/admit"
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/prefixtest"
 	"github.com/zmuxio/zmux-go/internal/teststream"
 	"github.com/zmuxio/zmux-go/zmuxhttp"
 )
 
 func mpConfig() *zmux.Config {
-	return &zmux.Config{SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32), EndToEnd: true}}
+	return &zmux.Config{Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{PSK: bytes.Repeat([]byte{7}, 32), EndToEnd: true}}}
 }
 
 func testContext(t *testing.T) context.Context {
@@ -93,7 +96,7 @@ func echo(t *testing.T, ctx context.Context, c, s *zmux.Conn, n int) {
 	t.Helper()
 	msg := make([]byte, n)
 	_, _ = rand.Read(msg)
-	teststream.Echo(t, ctx, c.OpenStreamSync, s.AcceptStream, msg)
+	teststream.Echo(t, ctx, c.OpenBi, s.AcceptBi, msg)
 }
 
 func closeBoth(c, s *zmux.Conn) {
@@ -103,11 +106,64 @@ func closeBoth(c, s *zmux.Conn) {
 	_ = s.Wait()
 }
 
+func TestUpgradeWireReader(t *testing.T) {
+	accepted := make(chan zmux.PipeIO, 1)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := &upgradeWriter{ResponseWriter: w}
+		conn, err := wshttp.Upgrade(up, r, &wsconn.ServerOptions{Subprotocols: []string{zmux.DefaultALPN}})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		accepted <- pipe(conn, nil, up.input)
+	}))
+	defer s.Close()
+	cli, err := Dial(t.Context(), "ws"+strings.TrimPrefix(s.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := <-accepted
+	defer cli.R.(*carrier).Abort(nil)
+	defer srv.R.(*carrier).Abort(nil)
+	for _, p := range []zmux.PipeIO{srv, cli} {
+		c := p.R.(*carrier)
+		input := carrierio.InputOf(c)
+		if input == nil || input.TCP != c.CarrierConn() {
+			t.Fatal("upgrade lost the socket identity or input observer")
+		}
+		if c == srv.R && input.TCP != c.c.NetConn() {
+			t.Fatal("upgrade wrapped the server write side")
+		}
+	}
+	for _, pair := range [][2]zmux.PipeIO{{cli, srv}, {srv, cli}} {
+		write, read := pair[0].W.(*carrier), pair[1].R.(*carrier)
+		observed := false
+		before := func(uint64) { observed = true }
+		read.input.Next.Store(&before)
+		if err := write.WriteMessage([]byte("frame")); err != nil {
+			t.Fatal(err)
+		}
+		m, err := read.ReadMessage(128)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(m.Bytes())
+		m.Release()
+		if !observed || got != "frame" {
+			t.Fatal("frame bypassed the observer")
+		}
+	}
+}
+
 func TestSession(t *testing.T) {
 	ctx := testContext(t)
 	l := mustNewListener(&zmux.ListenerConfig{Config: mpConfig()})
 	u := server(t, l, nil)
-	c, err := Dial(ctx, u+"/zmux", nil, mpConfig())
+	openedPipe, err := Dial(ctx, u+"/zmux", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +174,7 @@ func TestSession(t *testing.T) {
 	echo(t, ctx, c, s, 1<<20)
 
 	// A second pipe.
-	p, err := DialPipe(ctx, u+"/zmux", nil)
+	p, err := Dial(ctx, u+"/zmux", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +191,7 @@ func TestSession(t *testing.T) {
 
 // wss://, with TLS over the default dialer and over the application's,
 // admitted by a token bound to the TLS connection: Dial presents
-// Config.CarrierCredential, DialPipe DialOptions.CarrierCredential for a join.
+// Config.Credential, Dial DialOptions.Credential for a join.
 func TestTLS(t *testing.T) {
 	ctx := testContext(t)
 	auth, v, id := prefixtest.New(t, admit.PrefixCarrierOptions{BindTLS: true}, zmux.VerdictFallback)
@@ -145,7 +201,9 @@ func TestTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewTLSServer(h)
+	srv := httptest.NewUnstartedServer(h)
+	srv.Listener = zmux.UnderTLS(srv.Listener)
+	srv.StartTLS()
 	t.Cleanup(func() {
 		_ = l.Close()
 		srv.Close()
@@ -154,13 +212,17 @@ func TestTLS(t *testing.T) {
 	roots.AddCert(srv.Certificate())
 	u := "wss" + strings.TrimPrefix(srv.URL, "https")
 	cfg := mpConfig()
-	cfg.CarrierCredential = auth
+
 	for _, d := range []*net.Dialer{nil, {}} {
-		o := &DialOptions{TLSConfig: &tls.Config{RootCAs: roots, ServerName: "example.com"}}
+		o := &DialOptions{Credential: auth, TLSConfig: &tls.Config{RootCAs: roots, ServerName: "example.com"}}
 		if d != nil {
 			o.Dialer = d
 		}
-		c, err := Dial(ctx, u, o, cfg)
+		openedPipe2, err := Dial(ctx, u, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := zmux.Start(ctx, openedPipe2, zmux.RoleClient, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,27 +234,31 @@ func TestTLS(t *testing.T) {
 			t.Fatalf("bound principal = %x, %v", got, ok)
 		}
 		jo := *o
-		jo.CarrierCredential = auth
-		p, err := DialPipe(ctx, u, &jo)
+		jo.Credential = auth
+		p, err := Dial(ctx, u, &jo)
 		if err != nil {
 			t.Fatal(err)
+		}
+		ws := p.R.(*carrier)
+		if _, ok := ws.CarrierConn().(*tls.Conn); !ok || ws.CarrierConn() != ws.c.NetConn() || ws.CarrierInput() == nil || ws.CarrierSampler() == nil {
+			t.Fatal("WSS lost its TLS identity, input observer or socket statistics")
 		}
 		if _, err := c.AddPipe(ctx, p, zmux.PipeOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		echo(t, ctx, c, s, 256<<10)
 		for _, x := range []*zmux.Conn{c, s} {
-			if st := x.ConnectionState(); st.ApplicationProtocol != zmux.DefaultALPN || st.TLS == nil || st.TLS.NegotiatedProtocol == zmux.DefaultALPN {
+			if st := x.Info(); st.ApplicationProtocol != zmux.DefaultALPN || st.TLS == nil || st.TLS.NegotiatedProtocol == zmux.DefaultALPN {
 				t.Fatalf("subprotocol %q, TLS %v", st.ApplicationProtocol, st.TLS)
 			}
 		}
-		if n := len(c.PipeStats()); n != 2 {
+		if n := len(c.Observation().PipeStats()); n != 2 {
 			t.Fatalf("%d pipes", n)
 		}
 		closeBoth(c, s)
 	}
 	// Without a credential, the upgrade is not admitted.
-	_, err = DialPipe(ctx, u, &DialOptions{TLSConfig: &tls.Config{RootCAs: roots, ServerName: "example.com"}})
+	_, err = Dial(ctx, u, &DialOptions{TLSConfig: &tls.Config{RootCAs: roots, ServerName: "example.com"}})
 	var he *wsconn.HandshakeError
 	if !errors.As(err, &he) || he.Status != http.StatusTeapot {
 		t.Fatalf("without a credential: %v", err)
@@ -282,7 +348,11 @@ func TestAdmissionAcceptAndFallback(t *testing.T) {
 		t.Fatal(name, err)
 	}
 	h := http.Header{name: {value}}
-	c, err := Dial(ctx, u+"/z", &DialOptions{Header: h, TLSConfig: tlsConfig}, mpConfig())
+	openedPipe3, err := Dial(ctx, u+"/z", &DialOptions{Header: h, TLSConfig: tlsConfig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe3, zmux.RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,16 +367,25 @@ func TestAdmissionAcceptAndFallback(t *testing.T) {
 	closeBoth(c, s)
 
 	for name, h := range map[string]http.Header{"replayed": h, "missing": nil} {
-		_, err := DialPipe(ctx, u+"/z", &DialOptions{Header: h, TLSConfig: tlsConfig})
+		_, err := Dial(ctx, u+"/z", &DialOptions{Header: h, TLSConfig: tlsConfig})
 		var he *wsconn.HandshakeError
 		if !errors.As(err, &he) || he.Status != http.StatusTeapot {
 			t.Fatalf("%s token: %v", name, err)
 		}
 	}
-	// One credential source per call.
-	if _, err := Dial(ctx, u+"/z", &DialOptions{CarrierCredential: auth}, mpConfig()); !errors.Is(err, zmux.ErrInvalidConfig) {
-		t.Fatalf("Dial with DialOptions.CarrierCredential: %v", err)
+	openedPipe4, err := Dial(ctx, u+"/z", &DialOptions{Credential: auth, TLSConfig: tlsConfig})
+	if err != nil {
+		t.Fatal(err)
 	}
+	c, err = zmux.Start(ctx, openedPipe4, zmux.RoleClient, mpConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = l.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeBoth(c, s)
 }
 
 // rawUpgrade sends an upgrade request on a new connection and returns what
@@ -339,7 +418,7 @@ func TestAdmissionStallAndClose(t *testing.T) {
 	for _, verdict := range []zmux.AdmissionVerdict{zmux.VerdictStall, zmux.VerdictClose} {
 		cfg := mpConfig()
 		clk := timeshim.NewFake(time.Now())
-		cfg.ClockDomain = zmux.NewClockDomain(clk)
+		cfg.Runtime.ClockDomain = zmux.NewClockDomain(clk)
 		const hold = time.Second
 		l := mustNewListener(&zmux.ListenerConfig{Config: cfg, Admission: &zmux.Admission{
 			StallMin: hold, StallMax: hold,
@@ -406,7 +485,7 @@ func pipePair(t *testing.T) (srv, cli zmux.PipeIO) {
 //goland:noinspection GoDfaErrorMayBeNotNil // ReceivedMessage is a value; the read returns it with its terminal status
 func TestCarrier(t *testing.T) {
 	srv, cli := pipePair(t)
-	w, r := cli.W.(zmux.MessageWriter), srv.R.(zmux.MessageReader)
+	w, r := cli.W.(adapter.MessageWriter), srv.R.(zmux.MessageReader)
 	for _, m := range [][]byte{[]byte("one"), {}, bytes.Repeat([]byte{9}, zmux.MaxRecordSize)} {
 		if err := w.WriteMessage(m); err != nil {
 			t.Fatal(err)
@@ -432,7 +511,7 @@ func TestCarrier(t *testing.T) {
 	// A bounded read: a message of the limit is read, a longer one fails
 	// the carrier with zmux.ErrMessageTooLarge and close status 1009.
 	srv, cli = pipePair(t)
-	w, lr := cli.W.(zmux.MessageWriter), srv.R.(zmux.MessageReader)
+	w, lr := cli.W.(adapter.MessageWriter), srv.R.(zmux.MessageReader)
 	for _, n := range []int{64, 65} {
 		if err := w.WriteMessage(make([]byte, n)); err != nil {
 			t.Fatal(err)
@@ -485,7 +564,7 @@ func TestCarrier(t *testing.T) {
 func checkKind(t *testing.T, k zmux.CarrierKind, cs ...*zmux.Conn) {
 	t.Helper()
 	for _, c := range cs {
-		st := c.PipeStats()
+		st := c.Observation().PipeStats()
 		if len(st) == 0 {
 			t.Fatal("no pipes")
 		}
@@ -531,7 +610,11 @@ func TestNoSubprotocol(t *testing.T) {
 	l := mustNewListener(&zmux.ListenerConfig{Config: mpConfig()})
 	u := server(t, l, o, "qmux-02.chat", NoSubprotocol)
 
-	c, err := Dial(ctx, u, &DialOptions{Protocols: []string{NoSubprotocol}}, mpConfig())
+	openedPipe5, err := Dial(ctx, u, &DialOptions{Protocols: []string{NoSubprotocol}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe5, zmux.RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +625,7 @@ func TestNoSubprotocol(t *testing.T) {
 	echo(t, ctx, c, s, 4096)
 	closeBoth(c, s)
 
-	p, err := DialPipe(ctx, u, &DialOptions{Protocols: []string{NoSubprotocol}})
+	p, err := Dial(ctx, u, &DialOptions{Protocols: []string{NoSubprotocol}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +634,11 @@ func TestNoSubprotocol(t *testing.T) {
 	}
 	_ = p.W.Close()
 
-	c, err = Dial(ctx, u, &DialOptions{Protocols: []string{"qmux-02.chat"}}, mpConfig())
+	openedPipe6, err := Dial(ctx, u, &DialOptions{Protocols: []string{"qmux-02.chat"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = zmux.Start(ctx, openedPipe6, zmux.RoleClient, mpConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +656,7 @@ func TestNoSubprotocol(t *testing.T) {
 	}
 
 	// Mixed with others on the client.
-	_, err = DialPipe(ctx, u, &DialOptions{Protocols: []string{NoSubprotocol, "qmux-02.chat"}})
+	_, err = Dial(ctx, u, &DialOptions{Protocols: []string{NoSubprotocol, "qmux-02.chat"}})
 	if !errors.Is(err, zmux.ErrInvalidConfig) {
 		t.Fatalf("mixed protocols: %v", err)
 	}
@@ -580,5 +667,37 @@ func TestNoSubprotocol(t *testing.T) {
 	_, resp, err = (&wsconn.Dialer{}).Dial(ctx, u2+"/x")
 	if err == nil || resp == nil || resp.Code != http.StatusTeapot {
 		t.Fatalf("bare request to a server without NoSubprotocol: %v %+v", err, resp)
+	}
+}
+
+type credentialProbe struct {
+	zmux.CarrierCredential
+	calls int
+}
+
+func (p *credentialProbe) Header(*zmux.CarrierInfo) (string, string, error) {
+	p.calls++
+	return "", "", io.EOF
+}
+func TestCredentialPriority(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	u := "ws" + strings.TrimPrefix(srv.URL, "http")
+	for _, op := range []string{"Dial", "Candidate"} {
+		t.Run(op, func(t *testing.T) {
+			own, other := new(credentialProbe), new(credentialProbe)
+			o := &DialOptions{Credential: own}
+			var err error
+			switch op {
+			case "Dial":
+
+				_, err = Dial(t.Context(), u, o)
+			case "Candidate":
+				_, err = Candidate(u, o).Opener(t.Context(), zmux.OpenRequest{Credential: other})
+			}
+			if !errors.Is(err, io.EOF) || own.calls != 1 || other.calls != 0 {
+				t.Fatalf("own=%d default=%d err=%v", own.calls, other.calls, err)
+			}
+		})
 	}
 }

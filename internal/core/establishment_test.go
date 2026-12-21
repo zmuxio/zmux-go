@@ -98,8 +98,23 @@ func TestEstablishingCannotSuspend(t *testing.T) {
 	}
 }
 
+func TestHandshakeInputBeforeVerdict(t *testing.T) {
+	m := newCWSim(t, cwConfigs(), CarrierInfo{Framing: FramingRecords}, Millisecond)
+	s := m.end[1]
+	defer s.Discard()
+	defer m.end[0].Discard()
+	m.flush(1)
+	m.flush(0)
+	m.now = s.timers.handshake
+	m.deliver(1)
+	s.HandleTimeout(m.now)
+	if !s.Established() {
+		t.Fatalf("peer parameters lost to timer: %v", s.Err())
+	}
+}
+
 func TestHandshakeDeadlineWinsCompletion(t *testing.T) {
-	for _, last := range []string{"local", "peer", "offered", "restart", "read failure", "write failure", "timeout first"} {
+	for _, last := range []string{"local", "offered", "restart", "read failure", "write failure", "timeout first"} {
 		t.Run(last, func(t *testing.T) {
 			var s *Session
 			switch last {
@@ -126,13 +141,6 @@ func TestHandshakeDeadlineWinsCompletion(t *testing.T) {
 				if s.RestartEarly(CarrierInfo{}, nil, false, s.timers.handshake) {
 					t.Fatal("restart at the original deadline")
 				}
-			case "peer":
-				m := newCWSim(t, cwConfigs(), CarrierInfo{Framing: FramingRecords}, Millisecond)
-				s = m.end[1]
-				m.flush(1)
-				m.flush(0)
-				m.now = s.timers.handshake
-				m.deliver(1)
 			case "offered":
 				cfg := cwConfigs()
 				s = New(cfg[1], Time(Second))
@@ -201,7 +209,7 @@ func TestBootstrapFirstFlightAcknowledgedBeforeCommit(t *testing.T) {
 	c, peer := m.end[0], m.end[1]
 	defer c.Discard()
 	defer peer.Discard()
-	st, err := c.OpenStream(true)
+	st, err := c.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,6 +12,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/timeshim"
+
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/join"
@@ -22,6 +24,10 @@ import (
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
 )
+
+func bubbleConfig() *zmux.Config {
+	return &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(timeshim.Real)}}
+}
 
 type interruptedAnchor struct{ stop context.CancelFunc }
 
@@ -138,16 +144,16 @@ func TestKnownEstablishFailureWithoutFirstRecord(t *testing.T) {
 				f := newFixture(t)
 				anonymous(f)
 				f.server.Shaper = byName(map[string]int{"establish/reply": 1800})
-				cfg := &zmux.Config{Shaping: &zmux.ShapingPolicy{Budget: func() shaping.Budget {
+				cfg := &zmux.Config{Shaping: zmux.ShapingConfig{Shaper: &zmux.ShapingPolicy{Budget: func() shaping.Budget {
 					if name == "budget callback" {
 						panic("budget")
 					}
 					b := shaping.Lightweight()
 					b.Accounts["handshake"] = shaping.Account{Initial: 1, Ceiling: 1}
 					return b
-				}}}
+				}}}}
 				var calls int
-				l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: &f.server, FirstRecordTimeout: -1,
+				l, err := zmux.NewListener(&zmux.ListenerConfig{Config: bubbleConfig(), WrapPipe: &f.server, Limits: zmux.ListenerLimits{FirstRecordTimeout: -1},
 					SessionConfig: func(context.Context, *zmux.SessionRequest) (*zmux.Config, error) {
 						calls++
 						if name == "configuration" || name == "lazy response" {
@@ -213,7 +219,7 @@ func TestRefusedRawHalvesClosedOnce(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				c, err := zmux.Start(ctx, p, zmux.RoleClient, nil)
+				c, err := zmux.Start(ctx, p, zmux.RoleClient, bubbleConfig())
 				if c != nil {
 					defer func() { c.Abort(0, ""); <-c.Done() }()
 				}
@@ -274,7 +280,7 @@ func TestInvalidLayerClosesOutermost(t *testing.T) {
 					t.Fatal(err)
 				}
 				if name == "carried" {
-					c, err := zmux.Start(ctx, p, zmux.RoleClient, nil)
+					c, err := zmux.Start(ctx, p, zmux.RoleClient, bubbleConfig())
 					if c != nil {
 						defer func() { c.Abort(0, ""); <-c.Done() }()
 					}
@@ -328,7 +334,7 @@ func TestMessageReplyCarriesFrames(t *testing.T) {
 				exp := endpoints{exporter: bytes.Repeat([]byte{7}, 32)}
 				client := &messageReads{secureMessage: secureMessage{a, exp}}
 				server := &secureMessage{b, exp}
-				l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: &f.server})
+				l, err := zmux.NewListener(&zmux.ListenerConfig{Config: bubbleConfig(), WrapPipe: &f.server})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -353,7 +359,7 @@ func TestMessageReplyCarriesFrames(t *testing.T) {
 					t.Fatalf("first frame type %#x, want transport parameters without Size", typ)
 				}
 				paramstest.Of(t, m.Bytes())
-				c, err := zmux.Start(ctx, zmux.PrefixedMessagePipe(p, m, nil), zmux.RoleClient, nil)
+				c, err := zmux.Start(ctx, zmux.PrefixedMessagePipe(p, m, nil), zmux.RoleClient, bubbleConfig())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -366,7 +372,7 @@ func TestMessageReplyCarriesFrames(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer func() { s.Abort(0, ""); <-s.Done() }()
-				if _, err = c.Ping(ctx); err != nil {
+				if _, err = c.Observation().Ping(ctx); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -382,9 +388,11 @@ func TestInvalidOfferConfigRefuses(t *testing.T) {
 		name string
 		base func() *zmux.Config
 	}{
-		{"clock", func() *zmux.Config { return &zmux.Config{ClockDomain: zmux.NewClockDomain(nil)} }},
+		{"clock", func() *zmux.Config {
+			return &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(nil)}}
+		}},
 		{"limits", func() *zmux.Config {
-			return &zmux.Config{ShapingLimits: shaping.Limits{MaxAddedDelay: shaping.MaxDelay + 1}}
+			return &zmux.Config{Shaping: zmux.ShapingConfig{Limits: shaping.Limits{MaxAddedDelay: shaping.MaxDelay + 1}}}
 		}},
 		{"panic", func() *zmux.Config { panic("offer") }},
 	} {

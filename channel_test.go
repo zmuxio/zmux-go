@@ -16,6 +16,7 @@ import (
 	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 )
@@ -76,7 +77,7 @@ func exchangeDatagrams(t *testing.T, c, s *Conn, n, size int) int {
 	t.Helper()
 	for i := range n {
 		p := bytes.Repeat([]byte{byte(i)}, size)
-		if err := c.SendDatagramWait(t.Context(), p); err != nil {
+		if err := c.SendDatagramWait(t.Context(), p, DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -101,13 +102,13 @@ func TestChannelDatagrams(t *testing.T) {
 		a, b := net.Pipe()
 		ca, cb := newChanPair(a, b)
 		cfg := dgramCfg()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		c, s := pair(t, ca, cb, cfg, cfg)
 		if got := exchangeDatagrams(t, c, s, 50, 100); got != 50 {
 			t.Fatalf("%d of 50 datagrams", got)
 		}
 		synctest.Wait()
-		cs, ss := c.ConnectionStats(), s.ConnectionStats()
+		cs, ss := c.Stats(), s.Stats()
 		if cs.DatagramsSentChannel != 50 || cs.DatagramsSent != 50 || ss.DatagramsReceivedChannel != 50 || ss.DatagramsReceived != 50 {
 			t.Fatalf("client %+v\nserver %+v", cs, ss)
 		}
@@ -119,7 +120,7 @@ func TestChannelDatagrams(t *testing.T) {
 			t.Fatalf("server to client: %d", got)
 		}
 		synctest.Wait()
-		if n := s.ConnectionStats().DatagramsSentChannel; n != 10 {
+		if n := s.Stats().DatagramsSentChannel; n != 10 {
 			t.Fatalf("server sent %d native datagrams, want 10", n)
 		}
 		// Above the channel's maximum: in records.
@@ -127,22 +128,22 @@ func TestChannelDatagrams(t *testing.T) {
 			t.Fatalf("%d of 5 large datagrams", got)
 		}
 		synctest.Wait()
-		if cs := c.ConnectionStats(); cs.DatagramsSentChannel != 50 || cs.DatagramsSent != 55 {
+		if cs := c.Stats(); cs.DatagramsSentChannel != 50 || cs.DatagramsSent != 55 {
 			t.Fatalf("large datagrams: %+v", cs)
 		}
 		// Stream datagrams use the channel too.
-		st, err := c.OpenStream()
+		st, err := c.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := st.Write([]byte("open")); err != nil {
 			t.Fatal(err)
 		}
-		in, err := s.AcceptStream(t.Context())
+		in, err := s.AcceptBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := st.SendDatagram(7, []byte("flow")); err != nil {
+		if err := st.TrySendDatagram(7, []byte("flow"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -152,7 +153,7 @@ func TestChannelDatagrams(t *testing.T) {
 			t.Fatalf("stream datagram %d %q %v", cx, p, err)
 		}
 		synctest.Wait()
-		if cs := c.ConnectionStats(); cs.DatagramsSentChannel != 51 || cs.DatagramsSent != 56 {
+		if cs := c.Stats(); cs.DatagramsSentChannel != 51 || cs.DatagramsSent != 56 {
 			t.Fatalf("stream datagram not on the channel: %+v", cs)
 		}
 	})
@@ -164,11 +165,11 @@ func TestChannelDatagramsLost(t *testing.T) {
 		a, b := net.Pipe()
 		ca, cb := newChanPair(a, b)
 		cfg := dgramCfg()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		c, s := pair(t, ca, cb, cfg, cfg)
 		ca.drop.Store(true)
 		for range 5 {
-			if err := c.SendDatagramWait(t.Context(), []byte("lost")); err != nil {
+			if err := c.SendDatagramWait(t.Context(), []byte("lost"), DatagramSendOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -176,7 +177,7 @@ func TestChannelDatagramsLost(t *testing.T) {
 		if n := ca.sent.Load(); n != 5 {
 			t.Fatalf("carrier took %d datagrams, want 5", n)
 		}
-		if got := s.ConnectionStats().DatagramsReceived; got != 0 {
+		if got := s.Stats().DatagramsReceived; got != 0 {
 			t.Fatalf("%d lost datagrams arrived", got)
 		}
 	})
@@ -200,7 +201,7 @@ func TestChannelDatagramsNegotiation(t *testing.T) {
 			if got := exchangeDatagrams(t, s, c, 10, 100); got != 10 {
 				t.Fatalf("%d of 10 back", got)
 			}
-			if a.sent.Load()+b.sent.Load() != 0 || c.ConnectionStats().DatagramsSentChannel != 0 {
+			if a.sent.Load()+b.sent.Load() != 0 || c.Stats().DatagramsSentChannel != 0 {
 				t.Fatal("channel used without negotiation")
 			}
 		})
@@ -208,7 +209,7 @@ func TestChannelDatagramsNegotiation(t *testing.T) {
 	t.Run("datagrams disabled on one side", func(t *testing.T) {
 		a, b := chanPair(t)
 		c, s := pair(t, a, b, dgramCfg(), nil)
-		if err := c.SendDatagram([]byte("x")); err == nil {
+		if err := c.TrySendDatagram([]byte("x"), DatagramSendOptions{}); err == nil {
 			t.Fatal("datagram sent to a peer without datagrams")
 		}
 		_ = s
@@ -226,7 +227,7 @@ func TestChannelDatagramsShaped(t *testing.T) {
 	defer cancel()
 	want := []byte{'x', 0}
 	for range 5 {
-		if err := c.SendDatagramWaitWith(ctx, want, DatagramSendOptions{Carrier: DatagramRequireNative}); err != nil {
+		if err := c.SendDatagramWait(ctx, want, DatagramSendOptions{Carrier: DatagramRequireNative}); err != nil {
 			t.Fatal(err)
 		}
 		got, err := s.ReceiveDatagram(ctx)
@@ -328,9 +329,9 @@ func TestChannelHandOff(t *testing.T) {
 		capture.demux.Register(4, func(f []byte) { got <- append([]byte{4}, f...) })
 		a.peer = capture
 		cfg := dgramCfg()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		c, s := pair(t, a, b, cfg, cfg)
-		if err := c.SendDatagram([]byte("held up")); err != nil {
+		if err := c.TrySendDatagram([]byte("held up"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		var raw []byte
@@ -376,7 +377,7 @@ func TestChannelHandOff(t *testing.T) {
 			t.Fatalf("%d queued, over %d", n, s.chInMax)
 		}
 		synctest.Wait()
-		if got := s.ConnectionStats().DatagramsDroppedRecv; got < uint64(s.chInMax) {
+		if got := s.Stats().DatagramsDroppedRecv; got < uint64(s.chInMax) {
 			t.Fatalf("%d dropped, want at least %d", got, s.chInMax)
 		}
 	})
@@ -466,13 +467,13 @@ func testChannelDatagramBeforeOpen(t *testing.T, expire bool) {
 	a, b := newChanPair(x, y)
 	gate := &openingWriteGate{chanConn: a}
 	cfg := dgramCfg()
-	cfg.ClockDomain = NewClockDomain(timeshim.Real)
+	cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 	c, s := pair(t, gate, b, cfg, cfg)
 	gate.mu.Lock()
 	gate.holding = true
 	gate.mu.Unlock()
 	t.Cleanup(func() { _ = x.Close(); _ = y.Close() })
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,14 +481,14 @@ func testChannelDatagramBeforeOpen(t *testing.T, expire bool) {
 	if _, err := st.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SendDatagram(0, []byte("early")); err != nil {
+	if err := st.TrySendDatagram(0, []byte("early"), DatagramSendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	synctest.Wait()
 	if sent := a.sent.Load(); sent != 1 {
 		t.Fatalf("%d native sends while the opening record was held", sent)
 	}
-	if got := s.ConnectionStats(); got.DatagramsReceived != 0 || got.DatagramsDroppedRecv != 0 {
+	if got := s.Stats(); got.DatagramsReceived != 0 || got.DatagramsDroppedRecv != 0 {
 		t.Fatalf("datagram settled before the opening record: %+v", got)
 	}
 	if expire {
@@ -495,22 +496,22 @@ func testChannelDatagramBeforeOpen(t *testing.T, expire bool) {
 		// exceeds the initial 333 ms RTT and any measured RTT.
 		synctest.Sleep(time.Second)
 		synctest.Wait()
-		if got := s.ConnectionStats().DatagramsDroppedRecv; got != 1 {
+		if got := s.Stats().DatagramsDroppedRecv; got != 1 {
 			t.Fatalf("dropped %d datagrams before the stream opened, want 1", got)
 		}
 	}
 	if err := gate.release(); err != nil {
 		t.Fatal(err)
 	}
-	in, err := s.AcceptStream(t.Context())
+	in, err := s.AcceptBi(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	synctest.Wait()
 	var payload []byte
 	var ok bool
-	s.locked(func() { _, payload, ok = s.s.RecvStreamDatagram(in.h.st) })
-	stats := s.ConnectionStats()
+	s.locked(func() { _, payload, ok = s.s.RecvStreamDatagram(streamref.Get(in).st) })
+	stats := s.Stats()
 	if expire {
 		if ok || stats.DatagramsDroppedRecv != 1 || stats.DatagramsReceivedChannel != 0 {
 			t.Fatalf("expired datagram received %q, stats %+v", payload, stats)
@@ -520,17 +521,17 @@ func testChannelDatagramBeforeOpen(t *testing.T, expire bool) {
 	}
 }
 
-// PathDatagramPayload is what fits one channel datagram: a datagram of
+// DatagramPath is what fits one channel datagram: a datagram of
 // it goes on the channel, one byte more in a record; a smaller channel
 // lowers it and EventDatagramPathChanged reports it.
-func TestNextBatchE2NativePathDatagramPayload(t *testing.T) {
+func TestNativeDatagramPath(t *testing.T) {
 	a, b := chanPair(t)
 	c, s := pair(t, a, b, dgramCfg(), dgramCfg())
 	exchange := func(n int) int {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		if err := c.SendDatagramWait(ctx, make([]byte, n)); err != nil {
+		if err := c.SendDatagramWait(ctx, make([]byte, n), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		p, err := s.ReceiveDatagram(ctx)
@@ -542,11 +543,11 @@ func TestNextBatchE2NativePathDatagramPayload(t *testing.T) {
 	if got := exchange(10); got != 1 {
 		t.Fatal("no datagram")
 	}
-	st := c.ConnectionState()
-	if st.NativeDatagramPayload <= 0 || st.NativeDatagramPayload >= st.MaxDatagramPayload || st.NativeDatagramPayload > 1200 {
-		t.Fatalf("path %d, max %d", st.NativeDatagramPayload, st.MaxDatagramPayload)
+	st := c.DatagramPath()
+	if st.NativePayload <= 0 || st.NativePayload >= st.MaxPayload || st.NativePayload > 1200 {
+		t.Fatalf("path %d, max %d", st.NativePayload, st.MaxPayload)
 	}
-	path := st.NativeDatagramPayload
+	path := st.NativePayload
 	if got := exchange(path); got != 1 {
 		t.Fatal("no datagram of the path size")
 	}
@@ -574,7 +575,7 @@ func TestNextBatchE2NativePathDatagramPayload(t *testing.T) {
 			break
 		}
 	}
-	if got := c.ConnectionState().NativeDatagramPayload; got != path-400 {
+	if got := c.DatagramPath().NativePayload; got != path-400 {
 		t.Fatalf("path %d after the change, want %d", got, path-400)
 	}
 }

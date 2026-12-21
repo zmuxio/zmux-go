@@ -8,7 +8,7 @@ import (
 )
 
 // Each direction has one indexed entry, updated and removed under sessMu.
-// The low bit of the generation marks expiry. Splice can inspect that bit
+// The low bit of the generation marks expiry. helpers.Splice can inspect that bit
 // outside the lock. A delayed wake is only a hint to reread the current
 // generation, never a verdict about an earlier one.
 type streamDeadline struct {
@@ -17,11 +17,11 @@ type streamDeadline struct {
 }
 type deadlines struct{ r, w streamDeadline }
 
-func (h *handle) readDeadlinePassed() bool {
+func (h *handle) ReadDeadlinePassed() bool {
 	d := h.dl.Load()
 	return d != nil && d.r.state.Load()&1 != 0
 }
-func (h *handle) writeDeadlinePassed() bool {
+func (h *handle) WriteDeadlinePassed() bool {
 	d := h.dl.Load()
 	return d != nil && d.w.state.Load()&1 != 0
 }
@@ -64,9 +64,8 @@ func (h *handle) setDeadline(read, write bool, t time.Time) {
 	})
 }
 
-func (h *handle) cancelReleasedDeadlines() {
+func (h *handle) cancelReleasedDeadlines(read, write bool) {
 	if d := h.dl.Load(); d != nil {
-		read, write := h.st.AppDirections()
 		if !read {
 			h.c.streamTimers.Cancel(&d.r.entry)
 		}
@@ -109,7 +108,7 @@ func (c *Conn) timeoutLocked(now core.Time) {
 	switch {
 	case c.timerOwed:
 		c.nextCore = true
-	case c.deferVerdictsLocked():
+	case c.deferVerdictsLocked(now >= c.coreTimerAt && c.s.InputTimeoutDue(now)):
 		c.owedCore = true
 	default:
 		c.applyTimeoutLocked(now)

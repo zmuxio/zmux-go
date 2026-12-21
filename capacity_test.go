@@ -12,7 +12,7 @@ import (
 func TestSessionCapacityPolicy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newMemMPEnv(t, mpConfig(), mpConfig())
-		before, err := e.client.Capacity()
+		before, err := e.client.Membership().Capacity()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -26,11 +26,11 @@ func TestSessionCapacityPolicy(t *testing.T) {
 		lower := SessionPolicy{Revision: before.PolicyRevision + 1, Limits: CapacityLimits{
 			SteadyAttachments: 2, JoinHeadroom: new(0), LocalCarriers: 1,
 		}}
-		if err := e.client.SetSessionPolicy(lower); err != nil {
+		if err := e.client.Membership().SetSessionPolicy(lower); err != nil {
 			t.Fatal(err)
 		}
 		<-before.Changed
-		after, err := e.client.Capacity()
+		after, err := e.client.Membership().Capacity()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -40,13 +40,13 @@ func TestSessionCapacityPolicy(t *testing.T) {
 		}
 		beyond := SessionPolicy{Revision: lower.Revision + 1, Limits: before.Limits}
 		beyond.Limits.SteadyAttachments++
-		if err := e.client.SetSessionPolicy(beyond); !errors.Is(err, ErrInvalidConfig) {
+		if err := e.client.Membership().SetSessionPolicy(beyond); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("increasing fixed envelope: %v", err)
 		}
-		if err := e.client.SetSessionPolicy(lower); !errors.Is(err, ErrSessionPolicyConflict) {
+		if err := e.client.Membership().SetSessionPolicy(lower); !errors.Is(err, ErrSessionPolicyConflict) {
 			t.Fatalf("reusing policy revision: %v", err)
 		}
-		if err := e.client.SetSessionPolicy(SessionPolicy{Revision: lower.Revision + 1, Limits: before.Limits}); err != nil {
+		if err := e.client.Membership().SetSessionPolicy(SessionPolicy{Revision: lower.Revision + 1, Limits: before.Limits}); err != nil {
 			t.Fatalf("restoring original envelope: %v", err)
 		}
 	})
@@ -71,7 +71,7 @@ func (c *carrierCloseGate) Close() error {
 func TestCapacityRetainsCarrierThroughPhysicalClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ccfg := mpConfig()
-		ccfg.SessionPolicy.Limits.LocalCarriers = 2
+		ccfg.Multipath.LocalCarriers = 2
 		e := newMemMPEnv(t, ccfg, mpConfig())
 		p, err := e.pipeDialer()(t.Context())
 		if err != nil {
@@ -90,7 +90,7 @@ func TestCapacityRetainsCarrierThroughPhysicalClose(t *testing.T) {
 		ended := make(chan error, 1)
 		go func() { ended <- joined.Abort() }()
 		<-closing
-		view, err := e.client.Capacity()
+		view, err := e.client.Membership().Capacity()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,7 +108,7 @@ func TestCapacityRetainsCarrierThroughPhysicalClose(t *testing.T) {
 		}
 		<-joined.Done()
 		for {
-			view, err = e.client.Capacity()
+			view, err = e.client.Membership().Capacity()
 			if err != nil {
 				t.Fatal(err)
 			}

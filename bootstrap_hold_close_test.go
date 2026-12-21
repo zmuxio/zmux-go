@@ -23,8 +23,8 @@ func bootstrapHoldClose(t *testing.T, result error) error {
 		// The bubble's clock: Windows sessions otherwise read QueryPerformanceCounter.
 		domain := NewClockDomain(timeshim.Real)
 		scfg := mpConfig()
-		scfg.ClockDomain = domain
-		scfg.BeforeActive = func(ctx context.Context, _ ActivePoint) error {
+		scfg.Runtime.ClockDomain = domain
+		scfg.Hooks.BeforeActive = func(ctx context.Context, _ ActivePoint) error {
 			close(entered)
 			<-ctx.Done()
 			close(cancelled)
@@ -38,8 +38,8 @@ func bootstrapHoldClose(t *testing.T, result error) error {
 		peer := make(chan error, 1)
 		go func() {
 			ccfg := mpConfig()
-			ccfg.ClockDomain = domain
-			c, err := Client(t.Context(), a, ccfg)
+			ccfg.Runtime.ClockDomain = domain
+			c, err := Start(t.Context(), NetPipe(a), RoleClient, ccfg)
 			if err == nil {
 				err = c.Wait()
 			}
@@ -129,8 +129,8 @@ func TestBootstrapHoldPresentingCloseEnds(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				domain := NewClockDomain(timeshim.Real)
 				scfg := mpConfig()
-				scfg.ClockDomain = domain
-				scfg.BeforeActive = func(context.Context, ActivePoint) error {
+				scfg.Runtime.ClockDomain = domain
+				scfg.Hooks.BeforeActive = func(context.Context, ActivePoint) error {
 					t.Error("BeforeActive called after the close")
 					return nil
 				}
@@ -145,8 +145,8 @@ func TestBootstrapHoldPresentingCloseEnds(t *testing.T) {
 				peer := make(chan error, 1)
 				go func() {
 					ccfg := mpConfig()
-					ccfg.ClockDomain = domain
-					c, err := Client(t.Context(), a, ccfg)
+					ccfg.Runtime.ClockDomain = domain
+					c, err := Start(t.Context(), NetPipe(a), RoleClient, ccfg)
 					if err == nil {
 						err = c.Wait()
 					}

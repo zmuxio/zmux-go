@@ -44,7 +44,7 @@ const (
 	// name, or no longer.
 	EvLocatorAdded
 	EvLocatorRemoved
-	// EvDatagramPath reports that PathDatagramPayload of a session
+	// EvDatagramPath reports that the eligible datagram payload of a session
 	// datagram changed (Count: the payload).
 	EvDatagramPath
 	EvStreamPlaced

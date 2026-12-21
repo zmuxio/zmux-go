@@ -40,8 +40,8 @@ bidirectional stream.
 ## Dial WebTransport
 
 Create a `zmuxh3.Transport` with your client TLS settings. Use
-`zmuxh3.Dial` to start a zmux session on the first pipe. Use
-`zmuxh3.DialSession` and `zmuxh3.SessionPipe` to manage the WebTransport
+`zmuxh3.Connect` to start a zmux session on the first pipe. Use
+`zmuxh3.Dial` and `zmuxh3.OpenPipe` to manage the WebTransport
 session and its pipes yourself, or use `NewConnPool` or
 `WebTransportCandidate` for managed pipes. Each QUIC connection carries
 one WebTransport session. Several zmux pipes can share that session.
@@ -49,7 +49,7 @@ one WebTransport session. Several zmux pipes can share that session.
 ```go
 transport := &zmuxh3.Transport{TLSClientConfig: clientTLS}
 defer transport.Close()
-conn, session, err := zmuxh3.Dial(ctx, transport, targetURL, headers, config)
+conn, session, err := zmuxh3.Connect(ctx, transport, targetURL, zmuxh3.DialOptions{Header: headers}, config)
 if err != nil {
     return err
 }
@@ -59,7 +59,7 @@ code, reason := zmuxh3.SessionCloseCode(err)
 return session.CloseWithError(code, reason)
 ```
 
-`DialSession` owns the QUIC connection through session shutdown.
+`Dial` owns the QUIC connection through session shutdown.
 `Transport.NewClientConn` binds a caller-owned connection to an HTTP/3
 driver. Use one binding and leave its incoming QUIC streams to that driver.
 Canceling a CONNECT attempt ends that request. A borrowed QUIC connection
@@ -95,5 +95,4 @@ Use `HTTPClient` for the client side and close its returned transport when
 done. `HTTP3Candidate` wraps a streaming HTTP client for a session
 controller. `NewServer` serves an HTTP handler over HTTP/3, including a
 `zmuxhttp` streaming or Split handler. If you already own an HTTP/3 server,
-set `ConnContext` to `QUICConnContext` and wrap the handler with
-`HTTP3Handler` to publish connection samples.
+set `ConnContext` to `QUICConnContext` to publish connection samples.

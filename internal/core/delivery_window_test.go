@@ -61,10 +61,10 @@ func (r *windowRig) ack(pos uint64, at Time, delay Duration, peer uint64) {
 
 // report takes the span the next PIPE_QUALITY carries, as a written report
 // does.
-func (r *windowRig) report() (qualityInterval, bool) {
+func (r *windowRig) report() (MeasuredDelivery, bool) {
 	q := r.ps.qualityReport()
 	if q == nil {
-		return qualityInterval{}, false
+		return MeasuredDelivery{}, false
 	}
 	v := *q
 	r.ps.qualityReported()
@@ -140,14 +140,14 @@ func sortEvents(events []bulkEvent) {
 
 // run plays the events, takes a report each second, and returns the
 // reports.
-func (r *windowRig) run(events []bulkEvent) []qualityInterval {
+func (r *windowRig) run(events []bulkEvent) []MeasuredDelivery {
 	return r.runReporting(events, Second, nil)
 }
 
 // runReporting plays the events, takes a report every spacing from 2 s,
 // and returns the reports; before, if set, runs ahead of each event.
-func (r *windowRig) runReporting(events []bulkEvent, spacing Duration, before func(bulkEvent)) []qualityInterval {
-	var reports []qualityInterval
+func (r *windowRig) runReporting(events []bulkEvent, spacing Duration, before func(bulkEvent)) []MeasuredDelivery {
+	var reports []MeasuredDelivery
 	next := Time(2 * Second)
 	acked := uint64(0)
 	for _, e := range events {
@@ -187,7 +187,7 @@ func TestDeliveryWindowCoarseClock(t *testing.T) {
 		}
 		for _, w := range r.windows {
 			d := w.Interval
-			if d < r.a.peerDelay || d > deliveryWindowMax || !within(w.Bytes, d, 2*g) || w.BytesPerSecond != float64(w.Bytes)*1e9/float64(d) {
+			if d < r.a.peerDelay || d > deliveryWindowTarget || !within(w.Bytes, d, 2*g) || w.BytesPerSecond != float64(w.Bytes)*1e9/float64(d) {
 				t.Fatalf("g %v: window %+v (%v) outside the rate x (1 ± 2g/W)", g, w, d)
 			}
 		}
@@ -196,8 +196,8 @@ func TestDeliveryWindowCoarseClock(t *testing.T) {
 		}
 		for _, q := range reports[1:] {
 			d := q.Interval
-			if d < 900*Millisecond || d > deliveryWindowMax || !within(q.Bytes, d, 2*g) {
-				t.Fatalf("g %v: report %+v (%v) outside the rate x (1 ± 2g/W)", g, q.MeasuredDelivery, d)
+			if d < 900*Millisecond || d > deliveryWindowTarget || !within(q.Bytes, d, 2*g) {
+				t.Fatalf("g %v: report %+v (%v) outside the rate x (1 ± 2g/W)", g, q, d)
 			}
 		}
 	}
@@ -228,7 +228,7 @@ func TestDeliveryWindowAckClusters(t *testing.T) {
 	}
 	for _, q := range reports {
 		if d := q.Interval; !within(q.Bytes, d, 2*spread) {
-			t.Fatalf("report %+v (%v) outside the cluster bound", q.MeasuredDelivery, d)
+			t.Fatalf("report %+v (%v) outside the cluster bound", q, d)
 		}
 	}
 }
@@ -305,7 +305,7 @@ func TestDeliveryWindowIdleGap(t *testing.T) {
 		t.Fatalf("a burst after the pause published %+v", r.windows[published:])
 	}
 	if q := r.ps.qualityReport(); q != nil && q.End > Time(3*Second) {
-		t.Fatalf("a burst after the pause was reported: %+v", q.MeasuredDelivery)
+		t.Fatalf("a burst after the pause was reported: %+v", q)
 	}
 	// A second flow after another pause: its first window starts after it.
 	second := Time(8 * Second)
@@ -488,17 +488,52 @@ func TestDeliveryWindowReportSpacing(t *testing.T) {
 	var covered Duration
 	for i, q := range reports {
 		taken := Time(2 * Second).Add(Duration(i) * spacing)
-		if q.Interval > deliveryWindowMax || !within(q.Bytes, q.Interval, Microsecond) {
-			t.Fatalf("report %d %+v exceeds the bound or is not the rate", i, q.MeasuredDelivery)
+		if q.Interval > deliveryWindowTarget || !within(q.Bytes, q.Interval, Microsecond) {
+			t.Fatalf("report %d %+v exceeds the bound or is not the rate", i, q)
 		}
 		// The span ends within a second and a window of the report.
-		if q.End < taken.Add(-deliveryWindowMax-100*Millisecond) {
-			t.Fatalf("report %d at %v carries a stale span %+v", i, taken, q.MeasuredDelivery)
+		if q.End < taken.Add(-deliveryWindowTarget-100*Millisecond) {
+			t.Fatalf("report %d at %v carries a stale span %+v", i, taken, q)
 		}
 		if i > 0 && q.Start < reports[i-1].End {
-			t.Fatalf("report %d %+v overlaps the previous one", i, q.MeasuredDelivery)
+			t.Fatalf("report %d %+v overlaps the previous one", i, q)
 		}
 		covered += q.Interval
 	}
 	t.Logf("%d reports cover %v of %v", len(reports), covered, Duration(len(reports))*spacing)
+}
+
+// Where the cumulative point advances less than once a second, as on a slow
+// carrier acknowledged in large units, each window closes at the next
+// advance and a report carries it whole; none is dropped for its length.
+func TestDeliveryWindowSparseAdvances(t *testing.T) {
+	for _, rtt := range []Duration{50 * Millisecond, 3 * Second} {
+		const gap = 1333 * Millisecond
+		r := newWindowRig(t)
+		events := roundTripFlow(20*Second, rtt, func(_ int, receipt Time) (Time, Duration, uint64) {
+			return ceilTo(receipt, gap), 0, 0
+		})
+		// One acknowledgement per gap: the last of those arriving together.
+		last := make(map[Time]uint64)
+		for _, e := range events {
+			if e.ack {
+				last[e.at] = max(last[e.at], e.pos)
+			}
+		}
+		events = slices.DeleteFunc(events, func(e bulkEvent) bool { return e.ack && e.pos != last[e.at] })
+		reports := r.run(events)
+		var covered Duration
+		for _, w := range r.windows {
+			if w.End > Time(20*Second) {
+				break // the flow ended within it
+			}
+			if w.Interval < gap || !within(w.Bytes, w.Interval, 2*transmit(flowBatch)) {
+				t.Fatalf("rtt %v: window %+v", rtt, w)
+			}
+			covered += w.Interval
+		}
+		if covered < 14*Second || len(reports) < 5 {
+			t.Fatalf("rtt %v: %d windows cover %v, %d reports", rtt, len(r.windows), covered, len(reports))
+		}
+	}
 }

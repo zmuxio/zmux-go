@@ -46,7 +46,7 @@ func TestInteropClient(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c, err := Client(ctx, nc, interopConfig())
+	c, err := Start(ctx, NetPipe(nc), RoleClient, interopConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestInteropServer(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c, err := Server(ctx, nc, interopConfig())
+	c, err := Start(ctx, NetPipe(nc), RoleServer, interopConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestInteropServer(t *testing.T) {
 // the reply.
 func command(t *testing.T, ctx context.Context, c *Conn, cmd string, body []byte) string {
 	t.Helper()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func interopSteps(t *testing.T, ctx context.Context, c *Conn) { //nolint:thelper
 		go func() {
 			msg := make([]byte, 4<<20)
 			_, _ = rand.Read(msg)
-			st, err := c.OpenStreamSync(ctx)
+			st, err := c.OpenBi(ctx)
 			if err != nil {
 				errs <- err
 				return
@@ -132,7 +132,7 @@ func interopSteps(t *testing.T, ctx context.Context, c *Conn) { //nolint:thelper
 	}
 	// Priority and open info.
 	{
-		st, _ := c.OpenStreamSync(ctx)
+		st, _ := c.OpenBi(ctx)
 		_ = st.SetPreamble([]byte("info"))
 		_ = st.SetPeerPriority(5, true)
 		_ = st.Close()
@@ -143,11 +143,11 @@ func interopSteps(t *testing.T, ctx context.Context, c *Conn) { //nolint:thelper
 	}
 	// Our reset reaches the peer.
 	{
-		st, _ := c.OpenStreamSync(ctx)
+		st, _ := c.OpenBi(ctx)
 		_ = st.SetPreamble([]byte("reset"))
 		_, _ = st.Write([]byte("x"))
 		st.SetReliableBoundary() // "x" opens the stream: delivered, then the reset
-		st.CancelWrite(77)
+		st.Reset(77)
 		b, _ := io.ReadAll(st)
 		if string(b) != "reset=77" {
 			t.Fatalf("reset: %q", b)
@@ -159,7 +159,7 @@ func interopSteps(t *testing.T, ctx context.Context, c *Conn) { //nolint:thelper
 	}
 	// The peer's reset.
 	{
-		st, _ := c.OpenStreamSync(ctx)
+		st, _ := c.OpenBi(ctx)
 		_ = st.SetPreamble([]byte("sendreset:33"))
 		_ = st.Close()
 		_, err := io.ReadAll(st)
@@ -170,7 +170,7 @@ func interopSteps(t *testing.T, ctx context.Context, c *Conn) { //nolint:thelper
 	}
 	// A bidirectional stream the peer opens.
 	go func() {
-		st, err := c.AcceptStream(ctx)
+		st, err := c.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
@@ -185,7 +185,7 @@ func interopSteps(t *testing.T, ctx context.Context, c *Conn) { //nolint:thelper
 	{
 		got := make(chan string, 1)
 		go func() {
-			rs, err := c.AcceptUniStream(ctx)
+			rs, err := c.AcceptUni(ctx)
 			if err != nil {
 				got <- err.Error()
 				return
@@ -202,13 +202,13 @@ func interopSteps(t *testing.T, ctx context.Context, c *Conn) { //nolint:thelper
 	}
 	// A unidirectional stream echoed on a new one.
 	{
-		us, err := c.OpenUniStreamSync(ctx)
+		us, err := c.OpenUni(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, _ = us.Write([]byte("u-echo"))
 		_ = us.Close()
-		rs, err := c.AcceptUniStream(ctx)
+		rs, err := c.AcceptUni(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -218,17 +218,17 @@ func interopSteps(t *testing.T, ctx context.Context, c *Conn) { //nolint:thelper
 	}
 	// Session and stream datagrams.
 	{
-		if err := c.SendDatagram([]byte("dg")); err != nil {
+		if err := c.TrySendDatagram([]byte("dg"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		d, err := c.ReceiveDatagram(ctx)
 		if err != nil || string(d) != "dg" {
 			t.Fatalf("datagram: %q %v", d, err)
 		}
-		st, _ := c.OpenStreamSync(ctx)
+		st, _ := c.OpenBi(ctx)
 		_ = st.SetPreamble([]byte("dgram:1"))
 		_, _ = st.Write(nil)
-		if err := st.SendDatagram(4, []byte("sdg")); err != nil {
+		if err := st.TrySendDatagram(4, []byte("sdg"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		ctxv, d2, err := st.ReceiveDatagram(ctx)
@@ -244,7 +244,7 @@ func interopSteps(t *testing.T, ctx context.Context, c *Conn) { //nolint:thelper
 
 // interopPeerClose has the peer close with a code and reason.
 func interopPeerClose(t *testing.T, ctx context.Context, c *Conn, p *testpeer.Process) { //nolint:thelper // scenario body, not a helper: failures point inside it
-	closeStream, err := c.OpenStreamSync(ctx)
+	closeStream, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,13 +270,10 @@ const interopSpreadTurn = 1 << 20
 
 func interopMPConfig() *Config {
 	return &Config{
-		EnableDatagrams: true,
-		SessionPolicy:   SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}},
-		PipeAuth:        PipeAuth{PSK: interopPSK, EndToEnd: true},
-		AllowRecordMode: interopAnyMode,
+		EnableDatagrams: true, Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{PSK: interopPSK, EndToEnd: true}}, Security: SecurityConfig{AllowRecordMode: interopAnyMode}, Scheduling:
 		// A paced pipe can miss later turns. Give each pipe a full turn
 		// at the initial rate, without duplicating the first chunk.
-		SchedulerParams: SchedulerParams{SpreadChunk: interopSpreadTurn, Redundancy: SwitchOff},
+		Scheduling{SpreadChunk: interopSpreadTurn, Redundancy: SwitchOff},
 	}
 }
 
@@ -286,7 +283,7 @@ func spreadCheck(t *testing.T, ctx context.Context, c *Conn) {
 	t.Helper()
 	// Attachment and probation change the pipe's health and wake NextEvent.
 	for {
-		ps := c.PipeStats()
+		ps := c.Observation().PipeStats()
 		ready := len(ps) >= 2
 		for _, p := range ps {
 			ready = ready && p.Eligible
@@ -298,10 +295,16 @@ func spreadCheck(t *testing.T, ctx context.Context, c *Conn) {
 			return ev.Kind == EventPipeHealthChanged
 		})
 	}
-	c.SetScheduler(SchedulerSpreadRoundRobin())
-	defer c.SetScheduler(nil)
+	if err := c.Tuning().SetScheduler(DirectionSendOnly, SchedulerSpreadRoundRobin()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := c.Tuning().SetScheduler(DirectionSendOnly, nil); err != nil {
+			t.Error(err)
+		}
+	}()
 	before := map[PipeID]uint64{}
-	for _, p := range c.PipeStats() {
+	for _, p := range c.Observation().PipeStats() {
 		before[p.PipeID] = p.BytesSent
 	}
 	msg := make([]byte, 16<<20)
@@ -309,7 +312,7 @@ func spreadCheck(t *testing.T, ctx context.Context, c *Conn) {
 	if r := command(t, ctx, c, "echo", msg); r != string(msg) {
 		t.Fatal("multipath echo mismatch")
 	}
-	ps := c.PipeStats()
+	ps := c.Observation().PipeStats()
 	if len(ps) < 2 || len(ps) != len(before) {
 		t.Fatalf("pipes changed during echo: before %v, after %+v", before, ps)
 	}
@@ -330,7 +333,7 @@ func TestInteropMultipathClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := Client(ctx, nc, interopMPConfig())
+	c, err := Start(ctx, NetPipe(nc), RoleClient, interopMPConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +391,7 @@ const interopTail = 256 << 10
 // opens and close with a code at once; every byte must arrive first.
 func interopPeerCloseTail(t *testing.T, ctx context.Context, c *Conn, p *testpeer.Process) {
 	t.Helper()
-	cmd, err := c.OpenStreamSync(ctx)
+	cmd, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +401,7 @@ func interopPeerCloseTail(t *testing.T, ctx context.Context, c *Conn, p *testpee
 	if err := cmd.Close(); err != nil {
 		t.Fatal(err)
 	}
-	st, err := c.AcceptStream(ctx)
+	st, err := c.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +420,7 @@ func interopPeerCloseTail(t *testing.T, ctx context.Context, c *Conn, p *testpee
 // code at once; the peer reports how many bytes it read.
 func interopCloseTail(t *testing.T, ctx context.Context, c *Conn, p *testpeer.Process) {
 	t.Helper()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,12 +460,12 @@ func interopTLSConfig() *Config {
 		}
 		return RecordSealed
 	}
-	return &Config{EnableDatagrams: true, SessionPolicy: SessionPolicy{Limits: CapacityLimits{SteadyAttachments: 4}}, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true}, AllowRecordMode: interopAnyMode, RecordPolicy: bound}
+	return &Config{EnableDatagrams: true, Multipath: MultipathConfig{SteadyAttachments: 4, PipeAuth: PipeAuth{Exporter: true, EndToEnd: true}}, Security: SecurityConfig{AllowRecordMode: interopAnyMode, RecordPolicy: bound}}
 }
 
 func interopKeys(t *testing.T, c *Conn, p *testpeer.Process, wantLen int) {
 	t.Helper()
-	got, err := c.ExportKeyingMaterial(interopAppLabel, nil, 16)
+	got, err := c.Security().ExportKeyingMaterial(interopAppLabel, nil, 16)
 	if err != nil {
 		t.Fatal(err)
 	}

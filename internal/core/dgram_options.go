@@ -59,7 +59,7 @@ func (o DatagramOptions) ResolveDeadline(at Time) (Time, error) {
 	case DatagramDeadlineInherit, DatagramDeadlineNever:
 		return Never, nil
 	case DatagramDeadlineAfter:
-		if o.TTL < 0 || at.Add(o.TTL) == Never {
+		if o.TTL < 0 {
 			return 0, ErrInvalid
 		}
 		return at.Add(o.TTL), nil
@@ -80,9 +80,6 @@ func (s *Session) SetDatagramOptions(st *Stream, o DatagramOptions) error {
 	if st == nil {
 		s.cfg.DatagramOptions = o
 		return nil
-	}
-	if st.appReleased() {
-		return &StreamError{Kind: StreamClosedLocally, StreamID: st.id}
 	}
 	if o == (DatagramOptions{}) {
 		if st.ext != nil {
@@ -108,14 +105,12 @@ func (s *Session) DatagramPath(st *Stream, context uint64) (admission, path, nat
 	}
 	h := 1
 	if st != nil {
-		admission = s.StreamMaxDatagramPayload(st, context)
 		if !s.feat.Family || !st.bidi || context > varint.MaxVarint {
 			return 0, 0, 0, false
 		}
 		h = streamDgramPrefixLen(st, context)
-	} else {
-		admission = s.MaxDatagramPayload(h)
 	}
+	admission = s.DatagramCeiling(st, context)
 	record, _, channel := s.datagramCapacity(st)
 	nativeAvailable = s.peerMaxDgram > 0 && !s.datagramExhausted() && channel >= 0
 	if nativeAvailable && s.feat.Family {

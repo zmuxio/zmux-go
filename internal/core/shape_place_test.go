@@ -54,7 +54,7 @@ func placeSession(t *testing.T, req shaping.Injection) (*Session, *Pipe, *placeS
 	s.SetNow(Time(Second))
 	sh := &placeShaper{req: req}
 	s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return sh })
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestCoverFirstFrameEnds(t *testing.T) {
 	for _, hello := range []bool{false, true} {
 		o := &openInject{pad: 10}
 		s, _ := injectOpenSession(t, o, openBudget())
-		st, err := s.OpenStream(true)
+		st, err := s.TryOpen(true, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -334,7 +334,7 @@ func TestCoverFirstFrameOtherPipe(t *testing.T) {
 		s.shapeOf(p)
 	}
 	hold(t, s, held, true)
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

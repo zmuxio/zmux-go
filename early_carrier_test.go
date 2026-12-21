@@ -100,7 +100,7 @@ func plainEarlyConfig() *Config {
 	if err != nil {
 		panic(err)
 	}
-	cfg.EarlyData = EarlyData{Remembered: block, PlainQMux: true, Replayable: true}
+	cfg.Security.EarlyData = EarlyData{Remembered: block, PlainQMux: true, Replayable: true}
 	return cfg
 }
 
@@ -111,7 +111,7 @@ func plainEarlyParams() wire.Params {
 }
 
 func startPlainServer(ctx context.Context, p PipeIO) (*Conn, error) {
-	cfg := &Config{}
+	cfg := bubbleConfig()
 	cc, err := cfg.coreConfig(core.RoleResponder, core.RoleResponder)
 	if err != nil {
 		return nil, err
@@ -130,13 +130,13 @@ func TestEarlyCarrierRejectedStop(t *testing.T) {
 		a, b := net.Pipe()
 		layer := &earlyLayer{Conn: a, verdict: make(chan bool, 1)}
 		cfg := plainEarlyConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		c, err := Start(ctx, PipeIO{R: a, W: layer}, RoleClient, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		msg := []byte("early request")
-		st, err := c.OpenStream()
+		st, err := c.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -149,7 +149,7 @@ func TestEarlyCarrierRejectedStop(t *testing.T) {
 			t.Fatal("the first flight was not handed to the carrier")
 		}
 		_ = st.SetReceiveWindow(1<<22, 1<<22)
-		st.CancelRead(5)
+		st.Stop(5)
 		synctest.Wait() // let the frames join the held flight
 		layer.reject()
 		synctest.Wait()
@@ -170,7 +170,7 @@ func TestEarlyCarrierRejectedStop(t *testing.T) {
 			return
 		}
 		defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
-		ss, err := s.AcceptStream(ctx)
+		ss, err := s.AcceptBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -219,7 +219,7 @@ func TestEarlyCarrierRestartFailsClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := c.OpenStream()
+	st, err := c.TryOpenBi()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestEarlyCarrierPeerBytesBeforeVerdict(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		st, err := c.OpenStream()
+		st, err := c.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -308,7 +308,7 @@ func TestEarlyCarrierPeerBytesBeforeVerdict(t *testing.T) {
 			return
 		}
 		defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
-		ss, err := s.AcceptStream(ctx)
+		ss, err := s.AcceptBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -365,20 +365,20 @@ func testAddPipeBeforeEstablishment(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cfg := mpConfig()
-	cfg.ClockDomain = NewClockDomain(timeshim.Real)
+	cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 	l := mustNewListener(&ListenerConfig{Config: cfg})
 	defer func() { _ = l.Close() }()
 	a0, b0 := net.Pipe()
 	defer func() { _ = b0.Close() }()
 	ccfg := *cfg
-	ccfg.ReturnBeforeEstablished = true
+	ccfg.Security.EarlyData.ReturnBeforeEstablished = true
 	c, err := Start(ctx, NetPipe(a0), RoleClient, &ccfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close(); waitDone(t, c) }()
 	synctest.Wait()
-	if c.ConnectionState().Established {
+	if c.Info().Established {
 		t.Fatal("established without a peer")
 	}
 	// No peer yet: the call waits until its context ends.

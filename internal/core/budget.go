@@ -76,6 +76,7 @@ func (c *Config) ReserveReceive() error {
 	b.reserves.workspace += overhead
 	b.reserves.credit += granted * receiveCreditCost
 	b.reserves.grantSlots(v.Bidi+v.Uni, c.slotCost())
+	b.bootstrap += overhead + granted*receiveCreditCost
 	b.chargeLocked(fixed + granted*receiveCreditCost)
 	if c.Local.Has&wire.HasMultipath != 0 {
 		c.joinHold = joinFlightSpace
@@ -129,6 +130,7 @@ func (c *Config) ReleaseReserved() {
 		b.reserves.refundSlots(slots, c.slotCost())
 		b.reserves.workspace -= c.receiveOverhead()
 		b.reserves.credit -= c.receiveHold - c.receiveOverhead()
+		b.bootstrap -= c.receiveHold
 		b.releaseLocked(c.receiveHold + slots*c.slotCost())
 		b.unlock()
 	}
@@ -179,14 +181,15 @@ type budgetLedger struct {
 	logical               *logicalMemory
 	outstanding           uint64
 	*cacheDomain
-	dispatch, spare  *BudgetWait
-	purge, relieving bool
-	waiters          *BudgetWait
-	age, offered     uint64
-	notifications    *pressureNotifications
-	sequence         atomic.Uint64
-	suspended        map[Suspension]struct{}
-	turns            turnHeap
+	dispatch, spare                *BudgetWait
+	purge, relieving               bool
+	waiters, observers             *BudgetWait
+	consumers, watching, bootstrap uint64
+	age, offered                   uint64
+	notifications                  *pressureNotifications
+	sequence                       atomic.Uint64
+	suspended                      map[Suspension]struct{}
+	turns                          turnHeap
 }
 
 // room is what Reserve could still grant (unlimited: half the range).
@@ -194,13 +197,21 @@ func (b *Budget) room() uint64 {
 	return b.roomWithSpare(0)
 }
 
-func (b *Budget) roomWithSpare(spare uint64) uint64 {
+func (b *Budget) free() uint64 {
 	limit := b.Limit()
 	if limit == UnlimitedBudget {
 		return math.MaxInt64
 	}
-	limit -= min(spare, limit)
-	return limit - min(b.used.Load(), limit)
+	return limit - min(b.low, limit)
+}
+
+func (b *Budget) roomWithSpare(spare uint64) uint64 {
+	free := b.free()
+	if b.Limit() == UnlimitedBudget {
+		return free
+	}
+	spare = max(spare, b.protected())
+	return free - min(free, spare)
 }
 
 // NewBudget returns a budget of limit bytes.
@@ -239,6 +250,7 @@ func (s *Session) grantSlots(minimum, want uint64) (granted uint64, paid bool, w
 	}
 	hi, lo := bits.Mul64(n, s.cfg.slotCost())
 	b.reserves.grantSlots(n, s.cfg.slotCost())
+	b.bypass()
 	b.account(hi, lo, false)
 	return n, true, nil
 }
@@ -259,6 +271,7 @@ func (b *Budget) SetLimit(limit uint64) bool {
 	b.updatePressure()
 	if old != limit {
 		b.waiters.refresh()
+		b.observers.refresh()
 		b.signalRelease()
 	}
 	return true
@@ -330,6 +343,9 @@ func (b *Budget) reserveLocked(fixed, cost, minimum, want, spare uint64) (uint64
 }
 
 func (b *Budget) chargeLocked(n uint64) {
+	if n > 0 && b.waiters != nil {
+		b.bypass()
+	}
 	b.account(0, n, false)
 }
 
@@ -423,6 +439,9 @@ func (a *budgetAllowance) adjustBacking(d int64, capsule bool, meta int64) bool 
 	b := a.b
 	b.mu.Lock()
 	defer b.unlock()
+	if d > 0 && a.kind == historyGrowth && (b.over.Load() || b.waiters != nil) {
+		return false
+	}
 	prepaid, private, ok := a.spendGrant(n, d)
 	if !ok {
 		return false

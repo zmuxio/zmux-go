@@ -36,7 +36,7 @@ func TestClientConnTransportSamples(t *testing.T) {
 	}
 	seen := make(chan requestInfo, 1)
 	dial, authority := boundClientServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		settings := w.(*h3CarrierWriter).ResponseWriter.(http3.Settingser)
+		settings := w.(http3.Settingser)
 		select {
 		case <-settings.ReceivedSettings():
 		case <-r.Context().Done():
@@ -99,12 +99,12 @@ func TestClientConnTransportSamples(t *testing.T) {
 			carrierstats.Prime(sampler)
 			checkQUICCarrierSamples(t, ep.session)
 			want := carrierstats.Cached(sampler).ID
-			if got := ep.session.PipeStats()[0].CarrierSample.CarrierID; got != want {
+			if got := ep.session.Observation().PipeStats()[0].CarrierSample.CarrierID; got != zmux.CarrierID(want) {
 				t.Fatalf("carrier ID %v, want %v", got, want)
 			}
 		}
 		echo(t, c, s)
-		return c.PipeStats()[0].CarrierSample.CarrierID
+		return c.Observation().PipeStats()[0].CarrierSample.CarrierID
 	}
 
 	id1 := open(client1, first, true)
@@ -305,7 +305,7 @@ func TestClientConnTransportWithoutBinding(t *testing.T) {
 	qc := dial(ctx, false)
 	tr := &http3.Transport{}
 	c, s := boundClientSession(t, ctx, lst, &http.Client{Transport: tr.NewClientConn(qc)}, authority, pskCfg())
-	if sample := c.PipeStats()[0].CarrierSample; sample != nil {
+	if sample := c.Observation().PipeStats()[0].CarrierSample; sample != nil {
 		t.Fatalf("HTTP/3 client without a provider reported a sample: %+v", sample)
 	}
 	checkQUICCarrierSamples(t, s)
@@ -313,7 +313,7 @@ func TestClientConnTransportWithoutBinding(t *testing.T) {
 
 func boundClientSession(t *testing.T, ctx context.Context, lst *zmux.Listener, client *http.Client, authority string, config *zmux.Config) (*zmux.Conn, *zmux.Conn) {
 	t.Helper()
-	p, err := zmuxhttp.Streaming{Client: client, URL: "https://" + authority}.Pipe(ctx, zmux.DirectionBidirectional)
+	p, err := zmuxhttp.Streaming{Client: client, URL: "https://" + authority}.Dial(ctx, zmux.DirectionBidirectional)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func boundClientServer(t *testing.T, handler http.Handler) (func(context.Context
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = serverSocket.Close() })
-	srv := NewServer("", srvTLS, &quic.Config{EnableDatagrams: true}, handler, nil)
+	srv := NewServer("", srvTLS, &quic.Config{EnableDatagrams: true}, handler)
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(serverSocket) }()
 	t.Cleanup(func() {

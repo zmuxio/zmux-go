@@ -17,6 +17,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/adapter"
 	"github.com/zmuxio/zmux-go/carrier"
 )
 
@@ -42,7 +43,7 @@ func TestWebTransportDeferred(t *testing.T) {
 			return zmux.Decision{Verdict: zmux.VerdictAccept}
 		}},
 		Fallback: func(_ context.Context, tk *zmux.Takeover) {
-			if _, ok := tk.Pipe().W.(zmux.CarrierConner); !ok {
+			if _, ok := tk.Pipe().W.(adapter.CarrierConner); !ok {
 				taken <- nil
 				return
 			}
@@ -59,7 +60,7 @@ func TestWebTransportDeferred(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
-	c, sess, err := Dial(ctx, tr, u, nil, cfg())
+	c, sess, err := Connect(ctx, tr, u, DialOptions{Header: nil}, cfg())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +73,7 @@ func TestWebTransportDeferred(t *testing.T) {
 	_ = c.Close()
 	_ = s.Close()
 
-	hs, err := DialSession(ctx, tr, u, nil, nil)
+	hs, err := Dial(ctx, tr, u, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +126,7 @@ func TestWebTransportDetachedTakeoverOwnsSession(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	client, err := DialSession(ctx, tr, endpoint, nil, nil)
+	client, err := Dial(ctx, tr, endpoint, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +147,7 @@ func TestWebTransportDetachedTakeoverOwnsSession(t *testing.T) {
 	}
 	select {
 	case pipe := <-detached:
-		owner := pipe.W.(zmux.CarrierConner).CarrierConn().(*Session)
+		owner := pipe.W.(adapter.CarrierConner).CarrierConn().(*Session)
 		defer func() { _ = owner.CloseWithError(0, "") }()
 		var request [4]byte
 		if _, err := io.ReadFull(pipe.R, request[:]); err != nil || string(request[:]) != "host" {
@@ -167,14 +168,14 @@ func TestWebTransportDetachedTakeoverOwnsSession(t *testing.T) {
 
 func checkDetachedWTChannel(t *testing.T, ctx context.Context, pipe zmux.PipeIO, client *Session, streamID quic.StreamID) {
 	t.Helper()
-	if _, ok := pipe.W.(zmux.DatagramChannel); ok {
+	if _, ok := pipe.W.(adapter.DatagramChannel); ok {
 		t.Fatal("the replay view unexpectedly exposes the native channel")
 	}
 	unwrap, ok := pipe.W.(interface{ Unwrap() io.WriteCloser })
 	if !ok {
 		t.Fatal("cannot reach the underlying WebTransport writer")
 	}
-	channel, ok := unwrap.Unwrap().(zmux.DatagramChannel)
+	channel, ok := unwrap.Unwrap().(adapter.DatagramChannel)
 	if !ok {
 		t.Fatal("the original WebTransport pipe lacks its native channel")
 	}
@@ -217,7 +218,7 @@ func TestWebTransportRejectsForwardedEarlyData(t *testing.T) {
 	tr, endpoint := startWTFixture(t, lst, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	session, err := DialSession(ctx, tr, endpoint, http.Header{"Early-Data": {"1"}}, nil)
+	session, err := Dial(ctx, tr, endpoint, http.Header{"Early-Data": {"1"}}, nil)
 	if session != nil {
 		_ = session.CloseWithError(0, "")
 		t.Fatal("early CONNECT opened a session")
@@ -236,7 +237,7 @@ func wtDeferEnv(t *testing.T, timeout time.Duration, perSource int) (*zmux.Liste
 	t.Helper()
 	clk := timeshim.NewFake(time.Now())
 	c := cfg()
-	c.ClockDomain = zmux.NewClockDomain(clk)
+	c.Runtime.ClockDomain = zmux.NewClockDomain(clk)
 	finished := make(chan struct{})
 	end := sync.OnceFunc(func() { close(finished) })
 	l, tr, u := wtSetupConfig(t, wtDeferredConfig(c, timeout, perSource, nil), func(h http.Handler) http.Handler {
@@ -249,7 +250,7 @@ func wtDeferEnv(t *testing.T, timeout time.Duration, perSource int) (*zmux.Liste
 }
 
 func wtDeferredConfig(cfg *zmux.Config, timeout time.Duration, perSource int, wrap zmux.PipeWrapper) *zmux.ListenerConfig {
-	return &zmux.ListenerConfig{Config: cfg, WrapPipe: wrap, MaxPendingPerSource: perSource,
+	return &zmux.ListenerConfig{Config: cfg, WrapPipe: wrap, Limits: zmux.ListenerLimits{MaxPendingPerSource: perSource},
 		Admission: &zmux.Admission{Peek: 4, PeekTimeout: timeout, Decide: func(_ context.Context, info zmux.CarrierInfo, _ []byte) zmux.Decision {
 			if info.Stage == zmux.StageHead {
 				return zmux.Decision{Verdict: zmux.VerdictDefer}
@@ -309,7 +310,7 @@ func TestWebTransportDeferredNoStream(t *testing.T) {
 	lst, tr, u, clk, finished := wtDeferEnv(t, peek, 2)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	hs, err := DialSession(ctx, tr, u, nil, nil)
+	hs, err := Dial(ctx, tr, u, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +320,7 @@ func TestWebTransportDeferredNoStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk.Advance(time.Nanosecond)
-	other, err := DialSession(ctx, tr, u, nil, nil)
+	other, err := Dial(ctx, tr, u, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +335,7 @@ func TestWebTransportDeferredNoStream(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	checkFinishedAdmission(t, ctx, finished, lst, zmux.AdmissionStats{PeekTimedOut: 1})
-	c, sess, err := Dial(ctx, tr, u, nil, cfg())
+	c, sess, err := Connect(ctx, tr, u, DialOptions{Header: nil}, cfg())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +357,7 @@ func TestWebTransportDeferredListenerClose(t *testing.T) {
 	lst, tr, u, _, finished := wtDeferEnv(t, time.Minute, 0)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	hs, err := DialSession(ctx, tr, u, nil, nil)
+	hs, err := Dial(ctx, tr, u, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +404,7 @@ func TestWebTransportFirstStreamSetupCancellation(t *testing.T) {
 		return zmux.PipeIO{}, setup.Err()
 	})
 	_, tr, u := wtSetupConfig(t, wtDeferredConfig(cfg(), time.Minute, 0, wrap), middleware)
-	sess, err := DialSession(ctx, tr, u, nil, nil)
+	sess, err := Dial(ctx, tr, u, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,12 +544,12 @@ func TestWebTransportUpgradeStopScope(t *testing.T) {
 				clk := timeshim.NewFake(time.Now())
 				sc := cfg()
 				const handshake = time.Second
-				sc.MaxLanes = 1
-				sc.ClockDomain = zmux.NewClockDomain(clk)
+				sc.Multipath.MaxLanes = 1
+				sc.Runtime.ClockDomain = zmux.NewClockDomain(clk)
 				called := make(chan struct{}, 1)
 				// Allow the warm setup and the gated upgrade to overlap on separate connections.
 				const slots = 2
-				policy := &zmux.ListenerConfig{Config: sc, HandshakeTimeout: handshake, MaxPending: slots, Admission: &zmux.Admission{PeekTimeout: time.Second / 4, Decide: func(_ context.Context, info zmux.CarrierInfo, _ []byte) zmux.Decision {
+				policy := &zmux.ListenerConfig{Config: sc, Limits: zmux.ListenerLimits{HandshakeTimeout: handshake, MaxPending: slots}, Admission: &zmux.Admission{PeekTimeout: time.Second / 4, Decide: func(_ context.Context, info zmux.CarrierInfo, _ []byte) zmux.Decision {
 					v := zmux.VerdictAccept
 					if info.Stage == zmux.StageHead && info.Request.Header.Get("X-Gate") != "" {
 						switch end {
@@ -624,7 +625,7 @@ func TestWebTransportUpgradeStopScope(t *testing.T) {
 						}
 					}()
 				}
-				first, err := DialSession(ctx, tr, u, http.Header{"X-Warm": []string{"1"}}, nil)
+				first, err := Dial(ctx, tr, u, http.Header{"X-Warm": []string{"1"}}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -722,14 +723,14 @@ func TestWebTransportUpgradeStopScope(t *testing.T) {
 					t.Fatal("uncommitted takeover")
 				default:
 				}
-				stream, err := client.OpenStreamSync(ctx)
+				stream, err := client.OpenBi(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if _, err := stream.Write([]byte("live")); err != nil {
 					t.Fatal(err)
 				}
-				received, err := server.AcceptStream(ctx)
+				received, err := server.AcceptBi(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}

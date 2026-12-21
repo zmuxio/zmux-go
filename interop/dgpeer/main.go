@@ -72,7 +72,7 @@ func run(args []string, out io.Writer) error {
 func config() *zmux.Config { return &zmux.Config{EnableDatagrams: true} }
 
 func stats(c *zmux.Conn) string {
-	s := c.ConnectionStats()
+	s := c.Stats()
 	return fmt.Sprintf("STATS sent=%d sentch=%d recv=%d recvch=%d",
 		s.DatagramsSent, s.DatagramsSentChannel, s.DatagramsReceived, s.DatagramsReceivedChannel)
 }
@@ -107,7 +107,7 @@ func serve(ctx context.Context, certFile, keyFile string, out io.Writer) error {
 		if err != nil {
 			break
 		}
-		_ = c.SendDatagram(p)
+		_ = c.TrySendDatagram(p, zmux.DatagramSendOptions{})
 	}
 	_, err = fmt.Fprintln(out, stats(c))
 	return err
@@ -117,7 +117,7 @@ func serve(ctx context.Context, certFile, keyFile string, out io.Writer) error {
 // peer's FIN.
 func echoStreams(ctx context.Context, c *zmux.Conn) {
 	for {
-		st, err := c.AcceptStream(ctx)
+		st, err := c.AcceptBi(ctx)
 		if err != nil {
 			return
 		}
@@ -138,7 +138,7 @@ func dial(ctx context.Context, addr string, n int, out io.Writer, ready func(*zm
 	tc := &tls.Config{
 		InsecureSkipVerify: true, ServerName: "localhost", NextProtos: []string{alpn}, MinVersion: tls.VersionTLS13,
 	}
-	c, err := zmuxquic.Dial(ctx, addr, tc, nil, config())
+	c, err := zmuxquic.Connect(ctx, addr, tc, nil, zmux.DialOptions{}, config())
 	if err != nil {
 		return err
 	}
@@ -150,7 +150,7 @@ func dial(ctx context.Context, addr string, n int, out io.Writer, ready func(*zm
 	}
 	for i := range n {
 		d := stamp(i)
-		if err := c.SendDatagram(d); err != nil {
+		if err := c.TrySendDatagram(d, zmux.DatagramSendOptions{}); err != nil {
 			return err
 		}
 		e, err := c.ReceiveDatagram(ctx)

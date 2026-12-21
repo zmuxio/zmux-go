@@ -201,21 +201,43 @@ func (q *sendQ) trimIndex() {
 	}
 }
 
-// Reserve the table before acquiring a shared or moving root. If the
-// root cannot transfer, roll back without publishing a larger table.
-func (q *sendQ) reserveIndex(root *Buf) bool {
-	cost := q.indexGrowth(1)
-	if !q.budget.adjust(int64(cost)) {
-		return false
+// The old table is still live at the point the root changes owners.
+// Pay for both in the same transaction, including on a transfer.
+func (q *sendQ) reserveIndex(root *Buf, whole, commit bool) (ok bool, peak, base uint64) {
+	growth := q.indexGrowth(1)
+	a := q.budget
+	var src *budgetAllowance
+	if root != nil {
+		src = root.memory.Load()
+		if !sameDomain(src, a) && (!whole || !root.movable(src, a)) {
+			return false, math.MaxUint64, math.MaxUint64
+		}
+		if src == nil || !sameDomain(src, a) {
+			base = uint64(cap(root.B))
+		}
 	}
-	if root != nil && !root.charge(q.budget) && !root.move(q.budget) {
-		q.budget.adjust(-int64(cost))
-		return false
+	peak = base + growth
+	if !commit {
+		return a == nil || peak <= a.room(), peak, base
 	}
-	if cost != 0 {
-		q.replaceIndex(cost)
+	switch {
+	case root != nil && !sameDomain(src, a):
+		ok = root.move(a, int64(growth))
+	case root != nil:
+		ok = root.chargeIndex(a, int64(growth))
+	default:
+		ok = a.adjust(int64(growth))
 	}
-	return true
+	if ok && growth != 0 {
+		q.replaceIndex(growth)
+	}
+	return ok, peak, base
+}
+
+// blockCost is the complete increment at the replacement peak.
+func (q *sendQ) blockCost(blocks uint64) (total, index uint64) {
+	index = q.indexGrowth(blocks)
+	return blocks*uint64(q.budget.blockPlan().charge) + index, index
 }
 
 // Maximum whole blocks fitting both the payload and its complete index.
@@ -223,13 +245,13 @@ func (q *sendQ) reserveIndex(root *Buf) bool {
 func (q *sendQ) fitBlocks(want, room uint64) uint64 {
 	price := uint64(q.budget.blockPlan().charge)
 	hi := min(want, room/price)
-	if hi == 0 || q.indexGrowth(hi) <= room-hi*price {
+	if total, _ := q.blockCost(hi); hi == 0 || total <= room {
 		return hi
 	}
 	lo := uint64(0)
 	for lo < hi {
 		mid := lo + (hi-lo+1)/2
-		if q.indexGrowth(mid) <= room-mid*price {
+		if total, _ := q.blockCost(mid); total <= room {
 			lo = mid
 		} else {
 			hi = mid - 1
@@ -399,9 +421,6 @@ func (q *sendQ) writableTail() (*block, int) {
 	return nil, 0
 }
 
-// write appends p by copying into blocks.
-func (q *sendQ) write(p []byte) int { return q.writeBlocks(p, false) }
-
 // prefixForBlocks gives the largest copy prefix and the number of backing
 // blocks it needs. A short minimum leaves both the tail and budget untouched.
 func prefixForBlocks(maximum, minimum, tail, blocks, blockBytes int) (int, int) {
@@ -420,63 +439,69 @@ func prefixForBlocks(maximum, minimum, tail, blocks, blockBytes int) (int, int) 
 	return n, blocks
 }
 
-func (q *sendQ) reserveBlocks(maximum, minimum, tail int) int {
+// The new index and all new blocks are funded before retiring the old
+// index. Once drained, the queue can start again with the inline table.
+func (q *sendQ) copyCost(minimum int) (peak, floor uint64) {
+	extra := minimum - q.tailRoom()
+	if extra <= 0 {
+		return 0, 0
+	}
+	blocks := uint64(1 + (extra-1)/int(q.budget.blockPlan().width))
+	peak, index := q.blockCost(blocks)
+	return peak, peak - index + min(index, (&sendQ{}).indexGrowth(blocks))
+}
+
+// copyPrefix performs the same calculation for a quote and a reservation.
+// Only a reservation changes the ledger and installs a replacement table.
+func (q *sendQ) copyPrefix(maximum, minimum int, commit bool) int {
+	tail := q.tailRoom()
 	if maximum < minimum {
 		return 0
 	}
-	a := q.budget
 	if maximum <= tail {
 		return maximum
 	}
+	a := q.budget
+	width := int(a.blockPlan().width)
+	want := uint64(1 + (maximum-tail-1)/width)
 	if a == nil {
-		if cost := q.indexGrowth(uint64(1 + (maximum-tail-1)/blockSize)); cost != 0 {
+		if cost := q.indexGrowth(want); commit && cost != 0 {
 			q.replaceIndex(cost)
 		}
 		return maximum
 	}
 	var growth uint64
-	defer func() {
-		if growth != 0 {
-			q.replaceIndex(growth)
-		}
-	}()
-	available := a.lock()
-	defer a.mu.Unlock()
+	if commit {
+		defer func() {
+			if growth != 0 {
+				q.replaceIndex(growth)
+			}
+		}()
+		a.mu.Lock()
+		defer a.mu.Unlock()
+	}
 	b := a.b
 	b.mu.Lock()
 	defer b.unlock()
-	room := min(a.roomLocked(available), uint64(math.MaxInt64))
-	if available < 0 {
-		room = min(room, uint64(math.MaxInt64+available))
-	}
-	n, blocks := prefixForBlocks(maximum, minimum, tail, int(q.fitBlocks(uint64(1+(maximum-tail-1)/int(a.blocks.width)), room)), int(a.blocks.width))
-	if blocks == 0 {
+	available := a.available.Load()
+	room := min(a.roomLocked(available), uint64(math.MaxInt64+min(available, 0)))
+	n, blocks := prefixForBlocks(maximum, minimum, tail, int(q.fitBlocks(want, room)), width)
+	if !commit || blocks == 0 {
 		return n
 	}
-	cost := q.indexGrowth(uint64(blocks))
-	charge := int64(blocks)*int64(a.blocks.charge) + int64(cost)
-	if charge != 0 {
-		prepaid, private, ok := a.spendGrant(available, charge)
-		if !ok {
-			return 0
-		}
-		a.replaceGrant(available, available-charge, a.floor, a.credit, prepaid, private)
-		growth = cost
+	total, cost := q.blockCost(uint64(blocks))
+	charge := int64(total)
+	prepaid, private, ok := a.spendGrant(available, charge)
+	if !ok {
+		return 0
 	}
+	a.replaceGrant(available, available-charge, a.floor, a.credit, prepaid, private)
+	growth = cost
 	return n
 }
 
-// Reserve backing once, before changing the tail or publishing any data.
-func (q *sendQ) writeBlocks(p []byte, all bool) int {
-	minimum, tail := 0, q.tailRoom()
-	if all {
-		minimum = len(p)
-	}
-	n := q.reserveBlocks(len(p), minimum, tail)
-	if n == 0 {
-		return 0
-	}
-	p = p[:n]
+func (q *sendQ) appendCopy(p []byte) {
+	n, tail := len(p), q.tailRoom()
 	if tail > 0 {
 		last := &q.segs[len(q.segs)-1]
 		c := copy(q.tail.b[q.tail.n:q.tail.n+tail], p)
@@ -496,7 +521,6 @@ func (q *sendQ) writeBlocks(p []byte, all bool) int {
 		p = p[c:]
 	}
 	q.end += uint64(n)
-	return n
 }
 
 // commitTail appends n bytes the borrower wrote at blk.b[blk.n:] and takes

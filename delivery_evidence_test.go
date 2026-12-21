@@ -74,26 +74,26 @@ func testDeliveryEvidenceBulk(t *testing.T, scheduler Scheduler) {
 		cfg := func() *Config {
 			// The default receive windows: a bulk download proves its backlog
 			// without an enlarged flow-control window.
-			return &Config{ClockDomain: domain, PeerQuality: true, Scheduler: scheduler}
+			return &Config{Runtime: RuntimeConfig{ClockDomain: domain}, Scheduling: Scheduling{PeerQuality: true, Scheduler: scheduler}}
 		}
 		client, server := pair(t, a, b, cfg(), cfg())
-		sent, err := client.EnableDirectionObservations(4096)
+		sent, err := client.Observation().EnableDirectionObservations(4096)
 		if err != nil {
 			t.Fatal(err)
 		}
-		received, err := server.EnableDirectionObservations(4096)
+		received, err := server.Observation().EnableDirectionObservations(4096)
 		if err != nil {
 			t.Fatal(err)
 		}
 		done := make(chan error, 1)
 		go func() {
-			st, err := server.AcceptStream(context.Background())
+			st, err := server.AcceptBi(context.Background())
 			if err == nil {
 				_, err = io.Copy(io.Discard, st)
 			}
 			done <- err
 		}()
-		st, err := client.OpenStream()
+		st, err := client.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,7 +112,7 @@ func testDeliveryEvidenceBulk(t *testing.T, scheduler Scheduler) {
 		check := func(name string, c *Conn, cursor DirectionCursor, source QualitySource) {
 			t.Helper()
 			dst := make([]DirectionObservation, 4096)
-			read, err := c.ReadDirectionObservations(cursor, dst)
+			read, err := c.Observation().ReadDirectionObservations(cursor, dst)
 			if err != nil {
 				t.Fatal(err)
 			}

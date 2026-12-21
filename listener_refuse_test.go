@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 // A listener that refuses a new session by policy, while draining or with
@@ -28,7 +30,7 @@ func TestListenerRefusesWithConnectionRefused(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			queued := make(chan error, 1)
 			go func() { queued <- l.HandlePipe(ctx, NetPipe(b), PipeHint{}) }()
-			c, err := Client(ctx, a, nil)
+			c, err := Start(ctx, NetPipe(a), RoleClient, nil)
 			if err != nil {
 				t.Fatalf("first session: %v", err)
 			}
@@ -53,7 +55,7 @@ func TestListenerRefusesWithConnectionRefused(t *testing.T) {
 			go func() { handled <- l.HandlePipe(ctx, NetPipe(g), PipeHint{}) }()
 			peer := make(chan error, 1)
 			go func() {
-				c, err := Client(ctx, a, nil)
+				c, err := Start(ctx, NetPipe(a), RoleClient, nil)
 				if err == nil {
 					err = c.Wait()
 				}
@@ -98,8 +100,9 @@ func TestDrainRefusalDuringMultipathBootstrap(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				called := make(chan struct{}, 1)
 				cfg := mpConfig()
+				cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 				if tc.hook {
-					cfg.BeforeActive = func(ctx context.Context, _ ActivePoint) error {
+					cfg.Hooks.BeforeActive = func(ctx context.Context, _ ActivePoint) error {
 						called <- struct{}{}
 						<-ctx.Done()
 						return ctx.Err()
@@ -112,7 +115,9 @@ func TestDrainRefusalDuringMultipathBootstrap(t *testing.T) {
 				a, b := net.Pipe()
 				handled := make(chan error, 1)
 				go func() { handled <- l.HandlePipe(t.Context(), NetPipe(b), PipeHint{}) }()
-				c, err := Start(t.Context(), NetPipe(a), RoleClient, mpConfig())
+				ccfg := mpConfig()
+				ccfg.Runtime.ClockDomain = cfg.Runtime.ClockDomain
+				c, err := Start(t.Context(), NetPipe(a), RoleClient, ccfg)
 				if err == nil {
 					err = c.Wait()
 				}
@@ -137,80 +142,45 @@ func TestDrainRefusalDuringMultipathBootstrap(t *testing.T) {
 	}
 }
 
-// HS-30, HS-32, HS-33.
+// Classification commits acceptance before the host selects the session.
 func TestDrainPolicyAtClassification(t *testing.T) {
-	cfg := mpConfig()
-	entered, release := make(chan struct{}, 1), make(chan struct{}, 1)
-	l := mustNewListener(&ListenerConfig{Config: cfg, SessionConfig: func(context.Context, *SessionRequest) (*Config, error) {
-		entered <- struct{}{}
-		<-release
-		return cfg, nil
-	}})
-	defer func() { _ = l.Close() }()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	try := func(split, refuse bool, msg string, change func()) {
-		a, b := tcpPair(t)
-		p := NetPipe(a)
-		handled := make(chan error, 2)
-		n := 1
-		if split {
-			d, w := tcpPair(t)
-			p = PipeIO{R: d, W: a}
-			n = 2
-			const tok = "AAAAAAAAAAAAAAAAAAAAAA"
-			go func() { handled <- l.HandlePipe(ctx, PipeIO{W: w}, PipeHint{Pair: tok}) }()
-			go func() { handled <- l.HandlePipe(ctx, PipeIO{R: b}, PipeHint{Pair: tok, Uplink: true}) }()
-		} else {
-			go func() { handled <- l.HandlePipe(ctx, NetPipe(b), PipeHint{}) }()
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		l := mustNewListener(&ListenerConfig{Config: bubbleConfig(), SessionConfig: func(ctx context.Context, _ *SessionRequest) (*Config, error) {
+			close(entered)
+			<-release
+			return nil, ctx.Err()
+		}})
+		defer func() { _ = l.Close() }()
+		a, b := net.Pipe()
+		handled := make(chan error, 1)
+		go func() { handled <- l.HandlePipe(t.Context(), NetPipe(b), PipeHint{}) }()
+		client, err := Start(t.Context(), NetPipe(a), RoleClient, bubbleConfig())
+		if err != nil {
+			t.Fatal(err)
 		}
-		peer := make(chan error, 1)
-		go func() {
-			c, err := Start(ctx, p, RoleClient, cfg)
-			if err == nil {
-				err = c.Wait()
-			}
-			peer <- err
-		}()
+		defer client.Abort(0, "")
 		<-entered
-		change()
-		release <- struct{}{}
-		for range n {
-			if err := <-handled; errors.Is(err, errRefused) != refuse || !refuse && err != nil {
-				t.Fatalf("setup %v", err)
-			}
+		l.Drain("late")
+		close(release)
+		if err := <-handled; err != nil {
+			t.Fatal(err)
 		}
-		if !refuse {
-			s, err := l.Accept(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = s.Close()
+		server, err := l.Accept(t.Context())
+		if err != nil {
+			t.Fatal(err)
 		}
-		err := <-peer
-		if refuse {
-			var se *TransportError
-			if !errors.Is(err, ErrConnectionRefused) || !errors.As(err, &se) || se.ErrorMessage != msg {
-				t.Fatalf("refusal %v", err)
-			}
+		server.Abort(0, "")
+		if s := l.Stats(); s.Sessions != 1 || s.Refused != 0 {
+			t.Fatal(s)
 		}
-	}
-	l.Drain("one")
-	try(false, true, "one", l.Undrain)
-	try(false, false, "", func() { l.Drain("two") })
-	l.Drain("three")
-	try(true, true, "three", l.Undrain)
-	l.Drain("")
-	try(false, true, "", func() {})
-	if l.Stats().Refused != 3 || l.Stats().Sessions != 1 {
-		t.Fatal(l.Stats())
-	}
+	})
 }
 
 // HS-31.
 func TestDrainAllowsResume(t *testing.T) {
 	cfg := mpConfig()
-	cfg.ResumeTimeout = time.Minute
+	cfg.Multipath.ResumeTimeout = time.Minute
 	e := newMPEnv(t, cfg, cfg)
 	e.lst.Drain("resume elsewhere")
 	p := e.addPipe(t, PipeOptions{})

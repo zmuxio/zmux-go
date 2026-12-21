@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierio"
-	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/shapeacct"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
@@ -74,7 +73,8 @@ type feedbackQueues struct {
 // Session is the sans-IO state of one zmux session.
 type Session struct {
 	directionObserver func(uint64, Directions, MeasurementField, uint64, *MeasuredQuality)
-	observedPeerLoss  map[carrierstats.CarrierID]uint64
+	// peerLossSeq is the last accepted loss report of each inbound carrier.
+	peerLossSeq map[LossScope]uint64
 
 	writeLostErr   error // the write failure that armed timers.writeLost
 	carrierKey     any
@@ -142,7 +142,7 @@ type Session struct {
 	tn               tuneState
 	gates            wire.Gates
 	budget           budget
-	drain            readDrainState
+	drain            drainState
 	healthSeq        uint64
 	authorizingPeers int
 	memberID         MemberID
@@ -152,19 +152,20 @@ type Session struct {
 	start            Time
 	establishedAt    Time
 	// Peer limits for sending.
-	peerMaxRecord    uint64
-	peerMaxDgram     uint64
-	dgPath, dgNative int    // previous outgoing payload sizing snapshot
-	creditStreams    int    // queued MAX_STREAM_DATA controls
-	unsent           uint64 // sum of the streams' unsentPayload (syncUnsent): SessionGauges.SendBuffered
-	evHead           int
-	acct             shapeacct.Book // the direction's shaping accounts
-	localRecvLow     uint64
-	localRecvHigh    uint64
-	initConnWin      uint64 // the initial session window
-	suspendedAt      Time   // when the current suspension began
-	feat             Features
-	pend             pendingCtl
+	peerMaxRecord     uint64
+	peerMaxDgram      uint64
+	dgRecord, dgLimit int    // raw admission ceilings refreshed with path eligibility
+	dgPath, dgNative  int    // previous outgoing payload sizing snapshot
+	creditStreams     int    // queued MAX_STREAM_DATA controls
+	unsent            uint64 // sum of the streams' unsentPayload (syncUnsent): SessionGauges.SendBuffered
+	evHead            int
+	acct              shapeacct.Book // the direction's shaping accounts
+	localRecvLow      uint64
+	localRecvHigh     uint64
+	initConnWin       uint64 // the initial session window
+	suspendedAt       Time   // when the current suspension began
+	feat              Features
+	pend              pendingCtl
 
 	state     State
 	role      Role // resolved role (initiator/responder)
@@ -313,13 +314,16 @@ type pendingCtl struct {
 	forceMaxData   bool
 }
 
-// readDrain: the peer's CONNECTION_CLOSE was processed, and CLOSED, which
+// On receipt of the peer's CONNECTION_CLOSE, CLOSED, which
 // releases the receive buffers, waits within the linger timeout until the
 // application has read what its opened and accepted streams received;
 // drainLeft counts those streams (recvPart.drainWait).
-type readDrainState struct {
-	on   bool
-	left int
+type drainState struct {
+	left        int
+	outstanding int // reliable batches already in the carrier at close
+	writeErr    error
+	outcome     DrainOutcome
+	on          bool
 }
 
 type closeFrame struct {
@@ -383,6 +387,7 @@ func New(cfg Config, now Time) *Session {
 		if cfg.joinHold != 0 {
 			rxFloor -= historyFloor
 			s.history = &historyFunding{newBudgetAllowance(cfg.Budget, historyFloor), newBudgetAllowance(cfg.Budget, 0)}
+			s.history.growth.kind = historyGrowth
 		}
 		s.conn.rx.account.memory = newBudgetAllowance(cfg.Budget, rxFloor)
 
@@ -406,9 +411,9 @@ func New(cfg Config, now Time) *Session {
 	if l.Has&wire.HasDatagram != 0 {
 		s.gates.MaxDatagram = l.MaxDatagramFrameSize
 	}
-	s.ping.next = cfg.Test.PingSeqStart
-	if cfg.Test.Enabled {
-		s.greaseFirst = cfg.Test.GreaseTLV != nil
+	s.ping.next = cfg.tracePingSeqStart()
+	if cfg.traceEnabled() {
+		s.greaseFirst = cfg.traceGreaseTLV() != nil
 	} else {
 		s.greaseFirst = true
 	}
@@ -430,17 +435,16 @@ func New(cfg Config, now Time) *Session {
 	return s
 }
 
-// rand returns the session's random source of non-secret draws, seeded
-// from Test.Seed or at random on first use.
+// rand returns the session's random source of non-secret draws.
 func (s *Session) rand() *mrand.Rand {
 	if s.rng == nil {
-		seed := s.cfg.Test.Seed
-		if seed == 0 {
-			seed = randUint64()
-		}
-		s.rng = mrand.New(mrand.NewPCG(seed, seed^0x9e3779b97f4a7c15)) //nolint:gosec // G404: scheduling randomness, seedable for tests
+		s.rng = schedulingRand(randUint64())
 	}
 	return s.rng
+}
+
+func schedulingRand(seed uint64) *mrand.Rand {
+	return mrand.New(mrand.NewPCG(seed, seed^0x9e3779b97f4a7c15)) //nolint:gosec // G404: scheduling randomness
 }
 
 // randUint64 returns a random value (nonces, GREASE).
@@ -559,7 +563,9 @@ func (s *Session) parametersWritten() {
 // determine how to decode input, including an ACK of a still pending write.
 // Only a successful commit starts the path layer and session clocks.
 func (s *Session) establish() {
-	if s.state != StateEstablishing || s.expireHandshake() {
+	// parametersWritten enforces the local write deadline. A peer record
+	// processed before the timer verdict completes the exchange first.
+	if s.state != StateEstablishing {
 		return
 	}
 	if s.feat.Multipath {
@@ -779,16 +785,16 @@ func (s *Session) idleTimeout() Duration {
 // srtt is the session SRTT: the largest pipe SRTT, else the initial
 // estimate.
 func (s *Session) srtt() Duration {
-	if s.cfg.Test.RTT > 0 && s.ack == nil {
-		return s.cfg.Test.RTT
+	if s.cfg.traceRTT() > 0 && s.ack == nil {
+		return s.cfg.traceRTT()
 	}
 	if s.ack != nil {
 		if r, ok := s.ack.srttMax(); ok {
 			return r
 		}
 	}
-	if s.cfg.Test.RTT > 0 {
-		return s.cfg.Test.RTT
+	if s.cfg.traceRTT() > 0 {
+		return s.cfg.traceRTT()
 	}
 	return 333 * Millisecond
 }
@@ -809,6 +815,7 @@ func (s *Session) closeWith(e *SessionError, fr *closeFrame) {
 	if s.state >= StateClosing {
 		return
 	}
+	s.prepareDrain()
 	s.err = e
 	s.endSuspension()
 	s.state = StateClosing
@@ -934,6 +941,7 @@ func (s *Session) closeSilently(e *SessionError, graceful bool) {
 	if s.state >= StateClosing {
 		return
 	}
+	s.prepareDrain()
 	s.err = e
 	s.endSuspension()
 	s.state = StateClosing
@@ -969,9 +977,14 @@ func (s *Session) finishClose() {
 		return
 	}
 	if s.err != nil && s.state != StateClosing {
+		s.prepareDrain()
 		s.failAllStreams()
 	}
 	s.endSuspension()
+	if s.drain.outcome == DrainPending {
+		// A carrier that never reported its result outlived the close bound.
+		s.drain.outcome = DrainUnknown
+	}
 	s.state = StateClosed
 	s.cancelReceiveWaits()
 	s.cancelShaping()
@@ -1067,7 +1080,17 @@ func (s *Session) hasLiveOutbound() bool {
 // end, the session's end, GOAWAY). Each direction has its own slot, so a
 // change of one part never wakes the other part's waiter.
 func (s *Session) sendChanged(st *Stream) {
-	s.wake(st.wsig)
+	if sig := st.wsig; sig != nil {
+		terminal := (sig.Funding != nil || st.observed()) && !s.writable(st)
+		for w := sig; w != nil; w = w.next {
+			if terminal {
+				w.Funding.Cancel()
+			} else if w.turn || w.credit != 0 && !s.CapacityReady(st, w.credit) {
+				continue
+			}
+			s.wakeOne(w)
+		}
+	}
 	if st.optional().pkt != nil {
 		s.packetDue(st.optional().pkt)
 	}

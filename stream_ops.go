@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // TLV is an application TLV of a stream's preamble.
@@ -176,33 +177,6 @@ func (h *handle) sendCapacity() uint64 {
 	})
 }
 
-// waitSendCapacity waits for capacity as a write waits for room: it holds
-// the write slot (wmu), so a capacity wait and a write of the stream are
-// served one after the other.
-func (h *handle) waitSendCapacity(ctx context.Context, n uint64) (uint64, error) {
-	h.wmu.Lock()
-	defer h.wmu.Unlock()
-	c := h.c
-	var cp uint64
-	waiting := false
-	err := h.awaitWrite(ctx, false, nil, func() (bool, error) {
-		if err := c.s.WriteErrOf(h.st); err != nil {
-			return false, err
-		}
-		ready := c.s.WaitSendCapacity(h.st, n)
-		waiting = !ready
-		cp = c.s.SendCapacity(h.st)
-		return ready, nil
-	})
-	if waiting {
-		c.locked(func() { c.s.CancelCapacityWait(h.st) })
-	}
-	if err != nil {
-		return 0, err
-	}
-	return cp, nil
-}
-
 func (h *handle) readChunk(ctx context.Context, limit int) (Chunk, error) {
 	view, err := h.readLoan(ctx, limit)
 	if err != nil {
@@ -227,9 +201,6 @@ func (h *handle) readLoan(ctx context.Context, limit int) (view core.Span, err e
 		}
 		var readErr error
 		view, eof, readErr = c.s.ReadChunk(h.st, limit)
-		if eof || readErr != nil && !errors.Is(readErr, ErrReceiveLoanLimit) {
-			h.released(c.s.ReleaseRecv(h.st))
-		}
 		return view.Len() > 0 || eof, readErr
 	})
 	if eof {
@@ -239,33 +210,27 @@ func (h *handle) readLoan(ctx context.Context, limit int) (view core.Span, err e
 }
 
 func (h *handle) writeChunk(ctx context.Context, ch Chunk) error {
-	_, err := h.writeChunkProgress(ctx, ch)
-	return err
-}
-
-func (h *handle) writeChunkProgress(ctx context.Context, ch Chunk) (int, error) {
 	buf := ch.take()
 	if buf != nil {
 		defer buf.ReturnView()
 	} else if ch.loan != nil {
-		return 0, ErrStreamClosed
+		return ErrStreamClosed
 	}
-	h.wmu.Lock()
+	if err := h.lockWrite(ctx); err != nil {
+		return err
+	}
 	defer h.wmu.Unlock()
 	c := h.c
 	p := ch.Data
 	if len(p) == 0 {
-		return 0, nil
+		return nil
 	}
-	err := h.awaitWrite(ctx, true, buf, func() (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		n, err := c.s.WriteChunk(h.st, p, buf, false)
+	var wait core.WriteWait
+	return h.awaitWrite(ctx, &wait, func() (bool, error) {
+		n, err := wait.Write(c.s, h.st, p, buf, nil)
 		p = p[n:]
 		return len(p) == 0, err
 	})
-	return len(ch.Data) - len(p), err
 }
 
 // tryWriteAll writes all of p now or nothing (no buffer space: false).
@@ -280,26 +245,6 @@ func (h *handle) tryWriteAll(p []byte) (bool, error) {
 		ok, err := c.s.TryWriteAll(h.st, p)
 		return ok, apiErr(err)
 	})
-}
-
-// waitWritable waits until a write takes bytes now and returns how many:
-// the send-buffer room TryWrite admits. It holds wmu while it waits, as a
-// write that waits for room does, so no other write of the stream shares
-// wsig with it.
-func (h *handle) waitWritable(ctx context.Context) (uint64, error) {
-	h.wmu.Lock()
-	defer h.wmu.Unlock()
-	c := h.c
-	var room uint64
-	err := h.awaitWrite(ctx, true, nil, func() (bool, error) {
-		var err error
-		room, err = c.s.WritableRoom(h.st)
-		return room > 0, err
-	})
-	if err != nil {
-		return 0, err
-	}
-	return room, nil
 }
 
 // tryWrite writes the prefix of p that fits now, never waiting: 0 when
@@ -321,7 +266,7 @@ func (h *handle) tryWrite(p []byte) (int, error) {
 func (h *handle) reject() {
 	c := h.c
 	c.locked(func() {
-		h.released(c.s.Reject(h.st))
+		c.s.Reject(h.st)
 	})
 }
 
@@ -387,7 +332,9 @@ func (h *handle) writeTo(w io.Writer) (int64, error) {
 // readFrom copies r into the stream, reading straight into the stream's
 // pooled send blocks: no intermediate buffer and no copy.
 func (h *handle) readFrom(r io.Reader) (int64, error) {
-	h.wmu.Lock()
+	if err := h.lockWrite(context.Background()); err != nil {
+		return 0, err
+	}
 	defer h.wmu.Unlock()
 	c := h.c
 	lent := false
@@ -399,9 +346,10 @@ func (h *handle) readFrom(r io.Reader) (int64, error) {
 	var n int64
 	for {
 		var buf []byte
-		err := h.awaitWrite(context.Background(), true, nil, func() (bool, error) {
+		var wait core.WriteWait
+		err := h.awaitWrite(context.Background(), &wait, func() (bool, error) {
 			var err error
-			buf, err = c.s.WriteSpace(h.st, 1<<30)
+			buf, err = wait.Space(c.s, h.st, 1<<30)
 			return len(buf) > 0, err
 		})
 		if err != nil {
@@ -451,7 +399,7 @@ func (s *Stream) SetPriority(urgency Urgency, incremental bool) {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	s.h.setPriority(urgency, incremental)
+	streamref.Get(s).setPriority(urgency, incremental)
 }
 
 // Priority returns the local scheduling priority of the stream's sending
@@ -463,7 +411,7 @@ func (s *Stream) Priority() (urgency Urgency, incremental bool) {
 		return 0, false
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.priority()
+	return streamref.Get(s).priority()
 }
 
 // Redundant returns what SetRedundant set: on, and whether it is set; unset,
@@ -473,7 +421,7 @@ func (s *Stream) Redundant() (on, set bool) {
 		return false, false
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.redundant()
+	return streamref.Get(s).redundant()
 }
 
 // SetPeerPriority asks the peer to schedule its sending part of the stream
@@ -484,7 +432,7 @@ func (s *Stream) SetPeerPriority(urgency Urgency, incremental bool) error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.setPeerPriority(urgency, incremental)
+	return streamref.Get(s).setPeerPriority(urgency, incremental)
 }
 
 // SetPreamble sets OPEN_INFO before the first frame. A preamble that
@@ -494,7 +442,7 @@ func (s *Stream) SetPreamble(b []byte) error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.do(func(c *core.Session) error { return c.SetOpenInfo(s.h.st, b) })
+	return streamref.Get(s).do(func(c *core.Session) error { return c.SetOpenInfo(streamref.Get(s).st, b) })
 }
 
 // AddPreambleTLV adds an application TLV (type 0x1000 to 0x3fff) before
@@ -505,7 +453,7 @@ func (s *Stream) AddPreambleTLV(t uint64, v []byte) error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.do(func(c *core.Session) error { return c.AddPreambleTLV(s.h.st, t, v) })
+	return streamref.Get(s).do(func(c *core.Session) error { return c.AddPreambleTLV(streamref.Get(s).st, t, v) })
 }
 
 // Preamble returns the OPEN_INFO the peer opened the stream with.
@@ -514,7 +462,7 @@ func (s *Stream) Preamble() []byte {
 		return nil
 	}
 	defer runtime.KeepAlive(s)
-	b, _, _ := s.h.preamble()
+	b, _, _ := streamref.Get(s).preamble()
 	return b
 }
 
@@ -527,7 +475,7 @@ func (s *Stream) PreamblePriority() (urgency Urgency, incremental, ok bool) {
 		return 0, false, false
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.preamblePriority()
+	return streamref.Get(s).preamblePriority()
 }
 
 // PreambleTLVs returns the application TLVs of the peer's preamble.
@@ -536,7 +484,7 @@ func (s *Stream) PreambleTLVs() []TLV {
 		return nil
 	}
 	defer runtime.KeepAlive(s)
-	_, t, _ := s.h.preamble()
+	_, t, _ := streamref.Get(s).preamble()
 	return t
 }
 
@@ -547,7 +495,7 @@ func (s *Stream) SetPipeCarrier() error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.do(func(c *core.Session) error { return c.SetPipeCarrier(s.h.st) })
+	return streamref.Get(s).do(func(c *core.Session) error { return c.SetPipeCarrier(streamref.Get(s).st) })
 }
 
 // PipeCarrier reports whether the peer opened the stream as a pipe carrier.
@@ -556,7 +504,7 @@ func (s *Stream) PipeCarrier() bool {
 		return false
 	}
 	defer runtime.KeepAlive(s)
-	_, _, p := s.h.preamble()
+	_, _, p := streamref.Get(s).preamble()
 	return p
 }
 
@@ -567,20 +515,18 @@ func (s *Stream) SendCapacity() uint64 {
 		return 0
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.sendCapacity()
+	return streamref.Get(s).sendCapacity()
 }
 
 // WaitSendCapacity waits until SendCapacity is at least n (or above 0
-// while nothing is unsent) and returns it. It waits for credit, not for
-// what a write takes: see WaitWritable. It waits in turn with the
-// stream's writes: a write blocked for room delays it, and it delays the
-// next write.
+// while nothing is unsent) and returns it. Credit observation leaves
+// the write turn free. WaitWritable observes local admission instead.
 func (s *Stream) WaitSendCapacity(ctx context.Context, n uint64) (uint64, error) {
 	if !s.ok() {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.waitSendCapacity(ctx, n)
+	return streamref.Get(s).observeWrite(ctx, max(n, 1))
 }
 
 // Replayable reports whether the stream's opening frame arrived as carrier
@@ -591,9 +537,9 @@ func (s *Stream) Replayable() bool {
 		return false
 	}
 	defer runtime.KeepAlive(s)
-	c := s.h.c
+	c := streamref.Get(s).c
 	return lockedValue(c, func() bool {
-		return s.h.st.Replayable()
+		return streamref.Get(s).st.Replayable()
 	})
 }
 
@@ -609,7 +555,7 @@ func (s *Stream) SetReceiveWindow(initial, limit uint64) error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.do(func(c *core.Session) error { return c.SetReceiveWindow(s.h.st, initial, limit) })
+	return streamref.Get(s).do(func(c *core.Session) error { return c.SetReceiveWindow(streamref.Get(s).st, initial, limit) })
 }
 
 // SetSendBuffer bounds the stream's unsent bytes.
@@ -618,7 +564,7 @@ func (s *Stream) SetSendBuffer(n uint64) {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	_ = s.h.do(func(c *core.Session) error { c.SetSendBuffer(s.h.st, n); return nil })
+	_ = streamref.Get(s).do(func(c *core.Session) error { c.SetSendBuffer(streamref.Get(s).st, n); return nil })
 }
 
 // SetScheduler sets the stream's own scheduling policy; nil, the zero
@@ -628,7 +574,7 @@ func (s *Stream) SetScheduler(p Scheduler) {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	s.h.setScheduler(p)
+	streamref.Get(s).setScheduler(p)
 }
 
 // Scheduler returns the stream's own scheduling policy, nil while it
@@ -640,7 +586,7 @@ func (s *Stream) Scheduler() Scheduler {
 		return nil
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.scheduler()
+	return streamref.Get(s).scheduler()
 }
 
 // SendBuffer returns the bound of the stream's unsent
@@ -651,7 +597,7 @@ func (s *Stream) SendBuffer() int {
 		return 0
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.sendBuffer()
+	return streamref.Get(s).sendBuffer()
 }
 
 // PeerPriority returns the priority this endpoint requested for the peer's
@@ -663,7 +609,7 @@ func (s *Stream) PeerPriority() (urgency Urgency, incremental, ok bool) {
 		return 0, false, false
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.peerPriority()
+	return streamref.Get(s).peerPriority()
 }
 
 // ReceiveWindow returns the stream's receive window settings: the initial
@@ -675,7 +621,7 @@ func (s *Stream) ReceiveWindow() (initial, limit uint64) {
 		return 0, 0
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.receiveWindow()
+	return streamref.Get(s).receiveWindow()
 }
 
 // SetRedundant turns redundant sending of the stream's chunks on or off
@@ -685,18 +631,18 @@ func (s *Stream) SetRedundant(on bool) {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	_ = s.h.do(func(c *core.Session) error { c.SetRedundant(s.h.st, &on); return nil })
+	_ = streamref.Get(s).do(func(c *core.Session) error { c.SetRedundant(streamref.Get(s).st, &on); return nil })
 }
 
 // ClearRedundant undoes SetRedundant: the stream's redundancy follows the
-// session's again (SchedulerParams.NoRedundancy; by default urgency 0 to
+// session's again (Scheduling.NoRedundancy; by default urgency 0 to
 // 2 are redundant).
 func (s *Stream) ClearRedundant() {
 	if !s.ok() {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	_ = s.h.do(func(c *core.Session) error { c.SetRedundant(s.h.st, nil); return nil })
+	_ = streamref.Get(s).do(func(c *core.Session) error { c.SetRedundant(streamref.Get(s).st, nil); return nil })
 }
 
 // SetReliableBoundary marks the data written so far as delivered even if
@@ -706,7 +652,7 @@ func (s *Stream) SetReliableBoundary() {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	_ = s.h.do(func(c *core.Session) error { c.SetReliableBoundary(s.h.st); return nil })
+	_ = streamref.Get(s).do(func(c *core.Session) error { c.SetReliableBoundary(streamref.Get(s).st); return nil })
 }
 
 // Reject declines an accepted stream before reading it: both directions
@@ -716,7 +662,7 @@ func (s *Stream) Reject() {
 		return
 	}
 	defer runtime.KeepAlive(s)
-	s.h.reject()
+	streamref.Get(s).reject()
 }
 
 // TryWriteAll writes all of p now, or nothing when the send buffer has no
@@ -726,40 +672,31 @@ func (s *Stream) TryWriteAll(p []byte) (bool, error) {
 		return false, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.tryWriteAll(p)
+	return streamref.Get(s).tryWriteAll(p)
 }
 
 // TryWrite writes the prefix of p that fits in the send buffer now and
 // returns its length, never waiting: 0 when nothing fits or another write
-// is in progress (a WaitWritable included: pair the two in one goroutine).
-// With WaitWritable it is a write that consumes nothing
-// while it waits.
+// is in progress. A concurrent WaitWritable leaves the turn free.
 func (s *Stream) TryWrite(p []byte) (int, error) {
 	if !s.ok() {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.tryWrite(p)
+	return streamref.Get(s).tryWrite(p)
 }
 
-// WaitWritable waits until the send buffer has room for a write and
-// returns the bytes TryWrite takes now (above 0), or the error that ended
-// the sending part. Room, not credit, admits a write: it may be there
-// while SendCapacity is 0, and the other way round. It consumes nothing,
-// so ctx may cancel it at any point; the write deadline bounds it too. A
-// write in progress on the stream finishes first. Then TryWrite takes at
-// least the returned bytes unless other streams took the shared buffer
-// meanwhile (0: wait again).
-//
-// A WaitWritable in progress holds the stream's write turn, as a blocked
-// Write does: a TryWrite from another goroutine returns 0 meanwhile. Call
-// the two in one goroutine, WaitWritable then TryWrite.
+// WaitWritable returns the largest positive prefix TryWrite can copy
+// now. It reserves no space and leaves the write turn available. Another
+// operation may use that room before TryWrite. On zero, wait again.
+// Peer credit controls dispatch independently. The context and write
+// deadline bound the wait, including time behind another writer.
 func (s *Stream) WaitWritable(ctx context.Context) (uint64, error) {
 	if !s.ok() {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.waitWritable(ctx)
+	return streamref.Get(s).observeWrite(ctx, 0)
 }
 
 // ReadChunk returns up to n bytes without copying; release the chunk, or
@@ -770,7 +707,7 @@ func (s *Stream) ReadChunk(ctx context.Context, n int) (Chunk, error) {
 		return Chunk{}, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.readChunk(ctx, n)
+	return streamref.Get(s).readChunk(ctx, n)
 }
 
 // WriteChunk writes a chunk without copying and takes ownership of it.
@@ -780,7 +717,7 @@ func (s *Stream) WriteChunk(ctx context.Context, c Chunk) error {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.writeChunk(ctx, c)
+	return streamref.Get(s).writeChunk(ctx, c)
 }
 
 // WriteTo implements io.WriterTo: it passes w the session's receive
@@ -790,14 +727,14 @@ func (s *Stream) WriteTo(w io.Writer) (int64, error) {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.writeTo(w)
+	return streamref.Get(s).writeTo(w)
 }
 
 // ReadFrom implements io.ReaderFrom; it does not finish the stream. It
 // reads r straight into the stream's pooled send blocks (at most one block,
 // 16 KiB, and what the send buffer admits, per Read), with no intermediate
 // buffer, no copy and no allocation once warm; see Chunk for the carrier's
-// copies. Writes to the stream wait while it runs, and Close or CancelWrite
+// copies. Writes to the stream wait while it runs, and Close or Reset
 // meanwhile ends it with their error, discarding the bytes of the Read in
 // progress.
 func (s *Stream) ReadFrom(r io.Reader) (int64, error) {
@@ -805,26 +742,18 @@ func (s *Stream) ReadFrom(r io.Reader) (int64, error) {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.readFrom(r)
+	return streamref.Get(s).readFrom(r)
 }
 
-// SendDatagram sends a stream datagram with an application context
-// identifier (RFC 9297 Context ID); like Conn.SendDatagram it never blocks
-// and drops the oldest queued datagram when the queue is full.
-func (s *Stream) SendDatagram(contextID uint64, p []byte) error {
-	if !s.ok() {
-		return net.ErrClosed
-	}
-	return s.SendDatagramWith(contextID, p, DatagramSendOptions{})
-}
-
-// SendDatagramWith queues a stream datagram with options for this hop.
-func (s *Stream) SendDatagramWith(contextID uint64, p []byte, o DatagramSendOptions) error {
+// TrySendDatagram sends a stream datagram with an application context
+// identifier (RFC 9297 Context ID); like Conn.TrySendDatagram it never blocks
+// and may evict unprotected datagrams when the queue is full.
+func (s *Stream) TrySendDatagram(contextID uint64, p []byte, o DatagramSendOptions) error {
 	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.c.sendDatagramWith(s.h.st, contextID, p, o)
+	return streamref.Get(s).c.trySendDatagram(streamref.Get(s).st, contextID, p, o)
 }
 
 // DatagramPath reports the current payload limits for this Flow and Context.
@@ -833,11 +762,7 @@ func (s *Stream) DatagramPath(contextID uint64) DatagramPath {
 		return DatagramPath{}
 	}
 	defer runtime.KeepAlive(s)
-	c := s.h.c
-	return lockedValue(c, func() DatagramPath {
-		admission, path, native, available := c.s.DatagramPath(s.h.st, contextID)
-		return DatagramPath{MaxPayload: admission, PathPayload: path, NativePayload: native, Native: available}
-	})
+	return streamref.Get(s).c.datagramPath(streamref.Get(s).st, contextID)
 }
 
 // MaxDatagramPayload returns the largest stream datagram payload, with
@@ -850,42 +775,20 @@ func (s *Stream) MaxDatagramPayload(contextID uint64) int {
 		return 0
 	}
 	defer runtime.KeepAlive(s)
-	c := s.h.c
+	c := streamref.Get(s).c
 	return lockedValue(c, func() int {
-		return c.s.StreamMaxDatagramPayload(s.h.st, contextID)
+		return c.s.DatagramCeiling(streamref.Get(s).st, contextID)
 	})
 }
 
-// PathDatagramPayload returns the largest stream datagram payload fitting
-// an eligible record or native path, with context identifier contextID.
-func (s *Stream) PathDatagramPayload(contextID uint64) int {
-	if !s.ok() {
-		return 0
-	}
-	defer runtime.KeepAlive(s)
-	c := s.h.c
-	return lockedValue(c, func() int {
-		return c.s.StreamPathDatagramPayload(s.h.st, contextID)
-	})
-}
-
-// SendDatagramWait sends a stream datagram like SendDatagram, waiting for
+// SendDatagramWait sends a stream datagram like TrySendDatagram, waiting for
 // room in the send queue instead of dropping its oldest entry.
-func (s *Stream) SendDatagramWait(ctx context.Context, contextID uint64, p []byte) error {
-	if !s.ok() {
-		return net.ErrClosed
-	}
-	return s.SendDatagramWaitWith(ctx, contextID, p, DatagramSendOptions{})
-}
-
-// SendDatagramWaitWith waits for local queue room with the same options as
-// SendDatagramWith. A relative deadline starts at this hop's call.
-func (s *Stream) SendDatagramWaitWith(ctx context.Context, contextID uint64, p []byte, opts DatagramSendOptions) error {
+func (s *Stream) SendDatagramWait(ctx context.Context, contextID uint64, p []byte, opts DatagramSendOptions) error {
 	if !s.ok() {
 		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.c.sendDatagramWait(ctx, s.h.st, contextID, p, opts)
+	return streamref.Get(s).c.sendDatagramWait(ctx, streamref.Get(s).st, contextID, p, opts)
 }
 
 // ReceiveDatagram returns the next stream datagram and its context
@@ -895,7 +798,7 @@ func (s *Stream) ReceiveDatagram(ctx context.Context) (uint64, []byte, error) {
 		return 0, nil, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.receiveDatagram(ctx)
+	return streamref.Get(s).receiveDatagram(ctx)
 }
 
 // ---- SendStream ----
@@ -962,7 +865,7 @@ func (s *SendStream) WaitSendCapacity(ctx context.Context, n uint64) (uint64, er
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.waitSendCapacity(ctx, n)
+	return s.h.observeWrite(ctx, max(n, 1))
 }
 
 // SetSendBuffer bounds the stream's unsent bytes.
@@ -1054,7 +957,7 @@ func (s *SendStream) WaitWritable(ctx context.Context) (uint64, error) {
 		return 0, net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	return s.h.waitWritable(ctx)
+	return s.h.observeWrite(ctx, 0)
 }
 
 // WriteChunk writes a chunk without copying and takes ownership of it.

@@ -13,6 +13,7 @@ import (
 
 	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go/internal/core"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
 )
@@ -27,7 +28,7 @@ const DefaultMaxPacket = 65535
 const packetChunk = 64 << 10
 
 // PacketPolicy chooses the outgoing representation for packets.
-// See PacketOptions and SpliceOptions for how each applies the policy.
+// See PacketOptions and helpers.SpliceOptions for how each applies the policy.
 type PacketPolicy uint8
 
 const (
@@ -73,7 +74,7 @@ func (p PacketPolicy) representation() core.DatagramRepresentation {
 	}
 }
 
-// PacketForm is how TryWritePacket sent a packet.
+// PacketForm is how TrySendPacket sent a packet.
 type PacketForm uint8
 
 const (
@@ -138,7 +139,7 @@ type PacketStats struct {
 	// committed at once.
 	QueuedCapsules uint64
 	// DroppedOverflow counts the stream's packets, of either form, dropped
-	// as the oldest to fit a newer one within DatagramStreamBytes (an
+	// as the oldest to fit a newer one within Datagram.StreamReceiveBytes (an
 	// evicted datagram is also in the session's DatagramsDroppedSend);
 	// DroppedDeadline the capsules whose deadline passed in the queue;
 	// DroppedClosed the capsules queued when the sending part or the
@@ -172,18 +173,18 @@ var (
 // the others; those sent as capsules arrive in order. Capsules of other
 // types are skipped.
 //
-// Capsules wait in one queue of the session, shared by WritePacket and
-// TryWritePacket, and move whole into the stream as it drains; the stream
+// Capsules wait in one queue of the session, shared by SendPacket and
+// TrySendPacket, and move whole into the stream as it drains; the stream
 // order is the queue order. Datagrams and capsules share the stream and
 // session queue limits. A packet that needs space evicts the oldest queued
-// datagrams and TryWritePacket capsules. If protected entries still leave
+// datagrams and TrySendPacket capsules. If protected entries still leave
 // too little space, the new packet is admitted over the queue limits.
 //
 // A PacketStream owns its stream: once wrapped, the stream's bytes and
 // datagrams are read and written only through it. Its deadlines still
-// apply. ReadPacket and WritePacket may run concurrently with each other
+// apply. ReceivePacket and SendPacket may run concurrently with each other
 // (one reader and one writer); concurrent calls of the same method are
-// serialized. TryWritePacket, Close, CancelRead, CancelWrite and Stats may
+// serialized. TrySendPacket, Close, Stop, Reset and Stats may
 // be called at any time.
 type PacketStream struct {
 	st   *Stream
@@ -210,10 +211,10 @@ type packetCounters struct {
 	recvDgram, recvCapsule, skipped atomic.Uint64
 }
 
-// NewPacketStream wraps a bidirectional stream, opened or accepted, as a
+// WrapPacketStream wraps a bidirectional stream, opened or accepted, as a
 // packet stream (opts nil: the defaults). The application agrees on the
 // stream's use with its peer, for example in the preamble.
-func NewPacketStream(st *Stream, opts *PacketOptions) (*PacketStream, error) {
+func WrapPacketStream(st *Stream, opts *PacketOptions) (*PacketStream, error) {
 	var o PacketOptions
 	if opts != nil {
 		o = *opts
@@ -230,24 +231,19 @@ func NewPacketStream(st *Stream, opts *PacketOptions) (*PacketStream, error) {
 	if !st.ok() {
 		return nil, net.ErrClosed
 	}
-	h := st.h
+	h := streamref.Get(st)
 	h.c.locked(func() { h.c.s.EnablePacketStream(h.st, o.MaxPacket) })
 	return &PacketStream{st: st, max: o.MaxPacket, policy: o.Policy}, nil
 }
 
-// WritePacket sends a packet with Context ID contextID (0 when the
+// SendPacket sends a packet with Context ID contextID (0 when the
 // application uses none) as the policy says. A datagram never blocks; a
 // capsule enters the stream's capsule queue and waits there, never
 // dropped for a newer packet, until it is committed whole to the stream,
 // ctx ends or the write deadline passes. A ctx that has ended before the
 // call sends nothing, and a capsule given up before it was committed is
 // never sent and leaves the stream usable.
-func (p *PacketStream) WritePacket(ctx context.Context, contextID uint64, b []byte) error {
-	return p.WritePacketWith(ctx, contextID, b, DatagramSendOptions{})
-}
-
-// WritePacketWith applies the datagram options for one hop.
-func (p *PacketStream) WritePacketWith(ctx context.Context, contextID uint64, b []byte, o DatagramSendOptions) error {
+func (p *PacketStream) SendPacket(ctx context.Context, contextID uint64, b []byte, o DatagramSendOptions) error {
 	if p == nil || p.st == nil {
 		return net.ErrClosed
 	}
@@ -260,7 +256,7 @@ func (p *PacketStream) WritePacketWith(ctx context.Context, contextID uint64, b 
 	if w == nil || err != nil {
 		return err
 	}
-	h := p.st.h
+	h := streamref.Get(p.st)
 	c := h.c
 	cut, err := h.waitOn(ctx, waitWrite, func() (bool, error) { return w.Done() }, nil)
 	if cut {
@@ -275,17 +271,12 @@ func (p *PacketStream) WritePacketWith(ctx context.Context, contextID uint64, b 
 	return err
 }
 
-// TryWritePacket sends a packet as WritePacket does without ever waiting:
+// TrySendPacket sends a packet as SendPacket does without ever waiting:
 // a capsule that cannot be committed at once is queued
 // (PacketFormCapsuleQueued) and may be dropped later as the oldest when
-// the stream's DatagramStreamBytes budget overflows. Errors are those of
-// WritePacket that need no wait.
-func (p *PacketStream) TryWritePacket(contextID uint64, b []byte) (PacketForm, error) {
-	return p.TryWritePacketWith(contextID, b, DatagramSendOptions{})
-}
-
-// TryWritePacketWith applies the datagram options for one hop.
-func (p *PacketStream) TryWritePacketWith(contextID uint64, b []byte, o DatagramSendOptions) (PacketForm, error) {
+// the stream's Datagram.StreamReceiveBytes budget overflows. Errors are those of
+// SendPacket that need no wait.
+func (p *PacketStream) TrySendPacket(contextID uint64, b []byte, o DatagramSendOptions) (PacketForm, error) {
 	f, _, err := p.send(context.Background(), contextID, b, o, false)
 	return f, err
 }
@@ -301,7 +292,7 @@ func (p *PacketStream) send(ctx context.Context, contextID uint64, b []byte, o D
 	if contextID > varint.MaxVarint {
 		return 0, nil, fmt.Errorf("%w: Context ID above 2^62-1", ErrInvalidConfig)
 	}
-	h := p.st.h
+	h := streamref.Get(p.st)
 	req := core.DatagramRequest{
 		Stream: h.st, Context: contextID, Payload: b, Options: h.c.clk.datagramOptions(o), At: h.c.clk.now(),
 		Representation: p.policy.representation(), PacketMax: p.max,
@@ -310,11 +301,15 @@ func (p *PacketStream) send(ctx context.Context, contextID uint64, b []byte, o D
 		return h.c.admitPacket(ctx, req, false)
 	}
 	var funding *core.BudgetWait
-	defer func() { funding.Recycle() }()
+	defer func() {
+		if funding != nil {
+			h.c.locked(func() { h.wsig.Funding = nil; funding.Recycle() })
+		}
+	}()
 	var deadline core.Time
 	req.Funding, req.WaitDeadline = &funding, &deadline
 	for {
-		if h.writeDeadlinePassed() {
+		if h.WriteDeadlinePassed() {
 			return 0, nil, os.ErrDeadlineExceeded
 		}
 		h.c.locked(func() { h.wsig.Arm() })
@@ -343,7 +338,7 @@ func (p *PacketStream) send(ctx context.Context, contextID uint64, b []byte, o D
 	}
 }
 
-// ReadPacket returns the next packet, waiting until ctx ends or the read
+// ReceivePacket returns the next packet, waiting until ctx ends or the read
 // deadline passes; io.EOF once the peer finished the stream at a capsule
 // boundary and no datagram is queued. A capsule's payload is read into buf
 // when it fits (Data is then buf[:n]) and into a new slice otherwise; a
@@ -351,11 +346,11 @@ func (p *PacketStream) send(ctx context.Context, contextID uint64, b []byte, o D
 // reset and stop the stream with ZMUX_PACKET_ERROR and fail this and every
 // later call with ErrMalformedPacket. An interrupted call loses nothing:
 // the next one continues the capsule in progress.
-func (p *PacketStream) ReadPacket(ctx context.Context, buf []byte) (Packet, error) {
+func (p *PacketStream) ReceivePacket(ctx context.Context, buf []byte) (Packet, error) {
 	defer runtime.KeepAlive(p.st)
 	p.rmu.Lock()
 	defer p.rmu.Unlock()
-	h := p.st.h
+	h := streamref.Get(p.st)
 	if p.rerr != nil {
 		if errors.Is(p.rerr, io.EOF) {
 			// A datagram that arrived before the end still goes first.
@@ -450,7 +445,7 @@ func (p *PacketStream) readHeader() error {
 func (p *PacketStream) fill(ctx context.Context, header bool) error {
 	p.ch.Release()
 	p.off = 0
-	ch, err := p.st.h.readChunk(ctx, packetChunk)
+	ch, err := streamref.Get(p.st).readChunk(ctx, packetChunk)
 	if errors.Is(err, io.EOF) && (p.inValue || header && p.hn > 0) {
 		return errCapsuleTruncated
 	}
@@ -487,27 +482,27 @@ func (p *PacketStream) fail(err error) error {
 	p.ch.Release()
 	p.dst = nil
 	p.rerr = err
-	h := p.st.h
-	h.cancelWrite(StreamPacketError)
-	h.cancelRead(StreamPacketError)
+	h := streamref.Get(p.st)
+	h.ResetSending(StreamPacketError)
+	h.StopReading(StreamPacketError)
 	return err
 }
 
 // Close finishes the sending part (FIN) after the capsules committed to
 // the stream; capsules still queued are dropped (flow_closed) and a
-// waiting WritePacket fails. Packets can still be read.
+// waiting SendPacket fails. Packets can still be read.
 func (p *PacketStream) Close() error { return p.st.Close() }
 
-// CancelWrite resets the sending part with code; queued and committed
+// Reset resets the sending part with code; queued and committed
 // capsules are discarded.
-func (p *PacketStream) CancelWrite(code StreamErrorCode) { p.st.CancelWrite(code) }
+func (p *PacketStream) Reset(code StreamErrorCode) { p.st.Reset(code) }
 
-// CancelRead stops the receiving part with code.
-func (p *PacketStream) CancelRead(code StreamErrorCode) { p.st.CancelRead(code) }
+// Stop stops the receiving part with code.
+func (p *PacketStream) Stop(code StreamErrorCode) { p.st.Stop(code) }
 
 // Stats returns the stream's packet counts.
 func (p *PacketStream) Stats() PacketStats {
-	h := p.st.h
+	h := streamref.Get(p.st)
 	var sc core.PacketSendStats
 	h.c.locked(func() { sc = h.c.s.PacketStats(h.st) })
 	c := &p.cnt

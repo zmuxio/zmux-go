@@ -21,7 +21,7 @@ var joinSecret = bytes.Repeat([]byte{9}, 32)
 
 func deferredConfig() *Config {
 	c := mpConfig()
-	c.PipeAuth = PipeAuth{DeferredPSK: true, EndToEnd: true}
+	c.Multipath.PipeAuth = PipeAuth{DeferredPSK: true, EndToEnd: true}
 	return c
 }
 
@@ -42,7 +42,7 @@ func (e *mpEnv) tryPipe(d time.Duration) error {
 
 func mustSet(t *testing.T, c *Conn, psk []byte) {
 	t.Helper()
-	if err := c.SetJoinSecret(psk); err != nil {
+	if err := c.Security().SetJoinSecret(psk); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -57,14 +57,14 @@ func TestJoinSecretServerLate(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- e.tryPipe(5 * time.Second) }()
 		synctest.Wait()
-		if n := e.server.ConnectionStats().JoinPending; n != 1 {
+		if n := e.server.Stats().JoinPending; n != 1 {
 			t.Fatalf("%d pending joins, want 1", n)
 		}
 		mustSet(t, e.server, joinSecret)
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-		if st := e.server.ConnectionStats(); st.JoinAuthFailures != 0 || st.JoinPending != 1 {
+		if st := e.server.Stats(); st.JoinAuthFailures != 0 || st.JoinPending != 1 {
 			t.Fatalf("stats %+v", st)
 		}
 	})
@@ -100,7 +100,7 @@ func TestJoinSecretMismatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	waitTestEvent(t, ctx, e.server, "join authentication failure", func(ev Event) bool { return ev.Kind == EventJoinAuthFailed })
-	if n := e.server.ConnectionStats().JoinAuthFailures; n != 1 {
+	if n := e.server.Stats().JoinAuthFailures; n != 1 {
 		t.Fatalf("%d authentication failures, want 1", n)
 	}
 }
@@ -109,9 +109,9 @@ func TestJoinSecretMismatch(t *testing.T) {
 func TestJoinSecretDeferredAndStatic(t *testing.T) {
 	leakcheck.Check(t)
 	scfg := mpConfig()
-	scfg.PipeAuth.PSK = joinSecret
+	scfg.Multipath.PipeAuth.PSK = joinSecret
 	e := newMPEnv(t, deferredConfig(), scfg)
-	if e.server.ConnectionState().JoinPending {
+	if e.server.Info().JoinPending {
 		t.Fatal("static end pending")
 	}
 	mustSet(t, e.client, joinSecret)
@@ -132,7 +132,7 @@ func TestJoinSecretFlagsDiffer(t *testing.T) {
 	ck, sk := kmPair("s0")
 	go func() { _ = lst.HandlePipe(ctx, PipeIO{R: sk, W: sk}, PipeHint{}) }()
 	ccfg := exporterConfig()
-	ccfg.PipeAuth.DeferredPSK = true
+	ccfg.Multipath.PipeAuth.DeferredPSK = true
 	c, err := Start(ctx, PipeIO{R: ck, W: ck}, RoleClient, ccfg)
 	if err != nil {
 		if !strings.Contains(err.Error(), "TRANSPORT_PARAMETER_ERROR") {
@@ -152,7 +152,7 @@ func TestJoinSecretWithExporter(t *testing.T) {
 	leakcheck.Check(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cfg := func() *Config { c := exporterConfig(); c.PipeAuth.DeferredPSK = true; return c }
+	cfg := func() *Config { c := exporterConfig(); c.Multipath.PipeAuth.DeferredPSK = true; return c }
 	lst := mustNewListener(&ListenerConfig{Config: cfg()})
 	defer func() { _ = lst.Close() }()
 	ck, sk := kmPair("s0")
@@ -167,7 +167,7 @@ func TestJoinSecretWithExporter(t *testing.T) {
 	}
 	defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
 	echoOnce(t, ctx, c, s)
-	if !c.ConnectionState().JoinPending {
+	if !c.Info().JoinPending {
 		t.Fatal("not pending")
 	}
 	mustSet(t, c, joinSecret)
@@ -187,7 +187,7 @@ func TestJoinSecretHoldTimeout(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		scfg := deferredConfig()
-		scfg.JoinTimeout = 300 * time.Millisecond
+		scfg.Timeouts.JoinTimeout = 300 * time.Millisecond
 		e := newMemMPEnv(t, deferredConfig(), scfg)
 		mustSet(t, e.client, joinSecret)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -203,8 +203,8 @@ func TestJoinSecretHoldTimeout(t *testing.T) {
 		if _, err := e.client.AddPipe(ctx, NetPipe(counted), PipeOptions{}); err == nil {
 			t.Fatal("held join was accepted")
 		}
-		if d := time.Since(start); d != scfg.JoinTimeout {
-			t.Fatalf("held join ended after %v, want %v", d, scfg.JoinTimeout)
+		if d := time.Since(start); d != scfg.Timeouts.JoinTimeout {
+			t.Fatalf("held join ended after %v, want %v", d, scfg.Timeouts.JoinTimeout)
 		}
 		// The listener's parameters lead the carrier (SPEC.md Section 13.2
 		// rule 7); nothing answers the held join after them.
@@ -213,7 +213,7 @@ func TestJoinSecretHoldTimeout(t *testing.T) {
 				t.Fatalf("the held join was answered with %d bytes beyond the parameters", len(b)-n)
 			}
 		}
-		if st := e.server.ConnectionStats(); st.JoinPending != 1 || st.JoinAuthFailures != 0 {
+		if st := e.server.Stats(); st.JoinPending != 1 || st.JoinAuthFailures != 0 {
 			t.Fatalf("stats %+v", st)
 		}
 	})
@@ -259,7 +259,7 @@ func TestJoinSecretConfig(t *testing.T) {
 		{DeferredPSK: true, PSK: joinSecret},
 	} {
 		cfg := mpConfig()
-		cfg.PipeAuth = a
+		cfg.Multipath.PipeAuth = a
 		c1, c2 := net.Pipe()
 		_, err := Start(context.Background(), NetPipe(c1), RoleClient, cfg)
 		_ = c1.Close()
@@ -269,16 +269,16 @@ func TestJoinSecretConfig(t *testing.T) {
 		}
 	}
 	e := newMPEnv(t, mpConfig(), mpConfig())
-	if err := e.client.SetJoinSecret(joinSecret); !errors.Is(err, ErrInvalidConfig) {
+	if err := e.client.Security().SetJoinSecret(joinSecret); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("without DeferredPSK: %v", err)
 	}
 	e2 := newMPEnv(t, deferredConfig(), deferredConfig())
-	if err := e2.client.SetJoinSecret(joinSecret[:15]); !errors.Is(err, ErrInvalidConfig) {
+	if err := e2.client.Security().SetJoinSecret(joinSecret[:15]); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("short: %v", err)
 	}
 	_ = e2.client.Close()
 	waitDone(t, e2.client)
-	if err := e2.client.SetJoinSecret(joinSecret); err == nil {
+	if err := e2.client.Security().SetJoinSecret(joinSecret); err == nil {
 		t.Fatal("SetJoinSecret on a closed session")
 	}
 }

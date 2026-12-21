@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/zmuxio/zmux-go"
 )
 
 // The goroutines that serve a connection for Serve keep the caller's
@@ -39,7 +40,11 @@ func TestGoroutineLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	c, err := Client(ctx, qc, nil)
+	openedPipe, err := OpenPipe(ctx, qc, zmux.OpenRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

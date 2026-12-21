@@ -281,7 +281,7 @@ func runSim(t testing.TB, sc simCfg) simResult {
 		mc := cwMPConfigs()
 		ccfg, scfg = mc[0], mc[1]
 	}
-	ccfg.Test.Seed, scfg.Test.Seed = 1, 2
+
 	if sc.bidi {
 		// Many streams in the real workload: stream credit never binds.
 		for _, c := range []*Config{&ccfg, &scfg} {
@@ -322,6 +322,7 @@ func runSim(t testing.TB, sc simCfg) simResult {
 	}
 	c := &simEnd{s: New(ccfg, t0), out: up, info: info}
 	sv := &simEnd{s: New(scfg, t0), out: down, info: info}
+	c.s.rng, sv.s.rng = schedulingRand(1), schedulingRand(2)
 	var csig, ssig *WriteSignal
 	if sc.claim {
 		csig, ssig = new(WriteSignal), new(WriteSignal)
@@ -359,7 +360,7 @@ func runSim(t testing.TB, sc simCfg) simResult {
 		}
 		if st == nil && c.s.Established() && now >= t0.Add(sc.start) {
 			var err error
-			if st, err = c.s.OpenStream(true); err != nil {
+			if st, err = c.s.TryOpen(true, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -382,7 +383,7 @@ func runSim(t testing.TB, sc simCfg) simResult {
 			}
 		}
 		if rs == nil {
-			rs, _ = sv.s.AcceptStream(true)
+			rs, _ = sv.s.TryAccept(true)
 		}
 		if rs != nil {
 			for {

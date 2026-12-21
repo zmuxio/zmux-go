@@ -29,30 +29,30 @@ func closeFormsPair(t *testing.T, a, b net.Conn) (client, server *Conn) {
 	defer cancel()
 	ch := make(chan *Conn, 1)
 	go func() {
-		s, err := Server(ctx, b, &Config{ClockDomain: NewClockDomain(timeshim.Real), InitialStreamReceiveWindow: 64 << 10, MaxStreamReceiveWindow: 64 << 10})
+		s, err := Start(ctx, NetPipe(b), RoleServer, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, Windows: Windows{InitialStreamReceiveWindow: 64 << 10, MaxStreamReceiveWindow: 64 << 10}})
 		if err != nil {
 			s = nil
 		}
 		ch <- s
 	}()
-	client, err := Client(ctx, a, &Config{ClockDomain: NewClockDomain(timeshim.Real)})
+	client, err := Start(ctx, NetPipe(a), RoleClient, &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if server = <-ch; server == nil {
 		t.Fatal("no server session")
 	}
-	st, err := client.OpenStreamSync(ctx)
+	st, err := client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go func() { _, _ = st.Write(make([]byte, 1<<20)) }()
-	in, err := server.AcceptStream(ctx) // and never read
+	in, err := server.AcceptBi(ctx) // and never read
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { runtime.KeepAlive(in); runtime.KeepAlive(st) }) // no handle is collected
-	if _, err := client.Ping(ctx); err != nil {
+	if _, err := client.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
 	return client, server
@@ -140,8 +140,8 @@ func TestDone(t *testing.T) {
 		defer cancel()
 		a, b := net.Pipe()
 		sr := &holdReads{Conn: b, closed: make(chan struct{})}
-		client, server := bubblePairOn(t, a, sr, closeTestConfig)
-		if _, err := client.Ping(ctx); err != nil {
+		client, server := bubblePairOn(t, a, sr, bubbleConfig)
+		if _, err := client.Observation().Ping(ctx); err != nil {
 			t.Fatal(err)
 		}
 		done := client.Done()
@@ -237,7 +237,7 @@ func closeDelivery(t *testing.T, client, server *Conn, code ApplicationErrorCode
 	read := make(chan error, 1)
 	accepted := make(chan struct{})
 	go func() {
-		in, err := server.AcceptStream(ctx)
+		in, err := server.AcceptBi(ctx)
 		close(accepted)
 		if err == nil {
 			if readAfterClose != nil {
@@ -259,7 +259,7 @@ func closeDelivery(t *testing.T, client, server *Conn, code ApplicationErrorCode
 		}
 		read <- err
 	}()
-	st, err := client.OpenStreamSync(ctx)
+	st, err := client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func closeDelivery(t *testing.T, client, server *Conn, code ApplicationErrorCode
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	open, err := client.OpenStreamSync(ctx)
+	open, err := client.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,12 +302,7 @@ func closeDelivery(t *testing.T, client, server *Conn, code ApplicationErrorCode
 func TestCloseDeliveryByteStream(t *testing.T) {
 	// The slow reader must be able to buffer the entire stream before
 	// reading it. The connection also needs credit for the second stream.
-	window := &Config{
-		InitialStreamReceiveWindow:     1 << 20,
-		MaxStreamReceiveWindow:         1 << 20,
-		InitialConnectionReceiveWindow: 2 << 20,
-		MaxConnectionReceiveWindow:     2 << 20,
-	}
+	window := &Config{Windows: Windows{InitialStreamReceiveWindow: 1 << 20, MaxStreamReceiveWindow: 1 << 20, InitialConnectionReceiveWindow: 2 << 20, MaxConnectionReceiveWindow: 2 << 20}}
 	for _, name := range []string{"plain", "tls"} {
 		for _, c := range []struct {
 			reason string
@@ -334,8 +329,8 @@ func TestCloseDeliveryByteStream(t *testing.T) {
 						// budget while Close waits for the finished stream.
 						domain := NewClockDomain(timeshim.Real)
 						scfg := window.Clone()
-						scfg.ClockDomain = domain
-						client, server := pair(t, a, b, &Config{ClockDomain: domain}, scfg)
+						scfg.Runtime.ClockDomain = domain
+						client, server := pair(t, a, b, &Config{Runtime: RuntimeConfig{ClockDomain: domain}}, scfg)
 						closeDelivery(t, client, server, c.code, c.reason, received)
 					})
 				})

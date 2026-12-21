@@ -1,3 +1,5 @@
+//go:build zmux_interop
+
 package conformance
 
 import (

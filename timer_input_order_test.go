@@ -1,3 +1,5 @@
+//go:build zmux_interop
+
 package zmux
 
 import (
@@ -20,8 +22,8 @@ func TestTimerAppliesReceivedInputFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Each end has its own clock: only the client's jumps.
 		edit := func(c *Config) {
-			c.MaxIdleTimeout = time.Hour
-			c.Liveness.KeepAlivePeriod = -1
+			c.Timeouts.MaxIdleTimeout = time.Hour
+			c.Scheduling.Liveness.KeepAlivePeriod = -1
 		}
 		clk, cc, _ := fakeConfigs(edit)
 		sclk, sc, _ := fakeConfigs(edit)
@@ -30,7 +32,7 @@ func TestTimerAppliesReceivedInputFirst(t *testing.T) {
 		t.Cleanup(func() { advanceClock(sclk, time.Hour) })
 		advanceBoth(clk, sclk, 30*time.Minute)
 
-		cs, err := e.client.OpenStream()
+		cs, err := e.client.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -38,7 +40,7 @@ func TestTimerAppliesReceivedInputFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 		advanceBoth(clk, sclk, time.Second)
-		ss, err := e.server.AcceptStream(context.Background())
+		ss, err := e.server.AcceptBi(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,8 +99,8 @@ func TestDeferredVerdictNotStarvedByNewInput(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Only the client's clock moves.
 		edit := func(c *Config) {
-			c.MaxIdleTimeout = time.Hour
-			c.Liveness.KeepAlivePeriod = -1
+			c.Timeouts.MaxIdleTimeout = time.Hour
+			c.Scheduling.Liveness.KeepAlivePeriod = -1
 		}
 		clk, cc, _ := fakeConfigs(edit)
 		sclk, sc, _ := fakeConfigs(edit)

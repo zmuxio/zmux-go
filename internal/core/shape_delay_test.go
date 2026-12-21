@@ -66,7 +66,7 @@ func TestShapingDelayHoldsControlFrames(t *testing.T) {
 	s.conn.sendMax = 1 << 20
 	ds := &delayShaper{delay: 20 * time.Millisecond}
 	s.SetShaper(func(uint64, uint8, int) shaping.Shaper { return ds })
-	st, err := s.OpenStream(true)
+	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

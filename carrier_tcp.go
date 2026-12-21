@@ -1,6 +1,7 @@
 package zmux
 
 import (
+	"net"
 	"sync"
 	"syscall"
 	"time"
@@ -123,4 +124,18 @@ func (t tcpInfo) unsent() (uint64, bool) {
 func (t tcpInfo) hasMinRTT() bool {
 	_, ok := t.minRTT()
 	return ok
+}
+
+// Query the actual read half, which may differ from the writer's socket.
+// No second reader may take bytes away from the framing decoder.
+func tcpQueued(c *net.TCPConn) int {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var count int
+	if raw.Control(func(fd uintptr) { count = tcpUnread(fd) }) != nil {
+		return 0
+	}
+	return count
 }

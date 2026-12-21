@@ -5,10 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/djylb/timeshim"
 
 	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/shaping"
@@ -238,6 +242,42 @@ func TestThirdPartySecureLayer(t *testing.T) {
 	}
 }
 
+// A layer that outlasts the deadline times out, also once it authenticated
+// the client behind delivered parameters; it is not a failed transform.
+func TestThirdPartySecureLayerTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wrap := zmux.WrapPipeFunc(func(ctx context.Context, p zmux.PipeIO, h zmux.PipeHint) (zmux.PipeIO, error) {
+			if _, err := (&toyLayer{}).WrapPipe(ctx, p, h); err != nil {
+				return zmux.PipeIO{}, err
+			}
+			<-ctx.Done()
+			return zmux.PipeIO{}, ctx.Err()
+		})
+		l, err := zmux.NewListener(&zmux.ListenerConfig{WrapPipe: wrap, Limits: zmux.ListenerLimits{HandshakeTimeout: time.Second},
+			Config: &zmux.Config{Runtime: zmux.RuntimeConfig{ClockDomain: zmux.NewClockDomain(timeshim.Real)}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Close() }()
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		done := make(chan error, 1)
+		go func() { done <- l.HandlePipe(t.Context(), zmux.NetPipe(server), zmux.PipeHint{}) }()
+		toyHello(t, client, "alice")
+		drained := make(chan struct{})
+		go func() { defer close(drained); _, _ = io.Copy(io.Discard, client) }()
+		toyFinish(t, client)
+		if err := <-done; err == nil {
+			t.Fatal("late layer accepted")
+		}
+		if st := l.Stats(); st.TimedOut != 1 || st.SetupFailures != 0 || st.Rejected != 0 {
+			t.Fatalf("stats %+v", st)
+		}
+		_ = l.Close()
+		<-drained
+	})
+}
+
 // A refusal after authentication reaches the client as its application
 // close; one before authentication closes the carrier without a word.
 func TestThirdPartySecureLayerRefusal(t *testing.T) {
@@ -396,7 +436,7 @@ func TestThirdPartyHandshakePayment(t *testing.T) {
 			// The layer pays under a budget the session's own matches in
 			// all but its balance.
 			l, addr := serveToy(t, ctx, &zmux.ListenerConfig{WrapPipe: &toyLayer{pad: pad, budget: budget(1000)},
-				Config: &zmux.Config{Shaping: &zmux.ShapingPolicy{Budget: func() shaping.Budget { return budget(tc.initial) }}}})
+				Config: &zmux.Config{Shaping: zmux.ShapingConfig{Shaper: &zmux.ShapingPolicy{Budget: func() shaping.Budget { return budget(tc.initial) }}}}})
 			c, err := zmux.Start(ctx, toyDial(t, addr, "alice"), zmux.RoleClient, nil)
 			if tc.initial < pad {
 				if err == nil {
@@ -417,9 +457,42 @@ func TestThirdPartyHandshakePayment(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = s.Close() }()
-			if a := s.ShapingReadings().Accounts["handshake"]; a.ConsumedBytes != pad || a.Left != tc.initial-pad {
+			if a := s.Shaping().Readings().Accounts["handshake"]; a.ConsumedBytes != pad || a.Left != tc.initial-pad {
 				t.Fatalf("handshake account %+v", a)
 			}
 		})
+	}
+}
+
+// A RefusalError of SessionConfig reaches the client as its application
+// close, behind the parameters the listener already sent.
+func TestSessionConfigRefusalCode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	l, err := zmux.NewListener(&zmux.ListenerConfig{
+		SessionConfig: func(context.Context, *zmux.SessionRequest) (*zmux.Config, error) {
+			return nil, fmt.Errorf("no seat: %w", &zmux.RefusalError{Code: 42, Reason: "full"})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	x, y := net.Pipe()
+	served := make(chan error, 1)
+	go func() { served <- l.HandlePipe(ctx, zmux.NetPipe(y), zmux.PipeHint{}) }()
+	c, err := zmux.Start(ctx, zmux.NetPipe(x), zmux.RoleClient, nil)
+	if err == nil {
+		<-c.Context().Done()
+		err = context.Cause(c.Context())
+		_ = c.Close()
+	}
+	var closed *zmux.ApplicationError
+	if !errors.As(err, &closed) || closed.ErrorCode != 42 || closed.ErrorMessage != "full" || !closed.Remote {
+		t.Fatalf("client error %v", err)
+	}
+	var refusal *zmux.RefusalError
+	if err := <-served; !errors.As(err, &refusal) || l.Stats().Rejected != 1 {
+		t.Fatalf("HandlePipe %v, stats %+v", err, l.Stats())
 	}
 }

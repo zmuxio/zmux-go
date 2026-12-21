@@ -9,6 +9,7 @@ import (
 
 	"github.com/zmuxio/zmux-go/internal/israce"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // TryRead takes what is readable now and never waits: ErrWouldBlock while nothing is,
@@ -99,7 +100,7 @@ func TestTryReadErrors(t *testing.T) {
 	if n, err := ss.TryRead(buf); n != 0 || !errors.Is(err, ErrWouldBlock) {
 		t.Fatalf("beside a waiting Read: %d %v", n, err)
 	}
-	cs.CancelWrite(9)
+	cs.Reset(9)
 	var se *StreamError
 	if err := <-read; !errors.As(err, &se) {
 		t.Fatalf("waiting Read: %v", err)
@@ -110,14 +111,14 @@ func TestTryReadErrors(t *testing.T) {
 
 	// A stop by this endpoint and the session's end.
 	cs2, ss2 := streamPairT(t)
-	ss2.CancelRead(3)
+	ss2.Stop(3)
 	if _, err := ss2.TryRead(buf); err == nil || errors.Is(err, io.EOF) {
-		t.Fatalf("after CancelRead: %v", err)
+		t.Fatalf("after Stop: %v", err)
 	}
 	cs3, ss3 := streamPairT(t)
 	_, _ = ss3.Read(buf)
-	_ = cs3.h.c.Close()
-	<-cs3.h.c.Done()
+	_ = streamref.Get(cs3).c.Close()
+	<-streamref.Get(cs3).c.Done()
 	if err := ss3.WaitReadable(ctx); err != nil {
 		t.Fatal(err)
 	}

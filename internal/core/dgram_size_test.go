@@ -34,13 +34,13 @@ func TestDatagramMaxPayloadIsSendable(t *testing.T) {
 			if m := s.MaxDatagramPayload(1); m != tc.max {
 				t.Fatalf("MaxDatagramPayload %d, want %d", m, tc.max)
 			}
-			if err := s.SendDatagram(nil, 0, make([]byte, tc.max+1)); err == nil {
+			if err := s.TrySendDatagram(nil, 0, make([]byte, tc.max+1), DatagramOptions{}, s.Now()); err == nil {
 				t.Fatal("one byte above the maximum was accepted")
 			}
-			if err := s.SendDatagram(nil, 0, make([]byte, tc.max)); err != nil {
+			if err := s.TrySendDatagram(nil, 0, make([]byte, tc.max), DatagramOptions{}, s.Now()); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.SendDatagram(nil, 0, []byte("x")); err != nil {
+			if err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{}, s.Now()); err != nil {
 				t.Fatal(err)
 			}
 			if n := datagramFrames(t, s, p); n != 2 {
@@ -49,15 +49,15 @@ func TestDatagramMaxPayloadIsSendable(t *testing.T) {
 			// Queued before the peer's limits were known, too large for
 			// any record: dropped, and the next one still goes.
 			s.exchange = awaitingBoth
-			if err := s.SendDatagram(nil, 0, make([]byte, 70000)); err == nil {
+			if err := s.TrySendDatagram(nil, 0, make([]byte, 70000), DatagramOptions{}, s.Now()); err == nil {
 				t.Fatal("accepted a payload larger than every possible record")
 			}
-			if err := s.SendDatagram(nil, 0, make([]byte, wire.MaxRecordSize-1)); err != nil {
+			if err := s.TrySendDatagram(nil, 0, make([]byte, wire.MaxRecordSize-1), DatagramOptions{}, s.Now()); err != nil {
 				t.Fatal(err)
 			}
 			s.exchange = exchanged
 			s.resolveDatagrams()
-			if err := s.SendDatagram(nil, 0, []byte("y")); err != nil {
+			if err := s.TrySendDatagram(nil, 0, []byte("y"), DatagramOptions{}, s.Now()); err != nil {
 				t.Fatal(err)
 			}
 			if n := datagramFrames(t, s, p); n != 1 {
@@ -93,22 +93,22 @@ func TestDatagramAtRecordFloor(t *testing.T) {
 	if m != 8192-3 {
 		t.Fatalf("MaxDatagramPayload %d, want %d", m, 8192-3)
 	}
-	if err := s.SendDatagram(nil, 0, make([]byte, m+1)); err == nil {
+	if err := s.TrySendDatagram(nil, 0, make([]byte, m+1), DatagramOptions{}, s.Now()); err == nil {
 		t.Fatal("one byte above the maximum was accepted")
 	}
-	if err := s.SendDatagram(nil, 0, make([]byte, m)); err != nil {
+	if err := s.TrySendDatagram(nil, 0, make([]byte, m), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if n := datagramFrames(t, s, p); n != 1 {
 		t.Fatalf("%d DATAGRAM frames sent, want 1", n)
 	}
 	s.exchange = awaitingBoth
-	if err := s.SendDatagram(nil, 0, make([]byte, 9000)); err != nil {
+	if err := s.TrySendDatagram(nil, 0, make([]byte, 9000), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	s.exchange = exchanged
 	s.resolveDatagrams()
-	if err := s.SendDatagram(nil, 0, []byte("y")); err != nil {
+	if err := s.TrySendDatagram(nil, 0, []byte("y"), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if n := datagramFrames(t, s, p); n != 1 {

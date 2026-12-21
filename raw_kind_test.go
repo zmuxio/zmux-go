@@ -16,7 +16,7 @@ func TestRawCarrierKind(t *testing.T) {
 	cache := testCarrierCache(t, CarrierCacheOptions{})
 	ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), Cache: cache, Candidates: []Candidate{{
 		ID: "raw", CacheKey: "raw", Kind: CarrierRaw,
-		Open: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, nil },
+		Opener: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, nil },
 	}}})
 	if err != nil {
 		t.Fatal(err)

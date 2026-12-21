@@ -12,6 +12,7 @@ import (
 
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
+	"github.com/zmuxio/zmux-go/internal/streamref"
 )
 
 // flight records the last seconds of the execution trace of the whole
@@ -58,8 +59,8 @@ func mustNewListener(cfg *ListenerConfig) *Listener {
 // client side: its handshake timeout bounds the listener's inbound setup.
 func listenerFor(cfg *Config) *ListenerConfig {
 	cfg = cfg.Clone()
-	lc := &ListenerConfig{Config: cfg, HandshakeTimeout: cfg.HandshakeTimeout}
-	cfg.HandshakeTimeout = 0
+	lc := &ListenerConfig{Config: cfg, Limits: ListenerLimits{HandshakeTimeout: cfg.Timeouts.HandshakeTimeout}}
+	cfg.Timeouts.HandshakeTimeout = 0
 	return lc
 }
 
@@ -91,7 +92,7 @@ func waitTestSignal(t *testing.T, signal <-chan struct{}, what string) {
 // waitStreamStop waits for the write-side error notification.
 func waitStreamStop(ctx context.Context, s *Stream) error {
 	defer runtime.KeepAlive(s)
-	h := s.h
+	h := streamref.Get(s)
 	_, err := h.waitOn(ctx, waitWrite, func() (bool, error) {
 		return false, h.c.s.WriteErrOf(h.st)
 	}, nil)

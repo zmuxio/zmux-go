@@ -40,8 +40,8 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 		}
 		first, second := listen(), listen()
 		cfg := mpConfig()
-		cfg.ClockDomain = NewClockDomain(timeshim.Real)
-		cfg.Scheduler = SchedulerAffinity()
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Scheduling.Scheduler = SchedulerAffinity()
 		lc := listenerFor(cfg)
 		lc.InstanceID = []byte("instance")
 		env := startMPEnv(t, cfg, lc, first, func(ctx context.Context) (net.Conn, error) {
@@ -57,7 +57,7 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 			}
 		}()
 		t.Cleanup(func() { _ = second.Close() })
-		cache, err := NewCarrierCache(CarrierCacheOptions{ClockDomain: cfg.ClockDomain})
+		cache, err := NewCarrierCache(CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -70,7 +70,7 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Second) // both pipes settle before the transfer
-		sent, err := env.client.EnableDirectionObservations(4096)
+		sent, err := env.client.Observation().EnableDirectionObservations(4096)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -78,7 +78,7 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 		received := make(chan error, streams)
 		go func() {
 			for range streams {
-				st, err := env.server.AcceptStream(context.Background())
+				st, err := env.server.AcceptBi(context.Background())
 				if err != nil {
 					received <- err
 					return
@@ -92,7 +92,7 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 		bulk := make([]byte, 5*rate)
 		done := make(chan error, streams)
 		for range streams {
-			st, err := env.client.OpenStream()
+			st, err := env.client.TryOpenBi()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,7 +119,7 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 			}
 		}
 		dst := make([]DirectionObservation, 4096)
-		read, err := env.client.ReadDirectionObservations(sent.Cursor, dst)
+		read, err := env.client.Observation().ReadDirectionObservations(sent.Cursor, dst)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -17,7 +17,7 @@ import (
 // client's smoothed RTT.
 func probeTraffic(e *mpEnv) (pings uint64, srtt time.Duration) {
 	for _, c := range []*Conn{e.client, e.server} {
-		for _, st := range c.PipeStats() {
+		for _, st := range c.Observation().PipeStats() {
 			pings += st.PingsSent
 			if c == e.client {
 				srtt = st.SmoothedRTT
@@ -32,10 +32,10 @@ func probeTraffic(e *mpEnv) (pings uint64, srtt time.Duration) {
 // exchanges it starts: each is answered by the server's PIPE_ACK with at
 // most one PIPE_PING of its own, at most 8 PIPE_PING frames a minute.
 func pingStormConfig(c *Config) {
-	c.MaxIdleTimeout = -1
-	c.Liveness.KeepAlivePeriod = -1
-	c.Liveness.ProbeInterval = 15 * time.Second
-	c.Liveness.ProbeJitter = -1
+	c.Timeouts.MaxIdleTimeout = -1
+	c.Scheduling.Liveness.KeepAlivePeriod = -1
+	c.Scheduling.Liveness.ProbeInterval = 15 * time.Second
+	c.Scheduling.Liveness.ProbeJitter = -1
 }
 
 const pingStormLimit = 10 // per minute: 8 and the window's edges
@@ -52,7 +52,7 @@ func TestShapingDelayKeepsAcknowledgementsInTime(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
 		pingStormConfig(cc)
 		pingStormConfig(sc)
-		sc.Liveness.ProbeInterval = time.Hour
+		sc.Scheduling.Liveness.ProbeInterval = time.Hour
 		e := newMemMPEnv(t, cc, sc)
 		var plans atomic.Int64
 		shp := func(ShapedPipe) shaping.Shaper { return delayCounter{delay: 2 * time.Second, plans: &plans} }
@@ -66,7 +66,7 @@ func TestShapingDelayKeepsAcknowledgementsInTime(t *testing.T) {
 			t.Fatalf("%d PIPE_PING in a minute of idle probing", n)
 		}
 		for _, c := range []*Conn{e.client, e.server} {
-			for _, st := range c.PipeStats() {
+			for _, st := range c.Observation().PipeStats() {
 				if st.Outbound != OutboundActive {
 					t.Fatalf("pipe %d %v under a 2 s shaping delay", st.PipeID, st.Outbound)
 				}
@@ -88,14 +88,14 @@ func TestLongRoundTripLearnedDespiteSuspicion(t *testing.T) {
 		cc, sc := mpConfig(), mpConfig()
 		pingStormConfig(cc)
 		pingStormConfig(sc)
-		sc.Liveness.ProbeInterval = time.Hour
+		sc.Scheduling.Liveness.ProbeInterval = time.Hour
 		// The bubble's clock: the Windows default reads QueryPerformanceCounter.
-		cc.ClockDomain, sc.ClockDomain = NewClockDomain(timeshim.Real), NewClockDomain(timeshim.Real)
+		cc.Runtime.ClockDomain, sc.Runtime.ClockDomain = NewClockDomain(timeshim.Real), NewClockDomain(timeshim.Real)
 		ln := netx.NewChanListener(nil, 0)
 		k := link{2 * time.Second, 1e9, 1 << 30}
 		// The first record arrives a round trip after the carrier: above
 		// the 2 s default first-record timeout.
-		e := startMPEnv(t, cc, &ListenerConfig{Config: sc, InstanceID: []byte("instance"), FirstRecordTimeout: 10 * time.Second},
+		e := startMPEnv(t, cc, &ListenerConfig{Config: sc, InstanceID: []byte("instance"), Limits: ListenerLimits{FirstRecordTimeout: 10 * time.Second}},
 			&linkListener{Listener: ln, links: []link{k}},
 			func(ctx context.Context) (net.Conn, error) {
 				c, err := ln.Dial(ctx, nil)

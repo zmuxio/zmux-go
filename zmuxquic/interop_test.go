@@ -31,13 +31,12 @@ func startPeer(t *testing.T, args ...string) *testpeer.Process {
 var interopPSK = []byte("zmux interop pre-shared key 0123")
 
 func interopConfig(remembered []byte) *zmux.Config {
-	return &zmux.Config{EnableDatagrams: true, SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{PSK: interopPSK, EndToEnd: true},
-		EarlyData: zmux.EarlyData{Replayable: true, Remembered: remembered}}
+	return &zmux.Config{EnableDatagrams: true, Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{PSK: interopPSK, EndToEnd: true}}, Security: zmux.SecurityConfig{EarlyData: zmux.EarlyData{Replayable: true, Remembered: remembered}}}
 }
 
 func command(t *testing.T, ctx context.Context, c *zmux.Conn, cmd string, body []byte) string {
 	t.Helper()
-	st, err := c.OpenStreamSync(ctx)
+	st, err := c.OpenBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +60,7 @@ func bulkAndClose(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.P
 		wg.Go(func() {
 			msg := make([]byte, 8<<20)
 			_, _ = rand.Read(msg)
-			st, err := c.OpenStreamSync(ctx)
+			st, err := c.OpenBi(ctx)
 			if err != nil {
 				errs <- err
 				return
@@ -82,14 +81,14 @@ func bulkAndClose(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.P
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		t.Fatalf("%v; pipes %+v; session %v", err, c.PipeStats(), context.Cause(c.Context()))
+		t.Fatalf("%v; pipes %+v; session %v", err, c.Observation().PipeStats(), context.Cause(c.Context()))
 	}
 	var lanes uint64
-	for _, ps := range c.PipeStats() {
+	for _, ps := range c.Observation().PipeStats() {
 		lanes += ps.LanesOut
 	}
 	if lanes < 1 {
-		t.Errorf("no lanes: %+v", c.PipeStats())
+		t.Errorf("no lanes: %+v", c.Observation().PipeStats())
 	}
 	if r := command(t, ctx, c, "close:7:done", nil); r != "closing" {
 		t.Fatalf("close: %q", r)
@@ -124,16 +123,16 @@ func TestInteropQUICClient(t *testing.T) {
 	defer cancel()
 	tc := &tls.Config{InsecureSkipVerify: true, ServerName: "localhost", NextProtos: []string{"qmux-02"},
 		ClientSessionCache: &ticketCache{ClientSessionCache: tls.NewLRUClientSessionCache(4), ready: make(chan struct{})}}
-	c, err := Dial(ctx, addr, tc, nil, interopConfig(nil))
+	c, err := Connect(ctx, addr, tc, nil, zmux.DialOptions{}, interopConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
 	p.ExpectNext(t, "ESTABLISHED")
-	remembered := c.RememberedParameters()
+	remembered := c.Security().RememberedParameters()
 	waitTicket(t, ctx, tc)
 	bulkAndClose(t, ctx, c, p)
 	// Reconnect with a TLS ticket and remembered zmux parameters.
-	c2, err := Dial(ctx, addr, tc, nil, interopConfig(remembered))
+	c2, err := Connect(ctx, addr, tc, nil, zmux.DialOptions{}, interopConfig(remembered))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +171,7 @@ func TestInteropQUICServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := c2.AcceptStream(ctx)
+	st, err := c2.AcceptBi(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,8 +198,7 @@ func TestInteropQUICServer(t *testing.T) {
 const interopAppLabel = "EXPORTER-interop-app"
 
 func exporterConfig(remembered []byte) *zmux.Config {
-	return &zmux.Config{EnableDatagrams: true, SessionPolicy: zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}, PipeAuth: zmux.PipeAuth{Exporter: true, EndToEnd: true},
-		EarlyData: zmux.EarlyData{Replayable: true, Remembered: remembered}}
+	return &zmux.Config{EnableDatagrams: true, Multipath: zmux.MultipathConfig{SteadyAttachments: 4, PipeAuth: zmux.PipeAuth{Exporter: true, EndToEnd: true}}, Security: zmux.SecurityConfig{EarlyData: zmux.EarlyData{Replayable: true, Remembered: remembered}}}
 }
 
 // reports reads one line per prefix, in any order, and returns them by
@@ -234,7 +232,7 @@ next:
 // exporterKeys compares the session's exporter with the peer's value.
 func exporterKeys(t *testing.T, c *zmux.Conn, peer string) {
 	t.Helper()
-	got, err := c.ExportKeyingMaterial(interopAppLabel, nil, 16)
+	got, err := c.Security().ExportKeyingMaterial(interopAppLabel, nil, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +262,7 @@ func TestInteropQUICExporterResumedToPeerServer(t *testing.T) {
 	defer cancel()
 	tc := &tls.Config{InsecureSkipVerify: true, ServerName: "localhost", NextProtos: []string{"qmux-02"},
 		ClientSessionCache: &ticketCache{ClientSessionCache: tls.NewLRUClientSessionCache(4), ready: make(chan struct{})}}
-	c, err := Dial(ctx, addr, tc, nil, exporterConfig(nil))
+	c, err := Connect(ctx, addr, tc, nil, zmux.DialOptions{}, exporterConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +278,11 @@ func TestInteropQUICExporterResumedToPeerServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = qc.CloseWithError(0, "") }()
-	c2, err := Client(ctx, qc, exporterConfig(nil))
+	openedPipe, err := OpenPipe(ctx, qc, zmux.OpenRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := zmux.Start(ctx, openedPipe, zmux.RoleClient, exporterConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +328,7 @@ func TestInteropQUICExporterEarlyFromPeerClient(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	st, err := c2.AcceptStream(ctx)
+	st, err := c2.AcceptBi(ctx)
 	if err != nil {
 		t.Fatalf("%v; session %v", err, context.Cause(c2.Context()))
 	}

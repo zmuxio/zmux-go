@@ -490,10 +490,3 @@ func TestPipeReplacementDeadline(t *testing.T) {
 		t.Fatalf("overflowing replacement deadline %d", st.ReplaceBy)
 	}
 }
-
-func (s *Session) editTestHooks() *TestHooks {
-	if s.cfg.Test == &noTestHooks {
-		s.cfg.Test = new(TestHooks)
-	}
-	return s.cfg.Test
-}

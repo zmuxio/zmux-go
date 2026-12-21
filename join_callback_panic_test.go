@@ -15,9 +15,9 @@ func TestJoinCallbackPanicRejects(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newAtkEnv(t, atkOpts{server: func(c *Config) {
 				if name == "AuthorizeJoin" {
-					c.SessionPolicy.AuthorizeJoin = func(context.Context, JoinAuthorization) (JoinVerdict, error) { panic("host bug") }
+					c.Multipath.AuthorizeJoin = func(context.Context, JoinAuthorization) (JoinVerdict, error) { panic("host bug") }
 				} else {
-					c.AllowRecordMode = func(RecordPolicyInput, RecordMode, any) bool { panic("host bug") }
+					c.Security.AllowRecordMode = func(RecordPolicyInput, RecordMode, any) bool { panic("host bug") }
 				}
 			}})
 			ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)

@@ -16,20 +16,20 @@ import (
 // them while the local write is outstanding, and after both have committed.
 func earlyClient(t *testing.T, cfg *Config) (*Conn, func(*Config) *Conn, func()) {
 	t.Helper()
-	cfg.ClockDomain = NewClockDomain(timeshim.Real)
-	cfg.ReturnBeforeEstablished = true
+	cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+	cfg.Security.EarlyData.ReturnBeforeEstablished = true
 	a, b := net.Pipe()
 	w := &deliverBeforeReturn{Conn: a, release: make(chan struct{})}
 	release := sync.OnceFunc(func() { close(w.release) })
 	t.Cleanup(func() { release(); _ = a.Close(); _ = b.Close() })
-	c, err := Client(t.Context(), w, cfg)
+	c, err := Start(t.Context(), NetPipe(w), RoleClient, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { release(); c.Abort(0, ""); _ = c.Wait() })
 	return c, func(cfg *Config) *Conn {
 			t.Helper()
-			cfg.ClockDomain = NewClockDomain(timeshim.Real)
+			cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 			l := mustNewListener(&ListenerConfig{Config: cfg})
 			t.Cleanup(func() { _ = l.Close() })
 			if err := l.HandlePipe(t.Context(), NetPipe(b), PipeHint{}); err != nil {
@@ -72,7 +72,7 @@ func TestBootstrapHealthUntilCommit(t *testing.T) {
 				synctest.Wait()
 				h, ok := p.Health()
 				st, found := p.Stats()
-				if !ok || !found || c.ConnectionState().Established || h.PeerAttached || st.PeerAttached || st.Writable || st.Eligible || c.ConnectionStats().PipesActive != 0 {
+				if !ok || !found || c.Info().Established || h.PeerAttached || st.PeerAttached || st.Writable || st.Eligible || c.Stats().PipesActive != 0 {
 					t.Errorf("prematurely available: health %+v, attached %v, writable %v", h, st.PeerAttached, st.Writable)
 				}
 				for _, d := range []DirectionHealth{h.Send, h.Receive, st.Health.Send, st.Health.Receive} {
@@ -104,20 +104,20 @@ func TestBootstrapHealthUntilCommit(t *testing.T) {
 func TestStreamOpeningBeforeEstablishment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, receive, commit := earlyClient(t, &Config{})
-		st, err := c.OpenStream()
+		st, err := c.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
-		u, err := c.OpenUniStream()
+		u, err := c.TryOpenUni()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n := c.ConnectionStats().StreamsOpenedLocal; n != 0 {
+		if n := c.Stats().StreamsOpenedLocal; n != 0 {
 			t.Errorf("open counted %d provisional streams", n)
 		}
 		checkID := func(s identifiedStream, want error) {
 			t.Helper()
-			id, err := s.StreamID()
+			id, err := s.PinID()
 			if !errors.Is(err, want) || want == nil && id != 0 {
 				t.Errorf("%T ID %d, error %v, want %v", s, id, err, want)
 			}
@@ -130,25 +130,25 @@ func TestStreamOpeningBeforeEstablishment(t *testing.T) {
 		s := receive(&Config{})
 		checkID(st, ErrNotEstablished)
 		checkID(u, ErrNotEstablished)
-		u.CancelWrite(0)
+		u.Reset(0)
 		commit()
-		if n := c.ConnectionStats().StreamsOpenedLocal; n != 0 {
+		if n := c.Stats().StreamsOpenedLocal; n != 0 {
 			t.Errorf("cancelled and unpinned streams counted: %d", n)
 		}
 		checkID(st, nil)
 		checkID(st, nil)
-		if n := c.ConnectionStats().StreamsOpenedLocal; n != 1 {
+		if n := c.Stats().StreamsOpenedLocal; n != 1 {
 			t.Errorf("pinned count %d", n)
 		}
 		if err := st.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		remote, err := s.AcceptStream(t.Context())
+		remote, err := s.AcceptBi(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkID(remote, nil)
-		send, err := c.OpenUniStream()
+		send, err := c.TryOpenUni()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -158,14 +158,14 @@ func TestStreamOpeningBeforeEstablishment(t *testing.T) {
 		if err := send.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		in, err := s.AcceptUniStream(t.Context())
+		in, err := s.AcceptUni(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if id, err := in.StreamID(); err != nil || id != 2 {
+		if id, err := in.PinID(); err != nil || id != 2 {
 			t.Errorf("received ID %v, %v", id, err)
 		}
-		if n := c.ConnectionStats().StreamsOpenedLocal; n != 2 {
+		if n := c.Stats().StreamsOpenedLocal; n != 2 {
 			t.Errorf("first frames counted %d streams", n)
 		}
 	})
@@ -173,20 +173,20 @@ func TestStreamOpeningBeforeEstablishment(t *testing.T) {
 
 func TestProvisionalDatagramQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, receive, commit := earlyClient(t, &Config{EnableDatagrams: true, DatagramSendQueue: 2})
-		if err := c.SendDatagram([]byte("old")); err != nil {
+		c, receive, commit := earlyClient(t, &Config{EnableDatagrams: true, Datagram: DatagramConfig{SendQueue: 2}})
+		if err := c.TrySendDatagram([]byte("old"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		payload := []byte("before")
-		if err := c.SendDatagram(payload); err != nil {
+		if err := c.TrySendDatagram(payload, DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		payload[0] = '!'
 		s := receive(&Config{EnableDatagrams: true})
-		if err := c.SendDatagram([]byte("waiting")); err != nil {
+		if err := c.TrySendDatagram([]byte("waiting"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if ds := c.ConnectionStats(); ds.DatagramsSent != 0 || ds.DatagramsDroppedSend != 1 {
+		if ds := c.Stats(); ds.DatagramsSent != 0 || ds.DatagramsDroppedSend != 1 {
 			t.Errorf("sent %d, dropped %d", ds.DatagramsSent, ds.DatagramsDroppedSend)
 		}
 		commit()
@@ -204,19 +204,19 @@ func TestProvisionalDatagramNegotiation(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			c, receive, commit := earlyClient(t, &Config{EnableDatagrams: true})
-			st, err := c.OpenStream()
+			st, err := c.TryOpenBi()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = st.Close() }()
-			if err := c.SendDatagramWith(make([]byte, 100), DatagramSendOptions{}); err != nil {
+			if err := c.TrySendDatagram(make([]byte, 100), DatagramSendOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if err := st.SendDatagramWait(t.Context(), 42, []byte("stream")); err != nil {
+			if err := st.SendDatagramWait(t.Context(), 42, []byte("stream"), DatagramSendOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			s := receive(&Config{EnableDatagrams: enabled, DatagramFrameSize: 50})
-			if err := c.SendDatagramWait(t.Context(), []byte("small")); err != nil {
+			s := receive(&Config{EnableDatagrams: enabled, Datagram: DatagramConfig{FrameSize: 50}})
+			if err := c.SendDatagramWait(t.Context(), []byte("small"), DatagramSendOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			commit()
@@ -228,17 +228,17 @@ func TestProvisionalDatagramNegotiation(t *testing.T) {
 				if got, err := s.ReceiveDatagram(ctx); err != nil || string(got) != "small" {
 					t.Fatalf("session %q, %v", got, err)
 				}
-				in, err := s.AcceptStream(ctx)
+				in, err := s.AcceptBi(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if id, got, err := in.ReceiveDatagram(ctx); err != nil || id != 42 || string(got) != "stream" {
 					t.Fatalf("stream %d, %q, %v", id, got, err)
 				}
-			} else if err := c.SendDatagram([]byte("late")); !errors.Is(err, ErrNotNegotiated) {
+			} else if err := c.TrySendDatagram([]byte("late"), DatagramSendOptions{}); !errors.Is(err, ErrNotNegotiated) {
 				t.Fatal(err)
 			}
-			if ds := c.ConnectionStats(); ds.DatagramsDroppedSend != want || ds.DatagramsSent != 3-want {
+			if ds := c.Stats(); ds.DatagramsDroppedSend != want || ds.DatagramsSent != 3-want {
 				t.Errorf("sent %d, dropped %d, want %d drops", ds.DatagramsSent, ds.DatagramsDroppedSend, want)
 			}
 		})
@@ -248,33 +248,33 @@ func TestProvisionalDatagramNegotiation(t *testing.T) {
 func TestProvisionalDatagramFollowsStreamCredit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, receive, commit := earlyClient(t, &Config{EnableDatagrams: true})
-		st, err := c.OpenStream()
+		st, err := c.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = st.Close() }()
 		const contextID = 1 << 50
-		if err := st.SendDatagram(contextID, []byte("queued")); err != nil {
+		if err := st.TrySendDatagram(contextID, []byte("queued"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		s := receive(&Config{EnableDatagrams: true, MaxIncomingStreams: -1})
 		commit()
-		if n := c.ConnectionStats(); n.StreamsOpenedLocal != 0 || n.DatagramsSent != 0 || n.DatagramsDroppedSend != 0 {
+		if n := c.Stats(); n.StreamsOpenedLocal != 0 || n.DatagramsSent != 0 || n.DatagramsDroppedSend != 0 {
 			t.Fatalf("opened %d, sent %d, dropped %d without stream credit", n.StreamsOpenedLocal, n.DatagramsSent, n.DatagramsDroppedSend)
 		}
-		if err := s.RaiseIncomingStreams(1, 0); err != nil {
+		if err := s.Tuning().RaiseIncomingStreams(1, 0); err != nil {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		in, err := s.AcceptStream(ctx)
+		in, err := s.AcceptBi(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if id, data, err := in.ReceiveDatagram(ctx); err != nil || id != contextID || string(data) != "queued" {
 			t.Fatalf("stream %d, %q, %v", id, data, err)
 		}
-		if n := c.ConnectionStats().StreamsOpenedLocal; n != 1 {
+		if n := c.Stats().StreamsOpenedLocal; n != 1 {
 			t.Fatalf("opened %d streams", n)
 		}
 	})
@@ -283,21 +283,21 @@ func TestProvisionalDatagramFollowsStreamCredit(t *testing.T) {
 func TestProvisionalDatagramExpiryAndCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, receive, commit := earlyClient(t, &Config{EnableDatagrams: true})
-		st, err := c.OpenStream()
+		st, err := c.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := st.SendDatagram(0, []byte("cancel")); err != nil {
+		if err := st.TrySendDatagram(0, []byte("cancel"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		st.CancelWrite(0)
-		if err := c.SendDatagramWith([]byte("expire"), DatagramSendOptions{Deadline: Set(DatagramAfter(time.Millisecond))}); err != nil {
+		st.Reset(0)
+		if err := c.TrySendDatagram([]byte("expire"), DatagramSendOptions{Deadline: Set(DatagramAfter(time.Millisecond))}); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Millisecond) // advance the synctest clock through the TTL
 		receive(&Config{EnableDatagrams: true})
 		commit()
-		if n := c.ConnectionStats(); n.StreamsOpenedLocal != 0 || n.DatagramsSent != 0 || n.DatagramsDroppedSend != 2 {
+		if n := c.Stats(); n.StreamsOpenedLocal != 0 || n.DatagramsSent != 0 || n.DatagramsDroppedSend != 2 {
 			t.Fatalf("opened %d, sent %d, dropped %d", n.StreamsOpenedLocal, n.DatagramsSent, n.DatagramsDroppedSend)
 		}
 	})
@@ -307,7 +307,7 @@ func TestBootstrapInboundUntilCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, receive, commit := earlyClient(t, &Config{EnableDatagrams: true})
 		s := receive(&Config{EnableDatagrams: true})
-		stream, err := s.OpenStream()
+		stream, err := s.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -315,7 +315,7 @@ func TestBootstrapInboundUntilCommit(t *testing.T) {
 		if err := stream.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.SendDatagram([]byte("inbound")); err != nil {
+		if err := s.TrySendDatagram([]byte("inbound"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -323,9 +323,9 @@ func TestBootstrapInboundUntilCommit(t *testing.T) {
 		defer cancel()
 		accepted, received := make(chan error, 1), make(chan error, 1)
 		go func() {
-			st, err := c.AcceptStream(ctx)
+			st, err := c.AcceptBi(ctx)
 			if err == nil {
-				_, err = st.StreamID()
+				_, err = st.PinID()
 			}
 			accepted <- err
 		}()
@@ -350,7 +350,7 @@ func TestBootstrapInboundUntilCommit(t *testing.T) {
 func TestStreamSendCapacityUntilCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, receive, commit := earlyClient(t, &Config{})
-		st, err := c.OpenStream()
+		st, err := c.TryOpenBi()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -375,12 +375,12 @@ func TestStreamSendCapacityUntilCommit(t *testing.T) {
 }
 
 func TestNilBootstrapAccessors(t *testing.T) {
-	if (*Conn)(nil).ConnectionState().Established || (*Conn)(nil).ConnectionStats().PipesActive != 0 ||
-		len((*Conn)(nil).Pipes()) != 0 || len((*Conn)(nil).PipeStats()) != 0 || (*Conn)(nil).DatagramPath() != (DatagramPath{}) {
+	if (*Conn)(nil).Info().Established || (*Conn)(nil).Stats().PipesActive != 0 ||
+		len((*Conn)(nil).Pipes()) != 0 || len((*Conn)(nil).Observation().PipeStats()) != 0 || (*Conn)(nil).DatagramPath() != (DatagramPath{}) {
 		t.Fatal("nil connection reports usable resources")
 	}
 	if (*Stream)(nil).SendCapacity() != 0 || (*SendStream)(nil).SendCapacity() != 0 || (*Stream)(nil).MaxDatagramPayload(0) != 0 ||
-		(*Stream)(nil).PathDatagramPayload(0) != 0 || (*Stream)(nil).DatagramPath(0) != (DatagramPath{}) {
+		(*Stream)(nil).DatagramPath(0).PathPayload != 0 || (*Stream)(nil).DatagramPath(0) != (DatagramPath{}) {
 		t.Fatal("nil stream reports usable capacity")
 	}
 	check := func(err error) {
@@ -389,16 +389,16 @@ func TestNilBootstrapAccessors(t *testing.T) {
 			t.Errorf("nil handle returned %v", err)
 		}
 	}
-	_, err := (*Conn)(nil).OpenStream()
+	_, err := (*Conn)(nil).TryOpenBi()
 	check(err)
-	_, err = (*Conn)(nil).AcceptStream(t.Context())
+	_, err = (*Conn)(nil).AcceptBi(t.Context())
 	check(err)
 	_, err = (*Conn)(nil).ReceiveDatagram(t.Context())
 	check(err)
-	check((*Conn)(nil).SendDatagram(nil))
+	check((*Conn)(nil).TrySendDatagram(nil, DatagramSendOptions{}))
 	_, _, err = (*Stream)(nil).ReceiveDatagram(t.Context())
 	check(err)
-	check((*Stream)(nil).SendDatagram(0, nil))
+	check((*Stream)(nil).TrySendDatagram(0, nil, DatagramSendOptions{}))
 	_, err = (*Stream)(nil).WaitSendCapacity(t.Context(), 1)
 	check(err)
 	_, err = (*SendStream)(nil).WaitSendCapacity(t.Context(), 1)
