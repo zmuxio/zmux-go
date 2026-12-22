@@ -1,7 +1,7 @@
-github.com/djylb/lifecycle v0.0.0-20261221041745-b9e57f9aa0ab h1:faqEQ3agsfzyREqc62Ir6scUJ5WtNBFbUVrlvT0v4ak=
-github.com/djylb/lifecycle v0.0.0-20261221041745-b9e57f9aa0ab/go.mod h1:DDoGyo4U32F28g1klORSQzFmWWPPF31tdkmLjhA/k1Y=
-github.com/djylb/netx v0.0.0-20261221043442-daa4ea1cb156 h1:+iPuF2mjYeRCXjoib37BCQqQfQpQeYzfNBthq4ADCsI=
-github.com/djylb/netx v0.0.0-20261221043442-daa4ea1cb156/go.mod h1:JvUxX1CiO2pFejmHcTxxcQM21/1LCnYq51pSz7UJajY=
+github.com/djylb/lifecycle v0.0.0-20261221164714-5632eb7cfdfc h1:gN+bAZfgSEOjmuCbeF0YX/QNtrlYXmy1ghFyLRj7WCI=
+github.com/djylb/lifecycle v0.0.0-20261221164714-5632eb7cfdfc/go.mod h1:DDoGyo4U32F28g1klORSQzFmWWPPF31tdkmLjhA/k1Y=
+github.com/djylb/netx v0.0.0-20261222215140-4cec0a9e35c4 h1:Hs4EUU3QC6tQ/tge4WKimMVW8GJC2zIG8gwtUl3dsWw=
+github.com/djylb/netx v0.0.0-20261222215140-4cec0a9e35c4/go.mod h1:PU5c86Tkjp+d80EcTN7eo1vpwLKagAla0kjKWQMVPYU=
 github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1 h1:y+H0cF+IiOpbTedOh9hi22HRVXmqa3sqBdChwgFkISE=
 github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=
@@ -10,8 +10,8 @@ github.com/quic-go/quic-go v0.67.0 h1:Hkbp3hI0oyGE3yAo/+HlqLNnxhoxwdW397waplyrXC
 github.com/quic-go/quic-go v0.67.0/go.mod h1:EsGfq90HtWYx4/Spn8YTmFdqUXf0XeyR9nsm+Yz4/LU=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/zmuxio/zmux-go v1.6.15 h1:fM/XhC3zv8JiMx1sdisvp3XVxCfj/sZ/oGLykHp5/VY=
-github.com/zmuxio/zmux-go v1.6.15/go.mod h1:8F7MUZXtUnrJpwYlxRl/+ELoOI4i0C4m7OEFJge7Awk=
+github.com/zmuxio/zmux-go v1.6.16 h1:xVup+uzNYnVcWjiCNSvuLS9oxSx1kmVkf02fWsK5FJc=
+github.com/zmuxio/zmux-go v1.6.16/go.mod h1:1M6NIaxRDWLUTIqlWEQneSI2kw7Oe6AARv1txqdEjv8=
 go.uber.org/mock v0.6.0 h1:hyF9dfmbgIX5EfOdasqLsWD6xqpNZlXblLB/Dbnwv3Y=
 go.uber.org/mock v0.6.0/go.mod h1:KiVJ4BqZJaMj4svdfmHM0AUx4NJYO8ZNpPnZn1Z+BBU=
 go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
