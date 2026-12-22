@@ -827,6 +827,9 @@ func statusReady(q, p *Pipe) bool {
 	if qa == nil || len(qa.statusQ) == 0 || qa.retired || qa.hs || q.in == nil || qa.in != InOpen {
 		return false
 	}
+	if qa.statusQ[0].seq <= qa.statusWritten && !maySend(p, false) {
+		return false
+	}
 	if q != p && !holdAdmits(p.mp, sendControl) {
 		return false // a held pipe carries only its own attachment's
 	}

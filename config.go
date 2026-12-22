@@ -293,6 +293,9 @@ type Hooks struct {
 type RuntimeConfig struct {
 	// ClockDomain selects the session clock and its sharing identity. The
 	// process default uses the host's monotonic clock.
+	// Tests and simulations that advance their own clock must set a domain
+	// from NewClockDomain on every session: a nil domain follows the host
+	// clock, not the simulated one.
 	ClockDomain *ClockDomain
 	Accounting  AccountingPolicy
 }

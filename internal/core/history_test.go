@@ -288,3 +288,21 @@ func TestAckCursorLifetime(t *testing.T) {
 		t.Fatal("pressure kept the empty page")
 	}
 }
+
+func TestResendCursor(t *testing.T) {
+	var q historyLog
+	defer q.release()
+	for off := uint64(0); off < 30; off += 10 {
+		q.seed(retained{d: frameDesc{kind: dStream, off: off, n: 10, reinjected: true}})
+	}
+	if q.resendEnd(0, 0, 12, false) != 10 || q.resendEnd(0, 10, 12, false) != 12 {
+		t.Fatal("coalesced resend")
+	}
+	q.drop(1)
+	if q.resendEnd(0, 12, 30, false) != 20 || q.resendEnd(0, 20, 30, false) != 30 {
+		t.Fatal("partial resend after ACK")
+	}
+	if q.resendEnd(0, 20, 30, true) != 30 || q.resendEnd(0, 10, 20, true) != 20 || q.resendEnd(0, 0, 10, true) != 0 {
+		t.Fatal("out-of-order replay")
+	}
+}

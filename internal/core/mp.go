@@ -63,6 +63,7 @@ type multiPath struct {
 	openAs            *Pipe // a pipe evaluated as if its carrier took bytes (waitsFor)
 	unpaced           *Pipe // the pipe whose rate probe assumes a write opportunity
 	control           controlOrder
+	deferredControl   bool
 	candidateOrder    []*Pipe
 	abandonQ, statusQ pathControls
 	pairAcks          pathControls

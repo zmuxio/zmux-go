@@ -234,7 +234,10 @@ func (s *Session) writeCopies(d *decision, w *recWriter, q *[]*copyRec) {
 		if slot {
 			sp.mps.pending++
 		}
-		w.logFrame(frameDesc{kind: dStream, id: st.id, off: start, n: n, fin: fin, ackSlot: slot})
+		desc := frameDesc{kind: dStream, id: st.id, off: start, n: n, fin: fin, ackSlot: slot}
+		w.logFrame(desc)
+		// Loss may have been queued while this copy waited for its writer.
+		s.cancelRepair(&desc)
 		w.spendData(n)
 		w.copied += n
 		st.countFrame(start, n)

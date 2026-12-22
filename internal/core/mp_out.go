@@ -248,6 +248,9 @@ func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 	hasStreamWork := s.streamWorkOn(p, ol)
 	s.clearTierWait(ol)
 	if ol.lane == 0 {
+		if s.mp.deferredControl && maySend(p, false) {
+			s.resumeControls()
+		}
 		pathWork := s.pathControlOn(p)
 		control := s.controlPending()
 		if pathWork || control {
@@ -398,6 +401,9 @@ func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 		if !ctl {
 			break // IDs without attachment never go on a held pipe
 		}
+		if pending.repeated && !maySend(p, false) {
+			continue
+		}
 		code := pending.code
 		n := varint.SizeVarint(wire.TypePipeAbandon) + varint.SizeVarint(id) + varint.SizeVarint(code)
 		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(n, true, pending.repeated, func(b []byte) []byte { return wire.AppendPipeAbandon(b, id, code) }) {
@@ -514,7 +520,7 @@ func (s *Session) mpWantsWrite(p *Pipe, ol *outLane) bool {
 		return false
 	}
 	if ol.lane == 0 {
-		if s.pathControlOn(p) || s.sessionControlOn(p) || s.recordDatagrams(p) {
+		if s.mp.deferredControl && maySend(p, false) || s.pathControlOn(p) || s.sessionControlOn(p) || s.recordDatagrams(p) {
 			return true
 		}
 	}
@@ -597,6 +603,9 @@ func (s *Session) mpAfterBatch(w *recWriter, p *Pipe, ol *outLane, start uint64,
 
 // abandonGoesOn reports whether q's queued PIPE_ABANDON goes on p.
 func (s *Session) abandonGoesOn(q, p, prim *Pipe) bool {
+	if q.mp.abandonSent && !maySend(p, false) {
+		return false
+	}
 	if !holdAdmits(p.mp, sendControl) {
 		return q == p // a held pipe carries only its own attachment's
 	}

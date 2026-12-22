@@ -371,6 +371,8 @@ func (s *Session) SetTopologyExclusion(id uint64, out, in bool) {
 	if outChanged && out {
 		s.dropDatagramCopies(p)
 		s.reinjectPipe(p)
+	} else if outChanged {
+		s.restoreRetained(p)
 	}
 	s.syncPipeHealth(p)
 	s.refreshPathDeadlines(p)

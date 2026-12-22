@@ -98,6 +98,7 @@ func (s *Session) tryRecoverPipe(p *Pipe) {
 		return
 	}
 	a.out = OutActive
+	s.restoreRetained(p)
 	s.startProbation(p)
 	s.emitPipeState(p)
 	s.checkTakeover()

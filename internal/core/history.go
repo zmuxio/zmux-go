@@ -37,6 +37,7 @@ type historyStore struct {
 	base, growth        *budgetAllowance
 	first, last, finger *historyPage
 	head, pages, index  int
+	chargeAt            int
 	remap               []recDesc // selection and layout remapping, equal halves
 }
 
@@ -57,6 +58,34 @@ func (q *historyLog) at(i int) *retained {
 		q.index++
 	}
 	return &q.finger.entries[x%fifoPage]
+}
+
+// A resend can split or combine entries. Keep the cursor on a partial
+// entry and wrap on a miss if streams were replayed out of order.
+func (q *historyLog) resendEnd(id, lo, hi uint64, scan bool) uint64 {
+	if q.n == 0 {
+		return lo
+	}
+	at, count := q.chargeAt, q.n
+	if !scan {
+		count = 1
+	}
+	for range count {
+		if at == q.n {
+			at = 0
+		}
+		d := &q.at(at).d
+		at++
+		if !d.reinjected || d.kind != dStream || d.id != id || d.off > lo || d.off+d.n <= lo {
+			continue
+		}
+		q.chargeAt = at
+		if hi < d.off+d.n {
+			q.chargeAt--
+		}
+		return min(hi, d.off+d.n)
+	}
+	return lo
 }
 
 func (q *historyLog) start(h *historyFunding) bool {
@@ -128,6 +157,7 @@ func (q *historyLog) drop(n int) {
 	}
 	q.head += n
 	q.n -= n
+	q.chargeAt = max(0, q.chargeAt-n)
 	q.finger = nil
 	var freed int64
 	for q.head >= fifoPage && q.pages > 1 {

@@ -1087,7 +1087,7 @@ func (s *Session) writeControl(w *recWriter) {
 			if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(v), true, v <= s.conn.adv, func(b []byte) []byte { return wire.AppendMaxData(b, v) }) {
 				return
 			}
-			w.logFrame(frameDesc{kind: dMaxData})
+			w.logFrame(frameDesc{kind: dMaxData, val: v})
 			s.pend.forceMaxData = false
 			if s.mp != nil && (s.conn.peerBlock || s.conn.recv >= s.conn.adv) {
 				s.copyMaxData = true
@@ -1135,7 +1135,7 @@ func (s *Session) writeControl(w *recWriter) {
 			return
 		}
 		s.conn.blockedReported = v + 1
-		w.logFrame(frameDesc{kind: dDataBlocked})
+		w.logFrame(frameDesc{kind: dDataBlocked, val: v})
 	}
 	s.pend.dataBlocked = false
 	for t := range 2 {
@@ -1154,7 +1154,7 @@ func (s *Session) writeControl(w *recWriter) {
 			return
 		}
 		g.phaseWritten = g.phase
-		w.logFrame(frameDesc{kind: dGoAway})
+		w.logFrame(frameDesc{kind: dGoAway, val: uint64(g.phase)})
 		s.pend.goaway = false
 	}
 	s.writePing(w)
@@ -1166,7 +1166,7 @@ func (w *recWriter) streamCountControl(kind descKind, bidi bool, count uint64, r
 		return false
 	}
 	*reported = count + 1
-	w.logFrame(frameDesc{kind: kind, bidi: bidi})
+	w.logFrame(frameDesc{kind: kind, bidi: bidi, val: count})
 	return true
 }
 
@@ -1191,7 +1191,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 				return false
 			}
 			s.announce(st, w.pipe)
-			w.logFrame(frameDesc{kind: dMaxStreamData, id: id})
+			w.logFrame(frameDesc{kind: dMaxStreamData, id: id, val: v})
 			if s.mp != nil && (r.highest >= r.adv || r.blockedAtLimit()) {
 				s.markCopyMSD(st)
 			}
@@ -1274,7 +1274,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 		}
 		s.announce(st, w.pipe)
 		st.snd.blockedReported = v + 1
-		w.logFrame(frameDesc{kind: dStreamDataBlocked, id: id})
+		w.logFrame(frameDesc{kind: dStreamDataBlocked, id: id, val: v})
 	}
 	st.ctl &^= ctlBlocked
 	if st.ctl == 0 {
@@ -1567,6 +1567,9 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	st.countFrame(off, n)
 	if p.resend {
 		s.pathStats().BytesReinjected += n
+		if !repair && n != 0 {
+			s.chargeResend(st, off, off+n)
+		}
 		if d != nil {
 			d.p.mp.holdSent += n
 		}

@@ -9,7 +9,7 @@ require (
 )
 
 require (
-	github.com/djylb/netx v0.0.0-20261221043442-daa4ea1cb156 // indirect
+	github.com/djylb/netx v0.0.0-20261222210948-f331582aa4bf // indirect
 	github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1 // indirect
 	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/net v0.65.0 // indirect

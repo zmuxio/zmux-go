@@ -32,7 +32,8 @@ type frameDesc struct {
 	fresh      bool   // original STREAM range eligible for tracking
 	ackSlot    bool   // only the first part of a split STREAM can open an ACK interval
 	repair     bool   // an anticipatory prefix copy on a different pipe
-	reinjected bool   // this retained frame has already been scheduled again
+	reinjected bool   // loss processed since the last recovery
+	deferred   bool   // control repeat waiting for another pipe
 	id         uint64 // stream ID, or pipe ID for PIPE_STATUS / PIPE_ABANDON
 	off        uint64
 	n          uint64
@@ -157,7 +158,11 @@ func (s *Session) ackLog(ol *outLane, pos uint64) {
 			ol.log.at(i).confirm = 0
 			ol.prefixCount--
 		}
-		s.acked(&ol.log.at(i).d)
+		d := &ol.log.at(i).d
+		if d.reinjected && d.kind != dStream {
+			s.cancelRepair(d)
+		}
+		s.acked(d)
 		i++
 	}
 	ol.log.drop(i)
@@ -167,7 +172,7 @@ func (s *Session) ackLog(ol *outLane, pos uint64) {
 }
 
 // reinjectPipe marks the unacknowledged information of a pipe for sending
-// again, at most once per entry.
+// again. A second loss notification before recovery covers only new entries.
 func (s *Session) reinjectPipe(p *Pipe) {
 	if p.out == nil {
 		return
@@ -176,10 +181,10 @@ func (s *Session) reinjectPipe(p *Pipe) {
 	for _, ol := range p.out.lanes {
 		for i := range ol.log.n {
 			e := ol.log.at(i)
-			if e.d.reinjected {
+			if e.d.reinjected && !e.d.deferred {
 				continue
 			}
-			e.d.reinjected, episode = true, true
+			e.d.reinjected, e.d.deferred, episode = true, false, true
 			if e.confirm != 0 {
 				e.confirm = 0
 				ol.prefixCount--
@@ -189,7 +194,6 @@ func (s *Session) reinjectPipe(p *Pipe) {
 				}
 			}
 			if e.d.kind == dStream {
-				p.mp.reinjectedBytes += e.d.n
 				if st := s.sendOf(&e.d); st != nil && st.snd.mps != nil {
 					m := st.snd.mps
 					if m.repair.source == p {
@@ -202,6 +206,7 @@ func (s *Session) reinjectPipe(p *Pipe) {
 		}
 	}
 	if episode {
+		s.subtractLive(p)
 		s.pathStats().Reinjections++
 	}
 	s.checkKeepaliveSettled(p)
@@ -515,4 +520,200 @@ func (s *Session) capRetained(n uint64) uint64 {
 	// All n bytes, including the preamble, already own their backing.
 	b := s.retransmitTarget()
 	return min64(n, b-min64(b, s.mp.retained))
+}
+
+// On an ordered carrier a second copy cannot overtake the first. Re-arm
+// the log, including partly copied entries. If the pipe stalls again the
+// other logs, not the boundaries of the old frames, tell us what survives.
+func (s *Session) restoreRetained(p *Pipe) {
+	if p.out == nil || p.mp.out != OutActive || p.mp.topologyOut {
+		return
+	}
+	for _, l := range p.out.lanes {
+		for i := range l.log.n {
+			d := &l.log.at(i).d
+			if d.reinjected {
+				d.reinjected, d.deferred = false, false
+				s.cancelRepair(d)
+			}
+		}
+	}
+}
+
+// Subtract live originals and copies only on a loss transition, never on
+// the normal scheduling path. A control-only writer can still be suspect.
+// Leave its repeats in the log until there is a usable destination.
+func (s *Session) subtractLive(lost *Pipe) {
+	alternative := false
+	for _, p := range s.pipes {
+		if p == lost || p.out == nil || p.mp == nil {
+			continue
+		}
+		alternative = alternative || maySend(p, false)
+		for _, l := range p.out.lanes {
+			for i := range l.log.n {
+				d := &l.log.at(i).d
+				if !d.reinjected {
+					s.cancelRepair(d)
+				}
+			}
+		}
+	}
+	if lost != nil && (lost.mp.out == OutSuspect || lost.mp.out == OutActive && lost.mp.topologyOut) && !alternative {
+		for _, l := range lost.out.lanes {
+			for i := range l.log.n {
+				d := &l.log.at(i).d
+				if d.kind != dStream && d.reinjected {
+					s.cancelRepair(d)
+					d.deferred = true
+					s.mp.deferredControl = true
+				}
+			}
+		}
+	}
+}
+
+func (s *Session) resumeControls() {
+	s.mp.deferredControl = false
+	for _, p := range s.pipes {
+		if p.out == nil || p.mp == nil || p.mp.out == OutActive && !p.mp.topologyOut {
+			continue
+		}
+		for _, l := range p.out.lanes {
+			for i := range l.log.n {
+				d := &l.log.at(i).d
+				if d.deferred {
+					d.deferred = false
+					s.lost(d)
+				}
+			}
+		}
+	}
+	s.subtractLive(nil)
+}
+
+// Cancel only the value already on the wire. A newer limit, request or
+// GOAWAY phase still has to go out.
+func (s *Session) cancelRepair(d *frameDesc) {
+	st := s.streamOf(d)
+	switch d.kind {
+	case dStream:
+		if st == nil || !st.hasS || st.snd.mps == nil {
+			return
+		}
+		m := st.snd.mps
+		if m.resend.len() == 0 && !m.finResend {
+			return
+		}
+		// A speculative prefix has its own target and reservation.
+		lo, hi := d.off, d.off+d.n
+		if r := m.repair; r.sent < r.hi {
+			s.dropResend(m, lo, min(hi, r.sent))
+			s.dropResend(m, max(lo, r.hi), hi)
+		} else {
+			s.dropResend(m, lo, hi)
+		}
+		if d.fin {
+			m.finResend = false
+		}
+		if !st.sendable() {
+			s.sched.remove(st)
+		}
+	case dReset:
+		if st != nil && st.snd.resetSent {
+			s.clearCtl(st, ctlReset)
+		}
+	case dStop:
+		if st != nil && st.rcv.stopSent {
+			s.clearCtl(st, ctlStop)
+		}
+	case dPrio:
+		if st != nil && st.ext != nil && st.ext.reqSeq == d.val {
+			s.clearCtl(st, ctlPrio)
+		}
+	case dMaxData:
+		if s.conn.adv == d.val {
+			s.pend.forceMaxData = false
+		}
+	case dMaxStreamData:
+		if st != nil && st.rcv.adv == d.val {
+			st.forceMSD = false
+		}
+	case dMaxStreams:
+		r := &s.rem[typeIndex(d.bidi)]
+		if r.limit == d.val {
+			r.resend = false
+		}
+	case dDataBlocked:
+		if s.conn.sendMax == d.val {
+			s.pend.dataBlocked = false
+		}
+	case dStreamDataBlocked:
+		if st != nil && st.snd.maxData == d.val {
+			s.clearCtl(st, ctlBlocked)
+		}
+	case dStreamsBlocked:
+		t := typeIndex(d.bidi)
+		if s.loc[t].limit == d.val {
+			s.pend.streamsBlocked[t] = false
+		}
+	case dGoAway:
+		if uint64(s.ga.phase) == d.val {
+			s.pend.goaway = false
+		}
+	case dAbandon:
+		if p := s.pipe(d.id); p != nil && p.mp != nil && p.mp.abandonSent {
+			s.mp.abandonQ.remove(p)
+		}
+	case dAbandonID:
+		if s.mp.additionalPipes != nil && s.mp.pendAbandon[d.id].repeated {
+			delete(s.mp.pendAbandon, d.id)
+		}
+	case dStatus:
+		if p := s.pipe(d.id); p != nil && p.mp != nil {
+			a := p.mp
+			for i, r := range a.statusQ {
+				if r.seq == d.val {
+					a.statusQ = append(a.statusQ[:i], a.statusQ[i+1:]...)
+					break
+				}
+			}
+			if len(a.statusQ) == 0 {
+				s.mp.statusQ.remove(p)
+			}
+		}
+	}
+	if st != nil && st.ctl == 0 {
+		s.unlinkCtl(st)
+	}
+}
+
+// Charge an actual handoff once even when several lost copies overlap.
+func (s *Session) chargeResend(st *Stream, lo, hi uint64) {
+	for lo < hi {
+		// Probe all cursors before scanning an unrelated pipe's history.
+		next := s.chargeSource(st.id, lo, hi, false)
+		if next == lo {
+			next = s.chargeSource(st.id, lo, hi, true)
+			if next == lo {
+				return
+			}
+		}
+		lo = next
+	}
+}
+
+func (s *Session) chargeSource(id, lo, hi uint64, scan bool) uint64 {
+	for _, p := range s.pipes {
+		if p.out == nil || p.mp == nil || p.mp.out == OutActive && !p.mp.topologyOut {
+			continue
+		}
+		for _, l := range p.out.lanes {
+			if next := l.log.resendEnd(id, lo, hi, scan); next > lo {
+				p.mp.reinjectedBytes += next - lo
+				return next
+			}
+		}
+	}
+	return lo
 }

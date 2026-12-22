@@ -736,7 +736,7 @@ func TestPrefixRepairNativeLossAfterPartialSubmission(t *testing.T) {
 	}
 }
 
-func TestPrefixRepairDestinationFailureTransfersRange(t *testing.T) {
+func TestPrefixRepairDestinationFailureKeepsOriginal(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{7}, 256))
@@ -749,12 +749,12 @@ func TestPrefixRepairDestinationFailureTransfersRange(t *testing.T) {
 		t.Fatal("repair did not hand off")
 	}
 	s.failPipe(x.alt, wire.PipeFailed, nil)
-	if s.mp.prefixBytes != 0 || m.prefixCopies.len() != 0 || !m.resend.contains(0, n) {
-		t.Fatal("lost destination did not transfer the range to native reinjection")
+	if s.mp.prefixBytes != 0 || m.prefixCopies.len() != 0 || m.resend.len() != 0 {
+		t.Fatal("lost destination queued a copy back onto the original pipe")
 	}
 	s.makeSuspect(x.source)
 	if m.resend.covered(0, n) != n || m.resend.len() != 1 {
-		t.Fatal("source suspicion created another work item for the same range")
+		t.Fatal("source suspicion did not queue exactly the missing range")
 	}
 	x.ackOriginal()
 	if m.resend.len() != 0 {
