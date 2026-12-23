@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577
 	github.com/flynn/noise v1.1.0
-	github.com/zmuxio/zmux-go v1.6.16
+	github.com/zmuxio/zmux-go v1.6.17
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sys v0.51.0
 )
