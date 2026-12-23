@@ -3,8 +3,8 @@ module github.com/zmuxio/zmux-go/interop/webpeer
 go 1.27
 
 require (
-	github.com/zmuxio/zmux-go v1.6.16
-	github.com/zmuxio/zmux-go/zmuxws v1.6.16
+	github.com/zmuxio/zmux-go v1.6.17
+	github.com/zmuxio/zmux-go/zmuxws v1.6.17
 )
 
 require (

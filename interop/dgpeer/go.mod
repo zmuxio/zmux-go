@@ -4,8 +4,8 @@ go 1.27
 
 require (
 	github.com/quic-go/quic-go v0.67.0
-	github.com/zmuxio/zmux-go v1.6.16
-	github.com/zmuxio/zmux-go/zmuxquic v1.6.16
+	github.com/zmuxio/zmux-go v1.6.17
+	github.com/zmuxio/zmux-go/zmuxquic v1.6.17
 )
 
 require (
