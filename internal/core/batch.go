@@ -119,6 +119,16 @@ func (s *Session) TakeBatch(b *Batch) *Batch {
 // GetBatch returns an empty batch.
 func GetBatch() *Batch { return takeBatch(0) }
 
+// carriesData reports whether a record holds what the limiter paces.
+func (b *Batch) carriesData() bool {
+	for i := range b.recs {
+		if b.recs[i].paced != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // PutBatch gives back a batch whose write was reported (WriteDone).
 func PutBatch(b *Batch) {
 	b.release() // a batch never reported (its writer failed) still pins blocks

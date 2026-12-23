@@ -71,6 +71,7 @@ type pipeSend struct {
 	deliveredAt         Time
 	firstSentAt         Time
 	elicitEnd           uint64 // send order after the last ack-eliciting byte
+	dataEnd             uint64 // send order after the last write with stream or datagram payload
 	prevOK              bool
 	// gated: the carrier, which reports a backlog but has no low-water
 	// mark, holds a mark's worth unsent; pace is the re-check (gateRoom).
@@ -498,6 +499,14 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 		}
 		ps.elicitEnd = max64(ps.elicitEnd, end)
 		bubble, epoch := ps.re.sendFlags(ps.cum)
+		if w.b != nil && w.b.carriesData() {
+			ps.dataEnd = end
+		}
+		// The limiter holds data but lets control pass. Unacknowledged bytes
+		// that are all control take up none of the path's rate, and over the
+		// peer's ACK Delay they would read as a rate of a few bytes a
+		// millisecond: they are application-limited however much data waits.
+		bubble = bubble || ps.dataEnd <= ps.cum
 		// A delivery window counts only an observed application-limited
 		// moment or credit block whose bytes are still in flight, not the
 		// bubble a new pipe starts with.
