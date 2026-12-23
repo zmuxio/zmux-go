@@ -8,9 +8,13 @@ type Liveness struct {
 	SuspectFloor  Duration
 	DeadTimeout   Duration // 0: derived; <0: stall-based failure off
 	StandbyProbe  Duration // 0: off
-	ProbeInterval Duration // 0: off
+	ProbeInterval Duration // 0: off; <0: ProbeAuto
 	ProbeJitter   float64
 }
+
+// ProbeAuto as Liveness.ProbeInterval is half the effective idle timeout,
+// 15 s without one (autoProbe).
+const ProbeAuto Duration = -1
 
 // PipeLiveness are a pipe's own liveness settings; a zero field is the
 // session's (a zero DeadTimeout: off on a carrier that reports its own

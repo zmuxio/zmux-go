@@ -239,3 +239,51 @@ func TestProbeThroughShaperNotSuspect(t *testing.T) {
 		}
 	})
 }
+
+// Two ends that agree on a long idle timeout leave an idle multipath
+// session alone for half of it; with the default at one end nothing changes.
+func TestIdleSessionQuietForHalfTheTimeout(t *testing.T) {
+	t.Parallel()
+	const long = 480 * time.Second
+	run := func(t *testing.T, server, idle time.Duration) (first time.Duration) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := func(d time.Duration) *Config {
+				c := mpConfig()
+				c.Timeouts.MaxIdleTimeout = d
+				c.Scheduling.Liveness.KeepAlivePeriod = long / 2
+				c.Scheduling.Liveness.ProbeJitter = -1
+				return c
+			}
+			e := newMemMPEnv(t, cfg(long), cfg(server))
+			e.addPipe(t, PipeOptions{})
+			synctest.Sleep(2 * time.Second) // the exchanges of the join
+			sent := func() (n uint64) {
+				for _, c := range []*Conn{e.client, e.server} {
+					for _, st := range c.Observation().PipeStats() {
+						n += st.PingsSent
+					}
+				}
+				return n
+			}
+			for _, c := range []*Conn{e.client, e.server} {
+				if d := c.Info().IdleTimeout; d != idle {
+					t.Fatalf("effective idle timeout %v, want %v", d, idle)
+				}
+			}
+			for base := sent(); sent() == base && first < idle; first += time.Second {
+				synctest.Sleep(time.Second)
+			}
+			synctest.Sleep(2 * idle)
+			if e.client.closingNow() || e.server.closingNow() {
+				t.Fatalf("closed: %v, %v", e.client.closedErr(), e.server.closedErr())
+			}
+		})
+		return first
+	}
+	if d := run(t, long, long); d < 200*time.Second || d > long/2 {
+		t.Errorf("480 s: first probe after %v", d)
+	}
+	if d := run(t, 30*time.Second, 30*time.Second); d > 15*time.Second {
+		t.Errorf("30 s at one end: first probe after %v", d)
+	}
+}

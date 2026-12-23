@@ -479,12 +479,14 @@ func (s *Session) writeEpoch(w *recWriter, p *Pipe) {
 	}
 }
 
-// epochRepeat is the probe interval of p, or 15 s where its probes are off.
+// epochRepeat is the probe interval of p, or 15 s where its probes are off
+// or follow a longer idle timeout: an epoch change is not idle.
 func (s *Session) epochRepeat(p *Pipe) Duration {
-	if k := s.probeInterval(p); k > 0 {
-		return k
+	k := s.probeInterval(p)
+	if k == 0 || k > maxOneWayProbe && p.mp.live.ProbeInterval == 0 && s.cfg.ProbeInterval < 0 {
+		return maxOneWayProbe
 	}
-	return 15 * Second
+	return k
 }
 
 // epochDeadline is the policy deadline for the session's epoch. Each

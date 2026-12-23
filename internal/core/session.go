@@ -634,6 +634,7 @@ func (s *Session) processPeerParams(p *wire.Params) *wire.Error {
 		s.peer.Has &^= wire.HasAnyZmux
 		p = &s.peer
 	}
+	s.refreshProbeDeadlines() // the idle timeout is known now
 	s.peerZmux = p.IsZmux()
 	if s.peerZmux {
 		// The initial probe may have charged the plain QMux sliding window.
@@ -768,6 +769,9 @@ func (s *Session) WaitEstablished() <-chan struct{} {
 	}
 	return s.estW
 }
+
+// IdleTimeout is the effective idle timeout, 0 when there is none.
+func (s *Session) IdleTimeout() Duration { return s.idleTimeout() }
 
 // idleTimeout is the effective idle timeout.
 func (s *Session) idleTimeout() Duration {

@@ -211,7 +211,7 @@ func DefaultConfig() Config {
 		Probation:         -1,
 		OverflowDelay:     Second,
 		StandbyProbe:      Second,
-		ProbeInterval:     15 * Second,
+		ProbeInterval:     ProbeAuto,
 		ProbeJitter:       DefaultProbeJitter,
 		Redundancy:        true,
 	}

@@ -35,7 +35,7 @@ func TestSetLivenessValidation(t *testing.T) {
 	c, _ := pair(t, a, b, &Config{Scheduling: Scheduling{Liveness: Liveness{KeepAlivePeriod: 5 * time.Second}}}, nil)
 	l := c.Tuning().Liveness()
 	if l.KeepAlivePeriod != 5*time.Second || l.SuspectFloor != 250*time.Millisecond || l.DeadTimeout != 0 ||
-		l.ProbeInterval != 15*time.Second || l.StandbyProbe != time.Second || l.ProbeJitter != DefaultProbeJitter {
+		l.ProbeInterval != 0 || l.StandbyProbe != time.Second || l.ProbeJitter != DefaultProbeJitter {
 		t.Fatalf("initial %+v", l)
 	}
 	for _, bad := range []Liveness{
@@ -57,7 +57,7 @@ func TestSetLivenessValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Liveness{KeepAlivePeriod: DefaultKeepAlivePeriod, SuspectFloor: 250 * time.Millisecond,
-		StandbyProbe: time.Second, ProbeInterval: 15 * time.Second, ProbeJitter: DefaultProbeJitter}
+		StandbyProbe: time.Second, ProbeJitter: DefaultProbeJitter}
 	if got := c.Tuning().Liveness(); got != want {
 		t.Fatalf("zero value: %+v", got)
 	}

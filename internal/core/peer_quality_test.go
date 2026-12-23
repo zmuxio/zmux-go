@@ -66,7 +66,7 @@ func newQualityFixtureSession(t *testing.T, tc peerQualityCase) (*Session, *Pipe
 	if tc.Setup.Window != 0 {
 		cfg.Local.InitialMaxData = tc.Setup.Window
 	}
-	cfg.ProbeInterval = -1
+	cfg.ProbeInterval = 0
 	cfg.ClockOrigin = time.Unix(0, 0)
 	s, p := probeSession(cfg)
 	s.role, s.roleKnown = RoleResponder, true
@@ -121,7 +121,7 @@ func (c *testCarrier) carry(pipes ...*Pipe) {
 func TestPeerReceiveQualityDoesNotScheduleIdleMultipathACK(t *testing.T) {
 	cfg := cwMPConfigs()
 	for i := range cfg {
-		cfg[i].ProbeInterval = -1
+		cfg[i].ProbeInterval = 0
 		cfg[i].Local.MaxIdleTimeout = 0
 		cfg[i].Local.Has |= wire.HasPeerQuality
 	}
@@ -150,7 +150,7 @@ func TestPeerReceiveQualityDoesNotScheduleIdleMultipathACK(t *testing.T) {
 func TestPeerReceiveQualityRidesDownloadDataRecords(t *testing.T) {
 	cfg := cwConfigs()
 	for i := range cfg {
-		cfg[i].ProbeInterval = -1
+		cfg[i].ProbeInterval = 0
 		cfg[i].Local.MaxIdleTimeout = 0
 		cfg[i].Local.Has |= wire.HasPeerQuality
 	}

@@ -146,20 +146,37 @@ func (s *Session) lastInDead(a *attach) Duration {
 	return s.deadLimit(d, f, dt)
 }
 
+// autoProbe is ProbeAuto now: the probes of an idle session are as far
+// apart as its keep-alive may be (keepAliveAt), so that two ends which
+// agreed on a long idle timeout are left alone that long.
+func (s *Session) autoProbe() Duration {
+	if d := s.idleTimeout(); d > 0 {
+		return max(d/2, Second)
+	}
+	return maxOneWayProbe
+}
+
+// maxOneWayProbe is the longest probe interval of an attachment without an
+// outbound direction at the peer.
+const maxOneWayProbe = 15 * Second
+
 // probeInterval is the probe interval k of p's outbound direction: the
 // pipe's ProbeInterval, else the session's; on an attachment without an
 // outbound direction at the peer at most 15 s, and never off.
 // 0: no probes.
 func (s *Session) probeInterval(p *Pipe) Duration {
 	k := s.cfg.ProbeInterval
+	if k < 0 {
+		k = s.autoProbe()
+	}
 	switch {
 	case p.mp.live.ProbeInterval > 0:
 		k = p.mp.live.ProbeInterval
 	case p.mp.live.ProbeInterval < 0:
 		k = 0 // off for this pipe
 	}
-	if p.in == nil && (k == 0 || k > 15*Second) {
-		k = 15 * Second
+	if p.in == nil && (k == 0 || k > maxOneWayProbe) {
+		k = maxOneWayProbe
 	}
 	return k
 }

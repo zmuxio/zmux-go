@@ -1821,6 +1821,10 @@ type SessionInfo struct {
 	SupportsResetAt     struct{ Local, Remote bool }
 	Role                Role
 	Established         bool
+	// IdleTimeout is the effective idle timeout: the smaller of the two
+	// ends' max_idle_timeout, this end's own before the peer's is known,
+	// 0 when neither end has one.
+	IdleTimeout time.Duration
 	// Suspended: the session has no pipe and waits for one (resume).
 	Suspended          bool
 	Multipath          bool
@@ -1938,6 +1942,7 @@ func (c *Conn) Info() SessionInfo {
 	}
 	return lockedValue(c, func() SessionInfo {
 		st.Established = c.s.Established()
+		st.IdleTimeout = time.Duration(c.s.IdleTimeout())
 		role := c.s.Config().Role
 		if st.Established {
 			role, _ = c.s.Role()

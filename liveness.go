@@ -44,7 +44,10 @@ type Liveness struct {
 	// probed at ProbeInterval); otherwise at least 1 s.
 	StandbyProbe time.Duration
 	// ProbeInterval is the probe interval k of idle pipe pairs, measured
-	// to the carrier. Zero is 15 s; a negative value turns these idle
+	// to the carrier. Zero is half the effective idle timeout
+	// (SessionInfo.IdleTimeout), 15 s with the default one and without
+	// any, so that a longer idle timeout agreed by both ends also makes
+	// the probes of an idle session rarer; a negative value turns these idle
 	// probes off, which leaves the PIPE_PING of an answer, the standby
 	// probes and the probes of pipes without an outbound direction at the
 	// peer; otherwise at least 1 s.
@@ -126,9 +129,13 @@ func (view Tuning) Liveness() Liveness {
 	if j == 0 {
 		j = -1
 	}
+	probe := off(cl.ProbeInterval)
+	if cl.ProbeInterval == core.ProbeAuto {
+		probe = 0
+	}
 	return Liveness{KeepAlivePeriod: off(cl.KeepAlive), SuspectFloor: time.Duration(cl.SuspectFloor),
 		DeadTimeout: time.Duration(cl.DeadTimeout), StandbyProbe: off(cl.StandbyProbe),
-		ProbeInterval: off(cl.ProbeInterval), ProbeJitter: j}
+		ProbeInterval: probe, ProbeJitter: j}
 }
 
 // SetLiveness replaces the session's liveness settings as a whole, under

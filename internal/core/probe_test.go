@@ -461,3 +461,46 @@ func (s *Session) mpNextTimeout() Time {
 	s.setMultipathDeadlines(&d, false)
 	return min(d.path, d.epoch, d.advice, d.prefix, d.backoff, d.redundant, d.ping, d.pick, d.tier)
 }
+
+// Without a setting an idle pipe pair is probed at half the effective idle
+// timeout, 15 s with the default or no timeout; a pipe without an outbound
+// direction at the peer and an epoch change stay at 15 s.
+func TestProbeFollowsIdleTimeout(t *testing.T) {
+	for _, c := range []struct {
+		own    Duration
+		peerMs uint64
+		idle   Duration
+		want   Duration
+	}{
+		{own: 30 * Second, peerMs: 30000, idle: 30 * Second, want: 15 * Second},
+		{own: 480 * Second, peerMs: 480000, idle: 480 * Second, want: 240 * Second},
+		{own: 480 * Second, peerMs: 30000, idle: 30 * Second, want: 15 * Second},
+		{own: 480 * Second, idle: 480 * Second, want: 240 * Second},
+		{peerMs: 60000, idle: 60 * Second, want: 30 * Second},
+		{want: 15 * Second},
+		{own: Second, idle: Second, want: Second},
+	} {
+		cfg := DefaultConfig()
+		cfg.Local.MaxIdleTimeout, cfg.ProbeJitter = uint64(c.own/Millisecond), 0
+		s, p := probeSession(cfg)
+		s.peer.MaxIdleTimeout = c.peerMs
+		if d := s.IdleTimeout(); d != c.idle {
+			t.Errorf("%+v: idle timeout %v", c, d)
+		}
+		if k := s.probeInterval(p); k != c.want {
+			t.Errorf("%+v: probe interval %v", c, k)
+		}
+		if r := s.epochRepeat(p); r != min(c.want, 15*Second) {
+			t.Errorf("%+v: epoch repeat %v", c, r)
+		}
+		p.mp.live.ProbeInterval = 60 * Second
+		if k, r := s.probeInterval(p), s.epochRepeat(p); k != 60*Second || r != 60*Second {
+			t.Errorf("%+v: own setting: %v, %v", c, k, r)
+		}
+		p.mp.live.ProbeInterval = 0
+		p.in = nil
+		if k := s.probeInterval(p); k > 15*Second {
+			t.Errorf("%+v: one-way pipe probed every %v", c, k)
+		}
+	}
+}
