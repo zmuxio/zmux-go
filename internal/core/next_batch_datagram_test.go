@@ -39,6 +39,47 @@ func TestNextBatchE1SequenceWidthsAndExhaustion(t *testing.T) {
 	}
 }
 
+// The sizes an application takes as its MTU do not move as the sequence
+// grows, and a datagram of that size goes out at every width.
+func TestDatagramMaximumStaysAsTheSequenceGrows(t *testing.T) {
+	for _, native := range []bool{true, false} {
+		var ch *testChannel
+		if native {
+			ch = &testChannel{max: 1200}
+		}
+		s, p := channelSession(t, ch, native)
+		s.noteDatagramPath()
+		most, path, channel, _ := s.DatagramPath(nil, 0)
+		if most <= 0 || path <= 0 || native != (channel > 0) {
+			t.Fatalf("native %v: maximum %d, path %d, channel %d", native, most, path, channel)
+		}
+		size := path
+		if native {
+			size = channel
+		}
+		s.dgState()
+		for _, last := range []uint64{0, 63, 16383, 1<<30 - 1, varint.MaxVarint - 1} {
+			s.dg.nextSequence = last
+			for range 2 {
+				m, pm, cm, _ := s.DatagramPath(nil, 0)
+				if m != most || pm != path || cm != channel || s.MaxDatagramPayload(1) != most {
+					t.Fatalf("sequence %d: %d, %d, %d, want %d, %d, %d", s.dg.nextSequence, m, pm, cm, most, path, channel)
+				}
+				if err := s.TrySendDatagram(nil, 0, make([]byte, size), DatagramOptions{}, s.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if native {
+					if out, _ := s.PollChannel(p.id, p.chUse, nil, s.now); len(out) != 1 {
+						t.Fatalf("sequence %d: %d channel datagrams", s.dg.nextSequence, len(out))
+					}
+				} else if n := datagramFrames(t, s, p); n != 1 {
+					t.Fatalf("sequence %d: %d DATAGRAM frames", s.dg.nextSequence, n)
+				}
+			}
+		}
+	}
+}
+
 func TestNextBatchE1CrossChannelCommitWindow(t *testing.T) {
 	s, p := channelSession(t, &testChannel{max: 1200}, true)
 	s.cfg.DgramWindow = 64
@@ -190,7 +231,7 @@ func TestDatagramAdmissionDistinguishesDeadlineAndRepresentation(t *testing.T) {
 }
 
 func TestDatagramPathCanCarryOnlyAnEmptyNativePayload(t *testing.T) {
-	s, p := channelSession(t, &testChannel{max: 3}, true)
+	s, p := channelSession(t, &testChannel{max: 10}, true)
 	if _, _, size, available := s.DatagramPath(nil, 0); size != 0 || !available {
 		t.Fatalf("native datagram path size %d, availability %v", size, available)
 	}

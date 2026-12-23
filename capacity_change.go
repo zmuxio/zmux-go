@@ -199,6 +199,9 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 			if owner.batch != nil {
 				return nil, ErrChangePending
 			}
+			if !owner.mayDrainLocked(req.Drain) {
+				return nil, errReplan
+			}
 			if len(plans) > 1 && cause != AttemptReplace {
 				return nil, errControllerBatchLayout
 			}
@@ -237,15 +240,13 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 			ctx: setup, cancel: cancel, deadline: deadline, trialTimeout: timeout, cause: cause}
 		if owner != nil {
 			owner.batch = tx
+			tx.owner = owner
 			tx.credential = owner.target.Credential
+			tx.generation = owner.view.BindingGeneration
+			tx.targetRevision = owner.target.Revision
 		}
 		c.nextCapacityBatch++
 		tx.id = c.nextCapacityBatch
-		tx.owner = c.control
-		if tx.owner != nil {
-			tx.generation = tx.owner.view.BindingGeneration
-			tx.targetRevision = tx.owner.target.Revision
-		}
 		queues := c.controlQueues()
 		queues.changes = append(queues.changes, tx)
 		tx.stopEnd = context.AfterFunc(c.ctx, func() { cancel(context.Canceled) })
@@ -594,8 +595,8 @@ func (tx *CapacityChange) startLocked(index, attachments int, alt core.ChangeMem
 	if err != nil {
 		return nil, apiErr(err)
 	}
-	if tx.owner != nil && m.Candidate != "" {
-		if candidate := tx.owner.ctl.candidate(CandidateID(m.Candidate)); candidate.ID != "" {
+	if sc := c.control; sc != nil && m.Candidate != "" {
+		if candidate := sc.ctl.candidate(CandidateID(m.Candidate)); candidate.ID != "" {
 			// The member belongs to the key its attempt was admitted under.
 			if work != nil {
 				candidate.CacheKey = work.key.cacheKey().Key
@@ -691,7 +692,7 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expi
 				return
 			}
 			c.nextAttempt++
-			a.observer = a.tx.owner
+			a.observer = c.control
 			a.view.ID, a.view.Started, a.view.Need = c.nextAttempt, c.clk.source().Now(), need
 			c.events.push(Event{Kind: EventRedialCalled, BindingGeneration: a.tx.generation, Batch: a.tx.id, Attempt: a.view.ID, Member: MemberID(a.member.ID)})
 			request = OpenRequest{Attempt: a.view.ID, Cause: a.view.Cause, Need: a.view.Need, Stage: OpenJoin,

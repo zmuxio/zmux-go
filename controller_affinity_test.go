@@ -42,7 +42,7 @@ func TestQuotaAffinityManagedGrowth(t *testing.T) {
 		advanceClock(clk, time.Second) // settle the bootstrap member
 		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q", Count: 3, Directions: Both,
 			Candidates: []TargetCandidate{{ID: "x"}, {ID: "y"}}, Affinity: QuotaAffinity{Enabled: true}}}}}}
-		sc, err := ctl.Manage(env.client, target, ManageOptions{BootstrapCandidate: "x"})
+		sc, err := ctl.Manage(env.client, target, ManageOptions{Claims: []MemberClaim{{Candidate: "x", Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -150,7 +150,7 @@ func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 		advanceClock(clk, time.Second)
 		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q", Count: 4, Directions: Both,
 			Candidates: []TargetCandidate{{ID: "x"}, {ID: "y"}}, Affinity: QuotaAffinity{Enabled: true}}}}}}
-		sc, err := ctl.Manage(env.client, target, ManageOptions{BootstrapCandidate: "x"})
+		sc, err := ctl.Manage(env.client, target, ManageOptions{Claims: []MemberClaim{{Candidate: "x", Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}

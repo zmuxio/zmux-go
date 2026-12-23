@@ -41,7 +41,7 @@ func installTestController(t *testing.T, name string, env *mpEnv, cache *Carrier
 	ctl := newTestController(t, name, env, cache)
 	// The Join environment supplies the scripted carrier kind at handoff.
 	env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
-	sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{BootstrapCandidate: "repair"})
+	sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: "repair", Pipes: []PipeID{0}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

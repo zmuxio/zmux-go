@@ -43,6 +43,9 @@ func (k CarrierKind) String() string {
 }
 
 // Candidate registers a carrier opener and its capabilities in one domain.
+// Without an Opener it is claim-only: its members come from claims alone
+// (MemberClaim), nothing is ever started for it, CanStart is invalid, and an
+// empty Layout means one bidirectional pipe.
 type Candidate struct {
 	Opener   CarrierOpener
 	ID       CandidateID

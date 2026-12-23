@@ -114,7 +114,7 @@ func (s *Session) DatagramPath(st *Stream, context uint64) (admission, path, nat
 	record, _, channel := s.datagramCapacity(st)
 	nativeAvailable = s.peerMaxDgram > 0 && !s.datagramExhausted() && channel >= 0
 	if nativeAvailable && s.feat.Family {
-		nativeAvailable = min(channel, int(s.peerMaxDgram-1)) >= h+s.datagramSequenceWidth()
+		nativeAvailable = min(channel, int(s.peerMaxDgram-1)) >= h+datagramVarintRoom
 	}
 	return admission, s.datagramPayload(h, record, channel), s.datagramPayload(h, 0, channel), nativeAvailable
 }

@@ -27,12 +27,15 @@ type Member struct {
 	Expected           Directions
 	covered, stable    Directions
 	peer               bool
+	keep               bool
 }
 
 type MemberSnapshot struct {
-	Candidate   string
-	Pipes       []uint64
-	ID          MemberID
+	Candidate string
+	Pipes     []uint64
+	ID        MemberID
+	// Keep reserves retiring the member to the host.
+	Keep        bool
 	Attachments int
 	JoinedAt    Time
 	// Held counts the member's held attachments (warm members): they cover
@@ -42,6 +45,9 @@ type MemberSnapshot struct {
 	Stable             Directions
 	Rotate             bool
 	Complete, Draining bool
+	// Attached: the peer confirmed every attachment, whatever its health now.
+	Attached bool
+	Peer     bool // joined by the peer
 }
 
 func (s *Session) NewMember(candidate string, directions Directions, attachments int) *Member {
@@ -86,12 +92,63 @@ func (s *Session) ForgetEmptyMember(m *Member) {
 	}
 }
 
-func (s *Session) SetBootstrapCandidate(candidate string) {
-	if p := s.pipe(0); p != nil && p.member != nil {
-		p.member.Candidate = candidate
-		s.applyMemberTopology(p)
-		s.NotifyCapacity()
+// ClaimMember makes the members that own pipes one member of candidate and
+// returns it, or nil when none of the pipes is indexed. The caller has
+// checked that it names whole, complete members outside any capacity batch,
+// and that several of them are unattributed; those have no rotation count
+// yet. The member keeps the lowest ID and the earliest join time, and the
+// other IDs retire. keep marks a member that only the host retires; it is all
+// that changes on a member the candidate already has.
+func (s *Session) ClaimMember(candidate string, keep bool, pipes []uint64) *Member {
+	var first *Member
+	for _, m := range s.members {
+		if (first == nil || m.ID < first.ID) && slices.ContainsFunc(m.pipes, func(p *Pipe) bool { return slices.Contains(pipes, p.id) }) {
+			first = m
+		}
 	}
+	if first == nil || first.Candidate == candidate && first.keep == keep {
+		return first
+	}
+	first.keep = keep
+	if first.Candidate == candidate {
+		s.NotifyCapacity()
+		return first
+	}
+	first.Candidate = candidate
+	for _, id := range pipes {
+		p := s.pipe(id)
+		if p == nil || p.member == nil || p.member == first {
+			continue
+		}
+		m := p.member
+		first.JoinedAt = min(first.JoinedAt, m.JoinedAt)
+		first.Expected |= m.Expected
+		first.Attachments++
+		s.forgetMemberPipe(p)
+		first.pipes = append(first.pipes, p)
+		p.member = first
+	}
+	for _, p := range first.pipes {
+		s.applyMemberTopology(p)
+	}
+	s.memberHealthChanged(first, false, false, nil)
+	s.NotifyCapacity()
+	return first
+}
+
+// UnclaimMember takes member id from its candidate. Its pipes, their settings
+// and its join time stay.
+func (s *Session) UnclaimMember(id MemberID) {
+	m := s.member(id)
+	if m == nil || m.Candidate == "" {
+		return
+	}
+	m.Candidate, m.keep, m.rotation = "", false, nil
+	m.AttributionKey, m.AttributionKind, m.AttributionVariant, m.AttributionLayout = "", 0, "", ""
+	for _, p := range m.pipes {
+		s.applyMemberTopology(p)
+	}
+	s.NotifyCapacity()
 }
 
 // CandidateIdentity returns the owner-verified candidate identity until
@@ -135,13 +192,15 @@ func (s *Session) Members(dst []MemberSnapshot) []MemberSnapshot {
 		if len(m.pipes) == 0 {
 			continue
 		}
-		v := MemberSnapshot{Rotate: m.rotation != nil && m.rotation.due(), ID: m.ID, Candidate: m.Candidate, Expected: m.Expected, JoinedAt: m.JoinedAt,
-			Pipes: make([]uint64, 0, len(m.pipes)), Attachments: m.Attachments, Complete: len(m.pipes) == m.Attachments}
+		v := MemberSnapshot{Keep: m.keep, Rotate: m.rotation != nil && m.rotation.due(), ID: m.ID, Candidate: m.Candidate, Expected: m.Expected, JoinedAt: m.JoinedAt, Peer: m.peer,
+			Pipes: make([]uint64, 0, len(m.pipes)), Attachments: m.Attachments,
+			Complete: len(m.pipes) == m.Attachments, Attached: len(m.pipes) == m.Attachments}
 		for _, p := range m.pipes {
 			v.Pipes = append(v.Pipes, p.id)
 			covered, stable := s.directionCoverage(p)
 			v.Covered |= covered
 			v.Stable |= stable
+			v.Attached = v.Attached && s.pipeHealth(p).PeerAttached
 			v.Draining = v.Draining || p.mp != nil && p.mp.draining
 			if p.mp != nil && p.mp.keepaliveOnly() {
 				v.Held++
@@ -255,6 +314,10 @@ type MemberHealthChange struct {
 func (s *Session) EnableMemberFeedback() {
 	if s.feedbackQueues == nil {
 		s.feedbackQueues = new(feedbackQueues)
+		// Edges are relative to the coverage the new observer starts from.
+		for _, m := range s.members {
+			m.covered, m.stable = s.memberCoverage(m)
+		}
 	}
 	for _, p := range s.pipes {
 		if p.mp != nil && p.out != nil {
@@ -279,16 +342,20 @@ func (s *Session) TakeMemberChanges() []MemberHealthChange {
 	return q
 }
 
-func (s *Session) memberHealthChanged(m *Member, failed, retired bool, fault *PhysicalFault) {
-	if m == nil || s.feedbackQueues == nil {
-		return
-	}
-	var covered, stable Directions
+func (s *Session) memberCoverage(m *Member) (covered, stable Directions) {
 	for _, p := range m.pipes {
 		c, st := s.directionCoverage(p)
 		covered |= c
 		stable |= st
 	}
+	return covered, stable
+}
+
+func (s *Session) memberHealthChanged(m *Member, failed, retired bool, fault *PhysicalFault) {
+	if m == nil || s.feedbackQueues == nil {
+		return
+	}
+	covered, stable := s.memberCoverage(m)
 	if m.covered == covered && m.stable == stable && !failed && !retired {
 		return
 	}

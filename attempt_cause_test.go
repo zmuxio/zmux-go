@@ -63,7 +63,7 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 	manage := func(t *testing.T, ctl *SessionController, env *mpEnv, target SessionTarget) *SessionControl {
 		t.Helper()
 		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
-		sc, err := ctl.Manage(env.client, target, ManageOptions{BootstrapCandidate: "c"})
+		sc, err := ctl.Manage(env.client, target, ManageOptions{Claims: []MemberClaim{{Candidate: "c", Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}

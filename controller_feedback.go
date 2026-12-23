@@ -99,6 +99,18 @@ func (sc *SessionControl) trackMemberLocked(id MemberID, candidate CandidateID, 
 	sc.armFeedbackLocked()
 }
 
+// adoptMemberLocked starts the feedback of a member this binding did not
+// open, if it has none yet. An outage that began before is not charged: only
+// a fault after the member's recovery counts.
+func (sc *SessionControl) adoptMemberLocked(m core.MemberSnapshot) {
+	if id := MemberID(m.ID); sc.feedback[id] == nil {
+		sc.trackMemberLocked(id, CandidateID(m.Candidate), Directions(m.Expected), Directions(m.Covered), Directions(m.Stable))
+		if f := sc.feedback[id]; f != nil {
+			f.failedRound = !m.Complete
+		}
+	}
+}
+
 func (sc *SessionControl) observeMembersLocked(edges []core.MemberHealthChange) {
 	for _, edge := range edges {
 		f := sc.feedback[MemberID(edge.ID)]
@@ -203,19 +215,28 @@ func (sc *SessionControl) armFeedbackLocked() {
 	}
 }
 
+// endFeedbackLocked ends the feedback of member id at now without a fault.
+func (sc *SessionControl) endFeedbackLocked(id MemberID, now time.Time) {
+	f := sc.feedback[id]
+	if f == nil {
+		return
+	}
+	sc.advanceFeedback(f, now)
+	sc.closeRisk(f, now)
+	if f.stable {
+		sc.ctl.cache.observeHealthyMember(f, now, false)
+	}
+	delete(sc.feedback, id)
+}
+
 func (sc *SessionControl) stopFeedbackLocked() {
 	if sc.feedbackTimer != nil {
 		sc.feedbackTimer.Stop()
 	}
 	now := sc.c.clk.source().Now()
-	for _, f := range sc.feedback {
-		sc.advanceFeedback(f, now)
-		sc.closeRisk(f, now)
-		if f.stable {
-			sc.ctl.cache.observeHealthyMember(f, now, false)
-		}
+	for id := range sc.feedback {
+		sc.endFeedbackLocked(id, now)
 	}
-	clear(sc.feedback)
 	// Without a success the provisional failures become final.
 	sc.finalizeOutageLocked()
 }

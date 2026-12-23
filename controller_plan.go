@@ -85,18 +85,51 @@ func slotsFor(target SessionTarget, limit int) []targetSlot {
 	return slots
 }
 
+// matchMembers assigns as many members to slots as possible and, among them,
+// as many kept ones as possible: augmenting paths never unmatch a member, so
+// the kept ones go first. It returns each member's slot, -1 without one.
 func matchMembers(slots []targetSlot, members []MemberSnapshot, excluded map[MemberID]bool) []int {
+	fits := func(q *MemberQuota, m MemberSnapshot) bool {
+		return !excluded[m.ID] && m.Complete && !m.Draining && m.Expected&q.Directions == q.Directions && hasCandidate(q, m.Candidate)
+	}
 	owner := make([]int, len(members))
 	for i := range owner {
 		owner[i] = -1
+	}
+	filled := make([]bool, len(slots))
+	if slices.ContainsFunc(members, func(m MemberSnapshot) bool { return m.Kept }) {
+		holder := make([]int, len(slots))
+		for i := range holder {
+			holder[i] = -1
+		}
+		tried := make([]bool, len(slots))
+		var place func(int) bool
+		place = func(j int) bool {
+			for i, slot := range slots {
+				if tried[i] || !fits(slot.quota, members[j]) {
+					continue
+				}
+				tried[i] = true
+				if holder[i] < 0 || place(holder[i]) {
+					holder[i], owner[j], filled[i] = j, i, true
+					return true
+				}
+			}
+			return false
+		}
+		for j := range members {
+			if members[j].Kept {
+				clear(tried)
+				place(j)
+			}
+		}
 	}
 	seen := make([]bool, len(members))
 	var find func(int) bool
 	find = func(i int) bool {
 		q := slots[i].quota
 		for j, member := range members {
-			if seen[j] || excluded[member.ID] || !member.Complete || member.Draining ||
-				member.Expected&q.Directions != q.Directions || !hasCandidate(q, member.Candidate) {
+			if seen[j] || !fits(q, member) {
 				continue
 			}
 			seen[j] = true
@@ -108,13 +141,18 @@ func matchMembers(slots []targetSlot, members []MemberSnapshot, excluded map[Mem
 		return false
 	}
 	for i := range slots {
-		clear(seen)
-		find(i)
+		if !filled[i] {
+			clear(seen)
+			find(i)
+		}
 	}
 	return owner
 }
 
-func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views map[quotaKey]affinityView) reconcilePlan {
+// plan compares the target with the members. While hostChange holds, an
+// unfinished change of the host decides which members stay: only the target's
+// ReplaceIntents drain any.
+func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views map[quotaKey]affinityView, hostChange bool) reconcilePlan {
 	members := v.Members
 	reg := sc.ctl.candidates()
 	slices.SortStableFunc(members, func(a, b MemberSnapshot) int {
@@ -184,9 +222,9 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views m
 		p.anchors = affinityAnchors(views)
 		return p
 	}
-	if len(p.drain) == 0 && len(target.Groups) != 0 {
+	if !hostChange && len(p.drain) == 0 && len(target.Groups) != 0 {
 		for i, m := range members {
-			if m.Draining || m.Candidate == "" {
+			if m.Draining || m.Candidate == "" || m.Kept {
 				continue
 			}
 			if owners[i] < 0 {
@@ -213,7 +251,7 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views m
 			}
 		}
 	}
-	if p.quota == nil && len(p.drain) == 0 && len(views) != 0 {
+	if !hostChange && p.quota == nil && len(p.drain) == 0 && len(views) != 0 {
 		sc.planAffinity(&p, views, target)
 	}
 	for i := range p.choices {
@@ -358,7 +396,7 @@ func (sc *SessionControl) pick(p reconcilePlan, round *recoveryRound) (Candidate
 		}
 		wake = earliest(wake, next)
 		sc.applyBlocked([]blockedStart{{key: candKey(sel.candidate.CacheKey, sel.candidate), err: err}})
-		if errors.Is(err, errEligibilityChanged) || errors.Is(err, ErrStaleBinding) || sharedControllerBlock(err) ||
+		if errors.Is(err, errReplan) || errors.Is(err, ErrStaleBinding) || sharedControllerBlock(err) ||
 			errors.Is(err, ErrControllerQueueFull) {
 			return Candidate{}, nil, wake, err
 		}
@@ -393,7 +431,7 @@ func (sc *SessionControl) reserve(p reconcilePlan, round *recoveryRound, sel sel
 		case sc.ctx != nil && !sc.currentLocked(p.revision):
 			err = ErrStaleBinding
 		case sel.stamp != sc.eligibility.stamp:
-			err = errEligibilityChanged
+			err = errReplan
 		default:
 			c := sel.candidate
 			work, next, err = sc.ctl.acquire(c, sel.intent, &sc.demand, len(c.Layout), sel.cutoff)
@@ -490,7 +528,7 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 				err = ErrStaleBinding
 				return
 			case stamp != sc.eligibility.stamp:
-				err = errEligibilityChanged
+				err = errReplan
 				return
 			}
 			var cutoff time.Time
@@ -562,7 +600,7 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 		if err == nil {
 			return sel, time.Time{}, blocked, nil
 		}
-		if errors.Is(err, errEligibilityChanged) {
+		if errors.Is(err, errReplan) {
 			return selection{}, time.Time{}, blocked, err
 		}
 		wake = earliest(wake, next)
@@ -673,8 +711,10 @@ func (sc *SessionControl) run() {
 		var target SessionTarget
 		var stamp eligibilityStamp
 		var expiry time.Time
+		var hostChange bool
 		capture := func() {
 			capacity, target = sc.c.capacityLocked(), sc.target
+			hostChange = sc.c.hostChangingLocked()
 			stamp = sc.eligibility.stamp
 			expiry = sc.eligibilityExpiryLocked(sc.c.clk.source().Now())
 		}
@@ -691,7 +731,7 @@ func (sc *SessionControl) run() {
 				views = sc.syncAffinityLocked(target, capacity)
 			})
 		}
-		plan := sc.plan(target, capacity, views)
+		plan := sc.plan(target, capacity, views, hostChange)
 		plan.eligibility, plan.next = stamp, earliest(plan.next, expiry)
 		sc.applyPreferences(target.Revision, plan.preferences)
 		if plan.quota == nil && plan.need == 0 && len(plan.drain) == 0 {
@@ -709,7 +749,7 @@ func (sc *SessionControl) run() {
 			next, err = sc.reconcile(target.Revision, capacity, plan)
 		}
 		if err != nil {
-			if errors.Is(err, errEligibilityChanged) {
+			if errors.Is(err, errReplan) {
 				continue
 			}
 			// The snapshot reports the start gates' next retry; the pass
@@ -858,7 +898,7 @@ func (sc *SessionControl) pickGroup(revision uint64, p reconcilePlan, replace bo
 // groupGate reports whether err blocks only the group a start was picked
 // for, so that another short group may still start in the same pass.
 func groupGate(err error) bool {
-	return !errors.Is(err, errEligibilityChanged) && !errors.Is(err, ErrStaleBinding) && !sharedControllerBlock(err) &&
+	return !errors.Is(err, errReplan) && !errors.Is(err, ErrStaleBinding) && !sharedControllerBlock(err) &&
 		!errors.Is(err, ErrControllerQueueFull) && !errors.Is(err, net.ErrClosed)
 }
 
@@ -941,7 +981,9 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		}
 		if work != nil {
 			work.releaseKey()
-			sc.suppressCurrentStart(revision, candidate, err)
+			if !errors.Is(err, errReplan) {
+				sc.suppressCurrentStart(revision, candidate, err)
+			}
 			work.releaseWork()
 			work.releaseCleanup()
 		}
@@ -994,6 +1036,9 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		domain := sc.ctl.watch()
 		result, err := tx.commit(sc.reserveRetirementLocked)
 		if !errors.Is(err, ErrChangePending) && !errors.Is(err, ErrControllerCleanup) && !errors.Is(err, ErrStaleDecision) {
+			if err != nil && errors.Is(context.Cause(tx.ctx), errReplan) {
+				err = errReplan
+			}
 			return time.Time{}, err
 		}
 		// SetTarget can renew the batch under a newer revision; the wait
@@ -1112,7 +1157,7 @@ func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate,
 	}
 	now := sc.c.clk.source().Now()
 	if work.eligibility != sc.eligibility.stamp {
-		return errEligibilityChanged
+		return errReplan
 	}
 	// The timed gates in the reservation's order: recovery wait or
 	// cooldown, then degradation, then peer retry or refusal backoff; then
@@ -1178,6 +1223,9 @@ func (sc *SessionControl) applyPreferences(revision uint64, preferences []matche
 		}()
 		for _, item := range preferences {
 			m, slot := item.member, item.slot
+			if now := sc.c.s.CandidateIdentity(core.MemberID(m.ID)); now == nil || now.Candidate != string(m.Candidate) {
+				continue // unclaimed or gone since the plan
+			}
 			active[m.ID] = true
 			applied := installedPreference{revision: revision, group: slot.group.ID, quota: slot.quota.ID, standby: item.standby}
 			existing, ok := sc.preferences[m.ID]

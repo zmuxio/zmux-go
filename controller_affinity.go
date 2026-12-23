@@ -192,6 +192,9 @@ func (sc *SessionControl) unavailableLocked(reg *candidateRegistry, q *MemberQuo
 		return ErrNoEligibleCandidate
 	}
 	c := reg.candidate(id)
+	if c.Opener == nil {
+		return ErrNoEligibleCandidate
+	}
 	dirs := candidateDirections(c)
 	if dirs&q.Directions != q.Directions {
 		return ErrNoDirectionCoverage
@@ -486,24 +489,34 @@ func (sc *SessionControl) planAffinity(p *reconcilePlan, views map[quotaKey]affi
 				continue
 			}
 			settled := func(m MemberSnapshot) bool { return !m.Draining && m.Held == 0 && m.Stable == m.Expected }
+			// A kept member settles the anchor but is never replaced.
+			anchored := false
 			var onAnchor, foreign *MemberSnapshot
 			for i := range v.members {
 				m := &v.members[i]
 				switch {
 				case m.Draining || m.Held != 0:
 				case m.Candidate != v.anchor:
-					foreign = cmp.Or(foreign, m)
+					if !m.Kept {
+						foreign = cmp.Or(foreign, m)
+					}
 				case settled(*m):
-					onAnchor = cmp.Or(onAnchor, m)
+					anchored = true
+					if !m.Kept {
+						onAnchor = cmp.Or(onAnchor, m)
+					}
 				}
 			}
-			if onAnchor == nil {
+			if !anchored {
 				continue
 			}
 			if foreign != nil {
 				p.group, p.quota, p.drain, p.upgrade, p.replacement = v.group, v.quota, []MemberID{foreign.ID}, v.anchor, true
 				p.affinity = &affinityChoice{key: k, candidate: v.anchor}
 				return
+			}
+			if onAnchor == nil {
+				continue
 			}
 			h, at, due := sc.ctl.returnTarget(v, now)
 			if h == "" {

@@ -59,18 +59,18 @@ func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 		s.ChannelDone(out, s.now)
 	}
 	set(narrow, wide, reliable)
-	// Native type (1), pipe stream ID (2), sequence (1), Flow (2), Context (2).
-	tooLarge(93, 92)
+	// Native type (1), pipe stream ID (2), Sequence at its widest (8), Flow (2), Context (2).
+	tooLarge(86, 85)
 	use := small.chUse
 	use.Room = 0
 	poll(small, use, 0)
-	_ = write(92, PacketDatagram, nil)
+	_ = write(85, PacketDatagram, nil)
 	poll(large, large.chUse, 0)
 	r.Limited = true
 	_ = write(1, 0, DatagramDroppedError{Reason: DatagramDropLimiter})
 	r.Limited = false
 	// The send_bytes gate: an original that does not fit drops the oldest
-	// queued original (the 92-byte one); alone it is kept.
+	// queued original (the 85-byte one); alone it is kept.
 	sendBytes := s.cfg.DatagramSendBytes
 	s.cfg.DatagramSendBytes = 1
 	dropped := s.stats.DatagramsDroppedSend
@@ -96,7 +96,7 @@ func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 		t.Fatalf("record frames = %d, want 1", n)
 	}
 	r.Options.Carrier = DatagramRequireNative
-	tooLarge(109, 92)
+	tooLarge(109, 85)
 	r.Options.Carrier = 0
 
 	// A preferred TCP candidate can use the hop bound even while native

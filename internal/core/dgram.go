@@ -628,7 +628,7 @@ func (s *Session) DatagramCeiling(st *Stream, context uint64) int {
 }
 
 // refreshDatagramCeiling runs on topology or channel changes. The current
-// sequence width and stream prefix are deducted only at query time.
+// room for the Sequence and the stream prefix are deducted only at query time.
 func (s *Session) refreshDatagramCeiling() {
 	if !s.Established() || s.peerMaxDgram == 0 {
 		return
@@ -656,6 +656,8 @@ func (s *Session) payloadCeiling(flowLen, record, limit int) int {
 	return s.datagramPayload(flowLen, record, limit)
 }
 
+// datagramPayload reserves the widest Sequence, so that the sizes an
+// application takes as its MTU stay the same as the sequence grows.
 func (s *Session) datagramPayload(flowLen, record, channel int) int {
 	if !s.Established() || s.peerMaxDgram == 0 || s.datagramExhausted() {
 		return 0
@@ -668,7 +670,7 @@ func (s *Session) datagramPayload(flowLen, record, channel int) int {
 		m = max(m, min(channel, int(s.peerMaxDgram-1)))
 	}
 	if s.feat.Family {
-		m -= flowLen + s.datagramSequenceWidth()
+		m -= flowLen + datagramVarintRoom
 	}
 	return max(m, 0)
 }

@@ -277,11 +277,8 @@ func (ctl *SessionController) openBootstrap(ctx context.Context, cfg *Config, cr
 func (ctl *SessionController) takeBootstrap(result bootstrapResult, starts *bootstrapStarts) *Conn {
 	result.c.locked(func() {
 		result.c.nextAttempt = starts.finish()
-		result.c.s.SetBootstrapCandidate(string(result.resource.candidate.ID))
 		// The bootstrap member belongs to its admission key.
-		if m := result.c.s.CandidateIdentity(result.c.s.MemberOf(0)); m != nil {
-			result.resource.candidate.recordAttribution(m)
-		}
+		validClaim{candidate: result.resource.candidate, pipes: []uint64{0}}.attribute(result.c.s)
 	})
 	return result.c
 }

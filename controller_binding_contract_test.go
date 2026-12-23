@@ -102,7 +102,7 @@ func TestTakeOverFailureLeavesBindingUntouched(t *testing.T) {
 				domain = NewClockDomain(timeshim.NewFake(clk.Now()))
 				want = ErrClockDomainMismatch
 			case "unregistered":
-				options = ManageOptions{BootstrapCandidate: "missing"}
+				options = ManageOptions{Claims: []MemberClaim{{Candidate: "missing", Pipes: []PipeID{0}}}}
 				want = ErrNoEligibleCandidate
 			case "closed":
 				want = net.ErrClosed

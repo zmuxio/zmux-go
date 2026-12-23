@@ -323,6 +323,14 @@ func (b *CapacityBatch) CommitWithRetirement(admit func([]uint64) error) ([]Memb
 	return draining, nil
 }
 
+// Adds reports whether member id was added by b, which may still roll it back.
+func (b *CapacityBatch) Adds(id MemberID) bool {
+	return slices.ContainsFunc(b.added, func(m *Member) bool { return m != nil && m.ID == id })
+}
+
+// Drains reports whether b drains member id when it commits.
+func (b *CapacityBatch) Drains(id MemberID) bool { return slices.Contains(b.drain, id) }
+
 // memberLost reports that a member can never become ready: it was
 // forgotten, or one of its attachments failed or retired. A batch holding
 // it then ends at once instead of waiting for its deadline.

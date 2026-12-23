@@ -522,7 +522,7 @@ func testChannelDatagramBeforeOpen(t *testing.T, expire bool) {
 }
 
 // DatagramPath is what fits one channel datagram: a datagram of
-// it goes on the channel, one byte more in a record; a smaller channel
+// it goes on the channel, one the channel cannot hold in a record; a smaller channel
 // lowers it and EventDatagramPathChanged reports it.
 func TestNativeDatagramPath(t *testing.T) {
 	a, b := chanPair(t)
@@ -554,7 +554,8 @@ func TestNativeDatagramPath(t *testing.T) {
 	if sent := a.sent.Load(); sent != 2 {
 		t.Fatalf("channel sends = %d, want 2", sent)
 	}
-	if got := exchange(path + 1); got != 1 {
+	// Past the room kept for the widest Sequence nothing fits the channel.
+	if got := exchange(path + 8); got != 1 {
 		t.Fatal("no datagram above the path size")
 	}
 	if sent := a.sent.Load(); sent != 2 {

@@ -67,6 +67,9 @@ func (s *Session) holdChanged(p *Pipe, wasHeld, wasLocal, wasPeer bool) {
 		s.mp.stateGen++
 		s.refreshPathTopology()
 		s.syncPipeHealth(p)
+		// The hold changes the member's coverage even where it leaves the
+		// pipe's health as it was, as on a receive-only pipe.
+		s.memberHealthChanged(p.member, false, false, nil)
 		s.capacityChanged()
 		s.checkTakeover()
 	}

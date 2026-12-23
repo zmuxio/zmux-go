@@ -255,7 +255,7 @@ func NewSessionController(opts ControllerOptions) (*SessionController, error) {
 	index := make(map[CandidateID]int, len(list))
 	for i, c := range list {
 		_, duplicate := index[c.ID]
-		if c.ID == "" || c.CacheKey == "" || c.Opener == nil || c.Kind == 0 || int(c.Kind) >= len(carrierKindNames) || duplicate ||
+		if c.ID == "" || c.CacheKey == "" || c.Opener == nil && c.CanStart || c.Kind == 0 || int(c.Kind) >= len(carrierKindNames) || duplicate ||
 			len(c.Layout) > opts.Limits.CleanupAttachments {
 			return nil, fmt.Errorf("%w: invalid candidate at index %d", ErrInvalidConfig, i)
 		}
@@ -265,6 +265,9 @@ func NewSessionController(opts ControllerOptions) (*SessionController, error) {
 			}
 		}
 		c.Layout = slices.Clone(c.Layout)
+		if c.Opener == nil && len(c.Layout) == 0 {
+			c.Layout = []AttachmentSpec{{Directions: Both}}
+		}
 		list[i], index[c.ID] = c, i
 	}
 	opts.Candidates = nil
@@ -591,14 +594,21 @@ func (ctl *SessionController) order(allowed []CandidateID, boot bool) []Candidat
 	return ctl.orderIn(ctl.candidates(), allowed, boot)
 }
 
+// orderIn ranks the candidates that can be started: to establish a session,
+// or to join one.
 func (ctl *SessionController) orderIn(reg *candidateRegistry, allowed []CandidateID, boot bool) []Candidate {
+	return ctl.rankIn(reg, allowed, func(c Candidate) bool {
+		return c.Opener != nil && (!boot && len(c.Layout) != 0 || boot && c.CanStart && c.matchesLayout([]Directions{Both}))
+	})
+}
+
+// rankIn ranks the allowed candidates that fit; no allowed ones means all.
+func (ctl *SessionController) rankIn(reg *candidateRegistry, allowed []CandidateID, fits func(Candidate) bool) []Candidate {
 	list := make([]Candidate, 0, len(reg.list))
 	for _, c := range reg.list {
-		if boot && (!c.CanStart || !c.bootstrapLayout(Both)) || !boot && len(c.Layout) == 0 ||
-			len(allowed) != 0 && !slices.Contains(allowed, c.ID) {
-			continue
+		if (len(allowed) == 0 || slices.Contains(allowed, c.ID)) && fits(c) {
+			list = append(list, c)
 		}
-		list = append(list, c)
 	}
 	scores := make(map[CandidateID]CarrierScore, len(list))
 	if ctl.opts.Choice == ChoiceD160 {
@@ -877,11 +887,11 @@ func (ctl *SessionController) Snapshot() ControllerDomainSnapshot {
 
 // ManageOptions controls how an established session is registered.
 type ManageOptions struct {
-	// BootstrapCandidate optionally registers the existing pipe 0 member
-	// as this candidate. Its carrier kind and variant must match. Manage
-	// returns ErrNoEligibleCandidate for an unregistered ID and
-	// ErrInvalidConfig for an incompatible carrier or conflicting binding.
-	BootstrapCandidate CandidateID
+	// Claims attributes pipes the controller did not open, in the same step
+	// as the binding: the first plan already counts them. If one claim is
+	// refused, none applies and the session is not bound. SessionControl.Claim
+	// lists the rules and errors.
+	Claims []MemberClaim
 }
 
 // Manage binds an established multipath session to a target.
@@ -905,7 +915,6 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 	if c.clk.domain != ctl.opts.ClockDomain.resolved() {
 		return nil, ErrClockDomainMismatch
 	}
-	boot := options.BootstrapCandidate
 	target, err := ctl.validateTarget(initial)
 	if err != nil {
 		return nil, err
@@ -957,6 +966,10 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 		if err := ctl.validateBindingLocked(c, target); err != nil {
 			return nil, err
 		}
+		claims, err := ctl.validateClaimsLocked(c, previous, previous, options.Claims)
+		if err != nil {
+			return nil, err
+		}
 		ctl.mu.Lock()
 		if ctl.closed {
 			ctl.mu.Unlock()
@@ -970,13 +983,6 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 		sc := &SessionControl{identity: new(byte), ctl: ctl, c: c, done: make(chan struct{}), target: target, dialAfter: maps.Clone(ctl.opts.DialAfter)}
 		if hasSessionTarget(target) {
 			if err := ctl.queueLocked(&sc.demand); err != nil {
-				ctl.mu.Unlock()
-				return nil, err
-			}
-		}
-		if boot != "" {
-			if err := ctl.bindBootstrapLocked(c, boot); err != nil {
-				ctl.dropDemandLocked(&sc.demand)
 				ctl.mu.Unlock()
 				return nil, err
 			}
@@ -1017,6 +1023,8 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 			previous.withdrawRecoveryLocked(sc)
 		}
 		c.s.EnableMemberFeedback()
+		// The previous binding has withdrawn its changes by now.
+		sc.applyClaimsLocked(claims)
 		reg := ctl.candidates()
 		for _, m := range c.s.Members(nil) {
 			// An attributed member keeps the key it was started or first
@@ -1026,8 +1034,8 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 					candidate.recordAttribution(member)
 				}
 			}
-			if m.Complete && sc.feedback[MemberID(m.ID)] == nil {
-				sc.trackMemberLocked(MemberID(m.ID), CandidateID(m.Candidate), Directions(m.Expected), Directions(m.Covered), Directions(m.Stable))
+			if m.Attached && !m.Draining {
+				sc.adoptMemberLocked(m)
 			}
 		}
 		sc.publishTargetLocked()
@@ -1037,46 +1045,14 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 	})
 }
 
-// bindBootstrapLocked validates the host's attribution before using the same
-// member update as a controller-opened bootstrap.
-func (ctl *SessionController) bindBootstrapLocked(c *Conn, id CandidateID) error {
-	candidate := ctl.candidate(id)
-	if candidate.ID == "" {
-		return fmt.Errorf("%w: bootstrap candidate %q is not registered", ErrNoEligibleCandidate, id)
+// ownsLocked reports why this handle can no longer change its binding.
+func (sc *SessionControl) ownsLocked() error {
+	if sc.c.control != sc {
+		return ErrStaleBinding
 	}
-	member := c.s.MemberOf(0)
-	carrier := c.pipes.get(0)
-	if member == 0 || carrier == nil {
-		return fmt.Errorf("%w: no bootstrap member for candidate %q", ErrUnknownMember, id)
+	if sc.ctx.Err() != nil {
+		return net.ErrClosed
 	}
-	actual := &carrier.hc.io
-	if actual.Carrier != candidate.Kind || actual.Variant != candidate.Variant {
-		return fmt.Errorf("%w: bootstrap candidate %q uses %v variant %q, pipe 0 uses %v variant %q",
-			ErrInvalidConfig, id, candidate.Kind, candidate.Variant, actual.Carrier, actual.Variant)
-	}
-	for _, m := range c.s.Members(nil) {
-		if m.ID != member {
-			continue
-		}
-		if !m.Complete || m.Draining {
-			return fmt.Errorf("%w: bootstrap member is not confirmed and available", ErrInvalidConfig)
-		}
-		if !candidate.bootstrapLayout(Directions(m.Expected)) {
-			return ErrInvalidConfig
-		}
-		if m.Candidate == string(id) {
-			if actual := c.s.CandidateIdentity(m.ID); actual != nil && actual.AttributionLayout != "" && !ctl.candidates().indexedMember(c.s, MemberID(m.ID)) {
-				return ErrStaleDecision
-			}
-
-			return nil
-		}
-		if m.Candidate != "" {
-			return fmt.Errorf("%w: bootstrap member already belongs to candidate %q", ErrInvalidConfig, m.Candidate)
-		}
-	}
-	c.s.SetNow(c.clk.now())
-	c.s.SetBootstrapCandidate(string(id))
 	return nil
 }
 
@@ -1086,11 +1062,8 @@ func (sc *SessionControl) SetTarget(target SessionTarget) error {
 		return net.ErrClosed
 	}
 	return lockedError(sc.c, func() error {
-		if sc.c.control != sc {
-			return ErrStaleBinding
-		}
-		if sc.ctx.Err() != nil {
-			return net.ErrClosed
+		if err := sc.ownsLocked(); err != nil {
+			return err
 		}
 		target, err := sc.ctl.validateTarget(target)
 		if err != nil {
@@ -1177,11 +1150,8 @@ func (sc *SessionControl) SetDialAfter(candidate CandidateID, after time.Time) e
 		return ErrNoEligibleCandidate
 	}
 	return lockedError(sc.c, func() error {
-		if sc.c.control != sc {
-			return ErrStaleBinding
-		}
-		if sc.ctx.Err() != nil {
-			return net.ErrClosed
+		if err := sc.ownsLocked(); err != nil {
+			return err
 		}
 		if after.IsZero() {
 			delete(sc.dialAfter, candidate)
@@ -1339,11 +1309,6 @@ func (ctl *SessionController) validateBindingLocked(c *Conn, t SessionTarget) er
 		}
 	}
 	return nil
-}
-
-func (c Candidate) bootstrapLayout(directions Directions) bool {
-	return len(c.Layout) == 0 && directions == Both ||
-		len(c.Layout) == 1 && c.Layout[0].Directions == directions
 }
 
 func (c Candidate) registeredLayout() string {

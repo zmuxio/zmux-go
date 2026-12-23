@@ -10,7 +10,9 @@ import (
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 )
 
-func TestControllerManualBatchCannotSettleAcrossBindingCut(t *testing.T) {
+// A change the host began is the host's: neither a new target nor a new
+// binding withdraws it.
+func TestHostChangeSurvivesBindingCut(t *testing.T) {
 	for _, takeover := range []bool{false, true} {
 		t.Run(map[bool]string{false: "target-revision", true: "takeover"}[takeover], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -56,27 +58,14 @@ func TestControllerManualBatchCannotSettleAcrossBindingCut(t *testing.T) {
 				} else if err := old.SetTarget(SessionTarget{Revision: 2}); err != nil {
 					t.Fatal(err)
 				}
-				result := a.Snapshot().Result
-				if result.Reason != ReasonCancelled || result.Attribution != AttributionNone || result.BindingGeneration != tx.generation || result.Batch != tx.id {
-					t.Fatalf("settlement at cut = %+v", result)
+				synctest.Wait()
+				if v := a.Snapshot(); v.Result.Reason != "" || v.BindingGeneration != 0 {
+					t.Fatalf("the binding cut settled the host's attempt: %+v", v)
 				}
-				if _, err := tx.Commit(); !errors.Is(err, ErrStaleBinding) {
-					t.Fatalf("stale batch commit: %v", err)
-				}
-				want := []EventKind{EventBatchReserved, EventRedialCalled, EventRedialFinished, EventBatchRolledBack}
-				for _, expected := range want {
-					for {
-						ev, err := env.client.NextEvent(t.Context())
-						if err != nil {
-							t.Fatal(err)
-						}
-						if ev.Batch == tx.id {
-							if ev.Kind != expected || ev.BindingGeneration != tx.generation {
-								t.Fatalf("event = %+v, want %v", ev, expected)
-							}
-							break
-						}
-					}
+				select {
+				case <-tx.ctx.Done():
+					t.Fatal("the binding cut withdrew the host's change")
+				default:
 				}
 			})
 		})

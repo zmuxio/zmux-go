@@ -27,7 +27,7 @@ func TestDatagramMaxPayloadIsSendable(t *testing.T) {
 		name string
 		tls  bool
 		max  int
-	}{{"tcp", false, 65535 - 3}, {"tls", true, wire.DefaultMaxRecordSize - 3}} {
+	}{{"tcp", false, 65535 - 10}, {"tls", true, wire.DefaultMaxRecordSize - 10}} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, p := channelSession(t, nil, false)
 			p.out.lanes[0].info.TLS = tc.tls
@@ -90,8 +90,8 @@ func TestDatagramAtRecordFloor(t *testing.T) {
 	s, p := channelSession(t, nil, false)
 	p.out.lanes[0].info.MaxRecord = 8192
 	m := s.MaxDatagramPayload(1)
-	if m != 8192-3 {
-		t.Fatalf("MaxDatagramPayload %d, want %d", m, 8192-3)
+	if m != 8192-10 {
+		t.Fatalf("MaxDatagramPayload %d, want %d", m, 8192-10)
 	}
 	if err := s.TrySendDatagram(nil, 0, make([]byte, m+1), DatagramOptions{}, s.Now()); err == nil {
 		t.Fatal("one byte above the maximum was accepted")
@@ -122,7 +122,7 @@ func TestDatagramAtRecordFloor(t *testing.T) {
 	p.out.lanes[0].info.MaxRecord = 0
 	l := &outLane{lane: 1, info: CarrierInfo{MaxRecord: 8192}}
 	p.out.lanes = append(p.out.lanes, l)
-	if m := s.MaxDatagramPayload(1); m != 65535-3 {
+	if m := s.MaxDatagramPayload(1); m != 65535-10 {
 		t.Fatalf("with a capped lane: %d", m)
 	}
 }

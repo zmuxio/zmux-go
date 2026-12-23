@@ -109,7 +109,7 @@ func confirmedBatchOutage(t *testing.T, growth bool) {
 		} else {
 			target.Replace = []ReplaceIntent{{ID: "replace", Members: []MemberID{base}}}
 		}
-		sc, err := ctl.Manage(env.client, target, ManageOptions{BootstrapCandidate: "base"})
+		sc, err := ctl.Manage(env.client, target, ManageOptions{Claims: []MemberClaim{{Candidate: "base", Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +206,7 @@ func TestOutageEndsAPendingGrowthWhoseMemberDropped(t *testing.T) {
 		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
 		sc, err := ctl.Manage(env.client, SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "main",
 			Quotas: []MemberQuota{{ID: "member", Count: 2, Directions: Both, Candidates: []TargetCandidate{{ID: "split"}}}},
-		}}}, ManageOptions{BootstrapCandidate: "repair"})
+		}}}, ManageOptions{Claims: []MemberClaim{{Candidate: "repair", Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}

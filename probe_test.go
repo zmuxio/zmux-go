@@ -246,6 +246,7 @@ func TestIdleSessionQuietForHalfTheTimeout(t *testing.T) {
 	t.Parallel()
 	const long = 480 * time.Second
 	run := func(t *testing.T, server, idle time.Duration) (first time.Duration) {
+		t.Helper()
 		synctest.Test(t, func(t *testing.T) {
 			cfg := func(d time.Duration) *Config {
 				c := mpConfig()

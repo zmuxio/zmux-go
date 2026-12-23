@@ -197,7 +197,7 @@ func (sc *SessionControl) assignRoles(reg *candidateRegistry, preferences []matc
 		for _, c := range q.Candidates {
 			ids = append(ids, c.ID)
 		}
-		rk := roleRanking{order: sc.ctl.orderIn(reg, ids, false), ratio: sc.ctl.opts.UpgradeRatio.v,
+		rk := roleRanking{order: sc.ctl.rankIn(reg, ids, func(c Candidate) bool { return len(c.Layout) != 0 }), ratio: sc.ctl.opts.UpgradeRatio.v,
 			d160: sc.ctl.opts.Choice == ChoiceD160}
 		rk.degraded = func(id CandidateID) bool { return sc.candidateDegraded(id, q.Directions) }
 		// Scores rank only under score ranking; a pending retry holds back a

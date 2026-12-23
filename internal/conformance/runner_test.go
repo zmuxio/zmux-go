@@ -337,6 +337,8 @@ func newRunner(t *testing.T, h header, profiles map[string]profile) *runner {
 		}
 	}
 	var modes map[string]bool
+	// Idle pairs are probed every 15 s, whatever the idle timeout.
+	cfg.ProbeInterval = 15 * core.Second
 	for k, v := range cf {
 		switch k {
 		case "keep_alive_period":

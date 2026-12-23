@@ -107,7 +107,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 		var blocked error
 		if !sc.c.clk.source().Now().Before(stagger) {
 			candidate, work, wake, err := sc.pick(p, round)
-			if errors.Is(err, errEligibilityChanged) {
+			if errors.Is(err, errReplan) {
 				continue
 			}
 			if err != nil {
@@ -118,7 +118,7 @@ func (sc *SessionControl) recover(revision uint64, p reconcilePlan) (time.Time, 
 					work.releaseKey()
 					work.releaseWork()
 					work.releaseCleanup()
-					if errors.Is(err, errEligibilityChanged) {
+					if errors.Is(err, errReplan) {
 						continue
 					}
 					retry := sc.recoveryWake(candidate)

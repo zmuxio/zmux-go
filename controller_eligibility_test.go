@@ -54,7 +54,7 @@ func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
 		}
 		opts := ControllerOptions{Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate}}
 		ctl := newRecoveryTestController(t, opts)
-		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: candidate.ID, Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -143,7 +143,7 @@ func TestCandidateEligibilityDirectionalSelectionAndFence(t *testing.T) {
 			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a, b},
 			Cache: cache, Choice: ChoiceD160,
 		})
-		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: a.ID, Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -208,7 +208,7 @@ func TestCandidateEligibilityDirectionalSelectionAndFence(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.peek(func() { err = sc.checkOpenerStart(0, a, work, false) })
-		if !errors.Is(err, errEligibilityChanged) {
+		if !errors.Is(err, errReplan) {
 			t.Fatalf("reservation survived a qualification update: %v", err)
 		}
 		release(work)
@@ -245,7 +245,7 @@ func TestCandidateEligibilityRetryAfterRetirement(t *testing.T) {
 				ctl := newRecoveryTestController(t, ControllerOptions{
 					Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate},
 				})
-				sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
+				sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: candidate.ID, Pipes: []PipeID{0}}}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -349,7 +349,7 @@ func TestCandidateEligibilityExpiryCreatesNoDemand(t *testing.T) {
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate},
 		})
-		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: candidate.ID, Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -413,7 +413,7 @@ func TestCandidateEligibilityRetryInvalidation(t *testing.T) {
 				candidate := recoveryTestCandidate("bound", "bound", Both)
 				opts := ControllerOptions{Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate}}
 				ctl := newRecoveryTestController(t, opts)
-				sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
+				sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: candidate.ID, Pipes: []PipeID{0}}}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -508,7 +508,7 @@ func TestCandidateEligibilityRanksWithinStageAndTier(t *testing.T) {
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a, peer, worse, standby},
 		})
-		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: a.ID, Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -557,7 +557,7 @@ func TestCandidateDegradationGatesBeforePeerRetry(t *testing.T) {
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate},
 		})
-		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: candidate.ID})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: candidate.ID, Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -610,7 +610,7 @@ func TestOpenerFenceGateOrder(t *testing.T) {
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a},
 		})
-		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: a.ID, Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -658,7 +658,7 @@ func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a},
 		})
-		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{BootstrapCandidate: a.ID})
+		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: a.ID, Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}

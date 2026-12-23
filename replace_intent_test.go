@@ -98,7 +98,7 @@ func avoidRig(t *testing.T, env *mpEnv, ids ...CandidateID) (*SessionControl, ma
 	}
 	t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
 	env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
-	sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{BootstrapCandidate: ids[0]})
+	sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: ids[0], Pipes: []PipeID{0}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

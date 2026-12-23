@@ -107,8 +107,7 @@ func (s *Session) datagramDispatched() {
 	if s.feat.Family {
 		d := s.dg
 		d.nextSequence++
-		switch d.nextSequence {
-		case 1 << 6, 1 << 14, 1 << 30, datagramSequenceSpace:
+		if d.nextSequence == datagramSequenceSpace {
 			s.noteDatagramPath()
 		}
 	}

@@ -117,7 +117,7 @@ func (s *Session) planPacketEgress(r DatagramRequest, plan datagramPlan, largest
 	if st.optional().pkt != nil {
 		packetMax = min(packetMax, st.optional().pkt.maxPacket)
 	}
-	head := plan.prefixLen - datagramVarintRoom + s.datagramSequenceWidth()
+	head := plan.prefixLen // the Sequence at its widest included
 	policy := st.optional().packetEgress
 	for _, candidate := range policy.Candidates {
 		p := s.pipe(candidate.Pipe)

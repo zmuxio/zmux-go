@@ -17,7 +17,9 @@ var ErrEligibilityOrder = errors.New("zmux: stale eligibility generation or sequ
 // ordinary start. Hard recovery may still try the candidate.
 var ErrCandidateDegraded = errors.New("zmux: candidate direction degraded")
 
-var errEligibilityChanged = errors.New("zmux: candidate eligibility changed during selection")
+// errReplan ends a pass whose plan no longer holds: candidate eligibility or
+// the hand a member is in changed since it was made.
+var errReplan = errors.New("zmux: the plan changed during selection")
 
 // CandidateEligibility is a host assessment of a candidate in one local direction.
 type CandidateEligibility uint8

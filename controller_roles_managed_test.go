@@ -36,10 +36,10 @@ func TestQuotaRolesManaged(t *testing.T) {
 		}
 		invalid := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q",
 			Count: 1, Directions: Both, Candidates: []TargetCandidate{{ID: "x"}}, PrimaryPercent: 101}}}}}
-		if _, err := ctl.Manage(env.client, invalid, ManageOptions{BootstrapCandidate: "x"}); !errors.Is(err, ErrInvalidConfig) {
+		if _, err := ctl.Manage(env.client, invalid, ManageOptions{Claims: []MemberClaim{{Candidate: "x", Pipes: []PipeID{0}}}}); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("percent 101: %v", err)
 		}
-		sc, err := ctl.Manage(env.client, target(1, 67), ManageOptions{BootstrapCandidate: "x"})
+		sc, err := ctl.Manage(env.client, target(1, 67), ManageOptions{Claims: []MemberClaim{{Candidate: "x", Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -77,7 +77,8 @@ type MemberSnapshot struct {
 	Pipes                     []PipeID
 	ID                        MemberID
 	Attachments               int
-	Held                      int // held attachments: they keep their slot and cover nothing
+	Held                      int  // held attachments: they keep their slot and cover nothing
+	Kept                      bool // only the host retires it (MemberClaim.Keep)
 	Rotate                    bool
 	Expected, Covered, Stable Directions
 	Complete, Draining        bool
@@ -126,7 +127,7 @@ func (c *Conn) capacityLocked() CapacitySnapshot {
 	}
 	physical := directionLossView{local: make(map[CarrierID]*CarrierLoss), peer: c.s.ReceiveCarrierLosses()}
 	for _, member := range c.s.Members(nil) {
-		m := MemberSnapshot{Rotate: member.Rotate, ID: MemberID(member.ID), Candidate: CandidateID(member.Candidate),
+		m := MemberSnapshot{Kept: member.Keep, Rotate: member.Rotate, ID: MemberID(member.ID), Candidate: CandidateID(member.Candidate),
 			Expected: Directions(member.Expected), Covered: Directions(member.Covered), Stable: Directions(member.Stable),
 			Complete: member.Complete, Draining: member.Draining, Attachments: member.Attachments, Held: member.Held,
 			JoinedAt: c.clk.wall(member.JoinedAt), Pipes: make([]PipeID, len(member.Pipes))}

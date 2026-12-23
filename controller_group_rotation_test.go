@@ -41,7 +41,7 @@ func TestControllerGatedGroupPassesToNextShortGroup(t *testing.T) {
 		// ga comes first in the rotation and is cooling; gb is short too.
 		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "ga", Quotas: quota("a", 1)}, {ID: "gb", Quotas: quota("b", 2)}}}
 		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
-		sc, err := ctl.Manage(env.client, target, ManageOptions{BootstrapCandidate: "b"})
+		sc, err := ctl.Manage(env.client, target, ManageOptions{Claims: []MemberClaim{{Candidate: "b", Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
