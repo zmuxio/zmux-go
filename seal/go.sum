@@ -1,8 +1,6 @@
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/djylb/lifecycle v0.0.0-20261225174533-383341ccafd1 h1:90cuUz6iX8/0Jf3Z54jvFd7Uyo84Idif5LKk5JkzV8c=
 github.com/djylb/lifecycle v0.0.0-20261225174533-383341ccafd1/go.mod h1:yzTOEMNA1ZgXbjlDnSRwZ5xcjjU6SWEHSVuVghAEZJ8=
-github.com/djylb/netx v0.0.0-20261223124817-da30d6c5faf1 h1:cTeIjqHyF28HIOB5Ng57dgKm+KHGk+XD1PZtBafgdeQ=
-github.com/djylb/netx v0.0.0-20261223124817-da30d6c5faf1/go.mod h1:+6PFII5h31ex0dr9HK/1pYKyyoRVGc9ua9leGSZHxmA=
 github.com/djylb/netx v0.0.0-20261225174543-52c3d391e1a6 h1:wv1eFHojvQibyWe7ZEtC2QBHLmEvySeOGvlUbWWK2+Q=
 github.com/djylb/netx v0.0.0-20261225174543-52c3d391e1a6/go.mod h1:/FOKSIEA7h8oC/Ds7e4z9+fepBygI/DNN2GXxCE0e3o=
 github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f h1:u7uA7T3Tl4zbE5VEv6QWD2r4sAzv3npW/FafdvvDPnA=
@@ -20,8 +18,8 @@ github.com/pkg/diff v0.0.0-20210226163009-20ebb0f2a09e/go.mod h1:pJLUxLENpZxwdsK
 github.com/rogpeppe/go-internal v1.9.0/go.mod h1:WtVeX8xhTBvf0smdhujwtBcq4Qrzq/fJaraNFVN+nFs=
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
 github.com/rogpeppe/go-internal v1.16.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
-github.com/zmuxio/zmux-go v1.6.17 h1:5sdw+AP1wqMRFhHA3rpbX0vErDR9Fe9O9Cu8lXR7o7A=
-github.com/zmuxio/zmux-go v1.6.17/go.mod h1:DxXmXPJyHXGGbk39CSFvrl0W9nBuV403U4xxRRWVxWQ=
+github.com/zmuxio/zmux-go v1.6.18 h1:oC4WJPzT8i61q4bvVhzSZRPYU2kLbM76XYp2QYHBmh0=
+github.com/zmuxio/zmux-go v1.6.18/go.mod h1:xm2YbKbDQk/RU7Ills6urKpHVJIhm+IDouCl9NBNqhw=
 golang.org/x/crypto v0.0.0-20210322153248-0c34fe9e7dc2/go.mod h1:T9bdIzuCu7OtxOm1hfPfRQxPLYneinmdGuTeoZ9dtd4=
 golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
 golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=
