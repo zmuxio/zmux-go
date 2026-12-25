@@ -180,7 +180,7 @@ func TestBudgetOldestFitting(t *testing.T) {
 		t.Fatal("could not exhaust shared budget")
 	}
 	defer b.Release(held - sendBlockCharge)
-	st, other := s.newStream(true, true), peer.newStream(true, true)
+	st, other := creditStream(s, 1<<20), creditStream(peer, 1<<20)
 	wait := waitCopy(s, st)
 	also := waitCopy(peer, other)
 	open := waitOpen(t, s)
@@ -188,7 +188,7 @@ func TestBudgetOldestFitting(t *testing.T) {
 	cancelled.Cancel()
 	root := NewBuf(make([]byte, sendBlockCharge+1))
 	defer root.Unref()
-	target := peer.newStream(true, true)
+	target := creditStream(peer, 1<<20)
 	var pending WriteWait
 	if n, err := pending.Write(peer, target, root.B[:1], root, nil); n != 0 || err != nil || pending.need != sendBlockCharge {
 		t.Fatalf("one byte copy fallback: wrote %d, need %d, err %v", n, pending.need, err)
@@ -255,7 +255,7 @@ func TestBudgetRegistrationRefund(t *testing.T) {
 		b.TryCharge(held)
 		defer b.Release(held)
 		a := s.sendMemory
-		st := s.newStream(true, true)
+		st := creditStream(s, 1<<20)
 		for _, order := range []string{"before", "during", "after"} {
 			var wait WriteWait
 			if n, _ := wait.Write(s, st, []byte{1}, nil, nil); n != 0 {
@@ -472,9 +472,10 @@ func TestMixedProtectionAndLimit(t *testing.T) {
 		t.Fatal("lost queue position")
 	}
 	b.Release(1)
-	if !head.Ready() || head.private != 2 || head.offer != 2 || b.SetLimit(b.Used()-1) || !b.SetLimit(b.Used()) {
+	if !head.Ready() || head.private != 2 || head.offer != 2 {
 		t.Fatal("split grant", b.Snapshot())
 	}
+	b.SetLimit(b.Used())
 	head.Cancel()
 	if a.held != 0 || b.offered != 0 || b.room() != 2 {
 		t.Fatal("cancelled grant", b.Snapshot())
@@ -486,7 +487,13 @@ func TestUnlimitedOfferedMinimum(t *testing.T) {
 	b.TryCharge(8)
 	a := newBudgetAllowance(b, 0)
 	w := a.waitFor(7)
-	if !b.SetLimit(UnlimitedBudget) || !w.Ready() || b.SetLimit(14) || !b.SetLimit(15) || !w.Claim() || !a.adjust(7) {
+	b.SetLimit(UnlimitedBudget)
+	if !w.Ready() {
+		t.Fatal("missing offer")
+	}
+	b.SetLimit(14)
+	// The offer is committed already and outlives the lower limit.
+	if b.Used() != 15 || !w.Claim() || !a.adjust(7) {
 		t.Fatal(b.Snapshot())
 	}
 	w.Recycle()
@@ -521,7 +528,8 @@ func TestFixedCommitmentDoesNotFreezeRefunds(t *testing.T) {
 	b := NewBudget(32 << 20)
 	cfg.Budget = b
 	peer := admitBudgetSession(t, cfg)
-	if !b.SetLimit(b.Used()+2) || !b.TryCharge(2) {
+	b.SetLimit(b.Used() + 2)
+	if !b.TryCharge(2) {
 		t.Fatal("hold")
 	}
 	w := newBudgetAllowance(b, 0).waitFor(4)
@@ -582,6 +590,7 @@ func TestWriteObserverClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	st.idSet, st.snd.maxData = true, 1<<20
 	st.SetSignals(nil, NewSignal(), nil)
 	held := b.room()
 	b.TryCharge(held)

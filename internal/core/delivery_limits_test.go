@@ -29,7 +29,7 @@ func (r *limitsRig) send(n uint64, restricted bool) {
 	r.ol.pos += n
 	w := recWriter{anyElic: true, framing: FramingRecords}
 	w.deliveryRestricted, w.dataSpent = restricted, n
-	r.a.onSent(r.p, r.ol, start, &w, r.s.now, aheadSnap{})
+	r.a.onSent(r.p, r.ol, start, &w, r.s.now, 0)
 }
 
 func (r *limitsRig) ack(pos uint64) {
@@ -174,7 +174,7 @@ func TestDeliveryLoadNeedsStream(t *testing.T) {
 	r.p.out.lanes[0].info.LowWater = true // unpaced
 	start := r.ol.pos
 	r.ol.pos += 20
-	r.a.onSent(r.p, r.ol, start, &recWriter{anyElic: true, framing: FramingRecords}, r.s.now, aheadSnap{})
+	r.a.onSent(r.p, r.ol, start, &recWriter{anyElic: true, framing: FramingRecords}, r.s.now, 0)
 	load := func() LoadEvidence {
 		r.s.openDelivery(r.p, r.s.now, r.s.now, 0, false, true, false)
 		r.ack(r.ps.so)

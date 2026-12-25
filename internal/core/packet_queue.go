@@ -176,13 +176,43 @@ func (s *Session) packetCapsule(r DatagramRequest) *Buf {
 	context, payload := r.Context, r.Payload
 	h := wire.CapsuleHeaderLen(wire.CapsuleDatagram, context, len(payload))
 	n := h + len(payload)
-	if !s.fundWhole(s.sendMemory, int64(n)+capsuleCost, capsuleCost, true, r.Funding, r.prior) {
+	a, ok := s.fundCapsules(r, int64(n), capsuleCost)
+	if !ok {
 		return nil
 	}
-	buf := reservedBacking(s.sendMemory, n)
+	buf := reservedBacking(a, n)
 	buf.capsule, buf.descriptor = true, uint16(capsuleCost)
 	encodeCapsule(buf, context, payload)
 	return buf
+}
+
+// fundCapsules charges n encoded bytes like a write of the same length.
+func (s *Session) fundCapsules(r DatagramRequest, n, meta int64) (*budgetAllowance, bool) {
+	st := r.Stream
+	payer := func() *budgetAllowance {
+		if st.creditRoom() < uint64(n) {
+			return s.sendMemory.beyond
+		}
+		return s.sendMemory
+	}
+	a := payer()
+	if a.adjustBacking(n+meta, true, meta) {
+		return a, true
+	}
+	if !st.idSet {
+		if _, err := s.Flush(st); err != nil {
+			return nil, false
+		}
+		a = payer()
+	}
+	return a, s.fundWhole(a, n+meta, meta, true, r.Funding, r.prior)
+}
+
+// headInWorkspace reports a queued capsule paid within the stream credit.
+// Other bytes must not take its place in the stream.
+func (pq *packetQueue) headInWorkspace() bool {
+	a := pq.st.snd.q.budget
+	return len(pq.q) != 0 && a != nil && a.beyond != nil && pq.q[0].buf.memory.Load() == a
 }
 
 func encodeCapsule(buf *Buf, context uint64, payload []byte) {
@@ -224,6 +254,7 @@ func (s *Session) removeCapsule(pq *packetQueue, i int) capsuleEntry {
 	}
 	s.releaseCapsule(e.n)
 	e.buf.Unref()
+	s.sendChanged(pq.st)
 	return e
 }
 
@@ -338,7 +369,7 @@ func (s *Session) DispatchCapsules() {
 
 // The capsule already owns its bytes. Reserve the index once, before
 // committing the head or advancing the irrevocable suffix.
-func (s *Session) capsuleRoom(pq *packetQueue, need uint64) uint64 {
+func (s *Session) capsuleRoom(pq *packetQueue, buf *Buf, need uint64) uint64 {
 	st := pq.st
 	if st.snd.res != nil {
 		return 0
@@ -355,7 +386,9 @@ func (s *Session) capsuleRoom(pq *packetQueue, need uint64) uint64 {
 		s.waitRoom(st, minimum, false)
 		return 0
 	}
-	if ok, _, _ := st.snd.q.reserveIndex(nil, true, true); !ok {
+	q := &st.snd.q
+	q.beyond = buf.memory.Load() != q.budget
+	if ok, _, _ := q.reserveIndex(nil, true, true); !ok {
 		// A full index has outstanding entries. Their delivery
 		// requeues the FIFO even without a physical refund.
 		s.endRoomTurn(st)
@@ -385,7 +418,7 @@ func (s *Session) dispatchCapsules(pq *packetQueue) {
 			s.closePacketQueue(pq, s.writeErr(st))
 			return
 		}
-		if room := s.capsuleRoom(pq, 1); room == 0 || !s.stageCapsule(pq, room) {
+		if room := s.capsuleRoom(pq, pq.suffix, 1); room == 0 || !s.stageCapsule(pq, room) {
 			return
 		}
 	}
@@ -404,7 +437,7 @@ func (s *Session) dispatchCapsules(pq *packetQueue) {
 			continue
 		}
 		need := uint64(len(e.buf.B))
-		room := s.capsuleRoom(pq, need)
+		room := s.capsuleRoom(pq, e.buf, need)
 		if room == 0 {
 			return
 		}

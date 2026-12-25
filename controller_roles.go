@@ -49,13 +49,13 @@ func passesUpgradeGate(score CarrierScore, floor float64) bool {
 }
 
 // rolePromotes reports whether challenger x, ranked strictly before the
-// incumbent primary y, takes y's place now. A better standby status or
+// incumbent primary y, takes y's place once it is settled. A better standby status or
 // tier, registration order under static choice, or y's candidate being
 // unranked, is a standing preference. Under score ranking at the same
 // standby status and tier, x must pass the upgrade gate against y. A
 // degraded challenger, or one with a pending retry, waits.
 func rolePromotes(d160 bool, ratio float64, x, y roleMember) bool {
-	if x.degraded || !x.settled || !x.score.retryAt().IsZero() {
+	if x.degraded || !x.score.retryAt().IsZero() {
 		return false
 	}
 	if !y.ranked || x.candidate.Standby != y.candidate.Standby || x.candidate.Tier != y.candidate.Tier || !d160 {
@@ -70,10 +70,11 @@ func rolePromotes(d160 bool, ratio float64, x, y roleMember) bool {
 // many, promotes the best-ranked standbys when there are too few, and then
 // swaps a standby in for the worst-ranked primary only when the standby's
 // candidate ranks strictly before it and promotes reports a decisive lead.
-// Members of the same candidate never swap.
-func choosePrimaries(percent int, members []roleMember, promotes func(x, y roleMember) bool) []bool {
+// Members of the same candidate never swap. A standby whose swap only waits
+// for it to settle is returned as unsettled.
+func choosePrimaries(percent int, members []roleMember, promotes func(x, y roleMember) bool) (primary []bool, unsettled []MemberID) {
 	k := primaryCount(len(members), percent)
-	primary := make([]bool, len(members))
+	primary = make([]bool, len(members))
 	count := 0
 	for i, m := range members {
 		if m.primary {
@@ -104,14 +105,20 @@ func choosePrimaries(percent int, members []roleMember, promotes func(x, y roleM
 		}
 		swapped := false
 		for i := 0; worst >= 0 && i < len(members) && members[i].rank < members[worst].rank; i++ {
-			if !primary[i] && promotes(members[i], members[worst]) {
+			if primary[i] || !promotes(members[i], members[worst]) {
+				continue
+			}
+			if members[i].settled {
 				primary[i], primary[worst] = true, false
 				swapped = true
 				break
 			}
+			if !slices.Contains(unsettled, members[i].id) {
+				unsettled = append(unsettled, members[i].id)
+			}
 		}
 		if !swapped {
-			return primary
+			return primary, unsettled
 		}
 	}
 }
@@ -138,10 +145,10 @@ type roleRanking struct {
 	d160     bool
 }
 
-// evaluateRoles returns the primary members of one quota. Zero percent
-// keeps every member primary. A held member keeps its role and is not
+// evaluateRoles returns the primary members of one quota and the standbys
+// that only have to settle to become one. Zero percent keeps every member primary. A held member keeps its role and is not
 // counted in n.
-func evaluateRoles(percent int, rk roleRanking, in []roleInput) map[MemberID]bool {
+func evaluateRoles(percent int, rk roleRanking, in []roleInput) (map[MemberID]bool, []MemberID) {
 	out := make(map[MemberID]bool, len(in))
 	rank := make(map[CandidateID]int, len(rk.order))
 	byID := make(map[CandidateID]Candidate, len(rk.order))
@@ -168,19 +175,20 @@ func evaluateRoles(percent int, rk roleRanking, in []roleInput) map[MemberID]boo
 	slices.SortFunc(members, func(a, b roleMember) int {
 		return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(a.id, b.id))
 	})
-	primary := choosePrimaries(percent, members, func(x, y roleMember) bool {
+	primary, unsettled := choosePrimaries(percent, members, func(x, y roleMember) bool {
 		x.degraded = rk.degraded != nil && rk.degraded(x.candidate.ID)
 		return rolePromotes(rk.d160, rk.ratio, x, y)
 	})
 	for i, m := range members {
 		out[m.id] = primary[i]
 	}
-	return out
+	return out, unsettled
 }
 
 // assignRoles marks the standby members of every quota with a
-// PrimaryPercent.
-func (sc *SessionControl) assignRoles(reg *candidateRegistry, preferences []matchedPreference) {
+// PrimaryPercent and returns those whose promotion only waits for them to
+// settle.
+func (sc *SessionControl) assignRoles(reg *candidateRegistry, preferences []matchedPreference) (unsettled []MemberID) {
 	byQuota := make(map[*MemberQuota][]int)
 	var quotas []*MemberQuota
 	for i, item := range preferences {
@@ -213,11 +221,13 @@ func (sc *SessionControl) assignRoles(reg *candidateRegistry, preferences []matc
 			in = append(in, roleInput{candidate: m.Candidate, id: m.ID, settled: m.Stable == m.Expected, held: m.Held != 0,
 				primary: ok && installed.group == group && installed.quota == q.ID && !installed.standby})
 		}
-		primary := evaluateRoles(q.PrimaryPercent, rk, in)
+		primary, waiting := evaluateRoles(q.PrimaryPercent, rk, in)
+		unsettled = append(unsettled, waiting...)
 		for _, i := range byQuota[q] {
 			preferences[i].standby = !primary[preferences[i].member.ID]
 		}
 	}
+	return unsettled
 }
 
 // candidateDegraded reports whether the session currently degrades one of

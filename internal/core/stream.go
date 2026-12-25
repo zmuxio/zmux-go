@@ -325,11 +325,11 @@ func (s *Session) TryOpen(bidi bool, sig *Signal, slot **BudgetWait) (*Stream, e
 	// Reserve the empty preamble now. A later payload must not consume
 	// the bytes that let the scheduler open the stream and drain it.
 	prior.Claim()
-	if !s.fundWhole(s.sendMemory, int64(s.openMinimum()), 0, false, slot, prior) {
+	if !s.fundWhole(s.openMemory, int64(s.openMinimum()), 0, false, slot, prior) {
 		return nil, ErrMemoryBudget
 	}
 	st := s.newStream(bidi, true)
-	if st.snd.q.budget != nil {
+	if s.openMemory != nil {
 		st.snd.indexFunded, st.snd.preReserved = true, emptyPreambleSize
 	}
 	s.loc[t].reserved++
@@ -548,14 +548,14 @@ func (s *Session) allocID(st *Stream) bool {
 				s.greaseFirst = false
 			}
 		}
-		if s.sendMemory == nil {
+		if s.openMemory == nil {
 			preamble = make([]byte, 0, pre.Size())
 		} else {
 			if !st.reservePreamble(pre.Size()) {
 				s.failUnopened(st, &StreamError{Kind: StreamMemoryBudget})
 				return false
 			}
-			owner = reservedBacking(s.sendMemory, pre.Size())
+			owner = reservedBacking(s.openMemory, pre.Size())
 			st.snd.preReserved = 0
 			preamble = owner.B[:0]
 		}
@@ -684,6 +684,7 @@ func (st *Stream) applyPeerParams() {
 			st.snd.maxData = s.peer.MaxStreamDataBidiLoc
 		}
 		s.syncCredit(st)
+		s.sendChanged(st)
 	}
 	if r := &st.rcv; st.hasR && r.adv == 0 {
 		// Receive windows come from the local parameters, which are what
@@ -910,18 +911,18 @@ func (st *Stream) releaseIndex() {
 	}
 	st.snd.indexFunded = false
 	if st.local {
-		st.snd.q.budget.adjust(-int64(st.indexCost()))
+		st.sess.openMemory.adjust(-int64(st.indexCost()))
 	} else {
 		st.sess.peerIndex(-int64(st.indexCost()))
 	}
 }
 
 func (st *Stream) reservePreamble(size int) bool {
-	sp := &st.snd
-	if sp.q.budget == nil {
+	sp, a := &st.snd, st.sess.openMemory
+	if a == nil {
 		return true
 	}
-	if !sp.q.budget.adjust(int64(size) - int64(sp.preReserved)) {
+	if !a.adjust(int64(size) - int64(sp.preReserved)) {
 		return false
 	}
 	sp.preReserved = uint16(size)

@@ -1,7 +1,6 @@
 package zmux
 
 import (
-	"fmt"
 	"net"
 	"sync"
 
@@ -39,20 +38,19 @@ func (m *MemoryBudget) ledger() *core.Budget {
 func (m *MemoryBudget) Limit() int64 { return int64(m.ledger().Limit()) }
 
 // Used returns committed bytes, including reservations and outstanding loans.
+// It exceeds Limit after the limit was set below it.
 func (m *MemoryBudget) Used() int64 { return int64(m.ledger().Used()) }
 
 // Pressure reports whether sessions sharing this budget are under pressure.
 func (m *MemoryBudget) Pressure() bool { return m.ledger().Pressure() }
 
-// SetLimit changes the limit atomically. A limit below existing commitments
-// fails with ErrInvalidConfig. A negative limit removes the bound.
-// This includes unused credit issued while unlimited.
-func (m *MemoryBudget) SetLimit(n int64) error {
-	if !m.ledger().SetLimit(memoryLimit(n)) {
-		return fmt.Errorf("%w: limit below committed memory", ErrInvalidConfig)
-	}
-	return nil
-}
+// SetLimit changes the limit atomically. A negative limit removes the
+// bound. The limit can be below Used: nothing is taken back, sessions keep
+// working on the memory they hold, and nothing more is granted until
+// releases bring Used below the limit. Pressure is on meanwhile, which
+// closes suspended sessions. Work that cannot fit under the new
+// limit fails with ErrMemoryBudget.
+func (m *MemoryBudget) SetLimit(n int64) { m.ledger().SetLimit(memoryLimit(n)) }
 
 // PressureEvent captures the budget state at one transition.
 // A sequence gap means intervening notifications were coalesced.

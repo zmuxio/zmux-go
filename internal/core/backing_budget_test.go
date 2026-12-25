@@ -9,7 +9,7 @@ import (
 
 func TestBackingBudgetKeepsJoinAndWriteSpace(t *testing.T) {
 	const window = MinConnWindow + 64
-	const limit = receiveWorkingSpace + receiveLoanFloor + joinFlightSpace + uint64(historyFloor) + sendWorkingSpace + receiveCreditCost*window
+	const limit = receiveWorkingSpace + receiveLoanFloor + joinFlightSpace + uint64(historyFloor) + sendWorkingSpace + openWorkingSpace + receiveCreditCost*window
 	budget := NewBudget(limit)
 	cfg := DefaultConfig()
 	cfg.Budget = budget
@@ -20,7 +20,7 @@ func TestBackingBudgetKeepsJoinAndWriteSpace(t *testing.T) {
 		t.Fatalf("advertised window %d, error %v", cfg.Local.InitialMaxData, err)
 	}
 	s := New(cfg, 0)
-	st := s.newStream(true, true)
+	st := creditStream(s, 1<<20)
 	s.conn.rx.live = 32
 	s.conn.recv = s.conn.adv
 	s.conn.rel = 32
@@ -32,7 +32,7 @@ func TestBackingBudgetKeepsJoinAndWriteSpace(t *testing.T) {
 		t.Fatalf("MAX_DATA after consumption = %d", credit)
 	}
 	s.growConnWindow(window * 2)
-	if s.conn.win != window || budget.SetLimit(limit-1) {
+	if s.conn.win != window {
 		t.Fatal("receive growth consumed a competing reservation")
 	}
 	var flight, extra ReaderFlight
@@ -201,19 +201,26 @@ func TestBudgetLimitAndChargeAreOneLedgerCommit(t *testing.T) {
 		t.Fatal("initial charge")
 	}
 	start := make(chan struct{})
-	charged, lowered := make(chan bool, 1), make(chan bool, 1)
+	charged, lowered := make(chan bool, 1), make(chan struct{})
 	go func() {
 		<-start
 		charged <- budget.TryCharge(40)
 	}()
 	go func() {
 		<-start
-		lowered <- budget.SetLimit(50)
+		budget.SetLimit(50)
+		close(lowered)
 	}()
 	close(start)
-	added, resized := <-charged, <-lowered
-	if added == resized || budget.Used() > budget.Limit() {
-		t.Fatalf("charge %t, limit update %t, used %d, limit %d", added, resized, budget.Used(), budget.Limit())
+	added := <-charged
+	<-lowered
+	// The charge came before the lower limit or found no room under it.
+	want := uint64(20)
+	if added {
+		want = 60
+	}
+	if budget.Used() != want || budget.Limit() != 50 || budget.Pressure() != added || budget.TryCharge(31) {
+		t.Fatalf("charge %t, used %d, limit %d, pressure %t", added, budget.Used(), budget.Limit(), budget.Pressure())
 	}
 }
 
@@ -226,9 +233,7 @@ func TestFundedCreditTinyFrames(t *testing.T) {
 	s := admitBudgetSession(t, cfg)
 	s.exchange = awaitingLocal
 	used := cfg.Budget.Used()
-	if !cfg.Budget.SetLimit(used) {
-		t.Fatal("failed to exhaust the budget")
-	}
+	cfg.Budget.SetLimit(used)
 	for i := range MinConnWindow {
 		f := wire.Frame{Kind: wire.KindStream, StreamID: 1, Offset: uint64(i), Data: []byte{byte(i)}}
 		if err := onStreamTest(s, &f); err != nil {
@@ -270,7 +275,8 @@ func TestFundedFirstReplyAfterLoss(t *testing.T) {
 		m.run(500*Millisecond, func() bool { return false })
 		for _, s := range m.end {
 			b := s.cfg.Budget
-			if !b.SetLimit(b.Used()) || !b.Exhausted() {
+			b.SetLimit(b.Used())
+			if !b.Exhausted() {
 				t.Fatal("freeze")
 			}
 		}

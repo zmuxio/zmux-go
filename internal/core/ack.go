@@ -118,8 +118,8 @@ type sample struct {
 	delivered   uint64
 	deliveredAt Time
 	firstSentAt Time
-	epoch       uint64    // rateEst.blockEpoch at send
-	ahead       aheadSnap // when it was handed over
+	epoch       uint64 // rateEst.blockEpoch at send
+	ahead       uint64 // the bytes the carrier had yet to take then
 	// The batch carries the PIPE_PING sent because the pipe became suspect:
 	// its RTT sample is taken despite a
 	// suspicion since its sending when the path delivered it at its own
@@ -457,7 +457,7 @@ const ackKeepMany = 1 << 14
 
 // onSent records a produced batch for RTT samples and idle accounting.
 // The PIPE_LANE record of an unconfirmed lane is outside the send order.
-func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now Time, ahead aheadSnap) {
+func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now Time, ahead uint64) {
 	if w.activity {
 		// Past ackKeepMany unacknowledged entries (a peer that withholds
 		// PIPE_ACK on a pipe no limiter bounds) the newest absorbs the
@@ -494,6 +494,9 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 		}
 		if ps.samples.n == 0 {
 			// Nothing was in flight: the pipe was idle.
+			if ps.lim != nil {
+				ps.lim.idle(now, now.Sub(ps.deliveredAt))
+			}
 			ps.deliveredAt, ps.firstSentAt = now, now
 			ps.delivery.discard()
 		}
@@ -707,18 +710,21 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 		top, topKnown = cum, true
 	}
 	if cum > ps.cum {
+		from := ps.cum
 		ps.cum = cum
 		var ev limAck
 		ev.roundEnd = ps.re.advance(cum, ps.so)
 		var last *sample
 		var limits deliveryLimits
 		coarse, carried := false, false
+		var newest *sample // the newest batch the advance reaches
 		i := 0
 		for i < ps.samples.n && ps.samples.at(i).end <= cum {
 			last = ps.samples.at(i)
 			limits |= last.limits
 			coarse = coarse || last.coarse
 			carried = carried || last.stream
+			newest = last
 			i++
 		}
 		// The delivery window takes the limits of every batch the advance
@@ -733,6 +739,24 @@ func (a *ackState) advanced(p *Pipe, ol *outLane, e wire.AckEntry, now Time) {
 				coarse = coarse || next.coarse
 			}
 			carried = carried || reached && next.stream
+			if reached {
+				newest = next
+			}
+		}
+		if cum > ps.elicitEnd {
+			// Beyond all that asked for an acknowledgement: the pipe had
+			// run dry before it carried the last of these bytes.
+			limits |= limitBubble
+		}
+		if p.mp != nil {
+			var held Duration
+			if topKnown && top == cum {
+				held = minD(MulD(int64(e.Delay), Microsecond), a.peerDelay)
+			}
+			if coarse || newest != nil && newest.merged {
+				newest = nil // its times are not known
+			}
+			s.observeService(p, from, newest, held, now)
 		}
 		if coarse {
 			ps.delivery.discard()

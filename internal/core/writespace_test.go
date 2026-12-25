@@ -279,9 +279,7 @@ func TestSendIndexReplacementAndLoan(t *testing.T) {
 	}
 	cost := q.indexGrowth(1)
 	limit := b.Used() + cost + sendBlockCharge
-	if !b.SetLimit(limit - 1) {
-		t.Fatal("limit")
-	}
+	b.SetLimit(limit - 1)
 	if n, err := s.Write(st, []byte{1}, false); n != 0 || err != nil || b.Used() != blocks*sendBlockCharge+old {
 		t.Fatal("old index erroneously available", n, err)
 	}

@@ -213,9 +213,7 @@ func TestBootstrapReceiveFailureWithdrawsPlan(t *testing.T) {
 		if err := wait.boot.establish(t.Context(), wait, CarrierIdentity{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := l.cfg.MemoryBudget.SetLimit(l.cfg.MemoryBudget.Used()); err != nil {
-			t.Fatal(err)
-		}
+		l.cfg.MemoryBudget.SetLimit(l.cfg.MemoryBudget.Used())
 		err := l.startSession(t.Context(), wait.pipe, nil, nil, wait)
 		if !errors.Is(err, ErrMemoryBudget) || l.Stats().Refused != 1 {
 			t.Fatalf("setup after receive limit: %v, stats %+v", err, l.Stats())

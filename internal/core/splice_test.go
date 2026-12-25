@@ -312,9 +312,7 @@ func TestSplicePeekFullBudget(t *testing.T) {
 	dst.sendMemory = newBudgetAllowance(b, 0)
 	out := dst.newStream(true, true)
 	defer out.snd.q.drop()
-	if !b.SetLimit(b.Used()) {
-		t.Fatal(b.Snapshot())
-	}
+	b.SetLimit(b.Used())
 	if n, err := dst.WritableRoom(out); n != 0 || err != nil {
 		t.Fatal(n, err)
 	}
@@ -373,7 +371,9 @@ func TestDatagramGroupSingleOffer(t *testing.T) {
 	s.cfg.Budget = b
 	s.datagramMemory = newBudgetAllowance(b, 0)
 	held := uint64(1 << 16)
-	if !b.TryCharge(held) || !b.SetLimit(held) {
+	charged := b.TryCharge(held)
+	b.SetLimit(held)
+	if !charged {
 		t.Fatal(b.Snapshot())
 	}
 	items := []DatagramGroupMember{{Payload: []byte("a")}, {Payload: []byte("bc")}}

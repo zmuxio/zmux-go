@@ -17,9 +17,7 @@ func TestRecvRangesBounded(t *testing.T) {
 		s.exchange = awaitingLocal
 		s.feat.Multipath = true
 		used := cfg.Budget.Used()
-		if !cfg.Budget.SetLimit(used) {
-			t.Fatal("freeze")
-		}
+		cfg.Budget.SetLimit(used)
 		for pass := range 2 {
 			for i := window - 2 + (parity ^ pass); i >= 0; i -= 2 {
 				f := wire.Frame{Kind: wire.KindStream, StreamID: 1, Offset: uint64(i), Data: []byte{byte(i)}, Fin: i == window-1}
@@ -274,9 +272,7 @@ func TestOneBytePerStreamRedemption(t *testing.T) {
 	publishReceiveCredit(s)
 	b := cfg.Budget
 	used := b.Used()
-	if !b.SetLimit(used) {
-		t.Fatal("freeze")
-	}
+	b.SetLimit(used)
 	s.exchange = awaitingLocal
 	for i := range n {
 		f := wire.Frame{Kind: wire.KindStream, StreamID: uint64(4*i + 1), Data: []byte{byte(i)}}
@@ -376,9 +372,7 @@ func TestPackedWordBoundaries(t *testing.T) {
 		publishReceiveCredit(s)
 		s.exchange, s.feat.Multipath = awaitingLocal, true
 		used := cfg.Budget.Used()
-		if !cfg.Budget.SetLimit(used) {
-			t.Fatal("freeze")
-		}
+		cfg.Budget.SetLimit(used)
 		for pass := range 2 {
 			for id := range n {
 				for off := width - 1 - pass; off >= 0; off -= 2 {
@@ -425,9 +419,7 @@ func TestFragmentSlabWorstOrder(t *testing.T) {
 		cfg.Budget = NewBudget(24 << 20)
 		s := admitBudgetSession(t, cfg)
 		m := &s.conn.rx
-		if !cfg.Budget.SetLimit(cfg.Budget.Used()) {
-			t.Fatal("freeze")
-		}
+		cfg.Budget.SetLimit(cfg.Budget.Used())
 		cell := cellWidth(width)
 		count := slabCells(cell)
 		slots := make([]recvBuf, count*32)

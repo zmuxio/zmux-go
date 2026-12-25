@@ -151,11 +151,11 @@ func (s *SetupControl) Existing() {
 // WrapPipe is the decision on a new session: a successful return commits
 // it (the listener selects and starts the session; ListenerConfig.OnAbandon
 // covers it), and only such a result may introduce a CarrierRecordMode.
-// An error after Authenticate is reported to the peer when the transform
-// carried the parameters (ParameterOffer): a RefusalError as its
-// application close, a cancellation of setup as NO_ERROR, a panic as
-// INTERNAL_ERROR and any other error as CONNECTION_REFUSED. Without
-// carried parameters the carrier closes silently. Call it again to
+// A RefusalError after Authenticate is reported to the peer as its
+// application close. Any other error is reported when the transform
+// carried the parameters (ParameterOffer): a cancellation of setup as
+// NO_ERROR, a panic as INTERNAL_ERROR and the rest as CONNECTION_REFUSED.
+// Without carried parameters the carrier closes silently. Call it again to
 // replace inner. A carried record (ParameterOffer.Commit) requires
 // Authenticate before a successful return; after Existing it is a
 // violation that refuses the carrier.
@@ -209,7 +209,8 @@ func (s *SetupControl) restore(q PipeIO) PipeIO {
 // Offer returns the session parameters for a transform that carries them
 // in its handshake (seal: message 2), as a record of framing for a
 // session in mode. Its Record is empty when the listener offers none on
-// this carrier (the carrier is not bidirectional or the
+// this carrier (the carrier is not bidirectional, the memory budget keeps
+// too little room for a peer that proved nothing yet, or the
 // record does not fit its accounting): len(Record()) == 0 means embed
 // nothing. The listener selects the configuration with
 // ListenerConfig.OfferConfig, passing facts as OfferRequest.Layer: what
@@ -310,7 +311,9 @@ func newParameterOffer(record []byte, prepare func() error, commit func(), s *Se
 }
 
 // RefusalError refuses a new session with an application close of Code and
-// Reason, which the peer sees if it was sent the session parameters. A
+// Reason. If the session parameters were not sent yet they go first, which
+// reserves no memory. Only cancellation of setup or a carrier that cannot
+// take the parameters keeps it from the peer. A
 // transform returns it for a peer it authenticated
 // (SetupControl.Authenticate), seal's Gate.Commit for a client, and
 // ListenerConfig.SessionConfig for the session it was asked about.

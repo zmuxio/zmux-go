@@ -445,7 +445,14 @@ func (p *PacketStream) readHeader() error {
 func (p *PacketStream) fill(ctx context.Context, header bool) error {
 	p.ch.Release()
 	p.off = 0
-	ch, err := streamref.Get(p.st).readChunk(ctx, packetChunk)
+	h := streamref.Get(p.st)
+	ch, err := h.readChunk(ctx, packetChunk)
+	if errors.Is(err, ErrReceiveLoanLimit) {
+		b := make([]byte, packetChunk)
+		var n int
+		n, err = h.read(b)
+		ch = Chunk{Data: b[:n]}
+	}
 	if errors.Is(err, io.EOF) && (p.inValue || header && p.hn > 0) {
 		return errCapsuleTruncated
 	}

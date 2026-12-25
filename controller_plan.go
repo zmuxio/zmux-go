@@ -38,6 +38,8 @@ type reconcilePlan struct {
 	anchors     map[CandidateID]bool
 	drain       []MemberID
 	preferences []matchedPreference
+	// unsettled lists the members a move only waits for to settle.
+	unsettled   []MemberID
 	epoch       uint64
 	revision    uint64
 	deficit     int
@@ -192,7 +194,7 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views m
 			p.preferences = append(p.preferences, matchedPreference{member: members[member], slot: slots[i]})
 		}
 	}
-	sc.assignRoles(reg, p.preferences)
+	p.unsettled = sc.assignRoles(reg, p.preferences)
 	for i, slot := range slots {
 		if !filled[i] {
 			p.deficit++
@@ -232,11 +234,18 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views m
 				continue
 			}
 			slot := slots[owners[i]]
-			if p.quota == nil && m.Stable == m.Expected && !slot.quota.Affinity.Enabled {
-				if candidate := sc.upgradeCandidate(reg, m.Candidate, slot.quota); candidate != "" {
+			if p.quota == nil && m.Held == 0 && !slot.quota.Affinity.Enabled {
+				candidate := sc.upgradeCandidate(reg, m.Candidate, slot.quota)
+				switch {
+				case candidate == "":
+				case m.Stable != m.Expected:
+					p.unsettled = append(p.unsettled, m.ID)
+				default:
 					p.group, p.quota = slot.group, slot.quota
 					p.drain, p.upgrade = []MemberID{m.ID}, candidate
 					p.replacement = true
+				}
+				if p.upgrade != "" {
 					break
 				}
 			}
@@ -734,6 +743,7 @@ func (sc *SessionControl) run() {
 		plan := sc.plan(target, capacity, views, hostChange)
 		plan.eligibility, plan.next = stamp, earliest(plan.next, expiry)
 		sc.applyPreferences(target.Revision, plan.preferences)
+		sc.observeStability(target.Revision, plan.unsettled)
 		if plan.quota == nil && plan.need == 0 && len(plan.drain) == 0 {
 			sc.demand.starts.prepare(plan)
 			sc.dropDemand(target.Revision)
@@ -788,6 +798,22 @@ func (sc *SessionControl) run() {
 			sc.wait(after.Changed, domain, cache, wake)
 		}
 	}
+}
+
+// observeStability asks for the evidence that settles these members: an idle
+// pipe is otherwise probed late or never.
+func (sc *SessionControl) observeStability(revision uint64, members []MemberID) {
+	if len(members) == 0 {
+		return
+	}
+	sc.c.locked(func() {
+		if !sc.currentLocked(revision) {
+			return
+		}
+		for _, id := range members {
+			sc.c.s.ObserveMember(core.MemberID(id))
+		}
+	})
 }
 
 type controllerAttemptError struct {

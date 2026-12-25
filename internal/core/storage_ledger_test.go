@@ -53,7 +53,7 @@ func TestAckIndexPrepaid(t *testing.T) {
 		first = chunk
 	}
 	cost := m.ackCost()
-	if cost == 0 || b.Snapshot().LiveUniqueBacking != paid+uint64(cost)+sendWorkingSpace-s.openMinimum() {
+	if cost == 0 || b.Snapshot().LiveUniqueBacking != paid+uint64(cost)+sendWorkingSpace {
 		t.Fatal("wrong index charge", cost, b.Snapshot())
 	}
 	other = b.room()
@@ -78,7 +78,7 @@ func TestAckIndexPrepaid(t *testing.T) {
 		t.Fatal("ACK did not return its pages", b.room(), cost)
 	}
 	b.Release(other)
-	s.sendMemory.adjust(-int64(sendWorkingSpace - s.openMinimum()))
+	s.sendMemory.adjust(-sendWorkingSpace)
 	s.cancelUnopened(st)
 	if b.Snapshot().LiveUniqueBacking != base.LiveUniqueBacking {
 		t.Fatal("open rollback")
@@ -107,9 +107,7 @@ func TestBudgetObservationLifetimes(t *testing.T) {
 	if b.Used() != 8 {
 		t.Fatal("ping capacity")
 	}
-	if !b.SetLimit(8 + 16) {
-		t.Fatal("limit")
-	}
+	b.SetLimit(8 + 16)
 	s.recordPing(a, 2)
 	if len(a.pingEnds) != 1 || a.combinedPings != 1 {
 		t.Fatal("overlapping renewal used last byte")
@@ -128,9 +126,7 @@ func TestBudgetObservationLifetimes(t *testing.T) {
 	if p.out.snd.deliveryEnds.n != 0 || b.Used() != 0 {
 		t.Fatal("unfunded delivery")
 	}
-	if !b.SetLimit(1 << 20) {
-		t.Fatal("limit")
-	}
+	b.SetLimit(1 << 20)
 	s.recordPing(a, 3)
 	p.out.snd.sentDeliveryRecords(s, 0, records)
 	p.out.snd.re.recordRate(s, 1e8, false, true, 0, 0, nil)

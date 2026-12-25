@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
@@ -13,6 +14,7 @@ import (
 type byteReceiver struct {
 	carry, current core.Span
 	bulk           bool
+	wire           *carrierio.Input // counts the socket reads; nil: the source does
 }
 
 func (r *byteReceiver) read(src io.Reader) (int, core.Input, error) {
@@ -24,7 +26,7 @@ func (r *byteReceiver) read(src io.Reader) (int, core.Input, error) {
 		r.current = core.GetRecvBuf(size).Span(0, 0)
 	}
 	v := &r.current
-	n, err := appendRead(src, v)
+	n, err := r.append(src, v)
 	input := core.Input{First: *v}
 	if r.carry.Buf != nil {
 		input = core.Input{First: r.carry, Second: *v}
@@ -32,9 +34,13 @@ func (r *byteReceiver) read(src io.Reader) (int, core.Input, error) {
 	return n, input, err
 }
 
-func appendRead(src io.Reader, v *core.Span) (int, error) {
+func (r *byteReceiver) append(src io.Reader, v *core.Span) (n int, err error) {
 	dst := v.Buf.B[v.End:]
-	n, err := src.Read(dst)
+	if r.wire != nil {
+		n, err = r.wire.Read(src, dst)
+	} else {
+		n, err = src.Read(dst)
+	}
 	if n < 0 || n > len(dst) {
 		return 0, errors.New("zmux: invalid carrier read count")
 	}
@@ -82,7 +88,7 @@ func (r *byteReadState) read(src io.Reader) (int, core.Input, error) {
 		r.tail = core.GetRecvBuf(core.RecvBlockSize).Span(0, 0)
 	}
 	first := r.tail.End == 0
-	n, err := appendRead(src, &r.tail)
+	n, err := r.regular.append(src, &r.tail)
 	if first {
 		if n == 0 {
 			r.tail.Buf.Unref()

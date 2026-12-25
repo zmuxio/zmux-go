@@ -38,9 +38,7 @@ func TestListenerSetLimitsResumesFundedStagedUni(t *testing.T) {
 		defer func() { s.Abort(0, ""); _ = s.Wait() }()
 		synctest.Wait()
 
-		if err := l.cfg.MemoryBudget.SetLimit(l.Adapter().MemoryUsed()); err != nil {
-			t.Fatal(err)
-		}
+		l.cfg.MemoryBudget.SetLimit(l.Adapter().MemoryUsed())
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		accepted := make(chan error, 1)
@@ -49,9 +47,7 @@ func TestListenerSetLimitsResumesFundedStagedUni(t *testing.T) {
 		if wait := lockedValue(s, s.s.MemoryWait).Slots[1]; wait == nil {
 			t.Fatal("first accept did not wait for budget")
 		}
-		if err := l.cfg.MemoryBudget.SetLimit(16 << 20); err != nil {
-			t.Fatal(err)
-		}
+		l.cfg.MemoryBudget.SetLimit(16 << 20)
 		lim := l.Limits()
 		lim.SessionReceiveGrowthLimit = -9
 		if err := l.SetLimits(lim); err != nil {
@@ -127,15 +123,11 @@ func TestListenerSetMemoryBudget(t *testing.T) {
 		t.Fatal("test budget rejected 4096 bytes")
 	}
 	original := l.Limits()
-	if err := l.cfg.MemoryBudget.SetLimit(1024); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("limit below commitment: %v", err)
+	l.cfg.MemoryBudget.SetLimit(1024)
+	if v := l.cfg.MemoryBudget.Snapshot(); !v.Pressure || v.Limit != 1024 || v.Committed != 4096 || !reflect.DeepEqual(l.Limits(), original) {
+		t.Fatalf("lowered below commitments: %+v", v)
 	}
-	if l.budget.Pressure() || !reflect.DeepEqual(l.Limits(), original) {
-		t.Fatal("rejected limits changed the listener")
-	}
-	if err := l.cfg.MemoryBudget.SetLimit(-1); err != nil {
-		t.Fatal(err)
-	}
+	l.cfg.MemoryBudget.SetLimit(-1)
 	if l.budget.Pressure() || l.cfg.MemoryBudget.Limit() != -1 {
 		t.Fatalf("pressure %v, limits %+v", l.budget.Pressure(), l.Limits())
 	}

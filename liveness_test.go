@@ -230,9 +230,7 @@ func TestRaiseIncomingStreams(t *testing.T) {
 		if err := s.Tuning().RaiseIncomingStreams(MaxStreamCredit, MaxStreamCredit); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("unfunded stream grant: %v", err)
 		}
-		if err := budget.SetLimit(-1); err != nil {
-			t.Fatal(err)
-		}
+		budget.SetLimit(-1)
 		if err := s.Tuning().RaiseIncomingStreams(MaxStreamCredit, MaxStreamCredit); err != nil {
 			t.Fatalf("a raise to MaxStreamCredit: %v", err)
 		}

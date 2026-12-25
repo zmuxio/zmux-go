@@ -13,7 +13,7 @@ func TestRetainedRecovery(t *testing.T) {
 		rate    int
 		pause   Duration
 		exclude bool
-	}{{"slow", 64 << 10, 0, false}, {"pause", 8 << 20, 400 * Millisecond, false}, {"exclude", 8 << 20, 0, true}} {
+	}{{"slow", 64 << 10, 2300 * Millisecond, false}, {"pause", 8 << 20, 2300 * Millisecond, false}, {"exclude", 8 << 20, 0, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newCWSim(t, cwMPConfigs(), CarrierInfo{Framing: FramingRecords}, 5*Millisecond)
 			m.seed([2]uint64{15, 23})

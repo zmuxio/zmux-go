@@ -304,7 +304,7 @@ func TestSpreadETAAckStall(t *testing.T) {
 	if !s.pipeUsable(impaired, false) || etaOf(s, impaired) <= etaOf(s, fast) {
 		t.Fatal("overdue but still active pipe did not receive an ETA penalty")
 	}
-	due := a.tref().Add(s.tSuspect(a))
+	due := a.tref().Add(s.tSuspect(impaired))
 	s.SetNow(due)
 	s.mpHandleTimeout(due)
 	if a.out != OutSuspect || s.pipeUsable(impaired, false) {
@@ -407,7 +407,7 @@ func TestSustainedRefill(t *testing.T) {
 	for range 10 {
 		s.noteWrite(st, 0)
 	}
-	if s.expectedBytes(st) != size {
+	if s.expectedBytes(st) != size+1 {
 		t.Fatal("prediction without progress")
 	}
 	for i := 1; i <= 2; i++ {
@@ -416,7 +416,7 @@ func TestSustainedRefill(t *testing.T) {
 		sp.q.end += 500000
 		s.syncUnsent(st)
 		s.noteWrite(st, 500000)
-		if i == 1 && s.expectedBytes(st) != size {
+		if i == 1 && s.expectedBytes(st) != size+1 {
 			t.Fatal("one refill")
 		}
 	}
@@ -604,20 +604,23 @@ func TestRateInflation(t *testing.T) {
 	feed(3e6, true)
 	x.stream = true
 	feed(12, false)
-	x.ahead.bytes = 400000
+	x.ahead = 400000
 	feed(12, true)
 	if e.value() != 2e6 {
 		t.Fatal("probe, late or queued observation changed rate")
 	}
-	x.ahead.bytes = 0
+	x.ahead, e.measured = 0, true
 	feed(12, true)
-	if e.value() != 12 || len(e.samples) != 0 {
+	if e.measured {
+		t.Fatal("a lowered rate counts as a bottleneck sample")
+	}
+	const floor = 16384e9 / 600e6 // 16 KiB per delay
+	if e.value() != floor || len(e.samples) != 0 {
 		t.Fatal("stale samples retained", e)
 	}
 	measuredRate(fast, 10e6)
-	e.measured = false
 	tops = s.fastestOf(0)
-	if s.placementRate(p, &tops) != 12 {
+	if s.placementRate(p, &tops) != floor {
 		t.Fatal("inflated borrower")
 	}
 	p.mp.rtt.smoothed = p.mp.rtt.min

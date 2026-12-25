@@ -33,10 +33,11 @@ func newWindowRig(t *testing.T) *windowRig {
 	return &windowRig{t: t, s: s, a: s.ack, p: p, ol: p.out.lanes[0], ps: &p.out.snd}
 }
 
-func (r *windowRig) send(n uint64, at Time) { r.sendLimited(n, at, 0) }
+func (r *windowRig) send(at Time) { r.sendLimited(at, 0) }
 
-// sendLimited sends a batch of stream data with the given limits.
-func (r *windowRig) sendLimited(n uint64, at Time, limits deliveryLimits) {
+// sendLimited sends a batch of flowBatch bytes of stream data with the given limits.
+func (r *windowRig) sendLimited(at Time, limits deliveryLimits) {
+	const n = flowBatch
 	r.s.SetNow(at)
 	ps := r.ps
 	if ps.samples.n == 0 {
@@ -44,6 +45,7 @@ func (r *windowRig) sendLimited(n uint64, at Time, limits deliveryLimits) {
 	}
 	ps.samples.push(sample{end: ps.so + n, lead: n, sent: at, delivered: ps.cum, deliveredAt: at, firstSentAt: at, limits: limits, stream: true})
 	ps.so += n
+	ps.elicitEnd = ps.so
 	r.ol.pos = ps.so
 }
 
@@ -161,7 +163,7 @@ func (r *windowRig) runReporting(events []bulkEvent, spacing Duration, before fu
 			before(e)
 		}
 		if !e.ack {
-			r.send(flowBatch, e.at)
+			r.send(e.at)
 			continue
 		}
 		if e.pos > acked {
@@ -296,7 +298,7 @@ func TestDeliveryWindowIdleGap(t *testing.T) {
 	resume := Time(5 * Second)
 	pos := r.ps.cum
 	for i := range 3 {
-		r.send(flowBatch, resume.Add(Duration(i)*Millisecond))
+		r.send(resume.Add(Duration(i) * Millisecond))
 	}
 	for i := range 3 {
 		r.ack(pos+uint64(i+1)*flowBatch, resume.Add(50*Millisecond+Duration(i)*5*Millisecond), 0, 0)
@@ -321,7 +323,7 @@ func TestDeliveryWindowIdleGap(t *testing.T) {
 		if e.ack {
 			r.ack(e.pos, e.at, 0, 0)
 		} else {
-			r.send(flowBatch, e.at)
+			r.send(e.at)
 		}
 	}
 	if len(r.windows) == published {
@@ -365,7 +367,7 @@ func TestDeliveryWindowLoad(t *testing.T) {
 				if e.pos == limitedEnd {
 					limits = tc.limits
 				}
-				r.sendLimited(flowBatch, e.at, limits)
+				r.sendLimited(e.at, limits)
 				continue
 			}
 			if e.pos > acked {
@@ -388,6 +390,35 @@ func TestDeliveryWindowLoad(t *testing.T) {
 				t.Fatalf("%s: window over (%d, %d] load %v, want %v", tc.name, first, last, w.Load, want)
 			}
 		}
+	}
+}
+
+// A window that ends with bytes that asked for no acknowledgement holds the
+// time the pipe ran dry before them: it proves no backlog.
+func TestDeliveryWindowPastTheData(t *testing.T) {
+	r := newWindowRig(t)
+	for _, e := range constantFlow(2*Second, func(_ int, receipt Time) (Time, Duration, uint64) { return receipt, 0, 0 }) {
+		if e.ack {
+			r.ack(e.pos, e.at, 0, 0)
+		} else {
+			r.send(e.at)
+		}
+	}
+	n := len(r.windows)
+	if n == 0 || r.windows[n-1].Load != LoadBacklogged {
+		t.Fatalf("no backlogged window: %+v", r.windows)
+	}
+	now := r.s.now
+	for range 2 {
+		r.send(now)
+	}
+	r.ack(r.ps.so-flowBatch, now.Add(50*Millisecond), 0, 0)
+	n = len(r.windows)
+	r.ps.so += 20
+	r.ol.pos = r.ps.so
+	r.ack(r.ps.so, now.Add(2*Second), 0, 0)
+	if len(r.windows) != n+1 || r.windows[n].Load == LoadBacklogged {
+		t.Fatalf("window past the data: %+v", r.windows[n:])
 	}
 }
 

@@ -23,7 +23,7 @@ func TestSendSegsInterleavedBounded(t *testing.T) {
 		for _, ol := range []*outLane{ol0, ol1} {
 			start := ol.pos
 			ol.pos += 10
-			a.onSent(p, ol, start, &w, 0, aheadSnap{})
+			a.onSent(p, ol, start, &w, 0, 0)
 			if ol == ol1 { // with lane 1 acknowledged, the next lane 0 byte's send order
 				marks = append(marks, mark{ol0.pos, ps.so})
 			}

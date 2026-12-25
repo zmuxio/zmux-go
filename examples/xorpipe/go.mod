@@ -5,8 +5,8 @@ go 1.27
 require github.com/zmuxio/zmux-go v1.6.17
 
 require (
-	github.com/djylb/netx v0.0.0-20261223124817-da30d6c5faf1 // indirect
-	github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577 // indirect
+	github.com/djylb/netx v0.0.0-20261225174543-52c3d391e1a6 // indirect
+	github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f // indirect
 )
 
 replace github.com/zmuxio/zmux-go => ../..

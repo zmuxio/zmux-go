@@ -345,6 +345,6 @@ func (c *Conn) drainChannel() {
 		in.mu.Lock()
 		in.spare = q[:0]
 		in.mu.Unlock()
-		c.passDatagrams()
+		c.passDatagrams(nil)
 	}
 }

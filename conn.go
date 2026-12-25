@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -181,9 +182,12 @@ type Conn struct {
 	// (nextCore, nextHost). Released host verdicts (dueHost) run once the
 	// drive that released them has drained its events.
 	timerOwed bool
-	owedSlot  uint8
-	owedCore  bool
-	nextCore  bool
+	// heldReader is the reader whose drive is running, if the owed
+	// verdicts still wait for it.
+	heldReader *pipeDrv
+	owedSlot   uint8
+	owedCore   bool
+	nextCore   bool
 	*hostVerdicts
 }
 
@@ -348,6 +352,8 @@ func (c *Conn) finishDrive(held *bool) {
 		}
 	}
 	startEvents := c.prepareEventsLocked()
+	reader := c.heldReader
+	c.heldReader = nil
 	hk := c.hk
 	hk.note(c.s.HasWindowProposal(), c.s.WantsPick())
 	handoffs := c.s.TakeHandoffEvents()
@@ -366,6 +372,10 @@ func (c *Conn) finishDrive(held *bool) {
 	if closed {
 		c.stopSessionTimers(timers)
 		c.unregisterSession()
+	}
+	if reader != nil && (len(pend) != 0 || len(handoffs) != 0 || slices.ContainsFunc(ws, (*core.Signal).Hooked)) {
+		// Host code may block, and a deferred verdict must not wait for it.
+		c.locked(func() { c.releaseReadLocked(reader) })
 	}
 	c.deliverSignals(ws, handoffs)
 	if wp != nil {
@@ -686,18 +696,25 @@ func (c *Conn) releaseOwedLocked(apply bool) {
 }
 
 func (c *Conn) releaseReadLocked(pd *pipeDrv) {
-	if pd.readHeld {
-		pd.readHeld = false
-		if pd.wire != nil {
-			pd.wire.Next.Store(nil)
-		}
+	if pd.endHoldLocked() {
 		c.inputAppliedLocked(c.owedSlot)
 	}
+}
+
+func (pd *pipeDrv) endHoldLocked() bool {
+	held := pd.readHeld
+	pd.readHeld = false
+	if held && pd.wire != nil {
+		pd.wire.Next.Store(nil)
+	}
+	return held
 }
 
 // Requesting another read means the decoder cannot publish yet.
 // If a read overlapped the queue sample, reconcile once while the
 // socket is stationary. Later sends can never increase the cutoff.
+// The carrier's Read is on the stack, perhaps with a lock that its Close
+// takes: what the verdicts lead to runs elsewhere.
 func (pd *pipeDrv) needWire(pos uint64) {
 	_ = pd.c.drive(func() bool {
 		if !pd.readHeld {
@@ -710,15 +727,16 @@ func (pd *pipeDrv) needWire(pos uint64) {
 		if pos < pd.wireEnd {
 			return false
 		}
-		pd.c.releaseReadLocked(pd)
-		return true
+		if c, slot := pd.c, pd.c.owedSlot; pd.endHoldLocked() {
+			c.goSide(c.ctx, "input-cut", func() {
+				c.locked(func() { c.inputAppliedLocked(slot) })
+			})
+		}
+		return false
 	})
 }
 
 func (pd *pipeDrv) holdReadLocked() bool {
-	if pd.wire == nil {
-		return pd.readTCP != nil && tcpQueued(pd.readTCP) > 0
-	}
 	// Arm before sampling. A reader crossing the boundary either sees
 	// the request or has already entered the next socket read.
 	next := pd.needWire
@@ -735,7 +753,7 @@ func (pd *pipeDrv) holdReadLocked() bool {
 	return true
 }
 
-// A shared socket or opaque decoder has no per-reader wire cutoff.
+// An opaque decoder has no per-reader wire cutoff.
 // Allow one dispatch to publish, even if the read never returns.
 func (c *Conn) finishOpaqueCut(epoch uint64, readers []*pipeDrv) {
 	runtime.Gosched()
@@ -762,7 +780,7 @@ func (c *Conn) deferVerdictsLocked(checkSockets bool) bool {
 			if pd.dead || pd.retiring || pd.end.retired || !pd.reading.Load() {
 				continue
 			}
-			if pd.wire == nil && pd.readTCP == nil {
+			if pd.wire == nil {
 				readers = append(readers, pd)
 			} else if pd.holdReadLocked() {
 				pd.readHeld = true
@@ -2436,13 +2454,19 @@ func (c *Conn) sendDatagramWait(ctx context.Context, st *core.Stream, cx uint64,
 
 // passDatagrams runs received datagrams through the receive limiter,
 // outside the lock.
-func (c *Conn) passDatagrams() {
+// reader, the pipe whose reader calls it, ends its part in a deferred
+// verdict: the limiter may block.
+func (c *Conn) passDatagrams(reader *pipeDrv) {
 	if c.cfg.DatagramLimiter.Receive == nil {
 		return
 	}
 	lim := limit.Guard{L: c.cfg.DatagramLimiter.Receive} // a panic drops the datagram, not the session
 	var ds []core.PendingDatagram
-	c.locked(func() { ds = c.s.TakeLimitedDatagrams(nil) })
+	c.locked(func() {
+		if ds = c.s.TakeLimitedDatagrams(nil); len(ds) != 0 && reader != nil {
+			c.releaseReadLocked(reader)
+		}
+	})
 	if len(ds) == 0 {
 		return
 	}

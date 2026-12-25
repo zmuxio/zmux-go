@@ -475,9 +475,12 @@ func (ctl *SessionController) returnTarget(v affinityView, now time.Time) (Candi
 	return "", time.Time{}, false
 }
 
-// planAffinity schedules one planned replacement for an affinity quota:
-// a member off the anchor converges to it, otherwise a due return. Both
-// wait for a settled anchor member and pause while the anchor is unavailable.
+// planAffinity schedules one planned replacement for an affinity quota: a
+// due return, otherwise a member off the anchor converges to it. A member
+// that converged first would have to move once more after the return. Both
+// wait until any member of the anchor has settled, a kept one included, and
+// pause while the anchor is unavailable. When only that is missing, the
+// anchor's members are listed as unsettled. Kept members are never replaced.
 func (sc *SessionControl) planAffinity(p *reconcilePlan, views map[quotaKey]affinityView, target SessionTarget) {
 	now := sc.c.clk.source().Now()
 	for gi := range target.Groups {
@@ -488,10 +491,9 @@ func (sc *SessionControl) planAffinity(p *reconcilePlan, views map[quotaKey]affi
 			if !ok || v.anchor == "" || v.blocks[v.anchor] != nil {
 				continue
 			}
-			settled := func(m MemberSnapshot) bool { return !m.Draining && m.Held == 0 && m.Stable == m.Expected }
-			// A kept member settles the anchor but is never replaced.
 			anchored := false
 			var onAnchor, foreign *MemberSnapshot
+			var unsettled []MemberID
 			for i := range v.members {
 				m := &v.members[i]
 				switch {
@@ -500,34 +502,43 @@ func (sc *SessionControl) planAffinity(p *reconcilePlan, views map[quotaKey]affi
 					if !m.Kept {
 						foreign = cmp.Or(foreign, m)
 					}
-				case settled(*m):
-					anchored = true
+				default:
+					if m.Stable == m.Expected {
+						anchored = true
+					} else {
+						unsettled = append(unsettled, m.ID)
+					}
 					if !m.Kept {
 						onAnchor = cmp.Or(onAnchor, m)
 					}
 				}
 			}
+			var back CandidateID
+			if onAnchor != nil {
+				h, at, due := sc.ctl.returnTarget(v, now)
+				switch {
+				case h == "":
+				case due:
+					back = h
+				default:
+					p.next = earliest(p.next, at)
+				}
+			}
+			if back == "" && foreign == nil {
+				continue
+			}
 			if !anchored {
+				p.unsettled = append(p.unsettled, unsettled...)
 				continue
 			}
-			if foreign != nil {
-				p.group, p.quota, p.drain, p.upgrade, p.replacement = v.group, v.quota, []MemberID{foreign.ID}, v.anchor, true
+			p.group, p.quota, p.replacement = v.group, v.quota, true
+			if back != "" {
+				p.drain, p.upgrade = []MemberID{onAnchor.ID}, back
+				p.affinity = &affinityChoice{key: k, candidate: back, cause: AffinityReturn}
+			} else {
+				p.drain, p.upgrade = []MemberID{foreign.ID}, v.anchor
 				p.affinity = &affinityChoice{key: k, candidate: v.anchor}
-				return
 			}
-			if onAnchor == nil {
-				continue
-			}
-			h, at, due := sc.ctl.returnTarget(v, now)
-			if h == "" {
-				continue
-			}
-			if !due {
-				p.next = earliest(p.next, at)
-				continue
-			}
-			p.group, p.quota, p.drain, p.upgrade, p.replacement = v.group, v.quota, []MemberID{onAnchor.ID}, h, true
-			p.affinity = &affinityChoice{key: k, candidate: h, cause: AffinityReturn}
 			return
 		}
 	}

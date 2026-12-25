@@ -41,16 +41,16 @@ func TestSetLivenessDeadTimeout(t *testing.T) {
 	a := p.mp
 	a.out = OutActive
 	s.makeSuspect(p)
-	before := s.tDead(a)
+	before := s.tDead(p)
 	l := s.Liveness()
 	l.DeadTimeout, l.ProbeInterval = Second, 3*Second
 	s.SetLiveness(l)
-	if got := s.tDead(a); got != before || got < 60*Second {
+	if got := s.tDead(p); got != before || got < 60*Second {
 		t.Fatalf("suspect pipe: T_dead %v after the change, was %v", got, before)
 	}
 	a.out = OutActive
 	s.makeSuspect(p)
-	if got := s.tDead(a); got >= before || got > 3*Second {
+	if got := s.tDead(p); got >= before || got > 3*Second {
 		t.Fatalf("suspect again: T_dead %v, want the new 1 s bound", got)
 	}
 	if k := s.probeInterval(p); k != 3*Second {

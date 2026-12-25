@@ -86,7 +86,7 @@ func TestPacingPrefix(t *testing.T) {
 		at := Time(i * int(Millisecond))
 		start := ol.pos
 		ol.pos += 2000
-		a.onSent(p, ol, start, &w, at, aheadSnap{})
+		a.onSent(p, ol, start, &w, at, 0)
 		ol.acked = start + 1000
 		a.advanced(p, ol, wire.AckEntry{Position: ol.acked}, at.Add(Millisecond))
 		ps := &p.out.snd
@@ -107,7 +107,7 @@ func TestPacingTail(t *testing.T) {
 		send := func(n uint64, elicit bool, at Time) {
 			start := ol.pos
 			ol.pos += n
-			a.onSent(p, ol, start, &recWriter{anyElic: elicit, framing: FramingRecords}, at, aheadSnap{})
+			a.onSent(p, ol, start, &recWriter{anyElic: elicit, framing: FramingRecords}, at, 0)
 		}
 		ack := func(pos uint64, at Time) {
 			ol.acked = pos

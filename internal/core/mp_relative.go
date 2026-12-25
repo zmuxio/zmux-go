@@ -18,7 +18,7 @@ func (s *Session) ackStallDeadline(p *Pipe) Time {
 		return Never
 	}
 	a := p.mp
-	at := a.tref().Add(s.tSuspect(a))
+	at := a.tref().Add(s.tSuspect(p))
 	if a.relativeDue != 0 {
 		at = minT(at, a.relativeDue)
 	}
@@ -26,8 +26,8 @@ func (s *Session) ackStallDeadline(p *Pipe) Time {
 }
 
 func (s *Session) writeStallDeadline(p *Pipe) Time {
-	if start, waiting := s.writeStall(p); waiting {
-		return start.Add(s.tSuspect(p.mp))
+	if start, n, waiting := s.writeStall(p); waiting {
+		return start.Add(max(s.tSuspect(p), 2*(s.pto(p.mp)+s.transmitTime(p.mp, n))))
 	}
 	return Never
 }
@@ -46,7 +46,7 @@ func (s *Session) deliveryUntil(p *Pipe) Time {
 		a.deliveryGen != a.health.send.generation || a.measuredGen != a.deliveryGen || a.deliveryCost <= 0 {
 		return 0
 	}
-	cost := s.stallCost(a)
+	cost := s.provenCost(p)
 	until := a.deliveryAt.Add(MulD(minD(a.deliveryCost, cost), 2))
 	if s.ackStall(p) {
 		until = minT(until, a.tref().Add(cost))
@@ -104,7 +104,7 @@ func (s *Session) refreshRelativeStalls(now Time) {
 		}
 	}
 	slices.SortFunc(c.stallOrder, func(a, b *Pipe) int {
-		if order := cmp.Compare(s.stallCost(a.mp), s.stallCost(b.mp)); order != 0 {
+		if order := cmp.Compare(s.provenCost(a), s.provenCost(b)); order != 0 {
 			return order
 		}
 		return cmp.Compare(a.id, b.id)
@@ -120,8 +120,9 @@ func (s *Session) refreshRelativeStalls(now Time) {
 			if i < len(c.references) {
 				ref := c.references[i]
 				floor, _ := s.deadParams(a)
-				delay := maxD(floor, MulD(s.stallCost(ref.mp), relativePTOs))
-				if delay < s.tSuspect(a) {
+				// However fast the reference is, p's bytes take their time.
+				delay := max(floor, MulD(s.provenCost(ref), relativePTOs), 2*a.service.proven(nextAckBytes(p)))
+				if delay < s.tSuspect(p) {
 					a.relativeDue = anchor.Add(delay)
 					c.relativeAt = minT(c.relativeCheck(), minT(a.relativeDue, s.deliveryUntil(ref)))
 				}

@@ -353,6 +353,7 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 	}
 	if a := p.mp; a != nil {
 		if facts.traffic {
+			a.dataAt = s.now
 			s.markBusy()
 		}
 		if g := s.now.Sub(a.lastRecord); il.recs > 1 && g > a.maxGap {

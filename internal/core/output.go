@@ -206,8 +206,10 @@ func (s *Session) resendRange(st *Stream, r rng) (chunkPlan, bool) {
 	if n == 0 || missing.lo == 0 && n < sp.preLen {
 		return chunkPlan{}, false
 	}
+	// Every copy of the last byte carries the FIN, or the end of the stream
+	// waits for the pipe that the copy overtakes.
 	return chunkPlan{off: missing.lo, n: n, resend: true,
-		fin: m.finResend && missing.lo+n == sp.q.end && sp.finSent && !sp.reset}, true
+		fin: !m.finAcked && missing.lo+n == sp.q.end && sp.finSent && !sp.reset}, true
 }
 
 // planNativeResend preserves native loss priority while the speculative
@@ -594,7 +596,7 @@ func (w *recWriter) lanePos() int {
 func (s *Session) afterBatch(w *recWriter, p *Pipe, ol *outLane) {
 	pos := w.lanePos()
 	start := ol.pos
-	ahead := s.snapAhead(p) // what waits ahead of this batch
+	ahead := s.queuedOn(p) // what waits ahead of this batch
 	ol.pos += uint64(pos)
 	ol.handed += uint64(pos)
 	w.b.pos = uint64(pos)
@@ -748,6 +750,9 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 			if b.Lane == 0 && p.sh.delayActive {
 				p.sh.refreshRecordCopyDelay()
 			}
+		}
+		if n > 0 {
+			p.out.tookAt = now
 		}
 		ol.handed -= min64(ol.handed, b.pos)
 		if ol.closeSent && !ol.closeDone && err == nil && n == b.Len() {
@@ -1426,9 +1431,9 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 		}
 	}
 	p := s.planChunk(st)
-	if d != nil && p.resend && p.n != 0 && sp.mps.repair.source != nil && sp.mps.repair.covers(p.off) {
+	if d != nil && p.resend && p.n != 0 && sp.mps.repair.covers(p.off) {
 		r := &sp.mps.repair
-		target, _, eligible := s.prefixTarget(d.g, r.source, r.anchor, min64(p.n, r.hi-p.off))
+		target, eligible := s.repairTarget(d, st, min64(p.n, r.hi-p.off))
 		switch {
 		case !eligible:
 			s.retryPrefixTail(st)
@@ -1569,6 +1574,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 		s.pathStats().BytesReinjected += n
 		if !repair && n != 0 {
 			s.chargeResend(st, off, off+n)
+			sp.mps.oppSent.add(off, off+n)
 		}
 		if d != nil {
 			d.p.mp.holdSent += n
@@ -1578,7 +1584,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 			source := m.repair.source
 			s.commitPrefixRepair(m, off, n)
 			if source != nil && sp.sendEnd() > max64(sp.sent, sp.q.base) &&
-				(sp.sent >= sp.maxData || s.conn.sent >= s.conn.sendMax || m.bind.moving) {
+				(sp.sent >= sp.maxData || s.conn.sent >= s.conn.sendMax) {
 				s.penalize(source)
 			}
 			s.pathStats().BytesOpportunistic += n

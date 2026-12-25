@@ -22,7 +22,7 @@ func TestAckRTTFromLastByteAfterNonEliciting(t *testing.T) {
 		start := ol.pos
 		ol.pos += n
 		w := recWriter{anyElic: elicit, framing: FramingRecords}
-		a.onSent(p, ol, start, &w, at, aheadSnap{})
+		a.onSent(p, ol, start, &w, at, 0)
 	}
 	ack := func(a *ackState, p *Pipe, ol *outLane, pos uint64, delay Duration, now Time) {
 		ol.acked = pos
@@ -78,7 +78,7 @@ func TestAckRTTLanesFromTheEntrysNewestByte(t *testing.T) {
 		start := ol.pos
 		ol.pos += 100
 		w := recWriter{anyElic: true, framing: FramingRecords}
-		a.onSent(p, ol, start, &w, at, aheadSnap{})
+		a.onSent(p, ol, start, &w, at, 0)
 	}
 	ack := func(a *ackState, p *Pipe, ol *outLane, now Time) {
 		ol.acked = ol.pos
@@ -129,7 +129,7 @@ func TestAckSteady(t *testing.T) {
 		start := ol.pos
 		ol.pos += 1024
 		w := recWriter{anyElic: true, framing: FramingRecords}
-		a.onSent(p, ol, start, &w, s.now, aheadSnap{})
+		a.onSent(p, ol, start, &w, s.now, 0)
 		s.now = s.now.Add(Millisecond)
 		ol.acked, il.pos, il.posAt = ol.pos, ol.pos, s.now
 		a.advanced(p, ol, wire.AckEntry{Position: ol.pos}, s.now)
@@ -166,7 +166,7 @@ func TestDeliveryRateBeforeBatchEnd(t *testing.T) {
 			n := uint64(recordPositionBytes(8015))
 			ol.pos = 2 * n
 			w := recWriter{b: &Batch{recs: []recMark{{size: 8015, eliciting: true}, {size: 8015, eliciting: true}}}, anyElic: true, elicEnd: int(ol.pos)}
-			a.onSent(p, ol, 0, &w, 0, aheadSnap{})
+			a.onSent(p, ol, 0, &w, 0, 0)
 			ack := func(pos uint64, at Duration) {
 				ol.acked = pos
 				a.advanced(p, ol, wire.AckEntry{Position: pos}, Time(at))
@@ -197,7 +197,7 @@ func TestNoDeliveryFromUnqualifiedPrefix(t *testing.T) {
 		n := uint64(recordPositionBytes(8015))
 		ol.pos = 2 * n
 		w := recWriter{b: &Batch{recs: []recMark{{size: 8015, eliciting: tc.eliciting}, {size: 8015, eliciting: true}}}, anyElic: true, elicEnd: int(ol.pos)}
-		a.onSent(p, ol, 0, &w, 0, aheadSnap{})
+		a.onSent(p, ol, 0, &w, 0, 0)
 		ol.acked = n
 		a.advanced(p, ol, wire.AckEntry{Position: n}, Time(tc.elapsed))
 		if p.out.snd.re.hasSample || p.out.snd.samples.n != 1 {

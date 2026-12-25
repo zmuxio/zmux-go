@@ -202,9 +202,9 @@ type ListenerConfig struct {
 	// must be zero and the returned ClockDomain nil or Config's. A
 	// returned Config that violates that or is
 	// invalid for a server session (ErrInvalidConfig), an error and a
-	// panic close the carrier, counted as rejected. Behind parameters
-	// already sent the close is CONNECTION_REFUSED, the application close
-	// of a *RefusalError, or INTERNAL_ERROR after a panic. A Join to a published session takes
+	// panic close the carrier, counted as rejected. A *RefusalError is
+	// reported to the peer as its application close. Behind parameters already
+	// sent any other error is CONNECTION_REFUSED, a panic INTERNAL_ERROR. A Join to a published session takes
 	// that session's JoinTimeout; a Join whose locator names a session not
 	// yet published takes PendingJoinTimeout, both when it looks up the
 	// locator. Other settings, including Shaping and JoinTimeout, are
@@ -1148,14 +1148,14 @@ func (l *Listener) wrapPipe(setup context.Context, p PipeIO, hint PipeHint, wait
 		return safeLog(l.cfg.Logger, "CarrierTaken", lower.taken)
 	}
 	// fail decides a failed transform. Diagnostic callbacks cannot change
-	// an already decided refusal. Only a client authenticated after a
-	// delivered Reply is told of it; any other carrier closes silently,
-	// unless OnReject stalls it.
+	// an already decided refusal. Only an authenticated client is told of
+	// it, after a delivered Reply or by a RefusalError; any other carrier
+	// closes silently, unless OnReject stalls it.
 	fail := func(err error) (PipeIO, error) {
 		cancelled := wait.cancellation(setup)
 		take()
 		inner, authenticated := s.inner, s.dispatch == dispatchEstablish
-		report := authenticated && wait.boot.replied()
+		report := authenticated && (wait.boot.replied() || cancelled == nil && refusal != nil && refusal.app)
 		rej, rejected := errors.AsType[*RejectError](err)
 		expired := wait.clock.expired(l.clk.Now())
 		switch {
@@ -1184,10 +1184,13 @@ func (l *Listener) wrapPipe(setup context.Context, p PipeIO, hint PipeHint, wait
 			inner.own = wait.pipe.own
 			wait.clock.endHandshake(l.clk.Now())
 			o := closeOutcome(refusal, err)
-			if refusal == nil {
+			switch {
+			case refusal == nil:
 				o = wait.boot.failureOutcome(err, cancelled)
-			} else if cancelled != nil {
+			case cancelled != nil:
 				o.close = nil
+			case refusal.app:
+				o = refuseOutcome(refusal, err)
 			}
 			wait.boot.finish(inner, o, nil)
 		}

@@ -32,9 +32,9 @@ type Gate interface {
 	// Credential returns the node's credential for message 2, nil: none.
 	Credential(ctx context.Context, r CredentialRequest) (*Credential, error)
 	// Commit accepts the authenticated carrier after Finish and all required
-	// checks. An error refuses the carrier: after parameters carried in
-	// message 2 the client is told, with the application close of a
-	// *zmux.RefusalError or else CONNECTION_REFUSED. Success completes Establish and
+	// checks. An error refuses the carrier: a *zmux.RefusalError is
+	// reported to the client as its application close, any other error as
+	// CONNECTION_REFUSED after parameters carried in message 2. Success completes Establish and
 	// supplies Peer.Value to the listener. Session admission follows and
 	// may still fail: state registered here for the session is released in
 	// zmux.ListenerConfig.OnAbandon, called once if Accept never returns

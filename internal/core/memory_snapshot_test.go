@@ -65,7 +65,8 @@ func TestSnapshotAsyncBacking(t *testing.T) {
 		t.Fatal(a)
 	}
 	s.advanceFlight(st, 3)
-	buf := s.packetCapsule(DatagramRequest{Payload: []byte{1, 2, 3}})
+	st.idSet, st.snd.maxData = true, 1<<20
+	buf := s.packetCapsule(DatagramRequest{Stream: st, Payload: []byte{1, 2, 3}})
 	if buf == nil {
 		t.Fatal("capsule allocation failed")
 	}
@@ -150,7 +151,8 @@ func TestSnapshotReleaseOrder(t *testing.T) {
 	cfg.Budget = NewBudget(24 << 20)
 	s := admitBudgetSession(t, cfg)
 	defer s.finishClose()
-	buf := s.packetCapsule(DatagramRequest{Payload: []byte("test")})
+	st := creditStream(s, 1<<20)
+	buf := s.packetCapsule(DatagramRequest{Stream: st, Payload: []byte("test")})
 	if buf == nil {
 		t.Fatal("capsule allocation failed")
 	}

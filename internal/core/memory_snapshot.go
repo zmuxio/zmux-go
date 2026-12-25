@@ -13,6 +13,7 @@ const (
 	coreAllowance allowanceKind = iota
 	datagramAllowance
 	historyGrowth
+	beyondCredit
 )
 
 type reserveTotals struct {
@@ -57,7 +58,7 @@ func (a *budgetAllowance) replaceGrant(old, next, floor, credit, prepaid int64, 
 
 	live := uint64((floor - next) - (a.floor - old))
 	switch a.kind {
-	case coreAllowance, historyGrowth:
+	case coreAllowance, historyGrowth, beyondCredit:
 		// Core backing is the remainder after the carrier share.
 	case datagramAllowance:
 		r.datagram += live
@@ -281,7 +282,11 @@ func (s *Session) Memory() SessionMemory {
 		base, growth = s.history.base, s.history.growth
 	}
 	// Keep the entire cut locked through the ledger read below.
-	allowances := [...]*budgetAllowance{rx, s.sendMemory, s.datagramMemory, base, growth}
+	var beyond *budgetAllowance
+	if s.sendMemory != nil {
+		beyond = s.sendMemory.beyond
+	}
+	allowances := [...]*budgetAllowance{rx, s.sendMemory, beyond, s.openMemory, s.datagramMemory, base, growth}
 	locked := allowances[:0]
 	defer func() {
 		for _, w := range slices.Backward(locked) {
@@ -310,7 +315,7 @@ func (s *Session) Memory() SessionMemory {
 		lo, carry = bits.Add64(lo, uint64(w.floor+debt(n)), 0)
 		hi += carry
 		switch w.kind {
-		case coreAllowance, historyGrowth:
+		case coreAllowance, historyGrowth, beyondCredit:
 			// Already included in the session total above.
 		case datagramAllowance:
 			r.datagram = uint64(w.floor - n - descriptor)
@@ -331,7 +336,7 @@ func (s *Session) Memory() SessionMemory {
 		var readerCarry uint64
 		lo, readerCarry = bits.Add64(lo, r.carrier+uint64(free), 0)
 		hi += readerCarry
-		for _, w := range [...]*budgetAllowance{s.sendMemory, s.datagramMemory} {
+		for _, w := range [...]*budgetAllowance{s.sendMemory, s.openMemory, s.datagramMemory} {
 			if w == nil || w.writerGrants == nil {
 				continue
 			}

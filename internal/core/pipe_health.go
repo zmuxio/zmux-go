@@ -196,8 +196,6 @@ func (s *Session) commitPipeHealth(p *Pipe, receiveRecord bool) {
 				out.Reason = HealthJoinTimeout
 			case errors.Is(a.failCause, ErrPipeAborted):
 				out.Reason = HealthCanceled
-			case out.Reason == HealthNone && a.draining:
-				out.Reason = HealthPlannedDrain
 			case out.Reason == HealthNone:
 				out.Reason = HealthCarrierError
 			}
@@ -324,8 +322,9 @@ func (s *Session) healthProof(p *Pipe, dir Dir) {
 	}
 }
 
-// ObserveStability requests current-round evidence on a replacement which
-// the host plans to commit. The ordinary PIPE_PING owner schedules the probe.
+// ObserveStability requests current-round evidence on a pipe that a planned
+// move waits for. The ordinary PIPE_PING owner schedules the probe; nothing
+// is asked again while it is unanswered.
 func (s *Session) ObserveStability(id uint64) {
 	p := s.pipe(id)
 	if p == nil || p.mp == nil || p.out == nil {
@@ -340,6 +339,15 @@ func (s *Session) ObserveStability(id uint64) {
 	a.needPing, a.pingSince = true, s.now
 	s.armPathDeadline(p, pathProbe)
 	s.wakeAllWriters()
+}
+
+// ObserveMember requests that evidence for every attachment of a member.
+func (s *Session) ObserveMember(id MemberID) {
+	if m := s.member(id); m != nil {
+		for _, p := range m.pipes {
+			s.ObserveStability(p.id)
+		}
+	}
 }
 
 // ServiceDirections describes confirmed coverage without counting an effective

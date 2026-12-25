@@ -99,6 +99,7 @@ type Session struct {
 	rxPipe         *Pipe   // the pipe of the record being processed
 	published      *logicalMemory
 	sendMemory     *budgetAllowance
+	openMemory     *budgetAllowance // indexes and preambles of local streams
 	*packetQueues
 	readers        readerAccount
 	history        *historyFunding
@@ -383,7 +384,7 @@ func New(cfg Config, now Time) *Session {
 	}
 	s.conn.rx.account = &recvAccount{loanCap: loanCap}
 	if cfg.receiveHold != 0 {
-		rxFloor := int64(cfg.receiveHold - cfg.joinHold - sendWorkingSpace)
+		rxFloor := int64(cfg.receiveHold - cfg.joinHold - sendWorkingSpace - openWorkingSpace)
 		if cfg.joinHold != 0 {
 			rxFloor -= historyFloor
 			s.history = &historyFunding{newBudgetAllowance(cfg.Budget, historyFloor), newBudgetAllowance(cfg.Budget, 0)}
@@ -392,7 +393,8 @@ func New(cfg Config, now Time) *Session {
 		s.conn.rx.account.memory = newBudgetAllowance(cfg.Budget, rxFloor)
 
 		s.conn.rx.account.memory.credit = int64(l.InitialMaxData * receiveCreditCost)
-		s.sendMemory = newBudgetAllowance(cfg.Budget, sendWorkingSpace)
+		s.sendMemory = newSendAllowance(cfg.Budget)
+		s.openMemory = newBudgetAllowance(cfg.Budget, openWorkingSpace)
 		cfg.Budget.mu.Lock()
 		s.readers.floor = int64(cfg.joinHold)
 		cfg.Budget.changeReaders(0, s.readers.floor, s.readers.floor)
@@ -1052,6 +1054,7 @@ func (s *Session) finishClose() {
 	}
 	s.closeReaders()
 	s.sendMemory.close()
+	s.openMemory.close()
 	s.PublishMemory()
 	s.wakeAll()
 }

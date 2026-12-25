@@ -255,10 +255,9 @@ func (w *BudgetWait) remove() {
 }
 
 func (w *BudgetWait) quote() uint64 {
-	b := w.b
 	if a := w.send; a != nil {
 		// Retry immediately to report an impossible unit after a shrink.
-		if impossible(w.minimum, w.fixed, b.Limit()) {
+		if a.impossible(w.minimum, w.fixed) {
 			return 0
 		}
 		return w.need - min(w.need, a.availableTo(a.available.Load(), w))
@@ -332,9 +331,12 @@ func (b *Budget) protected() uint64 {
 		return 0
 	}
 	w := b.waiters.oldestWriter
-	fixed := satAdd(b.bootstrap, b.reserves.slotBytes)
-	fixed -= min(uint64(w.send.floor), b.bootstrap)
-	if !w.bypassed || impossible(w.need, fixed, b.Limit()) {
+	fixed := uint64(math.MaxUint64)
+	if b.reserves.slotBytesHigh == 0 {
+		fixed = satAdd(b.bootstrap, b.reserves.slotBytes)
+		fixed -= min(uint64(w.send.floor), b.bootstrap)
+	}
+	if !w.bypassed || w.send.impossible(w.need, fixed) {
 		return 0
 	}
 	return w.price
@@ -378,7 +380,7 @@ func (b *Budget) signalRelease() {
 			}
 		}
 		w.remove()
-		if !impossible(w.minimum, w.fixed, b.Limit()) {
+		if !w.send.impossible(w.minimum, w.fixed) {
 			if head != w && (w.price > 0 || head.send == w.send) {
 				b.bypass()
 			}
@@ -429,7 +431,8 @@ func (a *budgetAllowance) register(need, minimum, fixed uint64, observe bool) *B
 	} else {
 		b.spare = nil
 	}
-	w.send, w.need, w.minimum, w.fixed, w.observe = a, need, minimum, fixed, observe
+	// Bytes beyond the credit take no turn from work that can finish.
+	w.send, w.need, w.minimum, w.fixed, w.observe = a, need, minimum, fixed, observe || a.kind == beyondCredit
 	b.subscribeLocked(w)
 	b.signalRelease()
 	return w

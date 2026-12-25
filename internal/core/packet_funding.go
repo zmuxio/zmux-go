@@ -9,8 +9,16 @@ const (
 	capsuleCost  = int64(unsafe.Sizeof(capsuleEntry{}) + unsafe.Sizeof(CapsuleWait{}) + unsafe.Sizeof(Buf{}))
 )
 
-func impossible(need, fixed, limit uint64) bool {
-	return limit != UnlimitedBudget && need > limit-min(fixed, limit)
+// impossible reports a need that no independent release can meet under the
+// current limit. The allowance's own workspace is already paid, so what
+// fits in it stays possible even with the budget over its limit. The
+// caller holds the ledger lock.
+func (a *budgetAllowance) impossible(need, fixed uint64) bool {
+	if a.kind == beyondCredit {
+		return false // the peer's credit moves the request to the workspace
+	}
+	limit := a.b.Limit()
+	return limit != UnlimitedBudget && need > max(uint64(a.floor), limit-min(fixed, limit))
 }
 
 // Only the operation's own workspace can serve its request. Closing the
@@ -19,10 +27,7 @@ func (s *Session) fixedBeside(a *budgetAllowance) uint64 {
 	if s.cfg.receiveHold == 0 {
 		return 0
 	}
-	fixed := s.cfg.receiveHold
-	if a == s.sendMemory {
-		fixed -= sendWorkingSpace
-	}
+	fixed := s.cfg.receiveHold - uint64(a.floor)
 	fixed += (s.rem[0].slots + s.rem[1].slots) * s.cfg.slotCost()
 	if b := s.cfg.Budget; b != nil {
 		b.mu.Lock()

@@ -190,8 +190,10 @@ func (s *Session) startDrain(p *Pipe) {
 	}
 	a.draining = true
 	a.drainStart = s.now
+	a.health.reason = HealthPlannedDrain // a stall before has been reported
 	if p.out != nil && a.liveOut() {
 		a.out = OutDraining
+		s.checkLeaving()
 	}
 	s.unsettle(p)
 	if !a.abandonSent && !s.mp.abandonQ.contains(p) {

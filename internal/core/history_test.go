@@ -21,9 +21,7 @@ func TestHistoryPreflight(t *testing.T) {
 	s := admitBudgetSession(t, cfg)
 	b := cfg.Budget
 	held := b.Used()
-	if !b.SetLimit(held) {
-		t.Fatal("freeze")
-	}
+	b.SetLimit(held)
 	var lane, other outLane
 	w := recWriter{retain: true, history: &lane.log, funding: s.history, b: &Batch{}}
 	for i := range fifoPage {
@@ -40,16 +38,20 @@ func TestHistoryPreflight(t *testing.T) {
 		t.Fatal("other path starved")
 	}
 	peak := uint64(historyPageCost + 4*fifoPage*historyEntryCost)
-	if !b.SetLimit(held+peak) || !b.Pressure() || w.historyRoom(fifoPage+1) {
+	b.SetLimit(held + peak)
+	if !b.Pressure() || w.historyRoom(fifoPage+1) {
 		t.Fatal("optional history grew before pressure recovery")
 	}
-	if !b.SetLimit(24<<20) || b.Pressure() {
+	b.SetLimit(24 << 20)
+	if b.Pressure() {
 		t.Fatal("pressure recovery")
 	}
-	if !b.SetLimit(held+peak-1) || w.historyRoom(fifoPage+1) || b.Used() != held {
+	b.SetLimit(held + peak - 1)
+	if w.historyRoom(fifoPage+1) || b.Used() != held {
 		t.Fatal("old remap not covered")
 	}
-	if !b.SetLimit(held+peak) || !w.historyRoom(fifoPage+1) {
+	b.SetLimit(held + peak)
+	if !w.historyRoom(fifoPage + 1) {
 		t.Fatal("exact peak refused")
 	}
 	w.logFrame(frameDesc{kind: dMaxData, val: fifoPage})
@@ -157,7 +159,7 @@ func TestAckStorageBudget(t *testing.T) {
 	send := func() {
 		start := ol.pos
 		ol.pos++
-		a.onSent(p, ol, start, &recWriter{activity: true, anyElic: true, framing: FramingRecords}, Time(ol.pos), aheadSnap{})
+		a.onSent(p, ol, start, &recWriter{activity: true, anyElic: true, framing: FramingRecords}, Time(ol.pos), 0)
 	}
 	send()
 	if b.Used() != ps.sampleSpace.price(0)+ol.activitySpace.price(0) {
@@ -222,16 +224,12 @@ func TestAckPageBursts(t *testing.T) {
 	if b.Used() != paid || s.Memory().LiveUniqueBacking != paid || q.fifoPages == nil {
 		t.Fatal("empty burst lost its funded page")
 	}
-	if !b.SetLimit(paid + 1) {
-		t.Fatal("freeze")
-	}
+	b.SetLimit(paid + 1)
 	push(fifoPage)
 	if q.at(0) != first || a.push(s, q, sample{}) || b.Used() != paid {
 		t.Fatal("page reuse or growth denial")
 	}
-	if !b.SetLimit(1 << 20) {
-		t.Fatal("thaw")
-	}
+	b.SetLimit(1 << 20)
 	push(2 * fifoPage)
 	q.drop(2 * fifoPage)
 	a.settle(s, q)
@@ -280,7 +278,8 @@ func TestAckCursorLifetime(t *testing.T) {
 	}
 	q.drop(q.n)
 	a.settle(s, q)
-	if !b.SetLimit(b.Used()) || !b.Pressure() {
+	b.SetLimit(b.Used())
+	if !b.Pressure() {
 		t.Fatal("expected pressure")
 	}
 	s.SetNow(1)

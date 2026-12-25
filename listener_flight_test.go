@@ -26,9 +26,7 @@ func TestClassifiedReaderUsesNetBudget(t *testing.T) {
 						defer held.Release()
 						extra = receiveFlightSize(nil)
 					}
-					if err := b.SetLimit(b.Used() + extra); err != nil {
-						t.Fatal(err)
-					}
+					b.SetLimit(b.Used() + extra)
 					before := e.server.Stats().Memory.CarrierCommitted
 					x, y := net.Pipe()
 					defer func() { _ = x.Close() }()

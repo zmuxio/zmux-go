@@ -86,7 +86,8 @@ func newWTClient(qc *quic.Conn) *ClientConn {
 	return &ClientConn{conn: c, h3: raw}
 }
 
-// ConnectError reports the final HTTP status of a refused CONNECT.
+// ConnectError reports the final HTTP status of a refused CONNECT. A
+// redirect is a *zmuxhttp.RedirectError instead.
 type ConnectError struct {
 	StatusCode int
 }
@@ -175,6 +176,10 @@ func (c *ClientConn) dial(req *http.Request) (*http.Response, *Session, error) {
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if zmuxhttp.IsRedirect(resp.StatusCode) {
+			return resp, nil, &zmuxhttp.RedirectError{Location: resp.Header.Get("Location"),
+				Reason: "WebTransport follows no redirects", StatusCode: resp.StatusCode}
+		}
 		return resp, nil, &ConnectError{StatusCode: resp.StatusCode}
 	}
 	if !stop() || ctx.Err() != nil {

@@ -72,7 +72,7 @@ func TestIdleWriterKeepsUnconfirmedBytes(t *testing.T) {
 	l := p.out.lanes[0]
 	a := newAckState(s)
 	l.pos = 150
-	a.onSent(p, l, 50, &recWriter{}, 0, aheadSnap{})
+	a.onSent(p, l, 50, &recWriter{}, 0, 0)
 	l.acked = 25
 	if l.segs.fifoPages != nil || cumPoint(p.out, l) != 0 {
 		t.Fatal("bootstrap prefix in send order")

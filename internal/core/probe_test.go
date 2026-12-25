@@ -319,7 +319,7 @@ func TestPassedSuspicionStaysPending(t *testing.T) {
 		t.Fatal("no live inbound pipe in the test session")
 	}
 	late := Time(5 * Second)
-	if got := s.mpNextTimeout(); got > Time(s.tSuspect(a)) {
+	if got := s.mpNextTimeout(); got > Time(s.tSuspect(p)) {
 		t.Fatalf("passed suspicion deadline reported as %v", got)
 	}
 	s.SetNow(late)
@@ -449,7 +449,7 @@ func TestAnswerPingAfterAdvance(t *testing.T) {
 	if a.needPing {
 		t.Fatal("PIPE_PING added to an answer that follows an advance")
 	}
-	a.lastAdvance = s.now.Add(-2 * max(Second, s.tSuspect(a)))
+	a.lastAdvance = s.now.Add(-2 * max(Second, s.tSuspect(p)))
 	s.answerPing(p)
 	if !a.needPing {
 		t.Fatal("no PIPE_PING on a pipe unproven for longer than R_p")

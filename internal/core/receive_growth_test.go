@@ -30,7 +30,8 @@ func TestGrowthFullBudget(t *testing.T) {
 		s := admitBudgetSession(t, cfg)
 		s.exchange = awaitingLocal
 		extra := uint64(window) - s.conn.win
-		if !b.SetLimit(b.Used()+(extra+m)*receiveCreditCost+1) || s.connAllowance() != window {
+		b.SetLimit(b.Used() + (extra+m)*receiveCreditCost + 1)
+		if s.connAllowance() != window {
 			t.Fatal("last quote", s.connAllowance())
 		}
 		if grow {
@@ -80,7 +81,8 @@ func TestGrowthFullBudget(t *testing.T) {
 		// Required work can spend all headroom. Give it enough space
 		// that its refund crosses the recovery threshold.
 		used := b.Used()
-		if !b.SetLimit(2*used) || !b.TryCharge(used) || !b.Pressure() || b.sequence.Load() != 1 ||
+		b.SetLimit(2 * used)
+		if !b.TryCharge(used) || !b.Pressure() || b.sequence.Load() != 1 ||
 			!b.Release(used) || b.Pressure() || b.sequence.Load() != 2 {
 			t.Fatal("required pressure cycle")
 		}
@@ -109,7 +111,8 @@ func TestGrowthSharedTurn(t *testing.T) {
 	peer := admitBudgetSession(t, cfg)
 	initial := a.conn.win
 	base := b.Used()
-	if !b.SetLimit(base+large*receiveCreditCost+1) || a.connAllowance() != initial {
+	b.SetLimit(base + large*receiveCreditCost + 1)
+	if a.connAllowance() != initial {
 		t.Fatal("maximum must include other listener views")
 	}
 	a.applyConnWindow(initial + 1)
@@ -122,10 +125,12 @@ func TestGrowthSharedTurn(t *testing.T) {
 		t.Fatal("partial turnover", b.turns.peak(), peer.conn.rx.account.turn)
 	}
 	// With three positions left, the smaller receiver sets the maximum.
-	if !b.SetLimit(b.Used()+small*receiveCreditCost+2) || budgetReleased(wait) {
+	b.SetLimit(b.Used() + small*receiveCreditCost + 2)
+	if budgetReleased(wait) {
 		t.Fatal("missing strict byte")
 	}
-	if !b.SetLimit(b.Limit()+1) || !budgetReleased(wait) {
+	b.SetLimit(b.Limit() + 1)
+	if !budgetReleased(wait) {
 		t.Fatal("missed price change")
 	}
 	publishReceiveCredit(a)
@@ -136,9 +141,7 @@ func TestGrowthSharedTurn(t *testing.T) {
 	if b.turns.peak() != large*receiveCreditCost {
 		t.Fatal("consumption did not restore turn")
 	}
-	if !b.SetLimit(b.Used() + large*receiveCreditCost + 1) {
-		t.Fatal("limit")
-	}
+	b.SetLimit(b.Used() + large*receiveCreditCost + 1)
 	a.applyConnWindow(initial + 2)
 	wait = a.MemoryWait().Window
 	peer.finishClose()
@@ -200,7 +203,8 @@ func TestGrowthRevalidatePredicate(t *testing.T) {
 	before := s.conn.win
 	s.growConnWindow(before + 1)
 	w, _, ok := s.WindowProposal()
-	if !ok || !b.SetLimit(b.Used()+receiveCreditCost*cfg.Local.MaxRecordSize+2) {
+	b.SetLimit(b.Used() + receiveCreditCost*cfg.Local.MaxRecordSize + 2)
+	if !ok {
 		t.Fatal("quote")
 	}
 	s.ApplyWindowProposal(w, true)
@@ -208,7 +212,8 @@ func TestGrowthRevalidatePredicate(t *testing.T) {
 	if s.conn.win != before || wait == nil || budgetReleased(wait) || b.sequence.Load() != 0 {
 		t.Fatal("stale grant")
 	}
-	if !b.SetLimit(b.Limit()+1) || !budgetReleased(wait) {
+	b.SetLimit(b.Limit() + 1)
+	if !budgetReleased(wait) {
 		t.Fatal("retry")
 	}
 	publishReceiveCredit(s)
@@ -221,13 +226,14 @@ func TestGrowthDispatchHeadroom(t *testing.T) {
 	s, b := openFundingSession(t, 16<<20)
 	w := s.conn.win
 	keep := s.openFunding()
-	if !b.SetLimit(b.Used()+keep+s.cfg.Local.MaxRecordSize*receiveCreditCost+1) || s.connAllowance() != w {
+	b.SetLimit(b.Used() + keep + s.cfg.Local.MaxRecordSize*receiveCreditCost + 1)
+	if s.connAllowance() != w {
 		t.Fatal("unfunded dispatch")
 	}
 	s.applyConnWindow(w + 1)
 	wait := s.MemoryWait().Window
-	s.sendMemory.adjust(-int64(keep))
-	defer s.sendMemory.adjust(int64(keep))
+	s.openMemory.adjust(-int64(keep))
+	defer s.openMemory.adjust(int64(keep))
 	if !budgetReleased(wait) || s.connAllowance() != w+keep/receiveCreditCost {
 		t.Fatal("private capacity release")
 	}
@@ -284,14 +290,16 @@ func TestGrowthCoveredIncrement(t *testing.T) {
 	}
 	defer a.adjust(-live)
 	w, base := s.conn.win, b.Used()
-	if !b.SetLimit(base+cfg.Local.MaxRecordSize*receiveCreditCost+1) || s.connAllowance() != w+1 {
+	b.SetLimit(base + cfg.Local.MaxRecordSize*receiveCreditCost + 1)
+	if s.connAllowance() != w+1 {
 		t.Fatal("zero increment")
 	}
 	s.applyConnWindow(w + 2)
 	if s.conn.win != w+1 || b.Used() != base {
 		t.Fatal("double counted live storage")
 	}
-	if !b.SetLimit(b.Limit()+1) || !budgetReleased(s.MemoryWait().Window) {
+	b.SetLimit(b.Limit() + 1)
+	if !budgetReleased(s.MemoryWait().Window) {
 		t.Fatal("one byte increment")
 	}
 	publishReceiveCredit(s)
@@ -329,9 +337,7 @@ func TestGrowthSecondUnreadTurn(t *testing.T) {
 	s := admitBudgetSession(t, cfg)
 	w, base := s.conn.win, b.Used()
 	const partial = m / 2
-	if !b.SetLimit(b.Used() + (1+m+partial)*receiveCreditCost) {
-		t.Fatal("limit")
-	}
+	b.SetLimit(b.Used() + (1+m+partial)*receiveCreditCost)
 	s.applyConnWindow(w + 1)
 	publishReceiveCredit(s)
 
@@ -352,7 +358,8 @@ func TestGrowthSecondUnreadTurn(t *testing.T) {
 	}
 	s.bufSub(m + partial)
 	// Pressure retires the optional position once outstanding credit allows it.
-	if s.conn.funded != w || b.Used() != base || !b.SetLimit(2*base) || b.sequence.Load() != 2 {
+	b.SetLimit(2 * base)
+	if s.conn.funded != w || b.Used() != base || b.sequence.Load() != 2 {
 		t.Fatal("replacement did not settle", b.Snapshot())
 	}
 }

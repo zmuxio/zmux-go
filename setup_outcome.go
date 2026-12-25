@@ -94,7 +94,8 @@ func (bp *bootstrap) failureOutcome(err, cancelled error) setupOutcome {
 		}
 		return closeOutcome(nil, err)
 	case refusal != nil:
-		return closeOutcome(refusal, err)
+		// The host's answer must not depend on whether an offer was funded.
+		return refuseOutcome(refusal, err)
 	case errors.Is(err, errConfigPanic):
 		return closeOutcome(&closeReason{code: wire.InternalError}, err)
 	case errors.Is(err, ErrMemoryBudget), errors.Is(err, errRefused):
@@ -212,8 +213,9 @@ func (bp *bootstrap) unwind(p PipeIO, o setupOutcome, readDone <-chan struct{}) 
 
 // closeUnowned ends a carrier no session owns. A delivered Reply, a committed
 // standalone write and, for a refusal, a planned one or the standalone
-// record of selected settings are followed by CONNECTION_CLOSE; without
-// any the carrier closes silently.
+// record of selected settings are followed by CONNECTION_CLOSE; without any
+// the carrier closes silently. The host's own refusal can come before the
+// selection and then uses the base settings.
 func (bp *bootstrap) closeUnowned(p PipeIO, o setupOutcome, readDone <-chan struct{}) {
 	var w *parameterWrite
 	switch {
@@ -228,7 +230,7 @@ func (bp *bootstrap) closeUnowned(p PipeIO, o setupOutcome, readDone <-chan stru
 			closePipe(p)
 			return
 		}
-	case o.kind == setupRefuse && bp.phase >= bootSelected:
+	case o.kind == setupRefuse && (bp.phase >= bootSelected || o.close != nil && o.close.app && bp.refusalSettings() == nil):
 		if w = bp.sendStandalone(p); w == nil {
 			closePipe(p)
 			return
@@ -239,7 +241,7 @@ func (bp *bootstrap) closeUnowned(p PipeIO, o setupOutcome, readDone <-chan stru
 	}
 	// A refusal keeps the pending slot until the close and linger finish.
 	// A delayed offer still needs setup's context until submission.
-	if o.kind == setupRefuse && o.close != nil && o.close.code == wire.ConnectionRefused && w.submitted() {
+	if o.kind == setupRefuse && o.close != nil && !o.close.app && o.close.code == wire.ConnectionRefused && w.submitted() {
 		a := bp.owner
 		a.reserve()
 		go func() {

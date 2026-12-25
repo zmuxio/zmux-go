@@ -132,13 +132,7 @@ func (s *Session) write(st *Stream, p []byte, buf *Buf, fin bool, report func(se
 		if s.queueRoom(st) > 0 {
 			// A maximal copy ended on a block boundary. The next
 			// block may now require a larger table.
-			q := &st.snd.q
-			need, minimum := q.copyCost(1)
-			if buf != nil {
-				_, peak, base := q.reserveIndex(buf, uint64(len(p)-taken) <= s.queueRoom(st), false)
-				need, minimum = min(need, peak), min(minimum, base)
-			}
-			err = s.short(s.sendMemory, w, need, minimum)
+			err = s.shortage(st, len(p)-taken, 1, pin{rb: buf}, w)
 		}
 	}
 	st.snd.pending = uint64(len(p) - taken)
@@ -273,9 +267,9 @@ func (s *Session) reserveWritePrefix(st *Stream, maximum, minimum int, contiguou
 		return WritePrefix{}, nil
 	}
 	sp := &st.snd
-	b, tail := sp.q.writableTail()
 	if contiguous {
-		width := tail
+		sp.q.beyond = false // any tail block can take the prefix
+		width := sp.q.tailRoom()
 		if width == 0 {
 			width = int(sp.q.budget.blockPlan().width)
 		}
@@ -288,13 +282,13 @@ func (s *Session) reserveWritePrefix(st *Stream, maximum, minimum int, contiguou
 	var first *block
 	next := &first
 	left := n
-	if b != nil {
+	if b, tail := sp.q.writableTail(); b != nil {
 		b.ref()
 		first, next = b, &b.next
 		left -= min(left, tail)
 	}
 	for left > 0 {
-		b := getReservedBlock(sp.q.budget)
+		b := getReservedBlock(sp.q.payer())
 		*next, next = b, &b.next
 		left -= min(left, int(b.budget.blockPlan().width))
 	}
@@ -428,10 +422,8 @@ func (s *Session) holdCredit(st *Stream) {
 		return
 	}
 	sp.creditHold = &s.conn.creditHeld
-	if id, bound := affinityTargetID(st); bound && s.policyOf(st) == PolicyAffinity {
-		if p := s.pipe(id); p != nil {
-			sp.creditHold = &p.creditHeld
-		}
+	if p := s.boundPipe(st); p != nil && s.policyOf(st) == PolicyAffinity {
+		sp.creditHold = &p.creditHeld
 	}
 	*sp.creditHold++
 }
@@ -492,7 +484,7 @@ func classOf(st *Stream) heldClass {
 // queueRoom gives the candidate one share. Only other directions
 // holding more than the floor compete with it for that share.
 func (s *Session) queueRoom(st *Stream) uint64 {
-	if st.optional().pkt != nil && st.optional().pkt.suffix != nil {
+	if pq := st.optional().pkt; pq != nil && (pq.suffix != nil || pq.headInWorkspace()) {
 		return 0
 	}
 	return s.sharedRoom(st, s.directionRoom(st))
@@ -565,7 +557,7 @@ func (s *Session) WaitWrite(st *Stream) {
 // Register uses the failed plan after arming the local signal. A local
 // wake with no progress may leave the same registration in place.
 func (w *WriteWait) Register(s *Session, st *Stream, old *BudgetWait, observe bool) *BudgetWait {
-	if w.need != 0 && !w.progress && old != nil && old.reprice(w) {
+	if w.need != 0 && !w.progress && old != nil && old.send == w.from && old.reprice(w) {
 		return old
 	}
 	old.Recycle()
@@ -573,7 +565,7 @@ func (w *WriteWait) Register(s *Session, st *Stream, old *BudgetWait, observe bo
 		if !observe {
 			s.endWaitWrite(st)
 		}
-		return s.sendMemory.register(w.need, w.minimum, w.fixed, observe)
+		return w.from.register(w.need, w.minimum, w.fixed, observe)
 	}
 	minimum := max(w.minimum, 1)
 	if !observe {

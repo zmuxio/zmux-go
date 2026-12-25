@@ -139,6 +139,50 @@ func TestAuthorizedJoinCarrierFailure(t *testing.T) {
 	}
 }
 
+// lostReadConn fails its reads with err once lost is closed.
+type lostReadConn struct {
+	net.Conn
+	lost chan struct{}
+	err  error
+}
+
+func (c *lostReadConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	select {
+	case <-c.lost:
+		return 0, c.err
+	default:
+		return n, err
+	}
+}
+
+func TestLostUnconfirmedJoinKeepsCause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reports := make(chan error, 2)
+		cfg := mpConfig()
+		cfg.Hooks.JoinReport = func(_ *Conn, r JoinReport) { reports <- r.Err }
+		e := newMemMPEnv(t, cfg, mpConfig())
+		gate := make(chan struct{})
+		defer close(gate)
+		n, err := e.dial(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		lost := &lostReadConn{Conn: holdLaterWrites(n, gate), lost: make(chan struct{}), err: &net.OpError{Op: "read", Err: errors.New("lost")}}
+		p, err := e.client.AddPipe(t.Context(), NetPipe(lost), PipeOptions{ReturnOnReply: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(lost.lost)
+		_ = n.Close()
+		<-p.Done()
+		report := <-reports
+		if !errors.Is(report, ErrPipeGone) || !errors.Is(report, lost.err) {
+			t.Errorf("JoinReport %v, want a gone pipe with its carrier's error", report)
+		}
+	})
+}
+
 // preparePipe samples the carrier after ReadConfirm and before publication.
 type delayedAttachConn struct {
 	net.Conn

@@ -49,15 +49,14 @@ func Adapter(t *testing.T, client, server zmux.PipeIO) {
 	}
 	synctest.Wait()
 	initial := b.Used()
-	if err = b.SetLimit(initial); err != nil {
-		t.Fatal(err)
-	}
+	b.SetLimit(initial)
 	// No other owner can release a byte. Sleeping here is self-dependence.
 	if err = c.SendDatagramWait(ctx, []byte("never"), zmux.DatagramSendOptions{}); !errors.Is(err, zmux.ErrMemoryBudget) {
 		t.Fatal("impossible", err, initial, b.Snapshot())
 	}
 	const spare = 4096
-	if err = b.SetLimit(initial + spare); err != nil || !listener.Adapter().ChargeMemory(spare) {
+	b.SetLimit(initial + spare)
+	if !listener.Adapter().ChargeMemory(spare) {
 		t.Fatal("competing allocation", err)
 	}
 	start := func(ctx context.Context, p string) <-chan error {

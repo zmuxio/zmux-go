@@ -104,7 +104,8 @@ func TestPressureReclaimsSparePages(t *testing.T) {
 		q.push(st)
 	}
 	q.drop(3 * fifoPage)
-	if !s.cfg.Budget.SetLimit(1) || s.cfg.Budget.Pressure() || !s.cfg.Budget.TryCharge(1) || !s.cfg.Budget.Pressure() {
+	s.cfg.Budget.SetLimit(1)
+	if s.cfg.Budget.Pressure() || !s.cfg.Budget.TryCharge(1) || !s.cfg.Budget.Pressure() {
 		t.Fatal("pressure requires actual exhaustion")
 	}
 	defer s.cfg.Budget.Release(1)

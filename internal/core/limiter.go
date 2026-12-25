@@ -450,6 +450,14 @@ func (l *limiter) roundEnded(e *rateEst, srtt Duration, p *limParams, aTime Dura
 	}
 }
 
+// idle leaves out of the spans of maybeProbe a time d until now with nothing
+// in flight. It took no sample, so it does not show that the base rose, and a
+// probe would hold the first data after it to a fraction of the rate.
+func (l *limiter) idle(now Time, d Duration) {
+	l.nearAt = min(now, l.nearAt.Add(d))
+	l.explainedAt = min(now, l.explainedAt.Add(d))
+}
+
 func (l *limiter) maybeProbe(now Time, ev *limAck, srtt Duration) {
 	base := l.baseOr(srtt)
 	far := now.Sub(l.nearAt) >= baseSpan

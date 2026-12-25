@@ -30,7 +30,7 @@ func TestRateIgnoresControlSentWhileHeld(t *testing.T) {
 			start := ol.pos
 			ol.pos += n
 			w := recWriter{b: &Batch{recs: []recMark{rec}}, anyElic: true, framing: FramingRecords}
-			a.onSent(p, ol, start, &w, at, aheadSnap{})
+			a.onSent(p, ol, start, &w, at, 0)
 			e.blocked() // more data waits for the limiter
 		}
 		ack := func(at Time) {

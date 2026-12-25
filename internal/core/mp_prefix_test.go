@@ -106,7 +106,7 @@ func (x prefixReplay) proveAlternative() {
 	*p.mp.quality = pathQuality{}
 	observePath(s, p, 100*Millisecond, 2e6)
 	p.mp.measuredGen = p.mp.health.send.generation
-	p.mp.deliveryAt, p.mp.deliveryGen, p.mp.deliveryCost = s.now, p.mp.measuredGen, s.stallCost(p.mp)
+	p.mp.deliveryAt, p.mp.deliveryGen, p.mp.deliveryCost = s.now, p.mp.measuredGen, s.provenCost(p)
 	s.pathRTTChanged(p, true)
 	s.armPathDeadline(p, pathStall)
 }
@@ -597,12 +597,12 @@ func TestPrefixRepairLaneCountTracksOriginalsAndNativeLoss(t *testing.T) {
 		t.Fatal("second handoff did not register an original")
 	}
 	s.reinjectPipe(x.source)
-	if ol.prefixCount != 0 {
-		t.Fatal("native reinjection did not retire the lane's speculative originals")
+	if ol.prefixCount == 0 {
+		t.Fatal("a suspicion ended the tracking of an original that is still in flight")
 	}
 	x.ackOriginal()
-	if ol.prefixCount != 0 {
-		t.Fatal("late ACK retired the same original twice")
+	if ol.prefixCount != 0 || s.mp.prefixFirst != nil {
+		t.Fatal("late ACK did not retire the original")
 	}
 }
 
@@ -665,16 +665,16 @@ func TestPrefixRepairCanRetrySameRangeAfterLostEligibility(t *testing.T) {
 	}
 }
 
-func TestPrefixRepairDrainingSourceWaitsForPipeState(t *testing.T) {
+func TestPrefixRepairSuspectSourceWaitsForPipeState(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{1}, 256))
 	expired := s.mp.prefixAt
-	x.source.mp.out = OutDraining
+	x.source.mp.out = OutSuspect
 	s.SetNow(expired)
 	s.prefixTimers(expired, true)
 	if s.mp.prefixWaiting || !s.mp.prefixStateWaiting {
-		t.Fatal("draining source did not park specifically on pipe state")
+		t.Fatal("suspect source did not park specifically on pipe state")
 	}
 
 	b := GetBatch()

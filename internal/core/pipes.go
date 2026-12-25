@@ -215,6 +215,7 @@ type outDir struct {
 	lo          *laneOut // nil unless the carrier offers additional lanes
 	lanes       []*outLane
 	tierWaiters []*outLane
+	tookAt      Time // when a lane's carrier last took bytes
 	q           *pipeQuality
 	snd         pipeSend
 	records     uint64 // records written
@@ -398,7 +399,9 @@ func (s *Session) SetWritable(pipe, lane uint64, writable bool, now Time) {
 		}
 	}
 	s.wakePrefix()
-	if !writable && !ol.writing {
+	if writable {
+		p.out.tookAt = now
+	} else if !ol.writing {
 		ol.stallAt = now
 	}
 	if s.ack != nil {

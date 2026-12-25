@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -99,6 +100,14 @@ func TestTimerReadsReplyAfterPause(t *testing.T) {
 	}
 	if _, err := c.AcceptBi(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	// Back in its read, the reader has run the verdict and rearmed the timer.
+	for !lockedValue(c, func() bool {
+		pd := c.pipes.bootstrap
+		_, decoding := pd.wire.Position()
+		return !c.timerOwed && pd.reading.Load() && !decoding
+	}) {
+		runtime.Gosched()
 	}
 	// This time the socket is empty. No extra tick or grace is needed.
 	clk.Advance(cfg.Timeouts.MaxIdleTimeout)
@@ -205,8 +214,11 @@ func (c *timerTLSWire) Read(b []byte) (int, error) {
 }
 
 func TestTimerLayeredInput(t *testing.T) {
-	for _, kind := range []string{"tls", "seal"} {
-		for _, stage := range []string{"wire", "decode", "partial"} {
+	for _, kind := range []string{"tcp", "tls", "seal"} {
+		for _, stage := range []string{"wire", "decode", "partial", "queued", "callback"} {
+			if kind == "tcp" && stage == "decode" {
+				continue
+			}
 			t.Run(kind+"/"+stage, func(t *testing.T) { timerLayeredInput(t, kind, stage) })
 		}
 	}
@@ -268,6 +280,7 @@ func timerLayeredInput(t *testing.T, kind, stage string) {
 	if kind == "seal" {
 		pipe = SealRecords(pipe, tagSealer{}, pause, RecordSealed, nil)
 	}
+	sent := 0
 	send := func(body []byte) {
 		if kind == "seal" {
 			body = append([]byte{0, byte(len(body) + sealTag)}, append(body, make([]byte, sealTag)...)...)
@@ -276,6 +289,10 @@ func timerLayeredInput(t *testing.T, kind, stage string) {
 		}
 		if _, err := b.Write(body); err != nil {
 			t.Fatal(err)
+		}
+		sent += len(body)
+		if kind == "tls" {
+			sent += 5 + 1 + 16 // header, content type, tag
 		}
 	}
 	send(wire.AppendTransportParams(nil, nil))
@@ -330,12 +347,36 @@ func timerLayeredInput(t *testing.T, kind, stage string) {
 		<-pause.paused
 	}
 	partial := stage == "partial" || stage == "refill"
-	if partial {
+	stream := append(wire.AppendStreamHeader(nil, 1, 0, 1, true, false), 'x')
+	switch {
+	case stage == "queued" || stage == "callback":
+		// More than the reader takes at once: the stream comes with its
+		// last read, or, to a callback that blocks, with its first.
+		sent = 0
+		if stage == "callback" {
+			unblock := make(chan struct{})
+			defer close(unblock)
+			sig := core.NewSignal()
+			hook := func() { sig.Hook.Store(nil); <-unblock }
+			sig.Hook.Store(&hook)
+			c.locked(func() { c.s.WaitAccept(true, sig) })
+			send(stream)
+		}
+		for i := range 2 * core.RecvIdleSize / 4 {
+			send(wire.AppendPing(nil, false, uint64(2+i)))
+		}
+		if stage == "queued" {
+			send(stream)
+		}
+		for tcpQueued(tcp) < sent {
+			runtime.Gosched()
+		}
+	case partial:
 		if _, err := wirePeer.Write([]byte{0}); err != nil {
 			t.Fatal(err)
 		}
-	} else {
-		send(append(wire.AppendStreamHeader(nil, 1, 0, 1, true, false), 'x'))
+	default:
+		send(stream)
 	}
 	if stage == "decode" {
 		<-pause.paused
@@ -346,14 +387,16 @@ func timerLayeredInput(t *testing.T, kind, stage string) {
 		waitTimerWire(t, raw, 1)
 	}
 	judged := make(chan bool, 1)
+	var end uint64
 	c.locked(func() {
 		c.timerVerdictLocked(func() {
 			_, accepted := c.s.TryAccept(true)
-			if stage == "refill" && tcpQueued(tcp) != 1 {
+			if c.pipes.bootstrap.wireEnd > end {
 				t.Error("a later send extended the cut")
 			}
 			judged <- accepted
 		})
+		end = c.pipes.bootstrap.wireEnd
 	})
 	if !lockedValue(c, func() bool { return c.timerOwed && c.pipes.bootstrap.readHeld }) {
 		t.Fatal("verdict passed the stalled decoder")
@@ -403,4 +446,72 @@ func TestDecoderTCPViews(t *testing.T) {
 	if _, err := b.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("half-close: %v", err)
 	}
+}
+
+// lockedReadConn holds a lock in Read that Close takes, as a carrier over a
+// request body does.
+type lockedReadConn struct {
+	*net.TCPConn
+	input carrierio.Input
+	mu    sync.Mutex
+}
+
+func (c *lockedReadConn) CarrierInput() *carrierio.Input { return &c.input }
+
+func (c *lockedReadConn) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.input.Read(c.TCPConn, b)
+}
+
+func (c *lockedReadConn) Close() error {
+	err := c.TCPConn.Close()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return err
+}
+
+// The read that ends the wait for a verdict may be what lets the session
+// end, and its end closes the carrier of that read.
+func TestTimerVerdictClosesReadingCarrier(t *testing.T) {
+	clk := timeshim.NewFake(time.Now())
+	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(clk)}, Timeouts: Timeouts{MaxIdleTimeout: time.Minute}}
+	cfg.Scheduling.Liveness.KeepAlivePeriod = -1
+	a, b := tcpPair(t)
+	defer func() { _ = b.Close() }()
+	tcp := a.(*net.TCPConn)
+	send := func(body []byte) {
+		if _, err := b.Write(append([]byte{byte(len(body))}, body...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(wire.AppendTransportParams(nil, nil))
+	c, err := Start(t.Context(), NetPipe(&lockedReadConn{TCPConn: tcp, input: carrierio.Input{TCP: tcp}}), RoleClient, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	hook := func(conn *Conn, _ uint64, _ int) {
+		if conn == c {
+			once.Do(func() { close(held); <-resume })
+		}
+	}
+	testHookInputAnnounced.Store(&hook)
+	defer testHookInputAnnounced.Store(nil)
+	send(append(wire.AppendStreamHeader(nil, 1, 0, 1, true, false), 'x'))
+	<-held
+	clk.Advance(cfg.Timeouts.MaxIdleTimeout)
+	if !lockedValue(c, func() bool { return c.timerOwed && c.pipes.bootstrap.readHeld }) {
+		t.Fatal("the verdict did not wait for the reader")
+	}
+	c.Abort(0, "")
+	_ = tcp.Close()
+	clk.Advance(time.Minute) // past the time to deliver the close
+	close(resume)
+	for !lockedValue(c, func() bool { return c.closing }) {
+		runtime.Gosched()
+	}
+	clk.Advance(time.Minute) // and to release the carrier
+	waitDone(t, c)
 }

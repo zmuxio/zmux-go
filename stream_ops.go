@@ -209,6 +209,23 @@ func (h *handle) readLoan(ctx context.Context, limit int) (view core.Span, err e
 	return view, err
 }
 
+// readSpan is readLoan that copies when the loans are used up, so that
+// views held elsewhere cannot stop this reader. It reports a loaned view.
+func (h *handle) readSpan(limit int) (core.Span, bool, error) {
+	v, err := h.readLoan(context.Background(), limit)
+	if !errors.Is(err, ErrReceiveLoanLimit) {
+		return v, true, err
+	}
+	limit = min(limit, core.RecvBlockSize)
+	b := core.GetRecvBuf(limit)
+	n, err := h.read(b.B[:limit])
+	if n == 0 {
+		b.Unref()
+		return core.Span{}, false, err
+	}
+	return b.Span(0, n), false, err
+}
+
 func (h *handle) writeChunk(ctx context.Context, ch Chunk) error {
 	buf := ch.take()
 	if buf != nil {
@@ -301,15 +318,19 @@ func (h *handle) waitDatagram(ctx context.Context, read func() bool) error {
 	return err
 }
 
-// writeTo copies the stream to w without an intermediate buffer.
+// writeTo copies the stream to w, from the receive buffers if they can be lent.
 func (h *handle) writeTo(w io.Writer) (int64, error) {
 	var n int64
 	for {
-		view, err := h.readLoan(context.Background(), 1<<20)
+		view, loaned, err := h.readSpan(1 << 20)
 		data := view.Bytes()
 		if len(data) > 0 {
 			m, werr := func() (int, error) {
-				defer view.Buf.ReturnView()
+				if loaned {
+					defer view.Buf.ReturnView()
+				} else {
+					defer view.Buf.Unref()
+				}
 				return w.Write(data)
 			}()
 			n += int64(m)

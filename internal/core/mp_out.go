@@ -473,7 +473,7 @@ func (s *Session) primaryAckSent(p *Pipe) {
 // answer each other however long an exchange takes.
 func (s *Session) idleFor(p *Pipe) bool {
 	a := p.mp
-	return !a.needPing && s.now.Sub(max(a.lastElicit, a.liveAt, a.lastAdvance)) > max(Second, s.tSuspect(a))
+	return !a.needPing && s.now.Sub(max(a.lastElicit, a.liveAt, a.lastAdvance)) > max(Second, s.tSuspect(p))
 }
 
 // answerPing adds a PIPE_PING to the answer that p carries when p has been
@@ -571,13 +571,12 @@ func (s *Session) anyStreamOn(p *Pipe, ol *outLane) bool {
 }
 
 // mpAfterBatch accounts a produced batch on a pipe of a multipath session.
-func (s *Session) mpAfterBatch(w *recWriter, p *Pipe, ol *outLane, start uint64, ahead aheadSnap) {
+func (s *Session) mpAfterBatch(w *recWriter, p *Pipe, ol *outLane, start, ahead uint64) {
 	a := p.mp
-	s.retainBatch(w, ol, start, ahead.bytes)
+	s.retainBatch(w, ol, start, ahead)
 	if w.anyElic {
 		if !a.unacked {
 			a.unacked, a.oldestAt = true, s.now
-			s.setAhead(p, ahead)
 		}
 		a.lastElicit = s.now
 	}

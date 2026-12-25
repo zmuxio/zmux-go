@@ -15,6 +15,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/zmuxio/zmux-go/zmuxhttp"
 )
 
 func draft16Server(t *testing.T, config *quic.Config, handler func(*Server, http.ResponseWriter, *http.Request)) (*Transport, string) {
@@ -307,6 +308,9 @@ func TestDraft16ConnectStatus(t *testing.T) {
 			defer cancel()
 			tr, u := draft16Server(t, nil, func(_ *Server, w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusEarlyHints)
+				if status == http.StatusFound {
+					w.Header().Set("Location", "https://other.example/wt")
+				}
 				w.WriteHeader(status)
 			})
 			session, err := Dial(ctx, tr, u, nil, nil)
@@ -315,6 +319,10 @@ func TestDraft16ConnectStatus(t *testing.T) {
 					t.Fatalf("2xx CONNECT: %v", err)
 				}
 				_ = session.CloseWithError(0, "")
+			} else if status == http.StatusFound {
+				if e, ok := errors.AsType[*zmuxhttp.RedirectError](err); !ok || e.StatusCode != status || e.Location != "https://other.example/wt" || session != nil {
+					t.Fatalf("CONNECT returned %v, want the redirect", err)
+				}
 			} else if e, ok := errors.AsType[*ConnectError](err); !ok || e.StatusCode != status || session != nil {
 				t.Fatalf("CONNECT returned %v, want %d", err, status)
 			}

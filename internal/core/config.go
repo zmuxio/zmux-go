@@ -94,6 +94,7 @@ type sessionSettings struct {
 	StreamWindowCap   uint64   // 0 = auto (64 MiB floor + budget)
 	ConnWindowCap     uint64   // 0 = auto (96 MiB floor + budget)
 	LatencyBudget     Duration // B of auto-tuning
+	offerHold         uint64   // part of Budget.offers until the carrier is identified
 	receiveHold       uint64   // physical commitment taken before publishing Local.InitialMaxData
 	SendBuffer        uint64
 	DgramWindow       int

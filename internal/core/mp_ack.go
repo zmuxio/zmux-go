@@ -65,13 +65,11 @@ func (s *Session) mpAdvanced(p *Pipe, ol *outLane, ps *pipeSend, now Time, deliv
 	a.lastAdvance = now
 	if ps.samples.n == 0 && ps.cum >= ps.elicitEnd {
 		a.unacked = false
-		s.setAhead(p, aheadSnap{})
 	} else if ps.samples.n != 0 {
 		a.unacked, a.oldestAt = true, ps.samples.at(0).sent
-		s.setAhead(p, ps.samples.at(0).ahead)
 	}
 	if delivered && a.health.send.running {
-		a.deliveryAt, a.deliveryGen, a.deliveryCost = now, a.health.send.generation, s.stallCost(a)
+		a.deliveryAt, a.deliveryGen, a.deliveryCost = now, a.health.send.generation, s.provenCost(p)
 	}
 	if a.out == OutSuspect {
 		a.recoveryAcked = true
@@ -94,10 +92,11 @@ func (s *Session) tryRecoverPipe(p *Pipe) {
 	if a.out != OutSuspect || !a.recoveryAcked || p.out.lanes[0].stalled() {
 		return
 	}
-	if _, stalled := s.writeStall(p); stalled {
+	if _, _, stalled := s.writeStall(p); stalled {
 		return
 	}
 	a.out = OutActive
+	a.health.reason = HealthNone
 	s.restoreRetained(p)
 	s.startProbation(p)
 	s.emitPipeState(p)

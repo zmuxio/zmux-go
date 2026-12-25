@@ -14,7 +14,8 @@ type prefixScheduler struct {
 // prefixRepair accounts for one stream's anticipatory copy. Pending bytes
 // are in resend and sent bytes are in the ordinary carrier retention log.
 type prefixRepair struct {
-	source *Pipe
+	source *Pipe // nil: a direction leaves slow pipes (leaveSlow)
+	target *Pipe // of a direction that leaves slow pipes
 	anchor Time
 	lo, hi uint64
 	sent   uint64 // end of the portion already passed to a carrier
@@ -218,7 +219,7 @@ func (s *Session) reservePrefixCredit(n uint64) bool {
 }
 
 func (s *Session) wakePrefix() {
-	if s.mp != nil && s.mp.clock.activeOut > 1 && s.mp.prefixScheduler != nil && s.mp.prefixWaiting && s.state < StateClosing {
+	if s.mp != nil && len(s.pipes) > 1 && s.mp.prefixScheduler != nil && s.mp.prefixWaiting && s.state < StateClosing {
 		s.checkPrefixAt(maxT(1, s.now))
 		s.mp.prefixWaiting = false
 	}
@@ -228,6 +229,13 @@ func (s *Session) wakePrefixOnPipeState() {
 	if s.mp != nil && s.mp.prefixScheduler != nil && s.mp.prefixStateWaiting && s.state < StateClosing {
 		s.checkPrefixAt(maxT(1, s.now))
 		s.mp.prefixStateWaiting = false
+	}
+}
+
+// checkLeaving has the directions looked at that leave a pipe (leaveSlow).
+func (s *Session) checkLeaving() {
+	if s.mp.prefixScheduler != nil {
+		s.checkPrefixAt(maxT(1, s.now))
 	}
 }
 
@@ -302,6 +310,101 @@ func (s *Session) prefixTarget(g *gate, source *Pipe, anchor Time, n uint64) (*P
 	return best, repairAt, eligible
 }
 
+// copyTarget is the pipe that takes the copies of a direction which leaves
+// slow pipes: the one it is bound for, the fastest under a policy that
+// spreads, nil while there is none usable.
+func (s *Session) copyTarget(g *gate, st *Stream) *Pipe {
+	if g == nil {
+		return nil
+	}
+	if s.policyOf(st) != PolicyAffinity {
+		var best *Pipe
+		for _, q := range g.pipes {
+			if g.tierOf(q) > g.last {
+				continue
+			}
+			if best == nil || s.bindingRate(q) > s.bindingRate(best) ||
+				s.bindingRate(q) == s.bindingRate(best) && q.id < best.id {
+				best = q
+			}
+		}
+		return best
+	}
+	if q := s.boundPipe(st); q != nil && g.usable(s, q) {
+		return q
+	}
+	return nil
+}
+
+// repairTarget is where the next n bytes of a direction's repair go. Copies
+// made to leave slow pipes keep the pipe they were chosen for: another one
+// may carry the originals.
+func (s *Session) repairTarget(d *decision, st *Stream, n uint64) (*Pipe, bool) {
+	r := &st.snd.mps.repair
+	if r.source == nil {
+		if q := r.target; q != nil && d.g != nil && d.g.usable(s, q) {
+			return q, true
+		}
+		return nil, false
+	}
+	p, _, eligible := s.prefixTarget(d.g, r.source, r.anchor, n)
+	return p, eligible
+}
+
+// leaveSlow lets a direction bound for q leave the pipes that q is much
+// faster than at once: what they still hold of it and q would deliver
+// earlier goes out once more, on q, and its new data follows. Nothing leaves
+// q itself, which is no faster than it is. A policy that spreads uses slow
+// pipes on purpose: a direction leaves them only while its credit lets it
+// send no whole chunk, nor all the new data it has.
+func (s *Session) leaveSlow(g *gate, st *Stream) {
+	m := st.snd.mps
+	q := s.copyTarget(g, st)
+	if q == nil || m.resend.len() != 0 {
+		return
+	}
+	if s.policyOf(st) != PolicyAffinity {
+		credit := min(st.snd.maxData-min(st.snd.sent, st.snd.maxData), s.conn.sendMax-min(s.conn.sent, s.conn.sendMax))
+		if n := min(st.unsent(), uint64(s.cfg.SpreadChunk)); n != 0 && credit >= n {
+			return
+		}
+	}
+	fast := s.bindingRate(q)
+	first := s.backlog(q)/fast + float64(q.mp.rtt.min)/2e9
+	var run rng // one run at a time of what was not sent twice yet
+	for r := m.prefix.first; r != nil; r = r.next {
+		p := r.source
+		if p.mp.out != OutActive && p.mp.out != OutDraining || s.replicated(st, r.d.off, r.d.off+r.d.n) {
+			continue
+		}
+		slow := s.bindingRate(p)
+		if fast <= 2*slow || float64(r.order-min(r.order, p.out.snd.cum))/slow <= first+float64(p.mp.rtt.min)/2e9 {
+			continue
+		}
+		m.acked.gaps(r.d.off, r.d.off+r.d.n, func(lo, hi uint64) {
+			m.oppSent.gaps(lo, hi, func(lo, hi uint64) {
+				switch run.hi {
+				case 0:
+					run = rng{lo, hi}
+				case lo:
+					run.hi = hi
+				}
+			})
+		})
+	}
+	if run.hi != 0 {
+		if m.repair.hi == 0 {
+			m.repair.lo = run.lo
+		}
+		m.repair.source, m.repair.target, m.repair.sent, m.repair.hi = nil, q, run.lo, run.hi
+		n := m.resend.add(run.lo, run.hi)
+		s.mp.prefixPending += n
+		s.mp.prefixBytes += n
+		s.sched.reinstate(st)
+		s.wakeAllWriters()
+	}
+}
+
 // prefixTimers considers only the first outstanding original of each stream.
 // ACKs directly advance that stream's index as its contiguous prefix changes.
 func (s *Session) prefixTimers(now Time, apply bool) Time {
@@ -334,21 +437,27 @@ func (s *Session) prefixTimersExamined(now Time, apply bool, examined *int) Time
 		if r == nil {
 			continue
 		}
-		if lo < r.d.off || ms.oppSent.covered(lo, lo+1) != 0 {
-			continue // only ACK progress can expose a new prefix
+		if !built {
+			g, built = s.buildGate(&m.prefixGate), true
+			s.refreshBindings(g)
+			m.prefixAt, m.prefixWaiting = 0, false
+			limit := s.copyBound()
+			room = limit - min64(limit, s.copiesOutstanding())
 		}
+		s.leaveSlow(g, st)
 		if p.mp.out != OutActive || !p.mp.peerAttached(p.id) {
 			m.prefixStateWaiting = true
+			m.prefixWaiting = m.prefixWaiting || p.mp.out == OutDraining // leaveSlow may have more
+			continue
+		}
+		if lo < r.d.off || ms.oppSent.covered(lo, lo+1) != 0 {
+			// Only ACK progress can expose a new prefix.
+			m.prefixWaiting = m.prefixWaiting || ms.repair.hi != 0
 			continue
 		}
 		if ms.repair.hi != 0 || ms.resend.len() != 0 {
 			m.prefixWaiting = true
 			continue
-		}
-		if !built {
-			g, built = s.buildGate(&m.prefixGate), true
-			limit := s.copyBound()
-			room = limit - min64(limit, s.copiesOutstanding())
 		}
 		capEnd := lo + uint64(s.cfg.SpreadChunk)
 		hi := r.d.off + r.d.n
@@ -388,12 +497,7 @@ func (s *Session) queuePrefixRepair(source *Pipe, anchor Time, st *Stream, lo, n
 	if n == 0 || lo == 0 && n < sp.preLen {
 		return false
 	}
-	for _, existing := range s.mp.copies {
-		if existing.st == st && existing.off < lo+n && existing.end > lo && s.copyLeft(existing) != 0 {
-			return false
-		}
-	}
-	if !s.reservePrefixCredit(n) {
+	if s.replicated(st, lo, lo+n) || !s.reservePrefixCredit(n) {
 		return false
 	}
 	ms.repair = prefixRepair{source: source, anchor: anchor, lo: lo, hi: lo + n, sent: lo}

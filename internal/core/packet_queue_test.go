@@ -229,9 +229,7 @@ func TestSpliceCapsulesWaitForWholeGroup(t *testing.T) {
 	}
 	defer s.sendMemory.adjust(-sendWorkingSpace)
 	start := b.Used()
-	if !b.SetLimit(start + 4096) {
-		t.Fatal("limit")
-	}
+	b.SetLimit(start + 4096)
 	var wait *BudgetWait
 	r := DatagramRequest{Stream: st, Representation: CapsuleOnly, PacketMax: 1000, Funding: &wait}
 	members := []SpliceCapsuleMember{{Payload: []byte("a")}, {Payload: []byte("b")}}

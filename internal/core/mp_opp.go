@@ -9,7 +9,6 @@ func (s *Session) penalize(p *Pipe) {
 	}
 	a.penalized = true
 	s.relativeStallChanged()
-	s.wakePrefix()
 	s.pathStats().Penalties++
 	a.penaltyEnd = p.out.snd.so
 	e := &p.out.snd.re
@@ -23,6 +22,7 @@ func (s *Session) penalize(p *Pipe) {
 	s.syncPipeHealth(p)
 	s.capacityChanged()
 	s.checkTakeover()
+	s.checkLeaving()
 }
 
 // penaltyAcked ends an episode once everything sent on p is acknowledged.

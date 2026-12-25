@@ -409,9 +409,7 @@ func TestBootstrapReceiveRefusal(t *testing.T) {
 			t.Fatal(err)
 		}
 		readParamsRecord(t, a)
-		if err := l.cfg.MemoryBudget.SetLimit(l.cfg.MemoryBudget.Used()); err != nil {
-			t.Fatal(err)
-		}
+		l.cfg.MemoryBudget.SetLimit(l.cfg.MemoryBudget.Used())
 		done := make(chan error, 1)
 		go func() { done <- l.startSession(t.Context(), wait.pipe, nil, nil, wait) }()
 		got, err := io.ReadAll(a)

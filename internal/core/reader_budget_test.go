@@ -24,9 +24,7 @@ func TestReaderFlightTransfers(t *testing.T) {
 	}
 	s, peer := session(), session()
 	base := shared.Used()
-	if !shared.SetLimit(base) {
-		t.Fatal("setting funding limit")
-	}
+	shared.SetLimit(base)
 	check := func(used, live, working uint64) {
 		t.Helper()
 		m := shared.Snapshot()

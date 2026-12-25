@@ -89,7 +89,6 @@ func (t *pipeDrivers) all(yield func(uint64, *pipeDrv) bool) {
 // closed through hc (lane 0) or their laneOut exactly once each.
 type pipeDrv struct {
 	// Only the active lane-zero read may join a deadline's input cut.
-	readTCP   *net.TCPConn
 	wire      *carrierio.Input
 	wireEnd   uint64
 	wireRaced bool
@@ -554,8 +553,11 @@ func (c *Conn) startReaderLocked(pd *pipeDrv, held *core.ReaderFlight) {
 		return
 	}
 	r := unprefixed(pd.hc.io.R)
-	pd.readTCP, _ = r.(*net.TCPConn)
-	pd.wire = carrierio.InputOf(r)
+	if tcp, ok := r.(*net.TCPConn); ok {
+		pd.wire = &carrierio.Input{TCP: tcp}
+	} else {
+		pd.wire = carrierio.InputOf(r)
+	}
 	flight := held.Take()
 	c.side.add()
 	pd.gs.add()
@@ -897,6 +899,11 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 	first := true
 	var br byteReadState
 	defer br.release()
+	if lane == 0 {
+		if _, ok := unprefixed(r).(*net.TCPConn); ok {
+			br.regular.wire = pd.wire
+		}
+	}
 	var record ReceivedMessage
 	defer record.Release()
 	reads := 0
@@ -951,7 +958,7 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 		hsFailed := err != nil && pd.id == 0 && lane == 0 && carrierHandshakeIncomplete(pd.hc.io.pipe())
 		consumed, dead := 0, false
 		slot := c.announceInput()
-		if lane == 0 {
+		if lane == 0 && pd.wire == nil {
 			pd.reading.Store(false)
 		}
 		interopInputAnnounced(c, pd.id, input.Len())
@@ -1024,7 +1031,13 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 				}
 			}
 			if lane == 0 {
-				c.releaseReadLocked(pd)
+				// What the socket held at the cut may take more reads.
+				pd.reading.Store(false)
+				if pd.wire == nil || err != nil || release != nil {
+					c.releaseReadLocked(pd)
+				} else if pd.readHeld {
+					c.heldReader = pd
+				}
 			}
 			applied = true
 			c.inputAppliedLocked(slot)
@@ -1045,7 +1058,11 @@ func (c *Conn) readLoop(pd *pipeDrv, lane uint64, r io.Reader, closeRead func(),
 		if dead {
 			return
 		}
-		c.passDatagrams()
+		if lane == 0 {
+			c.passDatagrams(pd)
+		} else {
+			c.passDatagrams(nil)
+		}
 		if err != nil {
 			if lane == 0 {
 				closeRead()

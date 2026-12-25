@@ -1,8 +1,10 @@
 package zmux
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"time"
 
@@ -672,6 +674,14 @@ func (e *eventQueue) foldRetired(id uint64, failed bool) {
 	}
 }
 
+// pipeGone is ErrPipeGone with the cause, when there is one.
+func pipeGone(cause error) error {
+	if cause == nil || errors.Is(cause, ErrPipeGone) {
+		return cmp.Or(cause, ErrPipeGone)
+	}
+	return fmt.Errorf("%w: %w", ErrPipeGone, cause)
+}
+
 // endPipeLocked records how pipe id ended and releases its waiters.
 func (c *Conn) endPipeLocked(id uint64, failed bool, cause error) {
 	pd := c.pipes.get(id)
@@ -689,7 +699,7 @@ func (c *Conn) endPipeLocked(id uint64, failed bool, cause error) {
 		e.err = cause
 	}
 	if e.join != nil {
-		_ = e.join.settleLocked(ErrPipeGone)
+		_ = e.join.settleLocked(pipeGone(cause))
 	}
 	e.firstRTT.end(cause)
 	pd.accountSegment.retire()
@@ -742,7 +752,7 @@ func (c *Conn) drainEventsLocked() bool {
 					_ = pd.end.join.settleLocked(ErrJoinRefused)
 				case e.Dir == core.DirOut && (e.OutState == core.OutFailed || e.OutState == core.OutClosed || e.OutState == core.OutDraining),
 					e.Dir == core.DirIn && e.InState == core.InEnded && pd.end.options().Direction == DirectionReceiveOnly:
-					_ = pd.end.join.settleLocked(ErrPipeGone)
+					_ = pd.end.join.settleLocked(pipeGone(e.Cause))
 				}
 			}
 			if e.Dir == core.DirOut && (e.OutState == core.OutFailed || e.OutState == core.OutClosed) {

@@ -2,7 +2,10 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/zmuxio/zmux-go/internal/join"
@@ -108,11 +111,14 @@ func (m *cwSim) flush(i int) {
 	}
 }
 
-// deliver hands side i what reached it by now.
+// deliver hands side i what reached it by now, pipe after pipe.
 func (m *cwSim) deliver(i int) {
 	s := m.end[i]
-	for k, l := range m.links {
-		if k.from == i^1 {
+	keys := slices.SortedFunc(maps.Keys(m.links), func(a, b cwKey) int {
+		return cmp.Or(cmp.Compare(a.pipe, b.pipe), cmp.Compare(a.lane, b.lane))
+	})
+	for _, k := range keys {
+		if l := m.links[k]; k.from == i^1 {
 			for len(l.q) > 0 && l.q[0].at <= m.now {
 				d := l.q[0].data
 				l.q = l.q[1:]

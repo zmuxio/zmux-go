@@ -28,6 +28,9 @@ const (
 	joinFlightSpace = 3 * RecvBlockSize
 	// A full small-direction write can proceed independently of MAX_DATA.
 	sendWorkingSpace = (smallHeld / blockSize) * sendBlockCharge
+	// Open streams keep their index for as long as they live. They get a
+	// workspace of their own, so that idle ones never hold up a write.
+	openWorkingSpace = 2 * sendBlockCharge
 	// An implicit peer open allocates a Stream, a map entry and accept-queue
 	// storage. Reserve the fixed send index too, so an incoming open
 	// never depends on a later grant. Larger tables pay separately.
@@ -44,7 +47,7 @@ func (c *sessionSettings) slotCost() uint64 {
 }
 
 func (c *Config) receiveOverhead() uint64 {
-	fixed := uint64(receiveWorkingSpace + receiveLoanFloor + sendWorkingSpace)
+	fixed := uint64(receiveWorkingSpace + receiveLoanFloor + sendWorkingSpace + openWorkingSpace)
 	if c.Local.Has&wire.HasMultipath != 0 {
 		fixed += joinFlightSpace + uint64(historyFloor)
 	}
@@ -53,7 +56,26 @@ func (c *Config) receiveOverhead() uint64 {
 
 // ReserveReceive funds the initial connection window and the first
 // MAX_STREAMS grants before any transport parameters can leave.
-func (c *Config) ReserveReceive() error {
+func (c *Config) ReserveReceive() error { return c.reserveReceive(false) }
+
+// ReserveOffer is ReserveReceive for parameters sent before the peer is
+// known to start a session. An offer fits in half of the room left after
+// deducting what other offers hold. Offers together then never hold more
+// than they leave to identified work. ConfirmOffer ends the restriction.
+func (c *Config) ReserveOffer() error { return c.reserveReceive(true) }
+
+// ConfirmOffer turns an offer's grant into an ordinary session grant.
+func (c *Config) ConfirmOffer() {
+	if c.offerHold != 0 {
+		b := c.Budget
+		b.mu.Lock()
+		b.offers -= c.offerHold
+		b.mu.Unlock()
+		c.offerHold = 0
+	}
+}
+
+func (c *Config) reserveReceive(offer bool) error {
 	if c.receiveHold != 0 {
 		return nil // reserved once, when the session was prepared
 	}
@@ -63,6 +85,9 @@ func (c *Config) ReserveReceive() error {
 	defer b.unlock()
 	overhead := c.receiveOverhead()
 	room := b.roomWithSpare(0)
+	if offer && b.Limit() != UnlimitedBudget {
+		room = (room - min(room, b.offers)) / 2
+	}
 	if room < overhead {
 		return ErrMemoryBudget
 	}
@@ -78,6 +103,10 @@ func (c *Config) ReserveReceive() error {
 	b.reserves.grantSlots(v.Bidi+v.Uni, c.slotCost())
 	b.bootstrap += overhead + granted*receiveCreditCost
 	b.chargeLocked(fixed + granted*receiveCreditCost)
+	if offer {
+		c.offerHold = fixed + granted*receiveCreditCost
+		b.offers += c.offerHold
+	}
 	if c.Local.Has&wire.HasMultipath != 0 {
 		c.joinHold = joinFlightSpace
 	}
@@ -140,6 +169,7 @@ func (c *Config) ReleaseReserved() {
 // TransferReserved disarms a source configuration after its funded copy
 // was accepted by a session or by AdoptParams.
 func (c *Config) TransferReserved() {
+	c.ConfirmOffer()
 	c.receiveHold, c.joinHold = 0, 0
 	c.receiveSlots = [2]uint64{}
 }
@@ -185,6 +215,7 @@ type budgetLedger struct {
 	purge, relieving               bool
 	waiters, observers             *BudgetWait
 	consumers, watching, bootstrap uint64
+	offers                         uint64 // receive grants of unidentified carriers
 	age, offered                   uint64
 	notifications                  *pressureNotifications
 	sequence                       atomic.Uint64
@@ -197,10 +228,14 @@ func (b *Budget) room() uint64 {
 	return b.roomWithSpare(0)
 }
 
+// free is zero while commitments are at or above a finite limit.
 func (b *Budget) free() uint64 {
 	limit := b.Limit()
-	if limit == UnlimitedBudget {
+	switch {
+	case limit == UnlimitedBudget:
 		return math.MaxInt64
+	case b.high != 0:
+		return 0
 	}
 	return limit - min(b.low, limit)
 }
@@ -258,23 +293,20 @@ func (s *Session) grantSlots(minimum, want uint64) (granted uint64, paid bool, w
 // Limit is the current budget size.
 func (b *Budget) Limit() uint64 { return b.limit.Load() }
 
-// SetLimit atomically changes the limits on future grants.
-func (b *Budget) SetLimit(limit uint64) bool {
+// SetLimit changes the limit on future grants at one cut with grants and
+// refunds. Existing commitments stay, even above the new limit.
+func (b *Budget) SetLimit(limit uint64) {
 	b.mu.Lock()
 	defer b.unlock()
-	if limit != UnlimitedBudget && (b.high != 0 || limit < b.low) {
-		return false
+	if b.Limit() == limit {
+		return
 	}
-	old := b.Limit()
 	b.limit.Store(limit)
 	b.generation++
 	b.updatePressure()
-	if old != limit {
-		b.waiters.refresh()
-		b.observers.refresh()
-		b.signalRelease()
-	}
-	return true
+	b.waiters.refresh()
+	b.observers.refresh()
+	b.signalRelease()
 }
 
 // Used is the sum currently charged.
@@ -380,6 +412,9 @@ type budgetAllowance struct {
 	kind      allowanceKind
 	blocks    blockPlan // immutable for the lifetime of the allowance
 	packets   *packetCharges
+	// beyond pays for bytes above the peer's stream credit. The floor pays
+	// only for bytes that can leave, so it always becomes free again.
+	beyond *budgetAllowance
 
 	*writerGrants
 	mu sync.Mutex
@@ -415,6 +450,13 @@ func (a *budgetAllowance) claimed() *BudgetWait {
 func newBudgetAllowance(b *Budget, floor int64) *budgetAllowance {
 	a := &budgetAllowance{b: b, floor: floor, blocks: pooledBlocks}
 	a.available.Store(floor)
+	return a
+}
+
+func newSendAllowance(b *Budget) *budgetAllowance {
+	a := newBudgetAllowance(b, sendWorkingSpace)
+	a.beyond = newBudgetAllowance(b, 0)
+	a.beyond.kind = beyondCredit
 	return a
 }
 

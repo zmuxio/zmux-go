@@ -53,7 +53,7 @@ type MeasuredQuality struct {
 }
 
 // A fixed affinity binding gives the stream unrestricted share on its
-// attachment. Moving bindings and explicit scheduling shares are unproven.
+// attachment. Explicit scheduling shares are unproven.
 func (s *Session) unrestrictedDeliveryStream(p *Pipe, st *Stream) bool {
 	policy := s.policyOf(st)
 	if len(s.pipes) == 1 {
@@ -63,7 +63,7 @@ func (s *Session) unrestrictedDeliveryStream(p *Pipe, st *Stream) bool {
 		return false
 	}
 	b := st.snd.mps.bind
-	return b.set && !b.moving && b.pipe == p.id
+	return b.set && b.pipe == p.id
 }
 
 func (s *Session) deliveryUnrestricted(p *Pipe) bool {

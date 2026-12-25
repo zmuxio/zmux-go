@@ -31,7 +31,7 @@ func (h *handle) Admit(ctx context.Context, req core.DatagramRequest, members []
 func (h *handle) Representation(p PacketPolicy) core.DatagramRepresentation {
 	return p.representation()
 }
-func (h *handle) PassDatagrams() { h.c.passDatagrams() }
+func (h *handle) PassDatagrams() { h.c.passDatagrams(nil) }
 func (h *handle) Session() *Conn { return h.c }
 func (h *handle) WaitStop(ctx context.Context) error {
 	_, err := h.waitOn(ctx, waitWrite, func() (bool, error) { return false, h.c.s.WriteErrOf(h.st) }, nil)

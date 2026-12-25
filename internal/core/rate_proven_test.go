@@ -16,6 +16,8 @@ type rateFeeder struct {
 	// backlog is the pipe's bytes unacknowledged ahead of each range: a
 	// deep buffer's by default
 	backlog uint64
+	// pause is the time from the last acknowledged range to each range
+	pause Duration
 }
 
 // ack acknowledges n more bytes sent at sent, now, with a 100 ms delivery
@@ -27,7 +29,7 @@ func (f *rateFeeder) ack(sent, now Time, n uint64) {
 	f.end += n
 	ol.pos, ol.acked, ps.so = f.end, f.end, f.end
 	ps.samples = fifo[sample]{}
-	ps.samples.push(sample{end: f.end, sent: sent, firstSentAt: sent, delivered: ps.cum,
+	ps.samples.push(sample{end: f.end, sent: sent, firstSentAt: sent.Add(-f.pause), delivered: ps.cum,
 		deliveredAt: now.Add(-iv), bubble: true, backlog: f.backlog})
 	ps.deliveredAt = now.Add(-iv)
 	f.a.advanced(f.p, ol, wire.AckEntry{Position: f.end}, now)
@@ -119,6 +121,43 @@ func TestRateIgnoresSmallBacklogAfterDelayRise(t *testing.T) {
 		}
 		if e.value() != 3e4 {
 			t.Fatalf("backlog %d: R_p %v behind a backlog, want 30 kB/s", backlog, e.value())
+		}
+	}
+}
+
+// A queue keeps the pipe busy while a range waits in it. A sample over an
+// interval more than twice as long tells no more than that the pipe is at
+// least as fast: the sender paused, or the peer held its ACK back.
+func TestRateNeedsQueueForHalfTheInterval(t *testing.T) {
+	for _, s := range []*Session{capacitySession(), capacityMP()} {
+		f := &rateFeeder{a: newAckState(s), p: s.pipes[0], backlog: 1 << 20}
+		e := &f.p.out.snd.re
+		f.ack(0, Time(100*Microsecond), 3000) // min_rtt 100 us
+		measuredRate(f.p, 64<<10)
+		f.ack(Time(Second), Time(Second+40*Millisecond), 100) // of 100 ms
+		if e.value() != 64<<10 {
+			t.Fatalf("R_p %v after an ACK held back, want the measured 64 KiB/s", e.value())
+		}
+		f.pause = Second
+		at := Time(2 * Second)
+		for range 20 {
+			f.ack(at, at.Add(10*Millisecond), 100)
+			at = at.Add(Second)
+		}
+		if e.value() != 64<<10 {
+			t.Fatalf("R_p %v after pauses, want the measured 64 KiB/s", e.value())
+		}
+		f.ack(at, at.Add(10*Millisecond), 1<<20) // 1 MiB over the pause
+		if e.value() != 1<<20 {
+			t.Fatalf("R_p %v, want what the pipe carried in spite of the pause", e.value())
+		}
+		f.pause = 0
+		for range 20 {
+			at = at.Add(Second)
+			f.ack(at, at.Add(60*Millisecond), 3000)
+		}
+		if e.value() != 3e4 {
+			t.Fatalf("R_p %v behind a backlog, want 30 kB/s", e.value())
 		}
 	}
 }

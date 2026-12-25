@@ -1,13 +1,14 @@
 package core
 
-import "slices"
+import (
+	"slices"
+)
 
 // Multipath scheduling policies: which stream data a pipe takes when it
 // can write (late binding), within the multipath sender rules.
 
 const (
 	ecfBeta         = 0.25
-	smallStream     = 256 << 10
 	placementRounds = 4
 	saturationEvery = Second
 )
@@ -34,6 +35,7 @@ type decision struct {
 // newDecision prepares the decision for pipe p now.
 func (s *Session) newDecision(d *decision, p *Pipe) {
 	*d = decision{p: p, lv: d.lv, gb: d.gb}
+	s.mp.aff.judged = false
 	d.open = s.open(p)
 	d.g = s.buildGate(&d.gb)
 	if d.g == nil {
@@ -59,7 +61,9 @@ func (s *Session) fastestChunk(d *decision) *Pipe {
 func (s *Session) renewDecision(d *decision) {
 	d.levelsValid = false
 	if d.multiTier {
+		judged := s.mp.aff.judged
 		s.newDecision(d, d.p)
+		s.mp.aff.judged = judged
 	}
 }
 
@@ -96,15 +100,21 @@ func (s *Session) onPipe(d *decision, st *Stream) bool {
 	}
 	if m := sp.mps; m != nil && (m.resend.len() > 0 || m.finResend) {
 		// Reinjected information goes on the eligible pipe of the tier
-		// with the earliest arrival, within the reinjection hold.
+		// with the earliest arrival, within the reinjection hold. Copies
+		// made to leave slow pipes go where the direction does.
+		if m.resend.len() > 0 && m.repair.source == nil && m.repair.covers(m.resend.first().lo) {
+			if target, ok := s.repairTarget(d, st, 1); ok {
+				return d.usable && s.chosen(d, target)
+			}
+		}
 		if !d.takes {
 			return false
 		}
 		bypass := false
 		if m.resend.len() > 0 {
 			r := m.resend.first()
-			if m.repair.source != nil && m.repair.covers(r.lo) {
-				target, _, eligible := s.prefixTarget(d.g, m.repair.source, m.repair.anchor, min64(r.hi, m.repair.hi)-r.lo)
+			if m.repair.covers(r.lo) {
+				target, eligible := s.repairTarget(d, st, min64(r.hi, m.repair.hi)-r.lo)
 				switch {
 				case target != nil:
 					return s.chosen(d, target)
@@ -154,13 +164,19 @@ func (s *Session) chosen(d *decision, q *Pipe) bool {
 		return true
 	}
 	if !d.probe && q != nil && q.out != nil {
-		if ol := q.out.lane(0); ol != nil && ol.writing {
-			ol.placementWaiting = true
-		} else {
-			s.wakePipe(q)
-		}
+		s.wakeChosen(q)
 	}
 	return false
+}
+
+// wakeChosen wakes the writer of q for data that is to go on it, or has it
+// look again after the write it is in.
+func (s *Session) wakeChosen(q *Pipe) {
+	if ol := q.out.lane(0); ol != nil && ol.writing {
+		ol.placementWaiting = true
+	} else {
+		s.wakePipe(q)
+	}
 }
 
 // chunkSent runs after new stream data of st, [off, off+n), went on p.
@@ -169,7 +185,7 @@ func (s *Session) chunkSent(d *decision, w *recWriter, st *Stream, off, n uint64
 	s.replicaBytes(streamApplicationBytes(st, off, n), false)
 	switch s.policyOf(st) {
 	case PolicyAffinity:
-		s.bindOnSend(d, st)
+		s.bindOnSend(p, st, n)
 	case PolicySpreadRoundRobin, PolicySpreadRateWeighted:
 		if d.g != nil {
 			s.rrSent(d.g, d.tier, p, st, off, n)
@@ -742,15 +758,12 @@ type rrVal struct {
 
 // binding is the pipe an affinity stream direction is bound to.
 type binding struct {
-	pipe        uint64
-	epoch       uint64
-	moveTo      uint64
-	set         bool
-	provisional bool
-	moving      bool
+	pipe uint64
+	set  bool
 }
 
-// expectedBytes is E of a stream direction.
+// expectedBytes is E of a stream direction: what it holds, and what a
+// waiting write still has to give or its writer is predicted to refill.
 func (s *Session) expectedBytes(st *Stream) uint64 {
 	sp := &st.snd
 	var extra uint64
@@ -760,96 +773,48 @@ func (s *Session) expectedBytes(st *Stream) uint64 {
 			extra = d.prediction
 		}
 	}
+	if sp.wwait {
+		extra = max(extra, sp.pending)
+	}
 	return st.unsent() + extra
 }
 
 // affinityLoad is A_p: the expected bytes of the other directions bound to p.
 func (s *Session) affinityLoad(p *Pipe, except *Stream) uint64 {
-	if af := &s.mp.aff; af.loadValid {
-		a := af.load[p.id]
-		if t, ok := affinityTargetID(except); ok && t == p.id {
-			a -= min64(a, s.expectedBytes(except))
-		}
-		return a
-	}
-	var a uint64
-	it := s.sched.iter()
-	for st := it.next(); st != nil; st = it.next() {
-		if st == except || st.snd.mps == nil {
-			continue
-		}
-		b := st.snd.mps.bind
-		target := b.pipe
-		if b.moving {
-			target = b.moveTo
-		}
-		if b.set && target == p.id {
-			a += s.expectedBytes(st)
-		}
+	a := p.mp.judged.load
+	if s.boundPipe(except) == p {
+		a -= min64(a, s.expectedBytes(except))
 	}
 	return a
 }
 
-// affinityTargetID is the pipe a bound stream's load counts on (its move
-// target while moving).
-func affinityTargetID(st *Stream) (uint64, bool) {
-	if st == nil || st.snd.mps == nil || !st.snd.mps.bind.set {
-		return 0, false
+// boundPipe is the pipe st is bound to, nil without one.
+func (s *Session) boundPipe(st *Stream) *Pipe {
+	if m := st.snd.mps; m != nil && m.bind.set {
+		if p := s.pipe(m.bind.pipe); p != nil && p.mp != nil && p.out != nil {
+			return p
+		}
 	}
-	b := st.snd.mps.bind
-	if b.moving {
-		return b.moveTo, true
-	}
-	return b.pipe, true
-}
-
-func (s *Session) affinityIdle(st *Stream) bool {
-	sp := &st.snd
-	m := sp.mps
-	if m == nil {
-		return true
-	}
-	return m.acked.prefix() >= sp.sent && m.resend.len() == 0
+	return nil
 }
 
 // affinityTarget is the pipe an affinity direction sends on now.
 func (s *Session) affinityTarget(d *decision, st *Stream) *Pipe {
-	g := d.g
-	works := func(id uint64) *Pipe {
-		if q := s.pipe(id); q != nil && g.usable(s, q) {
-			return q
-		}
-		return nil
+	if p := s.boundPipe(st); p != nil && d.g.usable(s, p) {
+		return p
 	}
-	var b binding
-	if m := st.snd.mps; m != nil {
-		b = m.bind
-	}
-	idle := s.affinityIdle(st)
-	if b.set && !idle {
-		if q := works(b.pipe); q != nil {
-			if b.moving {
-				return nil
-			}
-			return q
-		}
-	}
-	if b.set && b.moving {
-		if q := works(b.moveTo); q != nil {
-			return q
-		}
-	}
-	return s.bindingChoice(g, st)
+	return s.bindingChoice(d.g, st)
 }
 
-// passingTier is the most-preferred tier whose binding wait is at most D.
+// passingTier is the most-preferred tier that would send all it has to, st
+// included, within D.
 func (s *Session) passingTier(g *gate, st *Stream) int {
 	d := float64(s.cfg.OverflowDelay) / 1e9
 	for i := range g.tiers {
-		var wait, rate float64
+		wait, rate := float64(s.expectedBytes(st)), 0.0
 		for _, q := range g.tierPipes(i) {
-			wait += s.queued(q) + float64(s.affinityLoad(q, st))
-			rate += max(s.rateOf(q), 1)
+			wait += s.backlog(q) + float64(s.affinityLoad(q, st))
+			rate += s.bindingRate(q)
 		}
 		if wait/rate <= d {
 			return i
@@ -858,171 +823,222 @@ func (s *Session) passingTier(g *gate, st *Stream) int {
 	return -1
 }
 
-// bindingChoice is the pipe an affinity direction binds to.
+// bindingChoice is the pipe an affinity direction binds to: of the first
+// tier with room, or of all when none has any, the one that delivers what
+// the direction has to send first.
 func (s *Session) bindingChoice(g *gate, st *Stream) *Pipe {
-	e := s.expectedBytes(st)
-	small := e < smallStream || st.urgency <= 2
-	ti := s.passingTier(g, st)
-	var within []*Pipe
-	switch {
-	case ti >= 0:
-		within = g.tierPipes(ti)
-	case small:
-		within = g.tierPipes(0)
-	default:
-		within = g.pipes
-	}
-	var best *Pipe
-	var bs float64
-	base := s.owdBase()
-	for _, q := range within {
-		score := float64(owdFrom(q.mp, base)) / 1e9
-		if !small {
-			load := s.queued(q) + float64(s.affinityLoad(q, st)) + float64(e)
-			score += load / max(s.rateOf(q), 1)
+	if af := &s.mp.aff; !af.judging {
+		if !af.judged {
+			s.judgePipes(g, false)
 		}
-		if best == nil || score < bs || score == bs && q.id < best.id {
-			best, bs = q, score
+		af.judging, af.judged = true, true
+		defer func() { af.judging = false }()
+	}
+	within := g.pipes
+	if ti := s.passingTier(g, st); ti >= 0 {
+		within = g.tierPipes(ti)
+	}
+	base := s.owdBase()
+	best := within[0] // a gate has a usable pipe, and so has each of its tiers
+	least := s.bindingCost(best, st, base)
+	for _, q := range within[1:] {
+		cost := s.bindingCost(q, st, base)
+		if cost < least || cost == least && q.id < best.id {
+			best, least = q, cost
 		}
 	}
 	return best
 }
 
-// allSampled reports whether every usable pipe has an RTT sample.
-func (s *Session) allSampled(g *gate) bool {
-	for _, q := range g.pipes {
-		if !q.mp.rtt.has {
-			return false
-		}
-	}
-	return true
+// bindingCost is when p would have delivered all that st has to send, in
+// seconds.
+func (s *Session) bindingCost(p *Pipe, st *Stream, base Duration) float64 {
+	load := s.backlog(p) + float64(s.affinityLoad(p, st)) + float64(s.expectedBytes(st))
+	return float64(owdFrom(p.mp, base))/1e9 + load/s.bindingRate(p)
 }
 
-// bindOnSend records the pipe an affinity direction sent new data on.
-func (s *Session) bindOnSend(d *decision, st *Stream) {
-	m := st.snd.mpState()
-	p := d.p
-	if m.bind.set && m.bind.pipe == p.id && !m.bind.moving {
-		return
+// backlog is what lies ahead of the next byte handed to p: what p has not
+// been given yet, or the bytes in flight beyond what fills a round trip.
+func (s *Session) backlog(p *Pipe) float64 {
+	if s.mp.aff.judging {
+		return p.mp.judged.backlog
 	}
-	sampled := d.g != nil && s.allSampled(d.g)
-	m.bind = binding{pipe: p.id, set: true, provisional: !sampled, epoch: s.mp.aff.epoch}
-	if !sampled {
-		s.mp.aff.provisional = true
+	return s.backlogAt(p, s.bindingRate(p))
+}
+
+func (s *Session) backlogAt(p *Pipe, rate float64) float64 {
+	ps := &p.out.snd
+	return max(s.queued(p), float64(ps.so-ps.cum)-rate*float64(p.mp.rtt.min)/1e9)
+}
+
+// bindingRate is the rate a binding counts on: R_p, but no more than p can
+// have delivered lately. R_p is a maximum: it hides a drop for ten round
+// trips, and for good once p carries nothing. The pace p showed tells, and
+// so does its oldest unacknowledged write: neither it nor all that was ahead
+// of it has arrived.
+func (s *Session) bindingRate(p *Pipe) float64 {
+	if s.mp.aff.judging {
+		return p.mp.judged.rate
 	}
+	return s.provenRate(p, s.rateOf(p))
+}
+
+// provenRate limits the rate r assumed for p to what p has shown.
+func (s *Session) provenRate(p *Pipe, r float64) float64 {
+	if g := p.mp.service.pace; g.time > 0 {
+		r = min(r, float64(g.bytes)*1e9/float64(g.time))
+	}
+	if ps := &p.out.snd; ps.samples.n != 0 {
+		x := ps.samples.at(0)
+		if late := s.now.Sub(x.sent) - s.pto(p.mp); late > 0 {
+			r = min(r, float64(x.backlog+x.lead)*1e9/float64(late))
+		}
+	}
+	return max(r, 1)
+}
+
+// bindOnSend records that an affinity direction sent n bytes of new data on p.
+func (s *Session) bindOnSend(p *Pipe, st *Stream, n uint64) {
+	if s.boundPipe(st) != p {
+		s.bind(st, p)
+	}
+	p.mp.judged.load -= min64(p.mp.judged.load, n)
+}
+
+// bind binds st to p, and counts there what it has to send.
+func (s *Session) bind(st *Stream, p *Pipe) {
+	e := s.expectedBytes(st)
+	if old := s.boundPipe(st); old != nil {
+		old.mp.judged.load -= min64(old.mp.judged.load, e)
+	}
+	p.mp.judged.load += e
+	st.snd.mpState().bind = binding{pipe: p.id, set: true}
+	s.rebindCredit(st)
 }
 
 // affinityState is the re-evaluation state of affinity bindings.
 type affinityState struct {
-	// load is each pipe's affinity load while refreshBindings runs (valid):
-	// computed once per refresh and kept up to date as bindings move, so a
-	// refresh costs O(streams x pipes), not O(streams^2 x pipes).
-	load        map[uint64]uint64
-	seen        []uint64
-	epoch       uint64
-	loadValid   bool
-	provisional bool
-	stale       bool
+	judging bool // the pipes' judged values count
+	judged  bool // they are those of the decision
+	judgeAt Time // when bindings are next judged
 }
 
-// refreshBindings re-evaluates affinity bindings once per batch:
-// provisional ones once every usable pipe has a sample, ones made before
-// a pipe that is usable now became usable, and ones in a less-preferred
-// tier when a more-preferred tier has room for them. A direction that
-// should move stops new data until its data on the old pipe is
-// acknowledged (an idle point the sender creates).
-func (s *Session) refreshBindings(g *gate) {
-	if g == nil {
-		return
-	}
-	af := &s.mp.aff
-	sampled := s.allSampled(g)
-	prov := af.provisional && sampled
-	if prov {
-		af.provisional = false
-	}
-	grew := false
-	for _, q := range g.pipes {
-		if !containsU64(af.seen, q.id) {
-			grew = true
+// judgedPipe is what choosing pipes for directions reads of a pipe, taken
+// once: the affinity load, kept up to date as directions are bound and send,
+// and the rate and the backlog, which do not change meanwhile.
+type judgedPipe struct {
+	load          uint64
+	rate, backlog float64
+	guess         bool // the rate is untriedGain times that of another pipe
+}
+
+// A pipe's rate is known once it has been measured for settleRounds round
+// trips, for the first samples come from a window that still grows, and as
+// long as it has a recent sample, for nothing measures an unused pipe again.
+// While another rate is known, an unknown one counts as untriedGain times the
+// highest known, or a pipe that never carried a load would never get any.
+// The first try costs a few round trips if the pipe is slow, so only a
+// direction with at least tryRounds round trips of data to send makes it.
+const (
+	judgeEvery   = 20 * Millisecond
+	settleRounds = 4
+	untriedGain  = 4
+	tryRounds    = 10
+)
+
+func (s *Session) rateKnown(p *Pipe) bool {
+	e := &p.out.snd.re
+	return e.measured && e.freshPeak(s.now) > 0 && s.now.Sub(e.measuredAt) >= settleRounds*p.mp.rtt.smoothed
+}
+
+// judgePipes takes the judged values of all pipes, for as many directions as
+// there are. With try, pipes whose rate is unknown count as worth a try.
+func (s *Session) judgePipes(g *gate, try bool) {
+	var known float64
+	for _, p := range g.pipes {
+		if try && s.rateKnown(p) {
+			known = max(known, s.bindingRate(p))
 		}
 	}
-	af.seen = af.seen[:0]
-	for _, q := range g.pipes {
-		af.seen = append(af.seen, q.id)
-	}
-	if grew {
-		af.epoch++
-		af.stale = true
-	}
-	stale := sampled && af.stale
-	topOnly := true
-	for _, q := range s.pipes {
-		if q.mp != nil && q.out != nil {
-			if pr, _ := q.mp.effPrio(); pr > g.tiers[0].prio {
-				topOnly = false
-			}
+	for _, p := range s.pipes {
+		if p.mp == nil || p.out == nil {
+			continue
 		}
+		r, guess := s.rateOf(p), false
+		if r < untriedGain*known && !s.rateKnown(p) {
+			r, guess = untriedGain*known, true
+		}
+		r = s.provenRate(p, r)
+		p.mp.judged = judgedPipe{rate: r, backlog: s.backlogAt(p, r), guess: guess}
 	}
-	if !prov && !stale && topOnly {
-		return
-	}
-	if sampled {
-		af.stale = false
-	}
-	if af.load == nil {
-		af.load = map[uint64]uint64{}
-	}
-	clear(af.load)
 	it := s.sched.iter()
 	for st := it.next(); st != nil; st = it.next() {
-		if t, ok := affinityTargetID(st); ok {
-			af.load[t] += s.expectedBytes(st)
-		}
-	}
-	af.loadValid = true
-	defer func() { af.loadValid = false }()
-	it = s.sched.iter()
-	for st := it.next(); st != nil; st = it.next() {
-		if s.policyOf(st) != PolicyAffinity || st.snd.mps == nil {
-			continue
-		}
-		b := &st.snd.mps.bind
-		if !b.set || b.moving {
-			continue
-		}
-		var target *Pipe
-		old := b.epoch < af.epoch && sampled
-		if prov && b.provisional || old {
-			target = s.bindingChoice(g, st)
-		} else {
-			q := s.pipe(b.pipe)
-			if q == nil || q.mp == nil {
-				continue
-			}
-			ti := g.tierOf(q)
-			if ti == 0 {
-				continue
-			}
-			if pt := s.passingTier(g, st); pt >= 0 && (ti < 0 || pt < ti) {
-				target = s.bindingChoice(g, st)
-			}
-		}
-		b.provisional = false
-		if old {
-			b.epoch = af.epoch
-		}
-		if target != nil && target.id != b.pipe {
-			e := s.expectedBytes(st)
-			af.load[b.pipe] -= min64(af.load[b.pipe], e)
-			b.moving, b.moveTo = true, target.id
-			af.load[target.id] += e
+		if p := s.boundPipe(st); p != nil {
+			p.mp.judged.load += s.expectedBytes(st)
 		}
 	}
 }
 
-func containsU64(x []uint64, v uint64) bool {
-	return slices.Contains(x, v)
+// refreshBindings judges every affinity binding again, at most once every
+// judgeEvery: what pipes show, what waits for them and what directions have
+// to send all change. The new data of a direction that moves goes to the
+// other pipe at once, behind copies of what a much slower one still holds
+// (leaveSlow).
+func (s *Session) refreshBindings(g *gate) {
+	af := &s.mp.aff
+	if g == nil || len(s.pipes) < 2 || s.now < af.judgeAt {
+		return
+	}
+	af.judgeAt = s.now.Add(judgeEvery)
+	s.judgePipes(g, true)
+	af.judging = true
+	defer func() { af.judging, af.judged = false, false }()
+	judge := func(st *Stream) {
+		p := s.boundPipe(st)
+		if p == nil || s.policyOf(st) != PolicyAffinity {
+			return
+		}
+		if q := s.betterPipe(g, st, p); q != p {
+			s.bind(st, q)
+			s.wakeChosen(q)
+			if m := st.snd.mps; m.repair.source == nil && m.repair.hi != 0 {
+				s.cancelPrefixTail(m) // meant for p
+			}
+			s.checkLeaving()
+		}
+	}
+	it := s.sched.iter()
+	for st := it.next(); st != nil; st = it.next() {
+		judge(st)
+	}
+	// Directions that wait for acknowledgements alone.
+	if s.mp.prefixScheduler != nil {
+		for st := s.mp.prefixFirst; st != nil; {
+			next := st.snd.mps.prefix.next
+			if !st.sch.in {
+				judge(st)
+			}
+			st = next
+		}
+	}
+}
+
+// betterPipe is the pipe a direction bound to p should be bound to, p if it
+// may stay. The receiver holds what arrives on the new pipe until p has
+// delivered the rest, so the gain must exceed a round trip of p, unless p is
+// not usable or the direction moves to a more-preferred tier.
+func (s *Session) betterPipe(g *gate, st *Stream, p *Pipe) *Pipe {
+	q := s.bindingChoice(g, st)
+	if q == p || !g.usable(s, p) || g.tierOf(q) < g.tierOf(p) {
+		return q
+	}
+	base := s.owdBase()
+	stay := s.bindingCost(p, st, base)
+	if s.bindingCost(q, st, base)+float64(p.mp.rtt.smoothed)/1e9 >= stay ||
+		q.mp.judged.guess && stay < tryRounds*float64(p.mp.rtt.smoothed+q.mp.rtt.smoothed)/1e9 {
+		return p
+	}
+	return q
 }
 
 // ---- custom policies ----

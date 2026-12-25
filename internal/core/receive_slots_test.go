@@ -27,7 +27,8 @@ func TestFundedPeerSlotsRetryAfterBudgetRelease(t *testing.T) {
 	b := cfg.RegisterListener(NewBudget(UnlimitedBudget), 0)
 	cfg.Budget = b
 	entry := b.receiveAdmission
-	if !b.SetLimit(entry+receiveSlotCost) || !b.TryCharge(receiveSlotCost) {
+	b.SetLimit(entry + receiveSlotCost)
+	if !b.TryCharge(receiveSlotCost) {
 		t.Fatal("could not set up the shared budget")
 	}
 	if err := cfg.ReserveReceive(); err != nil {
@@ -87,7 +88,8 @@ func TestFundedStagedUniFirstAcceptPublishesPartialCredit(t *testing.T) {
 	entry := b.receiveAdmission
 	initial, target := cfg.Local.MaxStreamsUni, cfg.UniTarget
 	held := (target - initial - 1) * receiveSlotCost
-	if !b.SetLimit(entry+held+receiveSlotCost) || !b.TryCharge(held) {
+	b.SetLimit(entry + held + receiveSlotCost)
+	if !b.TryCharge(held) {
 		t.Fatal("could not set up a one-slot remainder")
 	}
 	if err := cfg.ReserveReceive(); err != nil {
@@ -143,13 +145,6 @@ func TestListenerReceiveGrowthLimit(t *testing.T) {
 	}
 	publishReceiveCredit(s)
 	used := b.Used()
-	if b.SetLimit(used - 1) {
-		t.Fatal("accepted a budget below existing reservations")
-	}
-	s.applyConnWindow(1 << 30)
-	if s.conn.win != quarter {
-		t.Fatal("rejected update changed the growth cap")
-	}
 	b.SetGrowthLimit(100)
 	s.applyConnWindow(1 << 30)
 	publishReceiveCredit(s)
@@ -168,9 +163,7 @@ func TestListenerReceiveGrowthLimit(t *testing.T) {
 	}
 	const largerBudget = limit * 8
 	b.SetGrowthLimit(0)
-	if !b.SetLimit(largerBudget) {
-		t.Fatal("could not restore the budget-relative cap")
-	}
+	b.SetLimit(largerBudget)
 	publishReceiveCredit(s)
 	if want := initial + largerBudget/4/receiveCreditCost - cfg.Local.MaxRecordSize; s.conn.win != want {
 		t.Fatalf("default cap after increasing the budget: window %d, want %d", s.conn.win, want)
@@ -228,7 +221,8 @@ func TestFundedReceiveWindowRetriesAndRetainsAdvertisedBacking(t *testing.T) {
 	if s.conn.adv != initial+grow || s.MemoryWait().Window != nil {
 		t.Fatalf("MAX_DATA after release %d, waiter %v", s.conn.adv, s.MemoryWait().Window)
 	}
-	if !b.SetLimit(b.Used()) || !b.Pressure() {
+	b.SetLimit(b.Used())
+	if !b.Pressure() {
 		t.Fatal("could not induce pressure")
 	}
 	s.connCreditChanged()
@@ -259,7 +253,8 @@ func TestListenerAdmissionIndependentOfPressure(t *testing.T) {
 	big.Local.Has |= wire.HasMultipath
 	big.Budget = big.RegisterListener(b, 0)
 	cfg.Budget = cfg.RegisterListener(b, 0)
-	if !b.SetLimit(cfg.Budget.receiveAdmission) || b.Pressure() {
+	b.SetLimit(cfg.Budget.receiveAdmission)
+	if b.Pressure() {
 		t.Fatal("registration changed pressure")
 	}
 	if !b.TryCharge(b.Limit() - cfg.receiveOverhead() - MinConnWindow*receiveCreditCost - 2*receiveSlotCost) {
@@ -285,9 +280,18 @@ func TestUnlimitedWideCommitment(t *testing.T) {
 	}
 	cfg.Local.MaxStreamsBidi, cfg.Local.MaxStreamsUni = 1, 1
 	r := admitBudgetSession(t, cfg)
-	if !r.RaiseIncomingStreams(maxStreamCount, maxStreamCount) || cfg.Budget.Used() != math.MaxInt64 || cfg.Budget.SetLimit(math.MaxInt64) {
+	if !r.RaiseIncomingStreams(maxStreamCount, maxStreamCount) || cfg.Budget.Used() != math.MaxInt64 {
 		t.Fatal("wide slot commitment lost")
 	}
+	// The exact total wraps past 64 bits. No finite limit has room for it.
+	b := cfg.Budget
+	for _, limit := range []uint64{math.MaxInt64, b.low + 4096, 0} {
+		b.SetLimit(limit)
+		if v := b.Snapshot(); b.free() != 0 || b.TryCharge(1) || !v.Pressure || !v.Overflow || v.Committed != math.MaxInt64 {
+			t.Fatalf("limit %d: free %d, %+v", limit, b.free(), v)
+		}
+	}
+	b.SetLimit(UnlimitedBudget)
 	r.finishClose()
 	if cfg.Budget.Used() != s.Charged() {
 		t.Fatal("wide refund")
@@ -336,7 +340,8 @@ func TestClosingDropsPendingWindowGrowth(t *testing.T) {
 	if budgetReleased(wait) || s.creditPending() {
 		t.Fatal("a refund without growth room woke the window")
 	}
-	if !b.SetLimit(b.Used()+cfg.Local.MaxRecordSize*receiveCreditCost+1+receiveCreditCost) || !budgetReleased(wait) || !s.creditPending() {
+	b.SetLimit(b.Used() + cfg.Local.MaxRecordSize*receiveCreditCost + 1 + receiveCreditCost)
+	if !budgetReleased(wait) || !s.creditPending() {
 		t.Fatal("funding another byte did not wake the waiting growth")
 	}
 	s.closeSilently(&SessionError{}, false)
@@ -356,16 +361,16 @@ func TestUnlimitedToFiniteIncludesUnusedSlots(t *testing.T) {
 	if want := cfg.receiveOverhead() + cfg.Local.InitialMaxData*receiveCreditCost + 8*receiveSlotCost; used != want {
 		t.Fatalf("unlimited use %d, want %d", used, want)
 	}
-	if b.SetLimit(used-1) || b.Limit() != UnlimitedBudget || !b.SetLimit(used) {
-		t.Fatal("limit transition did not respect existing commitments")
-	}
+	b.SetLimit(used)
 	if s.RaiseIncomingStreams(5, 5) || s.rem[0].limit != 4 || s.rem[1].limit != 4 || b.Used() != used {
 		t.Fatal("unfunded raise changed credit or commitments")
 	}
-	if !b.SetLimit(used+receiveSlotCost) || s.RaiseIncomingStreams(5, 5) || b.Used() != used {
+	b.SetLimit(used + receiveSlotCost)
+	if s.RaiseIncomingStreams(5, 5) || b.Used() != used {
 		t.Fatal("partial funding of an explicit raise")
 	}
-	if !b.SetLimit(used+2*receiveSlotCost) || !s.RaiseIncomingStreams(5, 5) {
+	b.SetLimit(used + 2*receiveSlotCost)
+	if !s.RaiseIncomingStreams(5, 5) {
 		t.Fatal("old credit charged a second time")
 	}
 	publishReceiveCredit(s)
@@ -391,9 +396,7 @@ func TestUnlimitedToFiniteReplacesExpiredCredit(t *testing.T) {
 	cfg.Budget = b
 	s := admitBudgetSession(t, cfg)
 	used := b.Used()
-	if !b.SetLimit(used) {
-		t.Fatal("failed to set exact limit")
-	}
+	b.SetLimit(used)
 	st, err := s.lookupStream(streamID(1, true, false), true)
 	if err != nil || st == nil || b.Used() != used {
 		t.Fatalf("existing grant withdrawn or charged: %v", err)
@@ -412,16 +415,16 @@ func TestUnlimitedToFiniteStagedTargetNeedsFunding(t *testing.T) {
 	b := cfg.Budget
 	s := admitBudgetSession(t, cfg)
 	initial, used := s.rem[1].limit, b.Used()
-	if !b.SetLimit(used + 2*receiveSlotCost) {
-		t.Fatal("limit")
-	}
+	b.SetLimit(used + 2*receiveSlotCost)
 	s.TryAccept(false)
 	publishReceiveCredit(s)
 	if r := s.rem[1]; r.limit != initial+2 || r.slots != initial+2 || !r.activating || b.Used() != used+2*receiveSlotCost {
 		t.Fatalf("staged grant %+v, charged %d", r, b.Used()-used)
 	}
 	publishReceiveCredit(s)
-	if s.MemoryWait().Slots[1] == nil || !b.SetLimit(UnlimitedBudget) {
+	missing := s.MemoryWait().Slots[1] == nil
+	b.SetLimit(UnlimitedBudget)
+	if missing {
 		t.Fatal("missing grant waiter")
 	}
 	publishReceiveCredit(s)
@@ -436,9 +439,7 @@ func TestUnlimitedToFiniteBatchesStagedCredit(t *testing.T) {
 	cfg.UniTarget = cfg.Local.MaxStreamsUni + 3*receiveSlotBatch
 	s := admitBudgetSession(t, cfg)
 	used := cfg.Budget.Used()
-	if !cfg.Budget.SetLimit(used + 4*receiveSlotBatch*receiveSlotCost) {
-		t.Fatal("could not restore finite limit")
-	}
+	cfg.Budget.SetLimit(used + 4*receiveSlotBatch*receiveSlotCost)
 	s.TryAccept(false)
 	publishReceiveCredit(s)
 	if r := s.rem[1]; r.limit != cfg.Local.MaxStreamsUni+2*receiveSlotBatch || r.slots != r.limit {
@@ -472,7 +473,7 @@ func TestInitialReceiveReservation(t *testing.T) {
 				cfg.receiveSlots[0]+cfg.receiveSlots[1] != paid/receiveSlotCost {
 				t.Fatalf("initial credit %d/%d, paid slots %v", cfg.Local.MaxStreamsBidi, cfg.Local.MaxStreamsUni, cfg.receiveSlots)
 			}
-			want := credit + receiveWorkingSpace + receiveLoanFloor + sendWorkingSpace + paid
+			want := credit + receiveWorkingSpace + receiveLoanFloor + sendWorkingSpace + openWorkingSpace + paid
 			if err := cfg.ReserveReceive(); err != nil || cfg.Budget.Used() != want {
 				t.Fatalf("admission %v, used %d, want %d", err, cfg.Budget.Used(), want)
 			}
@@ -506,9 +507,7 @@ func TestStandaloneSlotGrantAtLimit(t *testing.T) {
 	if s.MemoryWait().Slots[0] == nil || s.rem[0].limit != receiveSlotBatch || s.rem[1].limit != receiveSlotBatch {
 		t.Fatalf("unfunded credit: %+v", s.rem)
 	}
-	if !b.SetLimit(limit + receiveSlotCost) {
-		t.Fatal("failed to fund next slot")
-	}
+	b.SetLimit(limit + receiveSlotCost)
 	publishReceiveCredit(s)
 	if s.rem[0].limit+s.rem[1].limit != 2*receiveSlotBatch+1 || b.Used() != limit+receiveSlotCost {
 		t.Fatalf("additional grant %+v, charged %d", s.rem, b.Used())
@@ -529,9 +528,7 @@ func TestFundBeforeRenewal(t *testing.T) {
 		}
 		s := admitBudgetSession(t, cfg)
 		base := b.Used()
-		if !b.SetLimit(base + 1) {
-			t.Fatal("limit")
-		}
+		b.SetLimit(base + 1)
 		s.bufAdd(2048)
 		wait := s.MemoryWait().Turnover
 		if wait == nil || s.conn.rel != 0 || b.Used() != base {
@@ -542,14 +539,16 @@ func TestFundBeforeRenewal(t *testing.T) {
 			t.Fatal("consumption blocked")
 		}
 		wait = s.MemoryWait().Turnover
-		if !b.SetLimit(base+8192) || !budgetReleased(wait) {
+		b.SetLimit(base + 8192)
+		if !budgetReleased(wait) {
 			t.Fatal("missing retry")
 		}
 		s.WakeReceiveCredit()
 		if s.conn.rel != 2048 || s.conn.held != 0 || b.Used() != base+1792*receiveCreditCost {
 			t.Fatal("bad turnover grant")
 		}
-		if !b.SetLimit(b.Used()) || s.nextReceiveCredit() != s.initConnWin+2048 {
+		b.SetLimit(b.Used())
+		if s.nextReceiveCredit() != s.initConnWin+2048 {
 			t.Fatal("credit revoked")
 		}
 		s.bufSub(1792)

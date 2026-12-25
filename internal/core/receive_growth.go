@@ -184,7 +184,7 @@ func (b *Budget) retryWindows() {
 
 func (s *Session) receiveGrowth(want uint64, commit bool) (uint64, *BudgetWait) {
 	return s.fundPositions(windowWait{
-		rx: s.conn.rx.account, dispatch: s.sendMemory,
+		rx: s.conn.rx.account, dispatch: s.openMemory,
 		initial: s.initConnWin, open: s.openFunding(),
 	}, want, commit)
 }

@@ -87,13 +87,9 @@ func (bp *bootstrap) prepare(ctx context.Context, id CarrierIdentity) error {
 	if bp.owner.policy.draining {
 		// Resolve only the standalone record. An offer already owns its settings.
 		if bp.offer == nil {
-			cc, err := bp.cfg.coreSettings(core.RoleResponder, core.RoleResponder)
-			if err != nil {
+			if err := bp.refusalSettings(); err != nil {
 				return err
 			}
-			bp.cc = cc
-			randomizeParams(&bp.cc.Local)
-			bp.setLocator()
 		}
 		bp.phase = bootSelected
 		return errRefused
@@ -119,6 +115,21 @@ func (bp *bootstrap) prepare(ctx context.Context, id CarrierIdentity) error {
 	}
 	bp.phase = bootSelected
 	return bp.reserve()
+}
+
+// refusalSettings resolves the parameters of a refused session from the
+// base configuration. They reserve nothing and replace what an offer that
+// was never sent reserved.
+func (bp *bootstrap) refusalSettings() error {
+	bp.dropCandidate()
+	cc, err := bp.cfg.coreSettings(core.RoleResponder, core.RoleResponder)
+	if err != nil {
+		return err
+	}
+	bp.cc = cc
+	randomizeParams(&bp.cc.Local)
+	bp.setLocator()
+	return nil
 }
 
 // sessionCore is the session's core configuration. A provisional session
@@ -152,6 +163,7 @@ func (bp *bootstrap) setLocator() {
 }
 
 // reserve fixes the locator and funds the receive grant before publication.
+// Until the carrier is identified the grant is only an offer.
 func (bp *bootstrap) reserve() error {
 	bp.setLocator()
 	cc := &bp.cc
@@ -159,7 +171,11 @@ func (bp *bootstrap) reserve() error {
 	if a := bp.owner; a != nil && a.classification != nil && !a.classification.Bootstrap(bp.l.budget, receiveFlightSize(a.pipe.R)) {
 		return ErrMemoryBudget
 	}
-	err := cc.ReserveReceive()
+	reserve := cc.ReserveReceive
+	if bp.phase < bootIdentified {
+		reserve = cc.ReserveOffer
+	}
+	err := reserve()
 	if a := bp.owner; err != nil && a != nil && a.classification != nil {
 		// An unfunded offer leaves only the smaller classification live.
 		a.classification.Classify(bp.l.budget, classificationSpace)
@@ -207,6 +223,7 @@ func (bp *bootstrap) establish(ctx context.Context, wait *attachment, id Carrier
 
 // identified marks the carrier as a new session the listener took on.
 func (bp *bootstrap) identified() {
+	bp.cc.ConfirmOffer()
 	if bp.phase < bootIdentified {
 		bp.phase = bootIdentified
 	}

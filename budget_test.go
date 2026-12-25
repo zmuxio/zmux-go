@@ -60,9 +60,7 @@ func TestListenerMemoryBudget(t *testing.T) {
 	if st := l.Stats(); st.Refused != 1 || abandoned.Load() != 1 {
 		t.Fatalf("unfunded session: stats %+v, abandoned %d", st, abandoned.Load())
 	}
-	if err := l.cfg.MemoryBudget.SetLimit(2 << 20); err != nil {
-		t.Fatal(err)
-	}
+	l.cfg.MemoryBudget.SetLimit(2 << 20)
 	c, err := dial()
 	if err != nil {
 		t.Fatal(err)
@@ -178,8 +176,8 @@ func TestSharedBudgetMultipath(t *testing.T) {
 				e.lst.Adapter().ChargeMemory(-held)
 			}
 		}()
-		if !b.Pressure() || !errors.Is(b.SetLimit(0), ErrInvalidConfig) || b.Limit() != 24<<20 {
-			t.Fatal("non-atomic limit or missing pressure")
+		if !b.Pressure() {
+			t.Fatal("missing pressure")
 		}
 		data := make([]byte, 1<<20)
 		for _, st := range writers {
@@ -334,9 +332,7 @@ func TestPressureRegistration(t *testing.T) {
 		if cancel, err := l.SubscribePressure(func(PressureEvent) {}); !errors.Is(err, ErrMemoryBudget) || cancel != nil || m.Used() != 0 || len(l.pressureSubscriptions) != 0 {
 			t.Fatal(err, m.Used())
 		}
-		if err := m.SetLimit(1024); err != nil {
-			t.Fatal(err)
-		}
+		m.SetLimit(1024)
 		gate := make(chan struct{})
 		cancel, err := l.SubscribePressure(func(PressureEvent) { <-gate })
 		if err != nil {
@@ -346,9 +342,7 @@ func TestPressureRegistration(t *testing.T) {
 		if cost == 0 || m.Snapshot().MetadataReserve != uint64(cost) {
 			t.Fatal(cost)
 		}
-		if err := m.SetLimit(cost); err != nil {
-			t.Fatal(err)
-		}
+		m.SetLimit(cost)
 		synctest.Wait()
 		cancel()
 		cancel()

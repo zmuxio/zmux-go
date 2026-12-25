@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -78,6 +79,9 @@ func TestTimerAppliesReceivedInputFirst(t *testing.T) {
 		if e.client.closingNow() {
 			t.Fatalf("a verdict ran before the received reply: %v", e.client.closedErr())
 		}
+		// An unreachable stream is reset.
+		runtime.KeepAlive(cs)
+		runtime.KeepAlive(ss)
 	})
 }
 

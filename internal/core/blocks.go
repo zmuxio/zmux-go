@@ -90,6 +90,15 @@ type sendQ struct {
 	budget *budgetAllowance
 	*sendSegments
 	base, end uint64
+	beyond    bool // the bytes being admitted exceed the stream credit
+}
+
+// payer is the allowance that the next bytes and their index are charged to.
+func (q *sendQ) payer() *budgetAllowance {
+	if q.beyond {
+		return q.budget.beyond
+	}
+	return q.budget
 }
 
 // sendSegments exists only while the direction has queued payload.
@@ -109,8 +118,9 @@ type sendSegments struct {
 	leased   bool
 	handoffs []queueHandoff
 	tail     *block
-	segs     []seg // a window of arr
-	arr      []seg // the segment array, reused as the window moves on
+	segs     []seg            // a window of arr
+	arr      []seg            // the segment array, reused as the window moves on
+	paid     *budgetAllowance // of a dynamic arr
 }
 
 var segmentPool = sync.Pool{New: func() any { return new(sendSegments) }}
@@ -133,10 +143,11 @@ func (q *sendQ) empty() {
 	}
 	cost := indexBytes(len(x.arr))
 	recycleIndex(x.arr)
-	x.arr, x.segs = nil, nil
+	paid := x.paid
+	x.arr, x.segs, x.paid = nil, nil, nil
 	q.sendSegments = nil
 	segmentPool.Put(x)
-	q.budget.adjust(-int64(cost))
+	paid.adjust(-int64(cost))
 }
 
 func indexBytes(slots int) uint64 {
@@ -155,9 +166,18 @@ func (q *sendQ) indexGrowth(extra uint64) uint64 {
 	}
 	need := uint64(used) + extra + 1
 	if need <= uint64(capacity) {
+		if q.workspaceIndex() {
+			return indexBytes(capacity)
+		}
 		return 0
 	}
 	return max(fifoPage, 2*uint64(capacity), need) * segmentBytes
+}
+
+// workspaceIndex reports a table that has to be replaced because bytes
+// beyond the credit would pin it in the workspace.
+func (q *sendQ) workspaceIndex() bool {
+	return q.beyond && q.sendSegments != nil && len(q.arr) > inlineSegments && q.paid != q.payer()
 }
 
 // The first dynamic tier uses the same disposable, typed pages as
@@ -168,9 +188,10 @@ func recycleIndex(arr []seg) {
 	}
 }
 
-func (q *sendQ) replaceIndex(cost uint64) {
+// a has already paid for the new table.
+func (q *sendQ) replaceIndex(cost uint64, a *budgetAllowance) {
 	q.ensure()
-	old := indexBytes(len(q.arr))
+	old, paid := indexBytes(len(q.arr)), q.paid
 	dst := q.inline[:]
 	if cost == fifoPage*segmentBytes {
 		dst = pagePool[seg]().Get().(*[fifoPage]seg)[:]
@@ -180,8 +201,8 @@ func (q *sendQ) replaceIndex(cost uint64) {
 	copy(dst, q.segs)
 	clear(q.segs)
 	recycleIndex(q.arr)
-	q.arr, q.segs = dst, dst[:len(q.segs)]
-	q.budget.adjust(-int64(old))
+	q.arr, q.segs, q.paid = dst, dst[:len(q.segs)], a
+	paid.adjust(-int64(old))
 }
 
 func (q *sendQ) trimIndex() {
@@ -196,8 +217,8 @@ func (q *sendQ) trimIndex() {
 	if len(q.segs) < inlineSegments {
 		slots = inlineSegments
 	}
-	if slots < len(q.arr) && q.budget.adjust(int64(indexBytes(slots))) {
-		q.replaceIndex(indexBytes(slots))
+	if slots < len(q.arr) && q.paid.adjust(int64(indexBytes(slots))) {
+		q.replaceIndex(indexBytes(slots), q.paid)
 	}
 }
 
@@ -205,7 +226,7 @@ func (q *sendQ) trimIndex() {
 // Pay for both in the same transaction, including on a transfer.
 func (q *sendQ) reserveIndex(root *Buf, whole, commit bool) (ok bool, peak, base uint64) {
 	growth := q.indexGrowth(1)
-	a := q.budget
+	a := q.payer()
 	var src *budgetAllowance
 	if root != nil {
 		src = root.memory.Load()
@@ -229,7 +250,7 @@ func (q *sendQ) reserveIndex(root *Buf, whole, commit bool) (ok bool, peak, base
 		ok = a.adjust(int64(growth))
 	}
 	if ok && growth != 0 {
-		q.replaceIndex(growth)
+		q.replaceIndex(growth, a)
 	}
 	return ok, peak, base
 }
@@ -237,13 +258,13 @@ func (q *sendQ) reserveIndex(root *Buf, whole, commit bool) (ok bool, peak, base
 // blockCost is the complete increment at the replacement peak.
 func (q *sendQ) blockCost(blocks uint64) (total, index uint64) {
 	index = q.indexGrowth(blocks)
-	return blocks*uint64(q.budget.blockPlan().charge) + index, index
+	return blocks*uint64(q.payer().blockPlan().charge) + index, index
 }
 
 // Maximum whole blocks fitting both the payload and its complete index.
 // A tail fill never requires another entry.
 func (q *sendQ) fitBlocks(want, room uint64) uint64 {
-	price := uint64(q.budget.blockPlan().charge)
+	price := uint64(q.payer().blockPlan().charge)
 	hi := min(want, room/price)
 	if total, _ := q.blockCost(hi); hi == 0 || total <= room {
 		return hi
@@ -329,7 +350,7 @@ func (r *blockReturns) settle() {
 func (q *sendQ) add(sg seg) {
 	if q.budget == nil {
 		if cost := q.indexGrowth(1); cost != 0 {
-			q.replaceIndex(cost)
+			q.replaceIndex(cost, nil)
 		}
 	}
 	q.ensure()
@@ -408,9 +429,10 @@ func (q *sendQ) tailRoom() int {
 }
 
 // writableTail returns the copy tail only when it has space left.
-// A borrower must pin it after reserving the rest of the prefix.
+// A borrower must pin it after reserving the rest of the prefix. Bytes
+// beyond the credit never join a block of the workspace.
 func (q *sendQ) writableTail() (*block, int) {
-	if q.sendSegments == nil || q.tail == nil {
+	if q.sendSegments == nil || q.tail == nil || q.beyond && q.tail.budget != q.payer() || q.workspaceIndex() {
 		return nil, 0
 	}
 	if n := len(q.segs); n > 0 && q.segs[n-1].blk == q.tail {
@@ -446,7 +468,7 @@ func (q *sendQ) copyCost(minimum int) (peak, floor uint64) {
 	if extra <= 0 {
 		return 0, 0
 	}
-	blocks := uint64(1 + (extra-1)/int(q.budget.blockPlan().width))
+	blocks := uint64(1 + (extra-1)/int(q.payer().blockPlan().width))
 	peak, index := q.blockCost(blocks)
 	return peak, peak - index + min(index, (&sendQ{}).indexGrowth(blocks))
 }
@@ -461,12 +483,12 @@ func (q *sendQ) copyPrefix(maximum, minimum int, commit bool) int {
 	if maximum <= tail {
 		return maximum
 	}
-	a := q.budget
+	a := q.payer()
 	width := int(a.blockPlan().width)
 	want := uint64(1 + (maximum-tail-1)/width)
 	if a == nil {
 		if cost := q.indexGrowth(want); commit && cost != 0 {
-			q.replaceIndex(cost)
+			q.replaceIndex(cost, nil)
 		}
 		return maximum
 	}
@@ -474,7 +496,7 @@ func (q *sendQ) copyPrefix(maximum, minimum int, commit bool) int {
 	if commit {
 		defer func() {
 			if growth != 0 {
-				q.replaceIndex(growth)
+				q.replaceIndex(growth, a)
 			}
 		}()
 		a.mu.Lock()
@@ -511,7 +533,7 @@ func (q *sendQ) appendCopy(p []byte) {
 		p = p[c:]
 	}
 	for len(p) > 0 {
-		blk := getReservedBlock(q.budget)
+		blk := getReservedBlock(q.payer())
 		width := blk.budget.blockPlan().width
 		c := copy(blk.b[:width], p)
 		blk.n = c

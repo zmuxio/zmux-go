@@ -1,6 +1,10 @@
 package core
 
-import "github.com/zmuxio/zmux-go/internal/wire"
+import (
+	"slices"
+
+	"github.com/zmuxio/zmux-go/internal/wire"
+)
 
 // Redundant urgent data: a chunk of a redundant stream
 // direction is taken by either pipe of the pair of its eligible tier and
@@ -51,7 +55,7 @@ func (s *Session) idleCopied(st *Stream) bool {
 func (s *Session) pipeIdle(p *Pipe) bool {
 	a := p.mp
 	quiet := s.now.Sub(a.lastAdvance)
-	return !a.unacked && quiet >= idleCopyMin && quiet >= s.tSuspect(a)
+	return !a.unacked && quiet >= idleCopyMin && quiet >= s.tSuspect(p)
 }
 
 // copyBound is max(spread_chunk, retransmit budget / 64).
@@ -81,6 +85,14 @@ func (s *Session) copyLeft(c *copyRec) uint64 {
 		return 0
 	}
 	return end - lo
+}
+
+// replicated reports whether a copy of some of [lo, hi) of st is queued or
+// in flight.
+func (s *Session) replicated(st *Stream, lo, hi uint64) bool {
+	return slices.ContainsFunc(s.mp.copies, func(c *copyRec) bool {
+		return c.st == st && c.off < hi && c.end > lo && s.copyLeft(c) != 0
+	})
 }
 
 // copiesOutstanding sums the bound's copy bytes and prunes finished ones.
@@ -230,6 +242,9 @@ func (s *Session) writeCopies(d *decision, w *recWriter, q *[]*copyRec) {
 			return
 		}
 		s.replicaBytes(charged, true)
+		if sp.mps != nil {
+			sp.mps.oppSent.add(start, start+n)
+		}
 		sp.q.markHandoffs(w.b, start, start+n)
 		if slot {
 			sp.mps.pending++

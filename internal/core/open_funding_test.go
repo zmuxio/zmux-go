@@ -6,7 +6,7 @@ import (
 )
 
 // openFundingSession returns a session on a budget of limit bytes whose
-// send working space is in use, so an open's preamble needs the ledger.
+// working spaces are in use, so a write or an open needs the ledger.
 func openFundingSession(t *testing.T, limit uint64) (*Session, *Budget) {
 	t.Helper()
 	cfg := DefaultConfig()
@@ -15,11 +15,22 @@ func openFundingSession(t *testing.T, limit uint64) (*Session, *Budget) {
 		t.Fatal(err)
 	}
 	s := New(cfg, 0)
-	if !s.sendMemory.adjust(s.sendMemory.available.Load()) {
-		t.Fatal("could not take the send working space")
+	if !s.sendMemory.adjust(sendWorkingSpace) || !s.openMemory.adjust(openWorkingSpace) {
+		t.Fatal("could not take the working spaces")
 	}
-	t.Cleanup(func() { s.sendMemory.adjust(-sendWorkingSpace); s.finishClose() })
+	t.Cleanup(func() {
+		s.sendMemory.adjust(-sendWorkingSpace)
+		s.openMemory.adjust(-openWorkingSpace)
+		s.finishClose()
+	})
 	return s, cfg.Budget
+}
+
+// creditStream returns an identified stream that the peer lets send max bytes.
+func creditStream(s *Session, credit uint64) *Stream {
+	st := s.newStream(true, true)
+	st.idSet, st.snd.maxData = true, credit
+	return st
 }
 
 // Window growth leaves the next local stream funded: auto-tuning never

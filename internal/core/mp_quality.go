@@ -32,7 +32,7 @@ func (s *Session) qualityElevated(p *Pipe) bool {
 }
 
 func (s *Session) qualityLocalStall(p *Pipe) bool {
-	if since, stalled := s.writeStall(p); stalled && s.now >= since.Add(s.tSuspect(p.mp)) {
+	if _, _, stalled := s.writeStall(p); stalled && s.now >= s.writeStallDeadline(p) {
 		return true
 	}
 	n, known := s.carrierUnsent(p)
@@ -44,7 +44,7 @@ func (s *Session) qualityBad(p *Pipe) bool {
 	if s.qualityElevated(p) || s.qualityLocalStall(p) {
 		return true
 	}
-	if a.unacked && s.hasLiveInbound() && s.now >= a.tref().Add(s.tSuspect(a)) {
+	if a.unacked && s.hasLiveInbound() && s.now >= a.tref().Add(s.tSuspect(p)) {
 		return true
 	}
 	e := &p.out.snd.re

@@ -58,8 +58,8 @@ func TestSendDemandAndAckGap(t *testing.T) {
 		t.Fatal("short write inferred demand")
 	}
 	s.WaitWrite(st)
-	if s.readyBytes(st) != 2*blockSize {
-		t.Fatal("caller-owned remainder counted as ready bytes")
+	if s.readyBytes(st) != 4*blockSize {
+		t.Fatal("blocked demand missing")
 	}
 	st.snd.sent = 2 * blockSize
 	s.mp.retain(st.snd.sent)
@@ -110,7 +110,7 @@ func TestForeignWriteCopiesFundedPrefix(t *testing.T) {
 		t.Fatal("missing backing")
 	}
 	defer buf.Unref()
-	st := s.newStream(true, true)
+	st := creditStream(s, 1<<20)
 	defer st.snd.q.drop()
 	cfg.Budget.SetLimit(cfg.Budget.Used())
 	n, err := s.WriteChunk(st, buf.B, buf, false)
@@ -132,7 +132,11 @@ func TestMinimumCopyReclassified(t *testing.T) {
 		t.Fatal("not temporary", room, err)
 	}
 	w := waitCopy(s, st)
-	if w == nil || !b.SetLimit(1) || !budgetReleased(w.Done()) {
+	if w == nil {
+		t.Fatal("missing registration")
+	}
+	b.SetLimit(1)
+	if !budgetReleased(w.Done()) {
 		t.Fatal("missing reclassification")
 	}
 	if n, err := s.Write(st, []byte{1}, false); n != 0 || !errors.Is(err, ErrMemoryBudget) {
@@ -151,7 +155,7 @@ func TestExclusiveTransfer(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Budget = NewBudget(24 << 20)
 	s := admitBudgetSession(t, cfg)
-	st := s.newStream(true, true)
+	st := creditStream(s, 1<<20)
 	defer st.snd.q.drop()
 	other := NewBudget(2048)
 	src := newBudgetAllowance(other, 0)
@@ -171,9 +175,10 @@ func TestExclusiveTransfer(t *testing.T) {
 	if buf.move(newBudgetAllowance(failed, 0), 0) || failed.Used() != 0 || other.Used() != 2048 || buf.memory.Load() != src {
 		t.Fatal("failed grant changed owners")
 	}
-	dst.SetLimit(before)
+	// The new owner pays outside the workspace, even within the credit.
+	dst.SetLimit(before + 2048)
 	n, err := s.WriteChunk(st, buf.B, buf, false)
-	if n != 2048 || err != nil || buf.Refs() != 2 || other.Used() != 0 || buf.memory.Load() != s.sendMemory || dst.Used() != before || s.Memory().LiveUniqueBacking != 2048 {
+	if n != 2048 || err != nil || buf.Refs() != 2 || other.Used() != 0 || buf.memory.Load() != s.sendMemory.beyond || dst.Used() != before+2048 || s.Memory().LiveUniqueBacking != 2048 {
 		t.Fatal(n, err, buf.Refs(), other.Snapshot(), s.Memory())
 	}
 	st.snd.q.drop()
@@ -354,7 +359,8 @@ func TestWriteIndexPriceAndRetry(t *testing.T) {
 		}
 	}
 	index := q.indexGrowth(1)
-	if index == 0 || !b.SetLimit(b.Used()+index-1) {
+	b.SetLimit(b.Used() + index - 1)
+	if index == 0 {
 		t.Fatal("index setup")
 	}
 	var wait WriteWait
@@ -363,7 +369,8 @@ func TestWriteIndexPriceAndRetry(t *testing.T) {
 	}
 	w := wait.Register(s, st, nil, false)
 	defer w.Cancel()
-	if !b.SetLimit(b.Limit()+1) || !w.Claim() {
+	b.SetLimit(b.Limit() + 1)
+	if !w.Claim() {
 		t.Fatal("missing index offer")
 	}
 	if n, err := wait.Write(s, st, root.B, root, nil); n != 1 || err != nil || b.Used() != b.Limit() {
@@ -394,7 +401,9 @@ func TestTemporaryIndexPeak(t *testing.T) {
 	}
 	w := wait.Register(s, st, nil, true)
 	defer w.Cancel()
-	if w.Ready() || !b.SetLimit(b.Limit()-1) || !w.Ready() || w.Claim() {
+	early := w.Ready()
+	b.SetLimit(b.Limit() - 1)
+	if early || !w.Ready() || w.Claim() {
 		t.Fatal("wrong minimum after shrink")
 	}
 }
@@ -447,7 +456,9 @@ func TestBatchCursorFunding(t *testing.T) {
 		}
 	}
 	index := q.indexGrowth(1)
-	if index == 0 || !b.TryCharge(1<<16) || !b.SetLimit(b.Used()+index-1) {
+	charged := b.TryCharge(1 << 16)
+	b.SetLimit(b.Used() + index - 1)
+	if index == 0 || !charged {
 		t.Fatal(index)
 	}
 	defer b.Release(1 << 16)
@@ -460,7 +471,8 @@ func TestBatchCursorFunding(t *testing.T) {
 			t.Fatal(i, err, cur, wait, cost)
 		}
 		old = wait.Register(s, st, old, false)
-		if !b.SetLimit(b.Used()+cost) || !old.Claim() {
+		b.SetLimit(b.Used() + cost)
+		if !old.Claim() {
 			t.Fatal(i, b.Snapshot())
 		}
 	}

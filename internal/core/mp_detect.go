@@ -12,61 +12,175 @@ import (
 // own absolute checks in the path clock.
 
 // pto is PTO_p (RFC 9002 6.2.1 with the peer's max_ack_delay).
-func (s *Session) pto(a *attach) Duration {
-	d := a.rtt.smoothed + maxD(4*a.rtt.rttvar, Millisecond)
+func (s *Session) pto(a *attach) Duration { return s.ptoOf(a.rtt.smoothed, a.rtt.rttvar) }
+
+func (s *Session) ptoOf(smoothed, rttvar Duration) Duration {
+	return smoothed + maxD(4*rttvar, Millisecond) + s.maxAckDelay()
+}
+
+// maxAckDelay is the peer's max_ack_delay.
+func (s *Session) maxAckDelay() Duration {
 	if s.ack != nil {
-		d += s.ack.peerDelay
-	} else {
-		d += 25 * Millisecond
+		return s.ack.peerDelay
 	}
-	return d
+	return 25 * Millisecond
 }
 
-// queueDelay is queue_p = min(1 s, unsent_ahead_p / R_p),
-// taken with the snapshot (setAhead).
-func (s *Session) queueDelay(a *attach) Duration { return a.queueD }
+// packetBytes is what travels in one packet anywhere. So few bytes take
+// no time of their own beyond the round trip the RTT estimate covers.
+const packetBytes = 1200
 
-// aheadSnap is the failure detector's queue snapshot, taken when bytes are
-// handed to a carrier: unsent_ahead (Q_p then) and queue_p at R_p then.
-type aheadSnap struct {
+// gap is a number of bytes and the time a pipe took to move them.
+type gap struct {
 	bytes uint64
-	delay Duration
+	time  Duration
 }
 
-// snapAhead takes the snapshot for a batch handed to p now. queue_p is
-// taken only for multipath sessions, which alone use it.
-func (s *Session) snapAhead(p *Pipe) aheadSnap {
-	n := s.queuedOn(p)
-	if n == 0 || p.mp == nil || p.out == nil {
-		return aheadSnap{bytes: n}
+// scale is the time n bytes take at the pace of g.
+func (g gap) scale(n uint64) float64 { return float64(n) * float64(g.time) / float64(g.bytes) }
+
+// quicker reports whether g took less time for each byte than h.
+func (g gap) quicker(h gap) bool { return g.scale(h.bytes) < float64(h.time) }
+
+// service is the pace at which a pipe moves its bytes, from the gaps
+// between its acknowledgements.
+type service struct {
+	pace gap // no bytes: nothing shown yet
+	run  gap // the gaps since the pace was last compared, none of them slow
+	slow gap // the last gap if the pace does not explain it
+}
+
+// observe takes one gap of n bytes, which kept the pipe busy for between
+// least and most. One slow gap may be an outage: only a second one in a row
+// slows the pace, to the quicker of the two. The pace gets quicker when at
+// least as many bytes, over one gap or more, surely took less time.
+func (v *service) observe(n uint64, least, most, jitter Duration) {
+	switch {
+	case n <= packetBytes:
+		return
+	case v.pace.bytes == 0:
+		v.pace = gap{n, least}
+	case float64(least) > v.pace.scale(n)+float64(jitter):
+		g := gap{n, least}
+		if v.slow.bytes == 0 {
+			v.slow, v.run = g, gap{}
+			return
+		}
+		if v.slow.quicker(g) {
+			g = v.slow
+		}
+		v.pace, v.run = g, gap{}
+	default:
+		v.run.bytes += n
+		v.run.time += most
+		if v.run.bytes >= v.pace.bytes {
+			if v.run.quicker(v.pace) {
+				v.pace = v.run
+			}
+			v.run = gap{}
+		}
 	}
-	return aheadSnap{bytes: n, delay: minD(Second, timeAt(n, s.rateOf(p)))}
+	v.slow = gap{}
 }
 
-// setAhead makes snap that of p's oldest unacknowledged ack-eliciting
-// byte.
-func (s *Session) setAhead(p *Pipe, snap aheadSnap) {
-	p.mp.unsentAhead, p.mp.queueD = snap.bytes, snap.delay
+// proven is the time n bytes take at the pace, none while there is none.
+func (v *service) proven(n uint64) Duration {
+	if v.pace.bytes == 0 {
+		return 0
+	}
+	return Duration(v.pace.scale(n))
 }
 
-func (s *Session) stallCost(a *attach) Duration { return s.pto(a) + s.queueDelay(a) }
-
-func (s *Session) tSuspect(a *attach) Duration {
-	f, _ := s.deadParams(a)
-	return maxD(f, MulD(s.stallCost(a), 2))
+// transmit is the time n bytes may take: more than twice the bytes of the
+// pace may take as long as unproven.
+func (v *service) transmit(n uint64, unproven Duration) Duration {
+	if n > max(2*v.pace.bytes, packetBytes) {
+		return max(v.proven(n), unproven)
+	}
+	return v.proven(n)
 }
 
-func (s *Session) tFail(a *attach) Duration {
-	f, _ := s.deadParams(a)
-	return failLimit(s.stallCost(a), f)
+// nextAckBytes counts the bytes whose arrival lets the peer advance p's
+// cumulative point: the rest of the oldest unacknowledged write up to the
+// end of its first ack-eliciting record.
+func nextAckBytes(p *Pipe) uint64 {
+	ps := &p.out.snd
+	if ps.samples.n == 0 || ps.elicitEnd <= ps.cum {
+		return 0
+	}
+	x := ps.samples.at(0)
+	end := x.end
+	if ps.deliveryEnds.n != 0 {
+		end = min(end, *ps.deliveryEnds.at(0))
+	}
+	return end - min(end, max(ps.cum, x.end-x.lead))
 }
 
-func (s *Session) suspectFail(a *attach) Duration {
+// observeService records the gap that an advance of the cumulative point
+// from there ends, before it changes the stall clock or the RTT estimate.
+// The peer held the acknowledgement back for held. newest is the last write
+// the advance reaches, nil when the times of the writes are not known.
+//
+// The pipe moved nothing but these bytes since the previous advance or, had
+// it been idle by then, since they can have reached the bottleneck: no
+// earlier than the oldest and no later than the newest of them.
+func (s *Session) observeService(p *Pipe, from uint64, newest *sample, held Duration, now Time) {
+	a, ps := p.mp, &p.out.snd
+	arrived := now.Add(-held)
+	prev := a.arrivedAt
+	a.arrivedAt = arrived
+	if !a.unacked || newest == nil || !a.rtt.has {
+		return
+	}
+	x := ps.samples.at(0)
+	from = max(from, x.end-x.lead)
+	if ps.cum <= from {
+		return
+	}
+	least := arrived.Sub(max(prev, newest.sent.Add(a.rtt.min)))
+	most := arrived.Sub(max(prev, x.sent.Add(a.rtt.min)))
+	a.service.observe(ps.cum-from, max(least, 0), max(most, 0), s.maxAckDelay())
+}
+
+// initialPTO is the PTO before the first RTT sample.
+func (s *Session) initialPTO() Duration {
+	return s.ptoOf(unobservedRTT, unobservedRTT/2)
+}
+
+// transmitTime is how long n bytes may take on a. For many more than its
+// pace comes from the initial estimate still holds, whatever small frames measured.
+func (s *Session) transmitTime(a *attach, n uint64) Duration {
+	return a.service.transmit(n, max(s.initialPTO()-s.pto(a), 0))
+}
+
+// stallCost is the longest healthy ack stall of p.
+func (s *Session) stallCost(p *Pipe) Duration {
+	return s.pto(p.mp) + s.transmitTime(p.mp, nextAckBytes(p))
+}
+
+// provenCost is stallCost with only the transmission time p has shown: the
+// measure for comparing pipes.
+func (s *Session) provenCost(p *Pipe) Duration {
+	return s.pto(p.mp) + p.mp.service.proven(nextAckBytes(p))
+}
+
+func (s *Session) tSuspect(p *Pipe) Duration {
+	f, _ := s.deadParams(p.mp)
+	return maxD(f, MulD(s.stallCost(p), 2))
+}
+
+func (s *Session) tFail(p *Pipe) Duration {
+	f, _ := s.deadParams(p.mp)
+	return failLimit(s.stallCost(p), f)
+}
+
+func (s *Session) suspectFail(p *Pipe) Duration {
+	a := p.mp
 	f := a.suspFloor
 	if !a.suspHeld {
 		f, _ = s.deadParams(a)
 	}
-	return failLimit(s.stallCost(a), f)
+	return failLimit(s.stallCost(p), f)
 }
 
 func failLimit(d, floor Duration) Duration {
@@ -105,15 +219,16 @@ func (s *Session) stallDeathOff(a *attach) bool {
 // tDead is T_dead of a suspect pipe, under the SuspectFloor and
 // DeadTimeout in force when it turned suspect: a later change of the
 // settings applies from its next suspicion.
-func (s *Session) tDead(a *attach) Duration {
+func (s *Session) tDead(p *Pipe) Duration {
+	a := p.mp
 	f, dt := a.suspFloor, a.suspDead
 	if !a.suspHeld {
 		f, dt = s.deadParams(a)
 	}
-	return s.deadLimit(s.stallCost(a), f, dt)
+	return s.deadLimit(s.stallCost(p), f, dt)
 }
 
-// deadLimit is T_dead for PTO + queue d, suspect floor
+// deadLimit is T_dead for stall cost d, suspect floor
 // f and dead_timeout dt (0: not set; negative: off, no limit).
 func (s *Session) deadLimit(d, f, dt Duration) Duration {
 	if dt < 0 {
@@ -139,8 +254,7 @@ func (s *Session) deadLimit(d, f, dt Duration) Duration {
 func (s *Session) lastInDead(a *attach) Duration {
 	d := s.maxPTO()
 	if s.mp.clock.ptos.Next() == Never {
-		initial := attach{rtt: rttEst{smoothed: 333 * Millisecond, rttvar: 166 * Millisecond}}
-		d = s.pto(&initial)
+		d = s.initialPTO()
 	}
 	f, dt := s.deadParams(a)
 	return s.deadLimit(d, f, dt)
@@ -258,13 +372,13 @@ func (a *attach) tref() Time {
 // whose carrier takes no bytes while records or stream data wait for it
 // (waitsFor). A lane refused only because nothing could be written,
 // whether for lack of data or of the peer's credit or under the limiter,
-// has no stall.
-func (s *Session) writeStall(p *Pipe) (Time, bool) {
+// has no stall, and neither has one while another lane moves: the lanes
+// share a connection, and what holds one of them alone is the peer's flow
+// control. n counts the bytes of the write in progress.
+func (s *Session) writeStall(p *Pipe) (t Time, n uint64, ok bool) {
 	if p.out == nil {
-		return 0, false
+		return 0, 0, false
 	}
-	var t Time
-	ok := false
 	for _, ol := range p.out.lanes {
 		if !ol.stalled() || ol.shut {
 			continue
@@ -273,13 +387,17 @@ func (s *Session) writeStall(p *Pipe) (Time, bool) {
 			continue
 		}
 		if !ok || ol.stallAt < t {
-			t, ok = ol.stallAt, true
+			t, n, ok = ol.stallAt, 0, true
+			if ol.writing {
+				n = ol.handed
+			}
 		}
 	}
-	if ok && p.mp != nil && p.mp.liveAt > t {
-		t = p.mp.liveAt
+	t = max(t, p.out.tookAt)
+	if p.mp != nil {
+		t = max(t, p.mp.liveAt)
 	}
-	return t, ok
+	return t, n, ok
 }
 
 func (s *Session) hasLiveInbound() bool {
@@ -357,7 +475,7 @@ func (s *Session) maxPTO() Duration {
 	if at := s.mp.clock.ptos.Next(); at != Never {
 		return -Duration(at)
 	}
-	return 333*Millisecond + 4*166*Millisecond + 25*Millisecond
+	return s.initialPTO()
 }
 
 func (s *Session) srttMaxOut() Duration {

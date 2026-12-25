@@ -65,6 +65,9 @@ type Signal struct {
 	credit     uint64
 }
 
+// Hooked reports a pending readability callback.
+func (s *Signal) Hooked() bool { return s.Hook.Load() != nil }
+
 // NewSignal returns a subscription for the lifetime of a dedicated slot.
 func NewSignal() *Signal {
 	s := new(Signal)

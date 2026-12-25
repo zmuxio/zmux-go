@@ -403,7 +403,7 @@ func (c *Conn) joinCarrier(ctx context.Context, pd *pipeDrv, p PipeIO, dir Direc
 			})
 			if err != nil {
 				closePipe(p)
-				return fmt.Errorf("zmux: pipe %d not joined: %w", pd.id, ErrPipeGone)
+				return fmt.Errorf("zmux: pipe %d not joined: %w", pd.id, pipeGone(err))
 			}
 			// The confirmation goes before any record: the writer has not started.
 			if err := c.writeJoin(p, confirm, &plan); err != nil {
@@ -552,7 +552,7 @@ func (c *Conn) joinIOFailed(ctx context.Context, id uint64, err error) error {
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	return fmt.Errorf("zmux: pipe %d not joined: %w: %w", id, ErrPipeGone, err)
+	return fmt.Errorf("zmux: pipe %d not joined: %w", id, pipeGone(err))
 }
 
 func joinFraming(p PipeIO) join.Framing {

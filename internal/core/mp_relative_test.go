@@ -3,6 +3,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,33 +20,51 @@ type replayEstimate struct {
 }
 
 type replayPath struct {
-	ID     string
+	ID     string `json:"id"`
 	PipeID uint64 `json:"pipe_id"`
 	replayEstimate
 }
 
 type relativeFixture struct {
-	ID    string
+	ID    string `json:"id"`
 	Setup struct {
-		Profile    string
-		PeerDelay  Duration `json:"peer_max_ack_delay_us"`
-		Resume     *bool
-		Idle       Duration `json:"idle_timeout_us"`
-		Controller string
-		Pipes      []replayPath
-	}
+		Profile    string       `json:"profile"`
+		PeerDelay  Duration     `json:"peer_max_ack_delay_us"`
+		Resume     *bool        `json:"resume"`
+		Idle       Duration     `json:"idle_timeout_us"`
+		Controller string       `json:"controller"`
+		Pipes      []replayPath `json:"pipes"`
+		Watch      []string     `json:"watch"`
+		HoldOpen   bool         `json:"hold_openers"`
+	} `json:"setup"`
 	Steps []struct {
-		Op, Target, Action string
-		At                 Duration `json:"at_us"`
-		Args               struct {
+		Op     string   `json:"op"`
+		Target string   `json:"target"`
+		Action string   `json:"action"`
+		At     Duration `json:"at_us"`
+		Args   struct {
 			replayEstimate
-			Record, Stream, Source string
-			Ready                  bool
-			Prefix                 uint64   `json:"prefix_bytes"`
-			QueueDelay             Duration `json:"queue_delay_us"`
-		}
-		Values map[string]json.RawMessage
+			Record         string   `json:"record"`
+			Stream         string   `json:"stream"`
+			Source         string   `json:"source"`
+			Ready          bool     `json:"ready"`
+			Prefix         uint64   `json:"prefix_bytes"`
+			ProvenTransmit Duration `json:"proven_transmit_us"`
+		} `json:"args"`
+		Values map[string]json.RawMessage `json:"values"`
+	} `json:"steps"`
+}
+
+// UnmarshalJSON refuses unknown fields in a case of this replay's profile:
+// an input the driver does not read must not pass for one it honours.
+func (c *relativeFixture) UnmarshalJSON(data []byte) error {
+	type plain relativeFixture
+	if err := json.Unmarshal(data, (*plain)(c)); err != nil || c.Setup.Profile != "relative-stall-replay" {
+		return err
 	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	return d.Decode((*plain)(c))
 }
 
 type relativeEvent struct {
@@ -318,13 +337,13 @@ func (r *relativeReplay) advance(at Time) {
 }
 
 type replayPrefix struct {
-	name       string
-	bytes      uint64
-	queueDelay Duration
+	name     string
+	bytes    uint64
+	transmit Duration
 }
 
 func (r *relativeReplay) open(source *Pipe, prefix replayPrefix) {
-	n, delay := prefix.bytes, prefix.queueDelay
+	n, delay := prefix.bytes, prefix.transmit
 	r.t.Helper()
 	s := r.s
 	st, err := s.TryOpen(true, nil, nil)
@@ -348,7 +367,6 @@ func (r *relativeReplay) open(source *Pipe, prefix replayPrefix) {
 		p.mp.topologyOut = p != source
 	}
 	s.mp.invalidateCandidates()
-	s.SetCarrierUnsent(source.id, 0, uint64(float64(delay*Microsecond)*s.rateOf(source)/1e9), s.now)
 	wrote := r.poll(source)
 	for _, p := range s.pipes {
 		p.mp.topologyOut = false
@@ -359,10 +377,11 @@ func (r *relativeReplay) open(source *Pipe, prefix replayPrefix) {
 	}
 	r.source = source
 	r.records[prefix.name] = source.out.lanes[0].pos
-	s.SetCarrierUnsent(source.id, 0, 0, s.now)
-	if actual := s.queueDelay(source.mp); actual != delay*Microsecond {
-		r.t.Fatalf("handoff queue snapshot %d ns, want %d ns", actual, delay*Microsecond)
+	// The source has shown that its bytes take this long.
+	if delay != 0 {
+		source.mp.service.pace = gap{nextAckBytes(source), delay * Microsecond}
 	}
+	s.armPathDeadline(source, pathStall)
 }
 
 func stallReplay(t *testing.T, extra ...replayPath) *relativeReplay {
@@ -468,11 +487,11 @@ func TestRelativeStallAndPrefixChooseDifferentPaths(t *testing.T) {
 	for _, path := range []*Pipe{q, target} {
 		r.ack(path, r.records[r.name(path)], true)
 	}
-	// q has the lower one-way ETA. Its outstanding control was handed off
-	// after a 100 ms queue, so r has the lower current PTO plus queue cost.
-	s.SetCarrierUnsent(q.id, 0, uint64(s.rateOf(q)/10), s.now)
+	// q has the lower one-way ETA. Its bytes take 100 ms to transmit, so
+	// r has the lower cost.
 	r.handoffControl(q, 0)
-	s.SetCarrierUnsent(q.id, 0, 0, s.now)
+	q.mp.service.pace = gap{nextAckBytes(q), 100 * Millisecond}
+	s.armPathDeadline(q, pathStall)
 	r.quiesce()
 	if len(r.events) != 1 || r.events[0].Pipe != "q" || r.events[0].Mode != "opportunistic" {
 		t.Fatalf("repair did not pick the lowest ETA: %+v", r.events)
@@ -700,5 +719,53 @@ func TestRelativeStallRecoveryOrder(t *testing.T) {
 				t.Fatal("reused acknowledgement from the previous suspicion")
 			}
 		})
+	}
+}
+
+// A write may take as long as its own bytes do at the shown pace.
+func TestWriteStallCoversItsBytes(t *testing.T) {
+	r := stallReplay(t)
+	s, p := r.s, r.pipe["p"]
+	p.mp.service.pace = gap{16 << 10, 250 * Millisecond}
+	ol := p.out.lanes[0]
+	ol.writing, ol.stallAt, ol.handed = true, s.now, 32<<10
+	want := s.now.Add(2 * (s.pto(p.mp) + 500*Millisecond))
+	if at := s.writeStallDeadline(p); at != want {
+		t.Fatalf("deadline %v, want %v", at.Sub(s.now), want.Sub(s.now))
+	}
+	ol.handed = 0
+	if at := s.writeStallDeadline(p); at != s.now.Add(s.tSuspect(p)) {
+		t.Fatalf("deadline without a write %v", at.Sub(s.now))
+	}
+}
+
+// The lanes of a pipe share one connection. What blocks one of them while
+// another moves is the peer's flow control; a carrier that takes nothing on
+// any lane is stalled since it last took something.
+func TestWriteStallOfLanes(t *testing.T) {
+	r := stallReplay(t)
+	s, p := r.s, r.pipe["p"]
+	for lane := uint64(1); lane <= 2; lane++ {
+		p.out.lanes = append(p.out.lanes, &outLane{lane: lane, confirmed: true})
+	}
+	limit := s.tSuspect(p)
+	blocked, moving := p.out.lanes[1], p.out.lanes[2]
+	blocked.writing, blocked.stallAt = true, s.now
+	for range 10 {
+		s.now = s.now.Add(limit / 2)
+		s.SetWritable(p.id, moving.lane, false, s.now)
+		s.SetWritable(p.id, moving.lane, true, s.now)
+		if at := s.writeStallDeadline(p); at != s.now.Add(limit) {
+			t.Fatalf("a lane moved, deadline in %v, want %v", at.Sub(s.now), limit)
+		}
+	}
+	took := s.now
+	s.now = s.now.Add(limit / 2)
+	if at := s.writeStallDeadline(p); at != took.Add(limit) {
+		t.Fatalf("no lane moved, deadline in %v", at.Sub(s.now))
+	}
+	blocked.writing = false
+	if at := s.writeStallDeadline(p); at != Never {
+		t.Fatalf("nothing blocked, deadline in %v", at.Sub(s.now))
 	}
 }

@@ -279,9 +279,10 @@ func TestWriteWaitOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 		b := cfg.Budget
-		if n, err := st.TryWrite(make([]byte, 128<<10)); n != 128<<10 || err != nil || !b.SetLimit(b.Used()) {
+		if n, err := st.TryWrite(make([]byte, 128<<10)); n != 128<<10 || err != nil {
 			t.Fatal(n, err)
 		}
+		b.SetLimit(b.Used())
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		results := make(chan error, 2)
@@ -305,12 +306,11 @@ func TestWriteWaitOwnership(t *testing.T) {
 		}
 		go func() { _, err := st.Write([]byte{1}); results <- err }()
 		synctest.Wait()
-		if v := b.Snapshot(); v.WaitingConsumers != 1 || v.WaitingObservers != 1 {
+		// Without credit the writer takes no turn in the budget.
+		if v := b.Snapshot(); v.WaitingConsumers != 0 || v.WaitingObservers != 2 {
 			t.Fatal(v)
 		}
-		if !b.SetLimit(b.Used() + 32<<10) {
-			t.Fatal("raise")
-		}
+		b.SetLimit(b.Used() + 32<<10)
 		synctest.Wait()
 		for range 2 {
 			select {

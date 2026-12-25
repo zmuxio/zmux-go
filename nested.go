@@ -123,21 +123,10 @@ func (w *nestedWriter) finish(abort bool, release func()) error {
 // failure.
 func (r *stPipeR) Read(p []byte) (int, error) { return r.s.Read(p) }
 
-// readSpan transfers a retained range from the outer receive queue. A
-// busy application's outstanding loans cannot stop an inner control read.
+// readSpan transfers a retained range from the outer receive queue.
 func (r *stPipeR) readSpan(limit int) (core.Span, bool, error) {
 	defer runtime.KeepAlive(r.s)
-	v, err := streamref.Get(r.s).readLoan(context.Background(), limit)
-	if !errors.Is(err, ErrReceiveLoanLimit) {
-		return v, true, err
-	}
-	b := core.GetRecvBuf(limit)
-	n, err := r.s.Read(b.B[:limit])
-	if n == 0 {
-		b.Unref()
-		return core.Span{}, false, err
-	}
-	return b.Span(0, n), false, err
+	return streamref.Get(r.s).readSpan(limit)
 }
 
 // byteSpanReader follows only views that preserve the underlying bytes.

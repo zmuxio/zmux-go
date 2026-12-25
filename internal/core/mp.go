@@ -196,9 +196,11 @@ type attach struct {
 	lingerUntil     Time
 	ackedAbandonAt  Time
 	drainStart      Time
+	dataAt          Time // last arrival of peer data on the pipe
+	judged          judgedPipe
 	lastAdvance     Time
 	deliveryAt      Time     // last current-generation cumulative delivery proof
-	deliveryCost    Duration // PTO plus queue after applying that ACK
+	deliveryCost    Duration // provenCost after applying that ACK
 	deliveryGen     uint64
 	measuredGen     uint64
 	relativeDue     Time
@@ -207,26 +209,23 @@ type attach struct {
 	oldestAt        Time // send time of the oldest unacknowledged ack-eliciting byte
 	lastElicit      Time // when an ack-eliciting byte was last sent
 	suspectAt       Time
-	// unsentAhead is the failure detector's queue snapshot: Q_p when the oldest
-	// unacknowledged ack-eliciting byte was handed over (the bytes ahead
-	// of it), fixed so that a pipe that stops moving is still detected.
-	unsentAhead   uint64
-	queueD        Duration // queue_p of the snapshot
-	noSampleAt    Time     // samples of bytes sent at or before this are discarded (E2)
-	suspFloor     Duration // the SuspectFloor in force when the pipe turned suspect
-	suspDead      Duration // the DeadTimeout in force then (0: derived, negative: off)
-	peerPrio      uint64
-	peerSeq       uint64
-	recvPrio      uint64
-	statusSeq     uint64
-	statusWritten uint64
-	weight        uint64
-	probOpt       Duration // per-pipe Probation; <0: the session default
-	probeH        Duration // H_p of the current probe wait, taken when it started
-	probeCut      float64  // the current probe wait is k_eff x (1 - probeCut): in [0, j], or [0, 1] for the first wait of a bootstrap pipe
-	revalEnd      uint64
-	rrCur         float64
-	idleArm       uint64 // bytes of the idle copy left
+	service         service  // the time its bytes take
+	arrivedAt       Time     // when the peer had the last bytes acknowledged
+	noSampleAt      Time     // samples of bytes sent at or before this are discarded (E2)
+	suspFloor       Duration // the SuspectFloor in force when the pipe turned suspect
+	suspDead        Duration // the DeadTimeout in force then (0: derived, negative: off)
+	peerPrio        uint64
+	peerSeq         uint64
+	recvPrio        uint64
+	statusSeq       uint64
+	statusWritten   uint64
+	weight          uint64
+	probOpt         Duration // per-pipe Probation; <0: the session default
+	probeH          Duration // H_p of the current probe wait, taken when it started
+	probeCut        float64  // the current probe wait is k_eff x (1 - probeCut): in [0, j], or [0, 1] for the first wait of a bootstrap pipe
+	revalEnd        uint64
+	rrCur           float64
+	idleArm         uint64 // bytes of the idle copy left
 
 	// Reinjection hold: a new pipe reinjects one chunk until
 	// the first PIPE_ACK after it became live, or one smoothed RTT.

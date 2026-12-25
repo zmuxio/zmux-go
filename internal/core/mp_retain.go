@@ -43,8 +43,9 @@ type frameDesc struct {
 type retained struct {
 	end        uint64 // lane position after the record carrying the frame
 	d          frameDesc
-	sent       Time // when the batch was handed to the carrier
-	confirm    Time // frozen prefix repair deadline, 0 for other entries
+	sent       Time   // when the batch was handed to the carrier
+	confirm    Time   // frozen prefix repair deadline, 0 for other entries
+	order      uint64 // for one with a deadline: end in the pipe's send order
 	source     *Pipe
 	stream     *Stream
 	prev, next *retained
@@ -60,7 +61,7 @@ type mpSend struct {
 	ackStorage
 	acked        rangeSet // acknowledged byte ranges
 	resend       rangeSet // ranges to send again
-	oppSent      rangeSet // bytes handed off opportunistically (once each)
+	oppSent      rangeSet // bytes sent twice, before or after a suspicion
 	prefixCopies rangeSet // outstanding payload already handed to repair destinations
 	repair       prefixRepair
 	pick         pickAnswer // custom policy answer
@@ -133,6 +134,7 @@ func (s *Session) retainBatch(w *recWriter, ol *outLane, start, ahead uint64) {
 					m.prefixScheduler = &prefixScheduler{}
 				}
 				r.confirm = s.prefixDeadline(w.pipe, ahead, rd.d.n)
+				r.order = w.pipe.out.snd.so - (ol.pos - pos)
 				ol.prefixCount++
 				s.trackPrefix(st, w.pipe, r)
 			}
@@ -185,20 +187,17 @@ func (s *Session) reinjectPipe(p *Pipe) {
 				continue
 			}
 			e.d.reinjected, e.d.deferred, episode = true, false, true
-			if e.confirm != 0 {
-				e.confirm = 0
-				ol.prefixCount--
-				if e.stream != nil {
-					s.unlinkOriginal(e)
-					s.checkPrefixAt(maxT(1, s.now))
-				}
-			}
 			if e.d.kind == dStream {
 				if st := s.sendOf(&e.d); st != nil && st.snd.mps != nil {
 					m := st.snd.mps
-					if m.repair.source == p {
+					switch m.repair.source {
+					case p:
 						s.releasePrefixTail(m)
 						m.repair.source = nil
+					case nil:
+						// From here on the loss owns these bytes: a later
+						// change of the target must not take them back.
+						s.cancelPrefixTail(m)
 					}
 				}
 			}
@@ -425,10 +424,7 @@ func (s *Session) dropResend(m *mpSend, lo, hi uint64) { m.resend.remove(lo, hi)
 // delay) of the live outbound pipes. Already queued data needs no grant.
 func (s *Session) retransmitTarget() uint64 {
 	var sum float64
-	pd := 25 * Millisecond
-	if s.ack != nil {
-		pd = s.ack.peerDelay
-	}
+	pd := s.maxAckDelay()
 	for _, p := range s.pipes {
 		a := p.mp
 		if a == nil || p.out == nil || !a.liveOut() {

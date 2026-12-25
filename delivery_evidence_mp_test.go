@@ -42,6 +42,8 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 		cfg := mpConfig()
 		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
 		cfg.Scheduling.Scheduler = SchedulerAffinity()
+		// Flow control never holds a stream back: only the links do.
+		cfg.Windows = Windows{InitialStreamReceiveWindow: 16 << 20, MaxStreamReceiveWindow: 16 << 20, InitialConnectionReceiveWindow: 64 << 20, MaxConnectionReceiveWindow: 64 << 20}
 		lc := listenerFor(cfg)
 		lc.InstanceID = []byte("instance")
 		env := startMPEnv(t, cfg, lc, first, func(ctx context.Context) (net.Conn, error) {
@@ -91,7 +93,9 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 		}()
 		bulk := make([]byte, 5*rate)
 		done := make(chan error, streams)
-		for range streams {
+		for i := range streams {
+			// One stream ends first: its pipe then carries little else.
+			bulk := bulk[:len(bulk)*(4+i)/5]
 			st, err := env.client.TryOpenBi()
 			if err != nil {
 				t.Fatal(err)

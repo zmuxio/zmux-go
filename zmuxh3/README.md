@@ -64,7 +64,8 @@ return session.CloseWithError(code, reason)
 driver. Use one binding and leave its incoming QUIC streams to that driver.
 Canceling a CONNECT attempt ends that request. A borrowed QUIC connection
 remains under the caller's control. A refused CONNECT returns
-`*zmuxh3.ConnectError` with its final HTTP status.
+`*zmuxh3.ConnectError` with its final HTTP status, or a
+`*zmuxhttp.RedirectError` with the location when the answer is a redirect.
 
 The adapter sends the draft-16 `SETTINGS_WT_ENABLED` and advertises the
 historical WT settings for peers that use them to discover support. It

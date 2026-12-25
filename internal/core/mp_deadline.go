@@ -235,14 +235,14 @@ func (s *Session) pathDeadlineAt(p *Pipe, kind pathDeadlineKind) Time {
 		if a.out == OutActive {
 			return s.activeStallDeadline(p)
 		}
-		ws, writing := s.writeStall(p)
+		ws, _, writing := s.writeStall(p)
 		hasAck := s.ackStall(p)
 		if !hasAck && !writing {
 			return Never
 		}
-		start := a.tref()
+		start, quiet := a.tref(), max(a.tref(), a.dataAt)
 		if writing && (!hasAck || ws < start) {
-			start = ws
+			start, quiet = ws, ws
 		}
 		switch a.out {
 		case OutActive:
@@ -251,19 +251,21 @@ func (s *Session) pathDeadlineAt(p *Pipe, kind pathDeadlineKind) Time {
 			if s.stallDeathOff(a) {
 				return Never
 			}
+			// The peer's acknowledgements wait behind the data it sent.
+			// While that arrives, a late one is no failure.
 			if c.activeOut > 0 {
-				return start.Add(s.suspectFail(a))
+				return min(quiet.Add(s.suspectFail(p)), max(start.Add(s.tDead(p)), start.Add(s.suspectFail(p))))
 			}
-			return start.Add(s.tDead(a))
+			return quiet.Add(s.tDead(p))
 		case OutDraining:
 			if !a.drainSuspect {
-				return start.Add(s.tSuspect(a))
+				return start.Add(s.tSuspect(p))
 			}
 		case OutJoining, OutNone, OutFailed, OutClosed, OutRetired:
 		}
 	case pathDrain:
 		if a.out == OutDraining {
-			return a.drainStart.Add(s.tFail(a))
+			return a.drainStart.Add(s.tFail(p))
 		}
 	case pathRepairHold:
 		if a.held1 {

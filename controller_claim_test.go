@@ -22,14 +22,21 @@ type claimEnv struct {
 	t     *testing.T
 	clk   *timeshim.Fake
 	cfg   *Config
-	opens int // written by openers, read after synctest.Wait
+	opens int  // written by openers, read after synctest.Wait
+	fail  bool // set before Manage: every opener fails
 }
 
 func newClaimEnv(t *testing.T) *claimEnv {
 	t.Helper()
+	// Probes keep the evidence of stability current.
+	return newClaimEnvProbing(t, Liveness{ProbeInterval: time.Second, KeepAlivePeriod: -1})
+}
+
+func newClaimEnvProbing(t *testing.T, liveness Liveness) *claimEnv {
+	t.Helper()
 	clk, client, server := fakeConfigs(func(c *Config) {
 		c.Timeouts.MaxIdleTimeout = -1
-		c.Scheduling.Liveness = Liveness{ProbeInterval: time.Second, KeepAlivePeriod: -1} // probes keep the evidence of stability current
+		c.Scheduling.Liveness = liveness
 		c.Multipath.StabilityPolicy.HoldFor = Set(time.Millisecond)
 		c.Multipath.SteadyAttachments = 8
 	})
@@ -58,6 +65,9 @@ func (e *claimEnv) candidate(id CandidateID, dirs ...Directions) Candidate {
 	return Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, Layout: testMemberSpec(id, dirs...).Attachments,
 		Opener: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 			e.opens++
+			if e.fail {
+				return nil, errors.New("no carrier")
+			}
 			return open(ctx, r)
 		}}
 }
@@ -192,8 +202,9 @@ func TestClaimAfterBinding(t *testing.T) {
 		e.wantServing("x", 0)
 		e.wantServing("", unclaimed)
 
-		// The other pipe claimed for x fills the quota's second slot.
-		setClaimTarget(t, sc, claimTarget(2, 1, "x"))
+		// The other pipe claimed for x fills the quota's second slot. Until the
+		// target has one, an empty target keeps the claimed member.
+		setClaimTarget(t, sc, SessionTarget{Revision: 2})
 		if err := sc.Claim(claimOf("x", unclaimed)); err != nil {
 			t.Fatal(err)
 		}

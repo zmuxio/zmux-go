@@ -32,6 +32,7 @@ type rateEst struct {
 	// whose epoch moved before its acknowledgement was sent while the pipe
 	// was the bottleneck.
 	blockEpoch uint64
+	measuredAt Time // when the first bottleneck sample since the window was empty was taken
 	blockedNow bool
 	measured   bool // a bottleneck sample was taken
 	hasSample  bool // an accepted sample exists, including application-limited samples
@@ -116,6 +117,9 @@ func (e *rateEst) recordRate(s *Session, r float64, bubble, proven bool, epoch u
 	}
 	e.hasSample = true
 	if bottleneck {
+		if !e.measured || n == 0 {
+			e.measuredAt = now
+		}
 		e.measured = true
 	}
 	// One entry per round trip, its largest sample: R_p is a maximum, so
@@ -173,16 +177,26 @@ func (e *rateEst) delivery(s *Session, p *Pipe, x *sample, now Time, rate float6
 	prior := e.value()
 	proven := known && r.has && r.min > 0 && adjusted/r.min >= 5 &&
 		float64(x.backlog) >= prior*(4*float64(r.min)/1e9)
+	limited := x.bubble || x.epoch == e.blockEpoch && !e.blockedNow
+	// The queue kept the pipe busy for the adjusted delay. Where that is
+	// less than half of the interval, the sample measures a pause of the
+	// sender or an ACK the peer held back: the pipe is at least as fast.
+	if proven && limited && rate <= prior && 2*adjusted < maxD(x.sent.Sub(x.firstSentAt), now.Sub(x.deliveredAt)) {
+		return 0
+	}
 	if !proven && !p.sampleOK(x.sent) {
 		return 0
 	}
-	if p.mp != nil && !proven && (x.bubble || x.epoch == e.blockEpoch && !e.blockedNow) && r.inflated() {
-		if x.stream && known && onTime && float64(adjusted-r.min)-float64(x.ahead.bytes)*1e9/prior >= 4*float64(r.min) {
+	if p.mp != nil && !proven && limited && r.inflated() {
+		if x.stream && known && onTime && float64(adjusted-r.min)-float64(x.ahead)*1e9/prior >= 4*float64(r.min) {
 			e.samples = e.samples[:0]
-			e.r = min(prior, rate)
+			// A range of a few bytes shows its own size, not the pace of
+			// the pipe: it counts as at least 16 KiB per delay.
+			e.r = min(prior, max(rate, 16384*1e9/float64(adjusted)))
 			if q != nil {
 				q.rate, q.rateAt = e.r, now
 			}
+			e.measured = false // no bottleneck sample gave this rate
 		}
 		return 0
 	}
