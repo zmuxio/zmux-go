@@ -248,13 +248,21 @@ func (s *Session) PeekSplice(st *Stream, off uint64, limit, backing int) (Span, 
 
 // CommitSplice advances only the accepted part of the current range.
 // Repacking can change the backing while the pinned bytes remain valid.
+// A reset may have cut the range since the peek: what is left of it is
+// consumed, and SpliceReadState reports the reset.
 func (s *Session) CommitSplice(st *Stream, off uint64, n int) bool {
 	if off != st.cnt.appRead || n <= 0 {
 		return false
 	}
 	ready, _ := s.ReadReady(st)
 	if uint64(n) > ready {
-		return false
+		if !st.rcv.reset {
+			return false
+		}
+		n = int(ready)
+		if n == 0 {
+			return true
+		}
 	}
 	took, _, _, err := s.consume(st, nil, n, true, &spliceRead{commit: true})
 	return err == nil && took == n

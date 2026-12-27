@@ -274,3 +274,99 @@ func TestRedundantSnapshotDeadlineWakesOnlyBackup(t *testing.T) {
 		}
 	}
 }
+
+// A snapshot sent before a second route exists owes no copy on a later join.
+func TestSnapshotBeforeSecondRoute(t *testing.T) {
+	s, primary, backup := quietWriterPipes()
+	s.SetTopologyExclusion(backup.id, true, false)
+	s.primaryAckSent(primary)
+	s.SetNow(s.now.Add(50 * Millisecond))
+	s.SetTopologyExclusion(backup.id, false, false)
+	if s.mp.ackChanged || s.mp.redundantPending {
+		t.Fatal("single-pipe snapshot left a pending copy")
+	}
+}
+
+// A pending copy avoids the pipe of the latest snapshot, even one sent while
+// that pipe was the only route.
+func TestSnapshotCopyAfterOnlyRoute(t *testing.T) {
+	s, primary, backup := quietWriterPipes()
+	s.primaryAckSent(backup)
+	s.SetTopologyExclusion(backup.id, true, false)
+	s.primaryAckSent(primary)
+	s.SetTopologyExclusion(backup.id, false, false)
+	if got := s.mp.copyRoute(s.primary()); got != backup {
+		t.Fatalf("copy route %v, want pipe %d", got, backup.id)
+	}
+}
+
+// Updates arriving faster than the copy interval must still reach another
+// pipe. If the primary turns suspect, its replacement carries the copy.
+func TestSnapshotCopyWithFrequentUpdates(t *testing.T) {
+	for _, suspect := range []bool{false, true} {
+		s, primary, backup := quietWriterPipes()
+		s.feat.AckTime = true
+		backup.in = &inDir{lanes: []*inLane{{pos: 1}}}
+		backup.mp.in = InOpen
+		start := s.now
+		for i := range 5 {
+			s.SetNow(start.Add(Duration(i) * 10 * Millisecond))
+			backup.in.lanes[0].pos++
+			s.ack.onRecord(backup, s.ack.threshold, recordFacts{elicit: true, other: true}, s.now)
+			if frames := drainRequested(t, s, primary); !slices.Contains(frames, wire.KindPipeAck) {
+				t.Fatalf("update %d: primary sent %v", i, frames)
+			}
+		}
+		if suspect {
+			s.makeSuspect(primary)
+		} else {
+			s.SetNow(start.Add(50 * Millisecond))
+		}
+		s.mpHandleTimeout(s.now)
+		if !s.WantsWrite(backup.id, 0) {
+			t.Fatalf("no copy on the surviving pipe (suspect %t)", suspect)
+		}
+		if frames := drainRequested(t, s, backup); !slices.Contains(frames, wire.KindPipeAck) {
+			t.Fatalf("surviving pipe sent %v (suspect %t)", frames, suspect)
+		}
+	}
+}
+
+// Within the rate limit no probe waits for another pipe's. At the limit the
+// longest waiter goes first, and its turn passes on when it blocks.
+func TestProbeTurns(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		slots int
+		block bool
+		sends bool
+	}{
+		{"enough slots", 2, false, true},
+		{"last slot, first can write", 1, false, false},
+		{"last slot, first blocks", 1, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, first, other := quietWriterPipes()
+			for range len(s.mp.pingTimes) - tc.slots {
+				s.mp.pingSent(s.now)
+			}
+			s.makeSuspect(first)
+			s.SetNow(s.now.Add(Millisecond))
+			s.makeSuspect(other)
+			s.mpHandleTimeout(s.now)
+			if tc.block {
+				other.out.sig.Ready.Store(false)
+				s.SetWritable(first.id, 0, false, s.now)
+			}
+			if !tc.sends {
+				if s.pingTurn(other) || !s.pingTurn(first) {
+					t.Fatal("the last slot did not go to the longest waiter")
+				}
+				return
+			}
+			if frames := drainRequested(t, s, other); !slices.Contains(frames, wire.KindPipePing) {
+				t.Fatalf("second waiter sent %v", frames)
+			}
+		})
+	}
+}

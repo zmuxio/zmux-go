@@ -186,6 +186,17 @@ func (m *multiPath) pingAllowed(now Time) bool {
 	return int(m.pingCount) < len(m.pingTimes) || now >= m.pingTimes[m.pingIdx].Add(Second)
 }
 
+// pingSlots returns how many PIPE_PING frames the rate limit admits now.
+func (m *multiPath) pingSlots(now Time) int {
+	n := len(m.pingTimes) - int(m.pingCount)
+	for _, t := range m.pingTimes[:m.pingCount] {
+		if now >= t.Add(Second) {
+			n++
+		}
+	}
+	return n
+}
+
 func (m *multiPath) pingSent(now Time) {
 	m.pingTimes[m.pingIdx] = now
 	m.pingIdx = (m.pingIdx + 1) % uint8(len(m.pingTimes))
@@ -202,14 +213,28 @@ func (m *multiPath) pingNext() Time {
 	return m.pingTimes[m.pingIdx].Add(Second)
 }
 
-// oldestPingWaiter reports whether p waits longest for a PIPE_PING.
-func (s *Session) oldestPingWaiter(p *Pipe) bool {
+// pingTurn reports whether the rate limit has a PIPE_PING for p: pipes that
+// have waited longer go first, except those that cannot write now.
+func (s *Session) pingTurn(p *Pipe) bool {
+	slots := s.mp.pingSlots(s.now)
 	for _, q := range s.mp.clock.ping {
-		if q != p && q.mp.pingSince < p.mp.pingSince {
-			return false
+		if q != p && (q.mp.pingSince < p.mp.pingSince || q.mp.pingSince == p.mp.pingSince && q.id < p.id) &&
+			!q.out.lanes[0].stalled() && !s.shapeDelayed(q) {
+			slots--
 		}
 	}
-	return true
+	return slots > 0
+}
+
+// wakePingWaiters lets the pipes behind one that sent its PIPE_PING, or that
+// cannot write any more, take their turn.
+func (s *Session) wakePingWaiters() {
+	if !s.mp.pingAllowed(s.now) {
+		return // the rate limit's timer wakes them
+	}
+	for _, q := range s.mp.clock.ping {
+		s.wakePipe(q)
+	}
 }
 
 // ---- pipe-level frames ----
@@ -325,43 +350,11 @@ func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 	// A held pipe carries the answer to its own PIPE_PING, never the first
 	// record's snapshot or the primary acknowledgement.
 	ctl := holdAdmits(a, sendControl)
-	first, pair := a.firstRecord && ctl, m.pairAcks.contains(p)
-	isPrim := s.carriesPrimary(p, prim)
-	if s.ack != nil {
-		pairOnly := s.ackPairOnly()
-		switch {
-		case first || pair:
-			// The first record's snapshot, or the answer to a PIPE_PING on
-			// its own pipe pair. Held back whole when
-			// the record is delayed.
-			if !s.ack.writeSnapshot(w, first || pairOnly || isPrim) {
-				return
-			}
-			if pair {
-				s.answerPing(p)
-				if isPrim && !pairOnly {
-					s.primaryAckSent(p)
-				}
-			}
-		case s.ackOwed() && isPrim && !pairOnly:
-			if !s.ack.writeSnapshot(w, true) {
-				return
-			}
-			s.primaryAckSent(p)
-		case m.ackChanged && p == second && s.now >= m.redundantAt:
-			if !s.ack.writeSnapshot(w, true) {
-				return
-			}
-			m.ackChanged, m.redundantPending = false, false
-			s.writeCreditCopies(w)
-			s.returnLiveness(p)
-		}
-		if pair {
-			m.pairAcks.remove(p)
-		}
+	if s.ack != nil && !s.writePathAck(w, p, prim, second, a.firstRecord && ctl) {
+		return
 	}
 	a.firstRecord = false
-	if a.needPing && a.out != OutFailed && m.pingAllowed(s.now) && s.oldestPingWaiter(p) {
+	if a.needPing && a.out != OutFailed && s.pingTurn(p) {
 		if w.frame(varint.SizeVarint(wire.TypePipePing), true, wire.AppendPipePing) {
 			a.needPing = false
 			a.pingsSent++
@@ -369,6 +362,7 @@ func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 			w.suspPing, a.suspPing = a.suspPing, false
 			s.drawProbe(a, p, false)
 			m.pingSent(s.now)
+			s.wakePingWaiters()
 			if a.revalPing {
 				w.revalPing = true
 			}
@@ -429,6 +423,47 @@ func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 	}
 }
 
+// copyRoute picks a different pipe from the one that carried the snapshot,
+// even when a state change has reordered the control routes.
+func (m *multiPath) copyRoute(primary, second *Pipe) *Pipe {
+	if primary != nil && primary.id != m.ackSource {
+		return primary
+	}
+	return second
+}
+
+// writePathAck writes the snapshot p owes, if any: the first record's, the
+// answer to a PIPE_PING on its own pipe pair, the primary acknowledgement or
+// its copy. It reports false when the record held the snapshot back; it then
+// stays owed.
+func (s *Session) writePathAck(w *recWriter, p, prim, second *Pipe, first bool) bool {
+	m := s.mp
+	pair := m.pairAcks.contains(p)
+	isPrim := s.carriesPrimary(p, prim)
+	pairOnly := s.ackPairOnly()
+	primary := isPrim && !pairOnly && (pair || s.ackOwed())
+	copyDue := m.ackChanged && p == m.copyRoute(prim, second) && (primary || s.now >= m.redundantAt)
+	if !first && !pair && !primary && !copyDue {
+		return true
+	}
+	if !s.ack.writeSnapshot(w, first || pairOnly || isPrim || copyDue) {
+		return false
+	}
+	if pair {
+		s.answerPing(p)
+		m.pairAcks.remove(p)
+	}
+	if copyDue {
+		m.ackChanged, m.redundantPending = false, false
+		s.writeCreditCopies(w)
+		s.returnLiveness(p)
+	}
+	if primary {
+		s.primaryAckSent(p)
+	}
+	return true
+}
+
 // ackOwed reports a PIPE_ACK due on the primary pipe: the acknowledgement
 // is due, or unreported positions wait for credit frames to ride along.
 func (s *Session) ackOwed() bool {
@@ -460,8 +495,12 @@ func (s *Session) answersOnPair(p *Pipe) bool {
 // primaryAckSent follows a PIPE_ACK on the primary pipe: the redundant
 // copy is due 50 ms later, and the pipe may owe a liveness PIPE_PING.
 func (s *Session) primaryAckSent(p *Pipe) {
-	s.mp.ackChanged, s.mp.redundantPending = true, true
-	s.mp.redundantAt = s.now.Add(50 * Millisecond)
+	// Later snapshots update what the copy carries without postponing it.
+	s.mp.ackSource = p.id
+	if _, backup := s.primary(); backup != nil && !s.mp.ackChanged {
+		s.mp.ackChanged, s.mp.redundantPending = true, true
+		s.mp.redundantAt = s.now.Add(50 * Millisecond)
+	}
 	s.returnLiveness(p)
 }
 

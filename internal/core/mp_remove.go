@@ -116,10 +116,8 @@ func (s *Session) makeSuspect(p *Pipe) {
 	a.needPing, a.suspPing = true, true
 	a.pingSince = s.now
 	s.emitPipeState(p)
-	if s.mp.ackChanged {
-		if prim, _ := s.primary(); prim != nil {
-			s.mp.redundantAt, s.mp.redundantPending = s.now, true
-		}
+	if s.mp.ackChanged && s.mp.ackSource == p.id {
+		s.mp.redundantAt, s.mp.redundantPending = s.now, true
 	}
 }
 

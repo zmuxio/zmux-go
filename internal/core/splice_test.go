@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -401,5 +402,39 @@ func TestDatagramGroupSingleOffer(t *testing.T) {
 	b.Release(held - need)
 	if b.Used() != 0 {
 		t.Fatal(b.Snapshot())
+	}
+}
+
+func TestSpliceResetBeforeCommit(t *testing.T) {
+	for _, prefix := range []uint64{0, 2} {
+		t.Run(fmt.Sprintf("prefix %d", prefix), func(t *testing.T) {
+			s := admitBudgetSession(t, DefaultConfig())
+			s.exchange = awaitingLocal
+			if err := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: 1, Data: []byte("hello")}); err != nil {
+				t.Fatal(err)
+			}
+			st := s.streams[1]
+			v, copied := s.PeekSplice(st, 0, 5, RecvBlockSize)
+			if v.Len() != 5 {
+				t.Fatal("expected five bytes")
+			}
+			if copied {
+				defer v.Buf.Unref()
+			} else {
+				defer v.Buf.ReleaseLoan()
+			}
+
+			// The target accepted all five bytes before the source reset.
+			if _, err := s.onReset(&wire.Frame{StreamID: 1, Code: 77, FinalSize: 5, Reliable: prefix}, prefix != 0); err != nil {
+				t.Fatal(err)
+			}
+			if !s.CommitSplice(st, 0, v.Len()) {
+				t.Error("accepted write reported as lost")
+			}
+			r := s.SpliceReadState(st)
+			if !r.End || r.Offset != prefix || r.Reset == nil || r.Reset.Code != 77 || s.Err() != nil {
+				t.Errorf("%+v, session %v", r, s.Err())
+			}
+		})
 	}
 }

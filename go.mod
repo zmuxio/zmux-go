@@ -3,8 +3,8 @@ module github.com/zmuxio/zmux-go
 go 1.27
 
 require (
-	github.com/djylb/netx v0.0.0-20261225174543-52c3d391e1a6
-	github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f
+	github.com/djylb/netx v0.0.0-20261226232130-18733d09a3cb
+	github.com/djylb/timeshim v0.0.0-20261226232457-5156a130fac1
 )
 
-require github.com/djylb/lifecycle v0.0.0-20261225174533-383341ccafd1 // indirect
+require github.com/djylb/lifecycle v0.0.0-20261226232457-ae5f727f046b // indirect

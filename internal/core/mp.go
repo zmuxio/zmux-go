@@ -102,6 +102,7 @@ type multiPath struct {
 	h                uint64 // highest verified peer pipe ID
 	backoffUntil     Time
 	backoffExp       int
+	ackSource        uint64 // pipe that sent the latest primary snapshot
 	redundantAt      Time   // when the redundant snapshot copy is due
 	busyUntil        Time   // traffic frames within the busy window
 	stateGen         uint64 // counts pipe state changes (mpHandleTimeout)

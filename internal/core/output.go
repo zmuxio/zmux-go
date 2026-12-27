@@ -379,7 +379,7 @@ func (s *Session) streamWorkOn(p *Pipe, ol *outLane) bool {
 func (s *Session) pathControlOn(p *Pipe) bool {
 	a, m := p.mp, s.mp
 	ctl := holdAdmits(a, sendControl)
-	if a.firstRecord && ctl || m.pairAcks.contains(p) || a.needPing && m.pingAllowed(s.now) ||
+	if a.firstRecord && ctl || m.pairAcks.contains(p) || a.needPing && s.pingTurn(p) ||
 		ctl && m.ep.frame != nil && !a.epochSent && a.out == OutActive && epochPipe(p) {
 		return true
 	}
@@ -387,7 +387,7 @@ func (s *Session) pathControlOn(p *Pipe) bool {
 	backupAck := m.ackChanged && s.now >= m.redundantAt
 	if primaryAck || backupAck || len(m.abandonQ) != 0 || len(m.owedAbandons()) != 0 {
 		primary, backup := s.primary()
-		if s.carriesPrimary(p, primary) && (primaryAck || len(m.owedAbandons()) != 0) || backup == p && backupAck {
+		if s.carriesPrimary(p, primary) && (primaryAck || len(m.owedAbandons()) != 0) || backupAck && m.copyRoute(primary, backup) == p {
 			return true
 		}
 		for _, q := range m.abandonQ {
@@ -559,6 +559,9 @@ func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) boo
 		s.rateMoment(p)
 	}
 	ol.writing, ol.streamWrite = true, w.streamWrite
+	if ol.lane == 0 && p.mp != nil && p.mp.needPing {
+		s.wakePingWaiters()
+	}
 	if ps != nil {
 		ps.laneBlocked(ol)
 		if lane == 0 && ps.delayActive {
