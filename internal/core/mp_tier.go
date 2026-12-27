@@ -217,18 +217,37 @@ func (s *Session) committed(p *Pipe) float64 { return float64(s.queuedOn(p)) }
 func (s *Session) queued(p *Pipe) float64 {
 	q := s.committed(p)
 	// waitsFor clears only the refusal, even if a local limiter still holds p.
-	if p.out != nil && p.out.lanes[0].notWritable && (s.mp == nil || s.mp.openAs != p) {
+	if p.out != nil && p.out.full() && (s.mp == nil || s.mp.openAs != p) {
 		q = max(q, notsentLowat)
 	}
 	return q
 }
 
-// open reports whether a pipe's carrier takes bytes now.
+// open reports whether p takes stream data now, on lane 0 or on another lane
+// that data may go on: a write in progress holds back its own lane only.
 func (s *Session) open(p *Pipe) bool {
+	if s.lane0Open(p) {
+		return true
+	}
+	return p.out != nil && !p.out.failed && slices.ContainsFunc(p.out.lanes[1:], func(ol *outLane) bool {
+		return p.out.dataLane(ol) && !ol.shut && s.laneOpen(p, ol)
+	})
+}
+
+// lane0Open is open for what only lane 0 carries.
+func (s *Session) lane0Open(p *Pipe) bool {
 	if p.out == nil || p.out.failed {
 		return false
 	}
 	return s.mp != nil && s.mp.unpaced == p || s.laneOpen(p, p.out.lanes[0])
+}
+
+// full reports whether the carrier refuses bytes on every lane that stream
+// data may go on.
+func (d *outDir) full() bool {
+	return d.lanes[0].notWritable && !slices.ContainsFunc(d.lanes[1:], func(ol *outLane) bool {
+		return d.dataLane(ol) && !ol.shut && !ol.notWritable
+	})
 }
 
 // laneOpen reports whether lane ol of p takes bytes now: its carrier

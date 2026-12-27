@@ -154,7 +154,7 @@ func (s *Session) datagramPlacementFor(p, writer *Pipe, n int, ch bool, deadline
 		path.eta += float64(p.sh.native.ready.Sub(s.now)) / float64(Second)
 	}
 	path.late = deadline != Never && path.eta > float64(deadline.Sub(s.now))/1e9
-	return path, ch || p == writer || s.open(p)
+	return path, ch || p == writer || s.lane0Open(p)
 }
 
 func (s *Session) datagramCapacity(st *Stream) (record, limit, room int) {

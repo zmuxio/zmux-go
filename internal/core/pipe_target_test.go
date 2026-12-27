@@ -38,7 +38,7 @@ func TestRetireRefusedKeepsBackoff(t *testing.T) {
 func TestDecisionOwnsGate(t *testing.T) {
 	s, p := statsMP()
 	d := s.mp.writerDecision()
-	s.newDecision(d, p)
+	s.newDecision(d, p, nil)
 	if d.g == nil {
 		t.Fatal("no usable pipe")
 	}

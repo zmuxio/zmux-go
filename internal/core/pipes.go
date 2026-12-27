@@ -394,11 +394,9 @@ func (s *Session) SetWritable(pipe, lane uint64, writable bool, now Time) {
 		if sig := p.writeSignal(ol); sig != nil {
 			sig.Ready.Store(false)
 		}
-		if lane == 0 {
-			s.releaseTierWaiters(p)
-			if p.mp != nil && p.mp.needPing {
-				s.wakePingWaiters()
-			}
+		s.releaseTierWaiters(p)
+		if lane == 0 && p.mp != nil && p.mp.needPing {
+			s.wakePingWaiters()
 		}
 	}
 	s.wakePrefix()

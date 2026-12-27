@@ -18,9 +18,10 @@ const (
 // (several tiers).
 type decision struct {
 	p           *Pipe
-	g           *gate // &gb, or nil when no pipe is usable
-	fastest     *Pipe // the eligible pipe of p's tier with the smallest ETA for a chunk
-	blockedBy   *Pipe // the preferred open path, when a lower tier is held
+	lane        *outLane // the lane being written; nil asks for the pipe as a whole
+	g           *gate    // &gb, or nil when no pipe is usable
+	fastest     *Pipe    // the eligible pipe of p's tier with the smallest ETA for a chunk
+	blockedBy   *Pipe    // the preferred open path, when a lower tier is held
 	lv          *levelStats
 	gb          gate
 	tier        int
@@ -33,10 +34,14 @@ type decision struct {
 }
 
 // newDecision prepares the decision for pipe p now.
-func (s *Session) newDecision(d *decision, p *Pipe) {
-	*d = decision{p: p, lv: d.lv, gb: d.gb}
+func (s *Session) newDecision(d *decision, p *Pipe, ol *outLane) {
+	*d = decision{p: p, lane: ol, lv: d.lv, gb: d.gb}
 	s.mp.aff.judged = false
-	d.open = s.open(p)
+	if ol == nil || s.mp.unpaced == p {
+		d.open = s.open(p)
+	} else {
+		d.open = s.laneOpen(p, ol)
+	}
 	d.g = s.buildGate(&d.gb)
 	if d.g == nil {
 		return
@@ -62,7 +67,7 @@ func (s *Session) renewDecision(d *decision) {
 	d.levelsValid = false
 	if d.multiTier {
 		judged := s.mp.aff.judged
-		s.newDecision(d, d.p)
+		s.newDecision(d, d.p, d.lane)
 		s.mp.aff.judged = judged
 	}
 }
@@ -172,10 +177,16 @@ func (s *Session) chosen(d *decision, q *Pipe) bool {
 // wakeChosen wakes the writer of q for data that is to go on it, or has it
 // look again after the write it is in.
 func (s *Session) wakeChosen(q *Pipe) {
-	if ol := q.out.lane(0); ol != nil && ol.writing {
-		ol.placementWaiting = true
-	} else {
+	ol := q.out.lanes[0]
+	if !ol.writing {
 		s.wakePipe(q)
+		return
+	}
+	ol.placementWaiting = true
+	for _, x := range q.out.lanes[1:] {
+		if !x.stalled() && s.writeWorkOn(q, x) {
+			s.wakeLaneWriter(q, x)
+		}
 	}
 }
 

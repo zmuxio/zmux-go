@@ -154,7 +154,7 @@ func (s *Session) PipeInfo(id uint64) (PipeInfo, bool) {
 		pi.BytesInFlight = d.snd.so - min64(d.snd.so, d.snd.cum)
 		pi.DeliveryRate = d.snd.re.value()
 		pi.QueuedBytes, _ = s.carrierUnsent(p)
-		pi.Writable = s.Established() && !d.lanes[0].notWritable && !d.lanes[0].writing && !s.limHeld(p)
+		pi.Writable = s.Established() && s.open(p)
 		if _, ok := p.srtt(); ok {
 			r := p.rtt()
 			pi.SmoothedRTT, pi.MinRTT, pi.RTTVar, pi.LatestRTT, pi.HasRTT = r.smoothed, r.min, r.rttvar, r.latest, r.has

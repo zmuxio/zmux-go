@@ -492,7 +492,7 @@ func TestPrefixRepairInvalidTargetDoesNotBlockNewData(t *testing.T) {
 			m := x.st.snd.mps
 			if assembly {
 				var d decision
-				s.newDecision(&d, x.alt)
+				s.newDecision(&d, x.alt, nil)
 				if s.sendChunk(&recWriter{}, x.st, &d) != chunkSkip || m.resend.len() != 0 {
 					t.Fatal("encoder did not cancel its stale speculative target")
 				}

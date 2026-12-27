@@ -293,7 +293,7 @@ func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 		return
 	}
 	d := s.mp.writerDecision()
-	s.newDecision(d, p)
+	s.newDecision(d, p, ol)
 	if ol.lane == 0 {
 		s.refreshTiers(d.g)
 		s.refreshBindings(d.g)
@@ -563,7 +563,7 @@ func (s *Session) mpWantsWrite(p *Pipe, ol *outLane) bool {
 			return true
 		}
 	}
-	if ol.lane == 0 && len(a.copyQ) > 0 && s.open(p) {
+	if ol.lane == 0 && len(a.copyQ) > 0 && s.lane0Open(p) {
 		return true
 	}
 	if p.out.isCopy(ol) && len(a.selfCopyQ) > 0 && s.laneOpen(p, ol) {
@@ -604,7 +604,7 @@ func (s *Session) anyStreamOn(p *Pipe, ol *outLane) bool {
 		s.mp.probe = new(decision)
 	}
 	d := s.mp.probe
-	s.newDecision(d, p)
+	s.newDecision(d, p, ol)
 	d.probe = true
 	return s.dataPending(p, ol, d)
 }

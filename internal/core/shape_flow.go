@@ -70,7 +70,7 @@ func (s *Session) refreshFlowDelay(f *datagramFlow) {
 		if ps.native.flow != f || !s.channelOf(p).takes(s.datagramDataLen(&f.queue[0])) {
 			return
 		}
-	case !ps.delayActive || !s.open(p):
+	case !ps.delayActive || !s.lane0Open(p):
 		return
 	}
 	d := flowDelay{pipe: ps, native: native}
@@ -141,7 +141,7 @@ func (ps *pipeShape) settleRecordCopyDelay() {
 func (ps *pipeShape) refreshRecordCopyDelay() {
 	ps.settleRecordCopyDelay()
 	s, p := ps.s, ps.p
-	if !ps.delayActive || len(p.datagramCopies) == 0 || !maySend(p, false) || !s.open(p) {
+	if !ps.delayActive || len(p.datagramCopies) == 0 || !maySend(p, false) || !s.lane0Open(p) {
 		return
 	}
 	c := &p.datagramCopies[0]

@@ -256,7 +256,7 @@ func TestSpreadETAOrderedBudget(t *testing.T) {
 		st.snd.q.end = x.ready
 		s.sched.ensure(st)
 		var d decision
-		s.newDecision(&d, slow)
+		s.newDecision(&d, slow, nil)
 		setSpreadEstimates(s, &d, fast)
 		if got := s.onPipe(&d, st); got != (x.want == slow) {
 			t.Fatalf("%d ready bytes: slow pipe allowed=%v, want pipe %d", x.ready, got, x.want.id)
@@ -266,7 +266,7 @@ func TestSpreadETAOrderedBudget(t *testing.T) {
 	// Subtracting propagation alone needs over 20 KB.
 	st.snd.maxData = 12000
 	var limited decision
-	s.newDecision(&limited, slow)
+	s.newDecision(&limited, slow, nil)
 	setSpreadEstimates(s, &limited, fast)
 	if s.onPipe(&limited, st) {
 		t.Fatal("BLEST discounted serialization")
@@ -277,7 +277,7 @@ func TestSpreadETAOrderedBudget(t *testing.T) {
 		slow.out.snd.re.sample(12, true, true, 0, s.now, slow.mp.quality)
 	}
 	var d decision
-	s.newDecision(&d, slow)
+	s.newDecision(&d, slow, nil)
 	if s.onPipe(&d, st) {
 		t.Fatal("a measured 12 B/s pipe took bulk data within the same budget")
 	}
@@ -326,7 +326,7 @@ func TestSpreadETASingleChunkUsesLevelBacklog(t *testing.T) {
 	rr.snd.q.end, rr.snd.maxData = 64, 1<<20
 	s.sched.ensure(rr)
 	var d decision
-	s.newDecision(&d, slow)
+	s.newDecision(&d, slow, nil)
 	fast.mp.rtt.min = 100 * Millisecond
 	slow.mp.rtt.min = 108 * Millisecond
 	setSpreadEstimates(s, &d, fast)
@@ -445,7 +445,7 @@ func TestSpreadETARefreshAfterRejection(t *testing.T) {
 		s.sched.ensure(st)
 		var d decision
 		allowed := func() bool {
-			s.newDecision(&d, slow)
+			s.newDecision(&d, slow, nil)
 			d.probe = probe
 			return s.onPipe(&d, st)
 		}
@@ -493,7 +493,7 @@ func TestBLESTCommonResidual(t *testing.T) {
 	check := func(name string, want bool) {
 		t.Helper()
 		var d decision
-		s.newDecision(&d, slow)
+		s.newDecision(&d, slow, nil)
 		before := s.workProbe.blestRejected
 		got := s.onPipe(&d, st)
 		if got != want || s.workProbe.blestRejected-before != b2i(!want) {
@@ -634,7 +634,7 @@ func TestRoundRobinLazyEstimate(t *testing.T) {
 	s, g := mpBenchSession(2)
 	s.cfg.Policy = PolicySpreadRoundRobin
 	var d decision
-	s.newDecision(&d, g.pipes[0])
+	s.newDecision(&d, g.pipes[0], nil)
 	st := &Stream{hasS: true}
 	st.snd.q.end, st.snd.maxData = 1<<20, 1<<20
 	if !s.onPipe(&d, st) || len(d.g.quality) != 0 {

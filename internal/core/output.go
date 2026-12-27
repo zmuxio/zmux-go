@@ -572,7 +572,7 @@ func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) boo
 		ol.stallAt = now
 	}
 	if p.mp != nil {
-		if lane == 0 && len(p.out.tierWaiters) != 0 {
+		if len(p.out.tierWaiters) != 0 {
 			s.releaseTierWaiters(p)
 		}
 		s.armPathDeadline(p, pathStall)

@@ -678,3 +678,71 @@ func TestDeliveryRateSeparatesPipes(t *testing.T) {
 		t.Fatal("rate observation lost the backlog or released pipe B")
 	}
 }
+
+// busyLane0 is a session of two pipes whose first pipe has an idle data lane
+// and a write in progress on lane 0, with data waiting for that data lane.
+func busyLane0(t *testing.T) (s *Session, a, b *Pipe, data *outLane) {
+	t.Helper()
+	s, a, b = quietWriterPipes()
+	s.feat.LanesOut, s.feat.LanesIn, s.peer.MaxLanes = true, true, 2
+	a.out.offerLanes(true)
+	data = &outLane{lane: 1, info: a.out.lanes[0].info, confirmed: true, sig: &WriteSignal{}}
+	a.out.lanes = append(a.out.lanes, data)
+	s.loc[0].limit, s.peer.MaxStreamDataBidiRem, s.conn.sendMax = 10, 1<<20, 1<<20
+	laneStream(t, s, 256<<10)
+	a.out.lanes[0].writing = true
+	s.TakePollRequests()
+	for _, sig := range []*WriteSignal{a.out.sig, b.out.sig, data.sig} {
+		sig.Ready.Store(false)
+	}
+	return s, a, b, data
+}
+
+// A write in progress on lane 0 holds back lane 0 only.
+func TestDataLaneSendsWhileLane0Writes(t *testing.T) {
+	s, a, _, data := busyLane0(t)
+	if !s.open(a) || s.lane0Open(a) {
+		t.Fatal("an idle data lane does not keep the pipe open")
+	}
+	batch := GetBatch()
+	defer PutBatch(batch)
+	if !s.PollTransmit(a.id, data.lane, batch, DefaultBatch, s.now) || s.stats.BytesSent == 0 {
+		t.Fatal("the data lane sent nothing during lane 0's write")
+	}
+	if s.open(a) {
+		t.Fatal("open with every lane writing")
+	}
+	s.WriteDone(batch, batch.Len(), nil, s.now)
+}
+
+// A pipe that waits for a preferred one looks again when any of its lanes
+// becomes busy.
+func TestTierWaiterFollowsDataLanes(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		s, a, b, data := busyLane0(t)
+		s.waitForTier(b, b.out.lanes[0], a)
+		if refused {
+			s.SetWritable(a.id, data.lane, false, s.now)
+		} else {
+			batch := GetBatch()
+			sent := s.PollTransmit(a.id, data.lane, batch, DefaultBatch, s.now)
+			PutBatch(batch)
+			if !sent {
+				t.Fatal("no data batch")
+			}
+		}
+		if len(a.out.tierWaiters) != 0 || !slices.ContainsFunc(s.TakePollRequests(), func(r PollRequest) bool { return r.Pipe == b.id }) {
+			t.Fatalf("refused %v: the waiter was not woken", refused)
+		}
+	}
+}
+
+// Data placed on a pipe whose lane 0 is writing wakes its idle data lane.
+func TestPlacementWakesIdleDataLane(t *testing.T) {
+	s, a, _, data := busyLane0(t)
+	s.wakeChosen(a)
+	req := s.TakePollRequests()
+	if len(req) != 1 || req[0].Pipe != a.id || req[0].Lane != data.lane || !a.out.lanes[0].placementWaiting {
+		t.Fatalf("requested %v", req)
+	}
+}

@@ -212,7 +212,7 @@ func TestWriterWakeHeldCopy(t *testing.T) {
 	s.SetPipeShaper(p.id, &delayShaper{})
 	p.sh.hold = Time(Second)
 	var d decision
-	s.newDecision(&d, original)
+	s.newDecision(&d, original, nil)
 	p.out.sig.Ready.Store(false) // discard installation wake
 	s.copyChunk(&d, &recWriter{}, st, 0, 1, false)
 	if k := drainRequested(t, s, p); len(k) != 0 || len(p.mp.copyQ) != 1 {
