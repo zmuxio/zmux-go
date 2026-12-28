@@ -18,8 +18,8 @@ github.com/pkg/diff v0.0.0-20210226163009-20ebb0f2a09e/go.mod h1:pJLUxLENpZxwdsK
 github.com/rogpeppe/go-internal v1.9.0/go.mod h1:WtVeX8xhTBvf0smdhujwtBcq4Qrzq/fJaraNFVN+nFs=
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
 github.com/rogpeppe/go-internal v1.16.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
-github.com/zmuxio/zmux-go v1.6.21 h1:A5zLNlRpxU37oEcFm9V+lD93GZeEXtBdAgvEqEfPNvg=
-github.com/zmuxio/zmux-go v1.6.21/go.mod h1:SisWpUizYpQim8HfNioeL82E4cFaPow0AaORH0bZkTU=
+github.com/zmuxio/zmux-go v1.6.22 h1:0qk3GBJHdJFwcicqc2zx+CSTDZXSaYe6deuqT9U+IMo=
+github.com/zmuxio/zmux-go v1.6.22/go.mod h1:SisWpUizYpQim8HfNioeL82E4cFaPow0AaORH0bZkTU=
 golang.org/x/crypto v0.0.0-20210322153248-0c34fe9e7dc2/go.mod h1:T9bdIzuCu7OtxOm1hfPfRQxPLYneinmdGuTeoZ9dtd4=
 golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
 golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=
