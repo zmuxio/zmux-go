@@ -5,9 +5,9 @@ go 1.27
 require (
 	github.com/djylb/timeshim v0.0.0-20261226232457-5156a130fac1
 	github.com/quic-go/quic-go v0.67.0
-	github.com/zmuxio/zmux-go v1.6.19
+	github.com/zmuxio/zmux-go v1.6.20
 	github.com/zmuxio/zmux-go/zmuxh3 v0.0.0-00010101000000-000000000000
-	github.com/zmuxio/zmux-go/zmuxquic v1.6.19
+	github.com/zmuxio/zmux-go/zmuxquic v1.6.20
 	github.com/zmuxio/zmux-go/zmuxws v0.0.0-00010101000000-000000000000
 )
 
