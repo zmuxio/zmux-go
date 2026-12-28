@@ -672,3 +672,42 @@ func TestClaimAppliesCandidateTopology(t *testing.T) {
 		}
 	})
 }
+
+func TestMaintainThreeAfterCarrierLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newClaimEnv(t)
+		left := e.add(PipeOptions{})
+		carrier, err := e.dial(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pipe, err := e.client.AddPipe(t.Context(), NetPipe(carrier), PipeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		right := pipe.ID()
+		e.settle()
+		samples := make(chan float64, 1)
+		samples <- 1
+		domain := e.cfg.Runtime.ClockDomain
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: domain, OrdinarySamples: samples})
+		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: domain, Cache: cache, Candidates: []Candidate{e.candidate("x", Both)}})
+		e.manage(ctl, claimTarget(1, 3, "x"), claimOf("x", 0), claimOf("x", left), claimOf("x", right))
+		e.settle()
+		e.wantServing("x", 0, left, right)
+		if err := carrier.SetReadDeadline(time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if s := cache.Score("x", CarrierRaw, ""); s.CooldownLevel != 1 || s.CoolingUntil.IsZero() {
+			t.Fatalf("loss did not start cooldown: %+v", s)
+		}
+		advanceClock(e.clk, time.Second-time.Nanosecond)
+		e.wantOpens(0)
+		advanceClock(e.clk, time.Nanosecond)
+		e.wantOpens(1)
+		if got := e.serving("x"); len(got) != 3 || slices.Contains(got, right) {
+			t.Fatalf("after replacement: %v", got)
+		}
+	})
+}

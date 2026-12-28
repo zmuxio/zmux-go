@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/zmuxio/zmux-go/internal/core"
 )
@@ -84,6 +85,30 @@ func TestQualityWithdrawalIsFieldSpecific(t *testing.T) {
 			if !errors.Is(err, tc.want) {
 				t.Errorf("field %v: %v, want %v", tc.ref.field, err, tc.want)
 			}
+		}
+	})
+}
+
+func TestSurvivalKeepsOriginalWindowAcrossTakeover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newClaimEnv(t)
+		e.settle()
+		cache := func(window time.Duration) *CarrierCache {
+			return testCarrierCache(t, CarrierCacheOptions{ClockDomain: e.cfg.Runtime.ClockDomain, DropWindow: window})
+		}
+		old := installTestController(t, "previous", e.mpEnv, cache(10*time.Second))
+		next := cache(time.Second)
+		advanceClock(e.clk, 2*time.Second)
+		if err := next.update(CarrierCacheKey{Key: "repair", Kind: CarrierRaw}, CacheFailed, CarrierObservation{}); err != nil {
+			t.Fatal(err)
+		}
+		ctl := newTestController(t, "next", e.mpEnv, next)
+		if _, err := ctl.TakeOver(old, SessionTarget{}, ManageOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		advanceClock(e.clk, 8*time.Second)
+		if score := next.Score("repair", CarrierRaw, ""); score.SurvivalWeight == 0 || score.CooldownLevel != 1 {
+			t.Fatalf("pre-fault member: %+v", score)
 		}
 	})
 }

@@ -92,7 +92,9 @@ func (u *outageUndo) addHistory(now time.Time, halfLife time.Duration, o CacheOu
 // captureCooling runs inside coolLocked after any due reset and before the
 // new round is committed.
 func (u *outageUndo) captureCooling(e *cacheEntry) {
-	if !u.cooled {
+	if !u.cooled || u.episode != e.episode {
+		// A reset or another commit supersedes the earlier provisional rounds.
+		u.rounds = nil
 		u.cooled = true
 		u.priorCooling = e.cooling
 		u.priorCooling.Short = slices.Clone(e.cooling.Short)

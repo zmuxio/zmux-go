@@ -232,7 +232,7 @@ func TestCarrierCacheDefaultParams(t *testing.T) {
 	}
 	if got.halfLife != 6*time.Hour || got.dropWindow != time.Minute ||
 		got.performanceWindow != time.Minute || got.healthReset != 10*time.Minute ||
-		got.backoff != (ResolvedBackoff{Min: time.Minute, Max: 6 * time.Hour, Jitter: DefaultBackoffJitter}) ||
+		got.backoff != (ResolvedBackoff{Min: DefaultMinBackoff, Max: 6 * time.Hour, Jitter: DefaultBackoffJitter}) ||
 		got.maxEntries != DefaultCarrierCacheEntries || got.maxImportBytes != DefaultCarrierCacheImportBytes ||
 		got.maxImportEntries != DefaultCarrierCacheImportEntries {
 		t.Fatalf("unexpected default parameters: %+v", got)

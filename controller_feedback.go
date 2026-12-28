@@ -9,12 +9,13 @@ import (
 )
 
 type memberFeedback struct {
-	window      time.Time
-	risk        time.Time
-	key         CarrierCacheKey
-	expected    Directions
-	stable      bool
-	failedRound bool
+	window       time.Time
+	windowLength time.Duration
+	risk         time.Time
+	key          CarrierCacheKey
+	expected     Directions
+	stable       bool
+	failedRound  bool
 }
 
 // observeAttemptLocked charges a finished attempt to key, the key it was
@@ -91,7 +92,7 @@ func (sc *SessionControl) trackMemberLocked(id MemberID, candidate CandidateID, 
 		sc.ctl.cache.observeHealthyMember(old, now, false)
 	}
 	f := &memberFeedback{key: key, expected: expected,
-		window: now.Add(params.dropWindow), stable: stable == expected && covered == expected}
+		window: now.Add(params.dropWindow), windowLength: params.dropWindow, stable: stable == expected && covered == expected}
 	sc.feedback[id] = f
 	if f.stable {
 		sc.ctl.cache.observeHealthyMember(f, now, true)
@@ -171,7 +172,7 @@ func (sc *SessionControl) observeMembersLocked(edges []core.MemberHealthChange) 
 func (sc *SessionControl) advanceFeedback(f *memberFeedback, now time.Time) {
 	if !f.window.IsZero() && !now.Before(f.window) {
 		if f.stable {
-			_ = sc.ctl.cache.update(f.key, CacheSurvived, CarrierObservation{At: f.window})
+			_ = sc.ctl.cache.update(f.key, CacheSurvived, CarrierObservation{At: f.window, Duration: f.windowLength})
 			f.risk = f.window
 		}
 		f.window = time.Time{}

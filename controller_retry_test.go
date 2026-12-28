@@ -195,7 +195,7 @@ func TestRecoverySuppressionWaitsForRaceStagger(t *testing.T) {
 func TestBootstrapFenceChecksDeadlineAfterKeyGates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, _ := fakeConfigs(func(*Config) {})
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain, Backoff: Backoff{Min: time.Minute}})
 		key := CarrierCacheKey{Key: "k", Kind: CarrierRaw}
 		token, _, err := cache.admitChecked(key, AttemptGrowth, nil, time.Time{}, nil)
 		if err != nil {

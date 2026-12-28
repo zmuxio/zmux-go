@@ -55,12 +55,21 @@ type CarrierCacheOptions struct {
 	// OrdinarySamples and RecoverySamples optionally supply independent uniform
 	// fractions for jitter. Each advancement consumes one available fraction.
 	// An empty source uses the standard random generator.
-	OrdinarySamples, RecoverySamples                     <-chan float64
-	KindPriors                                           map[CarrierKind]float64
-	ClockDomain                                          *ClockDomain
-	Backoff                                              Backoff
-	CooldownProfile                                      CooldownProfile
-	HalfLife, DropWindow, PerformanceWindow, HealthReset time.Duration
+	OrdinarySamples, RecoverySamples <-chan float64
+	KindPriors                       map[CarrierKind]float64
+	ClockDomain                      *ClockDomain
+	// Backoff doubles from 1 s to 6 h by default, with up to 20% downward jitter.
+	Backoff Backoff
+	// CooldownProfile defaults to CooldownDefault, with no short-drop floor.
+	CooldownProfile CooldownProfile
+	// HalfLife controls scoring history decay. The default is 6 h.
+	HalfLife time.Duration
+	// DropWindow is the initial observation period. The default is 60 s.
+	DropWindow time.Duration
+	// PerformanceWindow is the default lifetime of performance samples (60 s).
+	PerformanceWindow time.Duration
+	// HealthReset clears cooldown after continuous full-direction health (10 min by default).
+	HealthReset time.Duration
 	// MaxEntries bounds resident entries. The least recently used entries
 	// without an in-flight attempt, recovery demand or healthy member are
 	// evicted. 0 selects DefaultCarrierCacheEntries; negative is unlimited.
@@ -136,7 +145,8 @@ type CooldownProfile uint8
 const (
 	// CooldownDefault uses ordinary Choice backoff without a short-drop floor.
 	CooldownDefault CooldownProfile = iota
-	// CooldownShortDropResilient enables a floor after three recent short drops.
+	// CooldownShortDropResilient uses 30 s to 30 min with ±20% jitter
+	// and a 10 min floor after three short drops in 10 min.
 	CooldownShortDropResilient
 )
 
@@ -293,7 +303,7 @@ func (o CarrierCacheOptions) compile() (cacheParams, error) {
 		}
 		priors[kind] = prior
 	}
-	defaults := Backoff{Min: time.Minute, Max: 6 * time.Hour, Jitter: Set(DefaultBackoffJitter)}
+	defaults := Backoff{Min: DefaultMinBackoff, Max: 6 * time.Hour, Jitter: Set(DefaultBackoffJitter)}
 	switch o.CooldownProfile {
 	case CooldownDefault:
 	case CooldownShortDropResilient:
@@ -453,7 +463,7 @@ type CarrierScore struct {
 	Attempts                                                                                                     uint64
 	Age                                                                                                          time.Duration
 	// CooldownLevel is the number of committed cooldown rounds since the
-	// last health reset. It stays set after the sampled wait expires.
+	// last reset. It stays set after the sampled wait expires.
 	CooldownLevel int64
 }
 
@@ -656,7 +666,8 @@ func (cc *CarrierCache) RegisterReportSource(key string, kind CarrierKind, varia
 // Report applies evidence unavailable to the cache itself. Assign increasing
 // positive sequence numbers. Concurrent arrivals can reorder within the
 // source's 64-sequence replay window. At is the original observation time,
-// or the cache's time if omitted.
+// or the cache's time if omitted. For CacheSurvived, At ends the observation
+// window. The member joined one DropWindow earlier.
 func (s CarrierReportSource) Report(sequence uint64, o CacheOutcome, ob CarrierObservation) (applied bool, err error) {
 	if s.state == nil || sequence == 0 {
 		return false, ErrCarrierCacheValue
@@ -741,6 +752,14 @@ func (cc *CarrierCache) updateWithWait(k CarrierCacheKey, o CacheOutcome, ob Car
 		cc.coolOrDeferLocked(k, e, p, now, o, wait, undo, feedback.journal)
 	case CacheSurvived:
 		e.history.Survived += w
+		// A takeover preserves the original window even across caches.
+		window := ob.Duration
+		if feedback.source != nil || window == 0 {
+			window = p.dropWindow
+		}
+		if !ob.At.Add(-window).Before(e.cooling.measuredAt()) {
+			cc.resetCooldownLocked(k, e, now)
+		}
 	case CacheShortDrop, CacheLateDrop:
 		if o == CacheShortDrop {
 			e.history.ShortDrop += w

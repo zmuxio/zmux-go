@@ -427,3 +427,34 @@ func TestPipeGainMakesEarlierDropsFinal(t *testing.T) {
 		}
 	})
 }
+
+func TestOutageRetractionAfterSurvival(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, cfg, _ := fakeConfigs(func(*Config) {})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain})
+		key := CarrierCacheKey{Key: "a", Kind: CarrierRaw}
+		j := newOutageJournal(cache)
+		report := func(outcome CacheOutcome, journal *outageJournal) {
+			t.Helper()
+			if err := cache.applyFeedback(key, outcome, CarrierObservation{}, cacheFeedback{journal: journal}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		report(CacheFailed, nil)
+		report(CacheShortDrop, j)
+		clk.Advance(time.Minute)
+		wake := cache.watch()
+		report(CacheSurvived, nil)
+		select {
+		case <-wake:
+		default:
+			t.Fatal("maintenance not woken")
+		}
+		report(CacheShortDrop, j)
+		j.suspend()
+		j.retract()
+		if s := cache.Score("a", CarrierRaw, ""); s.CooldownLevel != 0 || s.ShortDropWeight != 0 || s.SurvivalWeight != 1 {
+			t.Fatalf("retraction lost reset: %+v", s)
+		}
+	})
+}

@@ -48,8 +48,9 @@ type CooldownStarted struct {
 func (e CooldownStarted) CandidateKey() CarrierCacheKey { return e.Key }
 func (CooldownStarted) cooldownEvent()                  {}
 
-// CooldownReset reports that continuous full-direction health cleared the
-// cooldown. A zero episode identifies a reset of imported state.
+// CooldownReset reports a cooldown cleared by a host reset, continuous
+// full-direction health or survival of a member that joined at or after
+// the last fault. A zero episode identifies imported state.
 type CooldownReset struct {
 	Key     CarrierCacheKey
 	Episode uint64
@@ -143,7 +144,7 @@ func (cc *CarrierCache) publishCooldownLocked(event CooldownEvent) {
 
 // RetryMetrics contains process-local counters for one cache key. Faults
 // counts distinct committed episodes. Elapsed is nil before a cooldown or
-// after its health reset. Elapsed and Remaining describe the local wait,
+// after a reset. Elapsed and Remaining describe the local wait,
 // independently of peer retry and other admission gates. Suppressions
 // counts blocked starts by the gate's blocking reason.
 type RetryMetrics struct {
@@ -326,18 +327,18 @@ func (cc *CarrierCache) resetCooldownLocked(key CarrierCacheKey, e *cacheEntry, 
 		return
 	}
 	episode := e.episode
-	e.cooling = cacheCooling{}
+	e.cooling = cacheCooling{Short: e.cooling.Short}
 	e.cooling.At = now
 	e.episode = 0
 	e.health.stop()
 	cc.publishCooldownLocked(CooldownReset{Key: key, Episode: episode, ResetAt: now})
+	cc.signalLocked()
 }
 
 func (c cacheCooling) committed() bool { return c.Level != 0 || c.nominal != 0 }
 
 // ResetCooldown clears the key's ordinary cooldown (level, backoff, retry time
-// and short-drop marks) and its recovery cadence, as a health reset does,
-// without waiting for the health interval. Scoring history, peer retry
+// and short-drop marks) and its recovery cadence. Scoring history, peer retry
 // deadlines and in-flight attempts are kept. Hosts call it when they learn
 // that the network changed. It reports whether there was anything to clear.
 func (cc *CarrierCache) ResetCooldown(key string, kind CarrierKind, variant string) bool {
@@ -376,6 +377,11 @@ func (cc *CarrierCache) ResetCooldowns() int {
 func (cc *CarrierCache) clearCooldownLocked(k CarrierCacheKey, e *cacheEntry, now time.Time) bool {
 	cleared := e.cooling.committed()
 	cc.resetCooldownLocked(k, e, now)
+	if len(e.cooling.Short) != 0 {
+		e.cooling.Short = nil
+		e.cooling.cachePoint = cachePoint{At: now}
+		cleared = true
+	}
 	if e.recovery != (RecoveryCadence{}) {
 		e.recovery = RecoveryCadence{}
 		cleared = true
