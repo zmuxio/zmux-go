@@ -630,7 +630,7 @@ func (s *Session) afterBatch(w *recWriter, p *Pipe, ol *outLane) {
 	}
 	if w.closed && !w.laneOnly {
 		w.b.Shutdown = true
-		s.closeSentOn()
+		s.checkLingerDone()
 	}
 	// Session without acknowledgement: a record passed to the carrier
 	// restarts the idle timer unless it carries only QX_PING requests and
@@ -796,11 +796,7 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 		s.routeDatagrams()
 	}
 	b.owner = nil
-	s.closeDonePipes()
-	s.startLinger()
-	if s.state == StateClosing && s.closeFr.lingering {
-		s.checkLingerDone()
-	}
+	s.checkLingerDone()
 }
 
 // peerCloseRead records that the peer's CONNECTION_CLOSE was read on p.
@@ -809,28 +805,17 @@ func (s *Session) peerCloseRead(p *Pipe) {
 		return
 	}
 	p.in.ccRead = true
-	s.closePipeIfDone(p)
-}
-
-// closeDonePipes closes the carrier of every pipe that is done.
-func (s *Session) closeDonePipes() {
-	for _, p := range s.pipes {
-		if s.state != StateClosing {
-			return
-		}
-		s.closePipeIfDone(p)
-	}
+	s.checkLingerDone()
 }
 
 // closePipeIfDone closes the carrier independently of the application read
-// drain. Once the peer's CONNECTION_CLOSE
-// was read and our output is done, wait for the peer's end of input only
-// if the carrier supports half-close.
+// drain. A failed reply leaves nothing to flush or shut down, even on a
+// carrier that normally delivers a separate FIN.
 func (s *Session) closePipeIfDone(p *Pipe) {
-	if s.state != StateClosing || p.in == nil || !p.in.ccRead || p.in.closed || !s.pipeOutDone(p) {
+	if p.in == nil || !p.in.ccRead || p.in.closed || !s.pipeOutDone(p) {
 		return
 	}
-	if l := p.in.lane(0); l == nil || l.info.HalfClose && !p.in.ended {
+	if l := p.in.lane(0); l == nil || l.info.HalfClose && !p.in.ended && p.out != nil && !p.out.failed {
 		return
 	}
 	p.in.closed, p.in.ended = true, true
@@ -839,7 +824,6 @@ func (s *Session) closePipeIfDone(p *Pipe) {
 		l.ended = true
 	}
 	s.act(Action{Kind: ActClose, Pipe: p.id, Dir: DirBidi, After: s.lingerTimeout()})
-	s.checkLingerDone()
 }
 
 // pipeOutDone reports that nothing more is to be written to p: its outbound
@@ -851,15 +835,6 @@ func (s *Session) pipeOutDone(p *Pipe) bool {
 	}
 	l := p.out.lane(0)
 	return l == nil || l.closeDone || !l.closeSent && !s.closeFr.pending
-}
-
-// startLinger arms the linger timeout once CONNECTION_CLOSE was handed to
-// every carrier that takes it: lingering starts from
-// the hand-off, not from the queueing, so a slow write never cuts it short.
-func (s *Session) startLinger() {
-	if s.state == StateClosing && s.closeFr.sentAll && !s.closeFr.lingering && s.CloseHandedOff() {
-		s.beginLinger()
-	}
 }
 
 func (s *Session) beginLinger() {
@@ -1002,12 +977,9 @@ func (s *Session) closeSentOn() {
 		}
 	}
 	// Step 1 waits at most the linger timeout for the carriers to take
-	// CONNECTION_CLOSE; lingering starts at the hand-off (startLinger).
+	// CONNECTION_CLOSE; lingering starts at the hand-off.
 	s.timers.linger = s.now.Add(s.lingerTimeout())
 	s.emitClosedEvent()
-	s.closeDonePipes()
-	s.startLinger()
-	s.checkLingerDone()
 }
 
 // checkLingerDone enters CLOSED once every inbound pipe ended. While
@@ -1019,13 +991,13 @@ func (s *Session) checkLingerDone() {
 		return
 	}
 	if s.closeFr.pending {
-		if s.closeFr.waitLanes && s.lanesCovered() {
-			s.endLaneWait() // a failed pipe is no longer waited for
+		if s.closeFr.waitLanes {
+			if !s.lanesCovered() {
+				return
+			}
+			s.endLaneWait()
 		}
-		if !s.closeFr.waitLanes {
-			s.closeSentOn() // calls back once it is no longer pending
-		}
-		return
+		s.closeSentOn()
 	}
 	if s.drain.carriersDone {
 		if s.drain.left == 0 {
@@ -1033,8 +1005,18 @@ func (s *Session) checkLingerDone() {
 		}
 		return
 	}
+	// The last write result may be a failure reported without a batch.
+	for _, p := range s.pipes {
+		s.closePipeIfDone(p)
+	}
+	if !s.CloseHandedOff() {
+		return
+	}
+	if s.closeFr.sentAll && !s.closeFr.lingering {
+		s.beginLinger()
+	}
 	// A peer can finish reading before the carrier writer reports its result.
-	if s.drain.outstanding != 0 || !s.CloseHandedOff() || !s.inboundEnded() {
+	if s.drain.outstanding != 0 || !s.inboundEnded() {
 		return
 	}
 	if s.drain.on && s.drain.left > 0 {

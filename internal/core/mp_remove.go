@@ -449,8 +449,7 @@ func (s *Session) mpInboundEnded(p *Pipe, graceful bool, cause error, fault *Phy
 	if a == nil || a.retired {
 		return
 	}
-	expected := graceful && (a.abandonRecv || a.abandonSent && a.abandonCode == wire.NoError || a.draining ||
-		s.state >= StateClosing)
+	expected := graceful && (a.abandonRecv || a.abandonSent && a.abandonCode == wire.NoError || a.draining)
 	if expected {
 		a.in = InEnded
 		s.ack.immediate = true

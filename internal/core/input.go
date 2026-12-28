@@ -650,9 +650,6 @@ func (s *Session) PipeEnded(pipe, lane uint64, graceful, partial bool, cause err
 		return
 	}
 	if s.state >= StateClosing {
-		if allEnded {
-			s.closePipeIfDone(p)
-		}
 		s.checkLingerDone()
 		return
 	}
@@ -706,7 +703,9 @@ func (s *Session) PipeWriteFailed(pipe, lane uint64, err error, fault *PhysicalF
 			}
 		}
 	}
-	if lane == 0 && p != nil && s.canReadAfterWriteFailure(p, fault) {
+	// During the ACK wait a failed pair follows normal multipath
+	// recovery, even when it is the only attachment.
+	if s.state < StateClosing && lane == 0 && p != nil && s.canReadAfterWriteFailure(p, fault) {
 		if !p.out.failed {
 			p.out.failed = true
 			if !s.feat.Multipath {
@@ -728,7 +727,7 @@ func (s *Session) PipeWriteFailed(pipe, lane uint64, err error, fault *PhysicalF
 // CONNECTION_CLOSE when its writer fails. Give it the same bounded wait
 // as on a plain pipe unless a carrier-wide fault was reported.
 func (s *Session) canReadAfterWriteFailure(p *Pipe, fault *PhysicalFault) bool {
-	if p == nil || p.out == nil || p.in == nil || p.in.ended {
+	if p.out == nil || p.in == nil || p.in.ended {
 		return false
 	}
 	if !s.feat.Multipath {
