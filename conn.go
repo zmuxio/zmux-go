@@ -262,6 +262,10 @@ func (c *Conn) drive(f func() bool) (fault error) {
 			c.s.CommitMemory(&c.sessMu)
 		}
 	}()
+	// A buffered read can advance the drain with no carrier input or timer tick.
+	if c.s != nil && c.s.State() == core.StateClosing {
+		c.s.SetNow(c.clk.now())
+	}
 	if f() {
 		c.finishDrive(&held)
 	}

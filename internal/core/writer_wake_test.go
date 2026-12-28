@@ -50,6 +50,46 @@ func drainRequested(t *testing.T, s *Session, p *Pipe) []wire.Kind {
 	return nil
 }
 
+// A control write can refill the bucket before the pacing timer fires.
+// Its own lane stays busy while the data lane takes the released credit.
+func TestControlWriteReleasesPacedLane(t *testing.T) {
+	s, p, other, data := busyLane0(t)
+	other.out.lanes[0].notWritable = true
+	p.out.lanes[0].writing = false
+	l := s.limiterOf(p)
+	if l == nil {
+		t.Fatal("the pipe has no limiter")
+	}
+	pp := s.limParams()
+	l.hasTokens, l.tokens = true, -1
+	l.refresh(s.now, 0, p.out.snd.re.value(), s.srttOf(p), &pp)
+	s.trackPace(p, l, false)
+	if _, err := s.Ping(nil); err != nil {
+		t.Fatal(err)
+	}
+	if s.paceDeadline() == Never || data.sig.Ready.Load() || !s.ClaimWrite(p.id, 0, p.out.sig) {
+		t.Fatal("expected only control to be writable on the held pipe")
+	}
+	b := GetBatch()
+	defer PutBatch(b)
+	if !s.PollTransmit(p.id, 0, b, DefaultBatch, s.now.Add(limGranularity/2)) {
+		t.Fatal("no control batch")
+	}
+	defer s.WriteDone(b, b.Len(), nil, s.now)
+	if l.held || s.paceDeadline() != Never {
+		t.Fatal("control write did not lift the hold")
+	}
+	if !s.ClaimWrite(p.id, data.lane, data.sig) {
+		t.Fatal("pacing timer cancelled without waking the data lane")
+	}
+	tail := GetBatch()
+	defer PutBatch(tail)
+	if !s.PollTransmit(p.id, data.lane, tail, DefaultBatch, s.now) || !tail.carriesData() {
+		t.Fatal("data lane did not send while lane zero was writing")
+	}
+	s.WriteDone(tail, tail.Len(), nil, s.now)
+}
+
 func TestWriterWakeEpoch(t *testing.T) {
 	s, _, p := quietWriterPipes()
 	p.mp.mode = join.Sealed

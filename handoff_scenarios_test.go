@@ -154,7 +154,11 @@ func TestDecisionStopsOwnListener(t *testing.T) {
 			t.Fatalf("decision %v: %v", v, err)
 		}
 		raw.checkOnce(t)
-		if len(l.accept) != 0 {
+		// Cancellation can release HandlePipe while Close still clears the queue.
+		l.mu.Lock()
+		queued := len(l.accept)
+		l.mu.Unlock()
+		if queued != 0 {
 			t.Fatal("published after stop")
 		}
 	}

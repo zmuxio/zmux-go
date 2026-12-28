@@ -53,13 +53,13 @@ func TestReadDrainAfterPeerClose(t *testing.T) {
 	}
 }
 
-// The wait ends at the linger timeout without a read.
+// The wait ends at the read drain deadline without a read.
 func TestReadDrainLinger(t *testing.T) {
 	s, _ := drainSession(t, true)
 	s.onClose(&wire.Frame{App: true, Code: 0x2a})
-	s.HandleTimeout(s.now.Add(s.lingerTimeout()))
+	s.HandleTimeout(s.now.Add(2 * Second))
 	if s.state != StateClosed {
-		t.Fatalf("state %v after the linger timeout", s.state)
+		t.Fatalf("state %v after the read drain deadline", s.state)
 	}
 }
 
@@ -115,7 +115,7 @@ func drainEnded(t *testing.T, reset bool) (*Session, *Stream) {
 // The read drain keeps a stream's end, not only its bytes (SPEC.md Section
 // 6.5): a FIN or a reset received before the peer's close holds CLOSED
 // until the application reads it, and the read reports it, not the
-// session's error; the linger timeout still bounds the wait.
+// session's error; the read drain deadline still bounds the wait.
 func TestReadDrainKeepsReceivedEnd(t *testing.T) {
 	for _, reset := range []bool{false, true} {
 		s, st := drainEnded(t, reset)
@@ -137,14 +137,14 @@ func TestReadDrainKeepsReceivedEnd(t *testing.T) {
 	}
 }
 
-// An unread end waits no longer than the linger timeout.
+// An unread end waits no longer than the read drain deadline.
 func TestReadDrainEndLinger(t *testing.T) {
 	for _, reset := range []bool{false, true} {
 		s, _ := drainEnded(t, reset)
 		s.onClose(&wire.Frame{App: true, Code: 0x2a})
-		s.HandleTimeout(s.now.Add(s.lingerTimeout()))
+		s.HandleTimeout(s.now.Add(2 * Second))
 		if s.state != StateClosed {
-			t.Fatalf("reset=%v: state %v after the linger timeout", reset, s.state)
+			t.Fatalf("reset=%v: state %v after the read drain deadline", reset, s.state)
 		}
 	}
 }

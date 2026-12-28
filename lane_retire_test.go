@@ -33,6 +33,29 @@ type keyedReader struct {
 
 func (r keyedReader) CarrierConn() any { return r.key }
 
+// Attach a server data lane to the client's bootstrap pipe.
+func (e *mpEnv) openServerLane(t *testing.T, ctx context.Context, r net.Conn, w io.WriteCloser) <-chan error {
+	t.Helper()
+	key := new(int)
+	e.client.locked(func() { e.client.s.SetCarrierConn(0, key) })
+	handled := make(chan error, 1)
+	go func() { handled <- carrierio.RouteLane(ctx, PipeIO{R: keyedReader{r, key}}) }()
+	var open pendingAct
+	e.server.locked(func() {
+		pd := e.server.pipes.get(0)
+		pd.opener = &pipeLaneOpener{w: w}
+		open = e.server.resolveActionLocked(core.Action{Kind: core.ActOpenLane, Pipe: pd.id})
+	})
+	e.server.doActionContained(open)
+	synctest.Wait()
+	var lanes int
+	e.client.peek(func() { lanes = len(e.client.pipes.get(0).inLanes) })
+	if lanes != 1 {
+		t.Fatalf("client inbound lanes = %d", lanes)
+	}
+	return handled
+}
+
 // A standalone HandleLane whose lane the retiring driver holds for a
 // graceful close's abort bound returns once its own context ends: the
 // cancellation settles the pending abort instead of waiting for its timer.
@@ -50,30 +73,12 @@ func TestHandleLaneCancelSettlesGraceAbort(t *testing.T) {
 				nc, err := ln.Dial(ctx, nil)
 				return struct{ net.Conn }{nc}, err
 			})
-		key := new(int)
-		e.client.locked(func() { e.client.s.SetCarrierConn(0, key) })
 		x, w := net.Pipe()
-		r := keyedReader{x, key}
 		laneCtx, cancelLane := context.WithCancel(t.Context())
 		defer cancelLane()
-		handled := make(chan error, 1)
-		go func() { handled <- carrierio.RouteLane(laneCtx, PipeIO{R: r}) }()
-
-		// The server opens a lane over the client's pipe 0.
-		var open pendingAct
-		e.server.locked(func() {
-			pd := e.server.pipes.get(0)
-			pd.opener = &pipeLaneOpener{w: w}
-			open = e.server.resolveActionLocked(core.Action{Kind: core.ActOpenLane, Pipe: pd.id})
-		})
-		e.server.doActionContained(open)
-		synctest.Wait()
+		handled := e.openServerLane(t, laneCtx, x, w)
 		var pd *pipeDrv
-		lanes := 0
-		e.client.peek(func() { pd = e.client.pipes.get(0); lanes = len(pd.inLanes) })
-		if lanes != 1 {
-			t.Fatalf("client inbound lanes = %d", lanes)
-		}
+		e.client.peek(func() { pd = e.client.pipes.get(0) })
 
 		// The server closes: the client reads its CONNECTION_CLOSE and
 		// retires pipe 0 gracefully, its abort due after the linger.

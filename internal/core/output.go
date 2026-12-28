@@ -858,8 +858,15 @@ func (s *Session) pipeOutDone(p *Pipe) bool {
 // the hand-off, not from the queueing, so a slow write never cuts it short.
 func (s *Session) startLinger() {
 	if s.state == StateClosing && s.closeFr.sentAll && !s.closeFr.lingering && s.CloseHandedOff() {
-		s.closeFr.lingering = true
-		s.timers.linger = s.now.Add(s.lingerTimeout())
+		s.beginLinger()
+	}
+}
+
+func (s *Session) beginLinger() {
+	s.closeFr.lingering = true
+	s.timers.linger = s.now.Add(s.lingerTimeout())
+	if s.drain.left > 0 {
+		s.beginCloseWait()
 	}
 }
 
@@ -1020,12 +1027,18 @@ func (s *Session) checkLingerDone() {
 		}
 		return
 	}
+	if s.drain.carriersDone {
+		if s.drain.left == 0 {
+			s.finishClose()
+		}
+		return
+	}
 	// A peer can finish reading before the carrier writer reports its result.
 	if s.drain.outstanding != 0 || !s.CloseHandedOff() || !s.inboundEnded() {
 		return
 	}
 	if s.drain.on && s.drain.left > 0 {
-		return // the reads or the linger timeout end the wait
+		return // the reads or the drain deadline end the wait
 	}
 	s.finishClose()
 }
@@ -1051,6 +1064,9 @@ func (s *Session) startReadDrain() {
 // been read or dropped; the last one lets CLOSED proceed.
 func (s *Session) drainRead(st *Stream) {
 	r := &st.rcv
+	if r.drainWait && !r.stopped && s.closeFr.lingering {
+		s.advanceCloseWait()
+	}
 	if r.drainWait && (r.stopped || !r.unread()) {
 		r.drainWait = false
 		s.drain.left--

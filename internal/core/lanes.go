@@ -418,8 +418,12 @@ func (s *Session) lanesAcked(p *Pipe, ol *outLane) {
 		}
 		i++
 	}
-	if s.closeFr.waitLanes && s.lanesCovered() {
-		s.endLaneWait()
+	if s.closeFr.waitLanes {
+		if s.lanesCovered() {
+			s.endLaneWait()
+		} else if !p.out.failed && (s.feat.Multipath || ol.lane != 0) {
+			s.advanceCloseWait()
+		}
 	}
 	s.wakeAllWriters()
 }
@@ -446,6 +450,9 @@ func (s *Session) lanesCovered() bool {
 		live = true
 		lanes := p.out.lanes[1:]
 		if s.feat.Multipath {
+			if s.replacedStreamCopies(p) {
+				continue
+			}
 			lanes = p.out.lanes
 		}
 		for _, l := range lanes {
@@ -455,6 +462,49 @@ func (s *Session) lanesCovered() bool {
 		}
 	}
 	return !live || !s.feat.Multipath || !s.resendPending()
+}
+
+// A late ACK for an earlier record can restore a suspect pipe. Its
+// retained stream data may already be covered by another pipe's ACK.
+func (s *Session) replacedStreamCopies(p *Pipe) bool {
+	replaced := false
+	for _, l := range p.out.lanes {
+		for i := range l.log.n {
+			d := &l.log.at(i).d
+			if d.kind != dStream && d.kind != dReset {
+				continue
+			}
+			replaced = true
+			st := s.sendOf(d)
+			if st == nil || st.sendDone() {
+				continue
+			}
+			m := st.snd.mps
+			if m == nil || d.kind == dReset || d.fin && !m.finAcked || !m.acked.contains(d.off, d.off+d.n) {
+				return false
+			}
+		}
+	}
+	return replaced
+}
+
+// The existing stall timer will queue the missing data on suspicion.
+// Only pause inactivity while another pipe can carry that repair.
+func (s *Session) closeRecoveryPending() bool {
+	if !s.feat.Multipath || s.mp == nil || s.inboundEnded() {
+		return false
+	}
+	for _, p := range s.pipes {
+		if p.mp == nil || !unackedStream(p) || s.pathDeadlineAt(p, pathStall) == Never {
+			continue
+		}
+		for _, other := range s.pipes {
+			if other != p && maySend(other, false) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // inboundEnded reports whether every inbound pipe has ended (also when

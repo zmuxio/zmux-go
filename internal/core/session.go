@@ -316,15 +316,16 @@ type pendingCtl struct {
 }
 
 // On receipt of the peer's CONNECTION_CLOSE, CLOSED, which
-// releases the receive buffers, waits within the linger timeout until the
+// releases the receive buffers, waits for progress until the
 // application has read what its opened and accepted streams received;
 // drainLeft counts those streams (recvPart.drainWait).
 type drainState struct {
-	left        int
-	outstanding int // reliable batches already in the carrier at close
-	writeErr    error
-	outcome     DrainOutcome
-	on          bool
+	left         int
+	outstanding  int // reliable batches already in the carrier at close
+	writeErr     error
+	outcome      DrainOutcome
+	on           bool
+	carriersDone bool
 }
 
 type closeFrame struct {
@@ -814,6 +815,32 @@ func (s *Session) lingerTimeout() Duration {
 	return Duration(carrierio.Linger(time.Duration(s.srtt())))
 }
 
+// A closeWait has a sliding inactivity deadline and an absolute limit.
+// Acknowledgements, stream recovery and successful reads can move the former.
+type closeWait struct {
+	deadline, limit Time
+}
+
+func (s *Session) beginCloseWait() {
+	total := s.idleTimeout()
+	if total == 0 {
+		total = DefaultIdleTimeout
+	}
+	s.timers.wait = closeWait{deadline: Never, limit: s.now.Add(min(DefaultIdleTimeout, max(Duration(carrierio.MaxLinger), total)))}
+	s.advanceCloseWait()
+}
+
+func (s *Session) advanceCloseWait() {
+	w := &s.timers.wait
+	if s.now >= w.deadline {
+		return
+	}
+	w.deadline = min(w.limit, s.now.Add(Duration(carrierio.MaxLinger)))
+	if s.closeFr.waitLanes {
+		s.timers.linger = w.deadline.Add(CloseLimit)
+	}
+}
+
 // closeWith enters CLOSING and queues CONNECTION_CLOSE fr on every live
 // outbound pipe; with fr nil, or without a live outbound pipe, it closes the
 // carriers at once (CLOSED). The first error wins.
@@ -839,8 +866,8 @@ func (s *Session) closeWith(e *SessionError, fr *closeFrame) {
 	if fr == nil || !s.hasLiveOutbound() {
 		if s.drain.on {
 			// No CONNECTION_CLOSE to send: linger from the peer's close.
-			s.timers.linger = s.now.Add(s.lingerTimeout())
-			s.closeFr.sentAll, s.closeFr.lingering = true, true
+			s.closeFr.sentAll = true
+			s.beginLinger()
 			s.emitClosedEvent()
 			s.checkLingerDone()
 			return
@@ -858,8 +885,7 @@ func (s *Session) closeWith(e *SessionError, fr *closeFrame) {
 	s.timers.linger = s.now.Add(CloseLimit)
 	if !e.Remote && (fr.app || fr.code == wire.NoError) && !s.lanesCovered() {
 		s.closeFr.waitLanes = true
-		s.timers.laneWait = s.now.Add(s.lingerTimeout())
-		s.timers.linger = s.timers.laneWait.Add(CloseLimit)
+		s.beginCloseWait()
 	}
 	s.wakeAllWriters()
 }
@@ -870,15 +896,17 @@ func (s *Session) closeWith(e *SessionError, fr *closeFrame) {
 // with no CONNECTION_CLOSE, and the peer would take its end for a lost
 // pipe. At or after at the frame goes now.
 func (s *Session) LimitLaneWait(at Time) {
-	if !s.closeFr.waitLanes || at >= s.timers.laneWait {
+	if !s.closeFr.waitLanes || at >= s.timers.wait.limit {
 		return
 	}
 	if at <= s.now {
 		s.endLaneWait()
 		return
 	}
-	s.timers.laneWait = at
-	s.timers.linger = at.Add(CloseLimit)
+	w := &s.timers.wait
+	w.limit = at
+	w.deadline = min(w.deadline, at)
+	s.timers.linger = w.deadline.Add(CloseLimit)
 }
 
 // endLaneWait ends the wait for lanes before CONNECTION_CLOSE: the
@@ -977,6 +1005,27 @@ func (s *Session) closeSilently(e *SessionError, graceful bool) {
 	s.finishClose()
 }
 
+// Carrier linger ends independently of the application read drain.
+func (s *Session) closeCarriers() {
+	if s.drain.carriersDone {
+		return
+	}
+	s.drain.carriersDone = true
+	for _, p := range s.pipes {
+		switch {
+		case p.in != nil && p.in.closed:
+		case p.in != nil && p.in.ccRead && p.in.ended:
+			// The peer's CONNECTION_CLOSE and then its end were read before
+			// closePipeIfDone ran: the carrier closes gracefully as it
+			// would have, not by an abort.
+			p.in.closed = true
+			s.act(Action{Kind: ActClose, Pipe: p.id, Dir: DirBidi, After: s.lingerTimeout()})
+		default:
+			s.act(Action{Kind: ActAbort, Pipe: p.id, Dir: DirBidi})
+		}
+	}
+}
+
 // finishClose releases everything and enters CLOSED.
 func (s *Session) finishClose() {
 	if s.state == StateClosed {
@@ -1016,19 +1065,7 @@ func (s *Session) finishClose() {
 		c.ptos.Clear()
 		c.ping, c.inOnly, c.unilateral = nil, nil, nil
 	}
-	for _, p := range s.pipes {
-		switch {
-		case p.in != nil && p.in.closed:
-		case p.in != nil && p.in.ccRead && p.in.ended:
-			// The peer's CONNECTION_CLOSE and then its end were read before
-			// closePipeIfDone ran: the carrier closes gracefully as it
-			// would have, not by an abort.
-			p.in.closed = true
-			s.act(Action{Kind: ActClose, Pipe: p.id, Dir: DirBidi, After: s.lingerTimeout()})
-		default:
-			s.act(Action{Kind: ActAbort, Pipe: p.id, Dir: DirBidi})
-		}
-	}
+	s.closeCarriers()
 	s.timers = timers{handshake: Never, linger: Never, grace: Never, writeLost: Never}
 	s.emitClosedEvent()
 	s.releaseAll()

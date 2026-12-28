@@ -385,7 +385,7 @@ func TestLaneFirstRecordShaped(t *testing.T) {
 	s.WriteDone(b, b.Len(), nil, now)
 }
 
-// A close that first waits for lanes (up to the 2 s linger at a long RTT)
+// A close that first waits for lanes (up to 2 s without progress)
 // still gives CONNECTION_CLOSE its CloseLimit once the wait ends, and the
 // whole close stays bounded.
 func TestCloseLaneWaitKeepsHandOff(t *testing.T) {
@@ -404,7 +404,7 @@ func TestCloseLaneWaitKeepsHandOff(t *testing.T) {
 	if !s.closeFr.waitLanes || !s.closeFr.pending {
 		t.Fatal("close did not wait for the unacknowledged lane")
 	}
-	wait := s.timers.laneWait
+	wait := s.timers.wait.deadline
 	if wait.Sub(start) != 2*Second {
 		t.Fatalf("lane wait %v, want 2s", wait.Sub(start))
 	}

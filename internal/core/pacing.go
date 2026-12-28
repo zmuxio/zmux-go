@@ -159,11 +159,7 @@ func (s *Session) paceAck(p *Pipe, ev *limAck) {
 	pp := s.limParams()
 	wasHeld := l.held
 	l.onAck(s.now, ev, &ps.re, s.srttOf(p), &pp)
-	s.trackPace(p, l)
-	if wasHeld && !l.held {
-		s.routeDatagrams()
-		s.wakeAllWriters()
-	}
+	s.trackPace(p, l, wasHeld)
 }
 
 // paceSent charges one physical write. Only data can borrow future credit.
@@ -190,8 +186,9 @@ func (s *Session) paceSent(p *Pipe, b *Batch) {
 	}
 	l.tokens = left
 	in := s.limInFlight(p)
+	wasHeld := l.held
 	l.refresh(s.now, in, rate, srtt, &pp)
-	s.trackPace(p, l)
+	s.trackPace(p, l, wasHeld)
 }
 
 // pacePing feeds the single pipe's first QX_PING round trip.
@@ -205,12 +202,15 @@ func (s *Session) pacePing(rtt Duration) {
 	}
 	if l := s.limiterOf(p); l != nil {
 		pp := s.limParams()
+		wasHeld := l.held
 		l.pingSample(s.now, rtt, &p.out.snd.re, s.srttOf(p), &pp)
-		s.trackPace(p, l)
+		s.trackPace(p, l, wasHeld)
 	}
 }
 
-func (s *Session) trackPace(p *Pipe, l *limiter) {
+// A control write can lift the hold before the timer fires. Cancelling
+// that timer must still give the waiting data lanes a turn.
+func (s *Session) trackPace(p *Pipe, l *limiter, wasHeld bool) {
 	d := &p.out.snd.pace
 	if l.held && l.release != Never {
 		d.Value = p
@@ -218,6 +218,15 @@ func (s *Session) trackPace(p *Pipe, l *limiter) {
 	} else {
 		s.paceTimers.Cancel(d)
 	}
+	if wasHeld && !l.held {
+		s.paceReleased()
+	}
+}
+
+func (s *Session) paceReleased() {
+	s.wakePrefix()
+	s.routeDatagrams()
+	s.wakeAllWriters()
 }
 
 // paceDeadline is the earliest registered check of work stopped by pacing.
@@ -241,21 +250,15 @@ func (s *Session) paceTimeout(now Time) {
 			// The re-check of a gated carrier: the woken writer reads its
 			// count again, and the next write opportunity recomputes the room.
 			p.out.snd.gated = false
-			s.wakePrefix()
-			s.routeDatagrams()
-			s.wakeAllWriters()
+			s.paceReleased()
 			continue
 		}
 		if l == nil || p.out.failed {
 			continue
 		}
 		in := s.limInFlight(p)
+		wasHeld := l.held
 		l.refresh(now, in, p.out.snd.re.value(), s.srttOf(p), &pp)
-		s.trackPace(p, l)
-		if !l.held {
-			s.wakePrefix()
-			s.routeDatagrams()
-			s.wakeAllWriters()
-		}
+		s.trackPace(p, l, wasHeld)
 	}
 }

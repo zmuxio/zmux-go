@@ -1,9 +1,12 @@
 package zmux
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -12,6 +15,81 @@ import (
 	"github.com/djylb/netx"
 	"github.com/djylb/timeshim"
 )
+
+// Hold just the last data batch. Lane zero can deliver a close immediately.
+type tailLane struct {
+	io.WriteCloser
+	server  *Conn
+	held    chan struct{}
+	release chan struct{}
+}
+
+func (l *tailLane) Write(b []byte) (int, error) {
+	if l.server != nil {
+		var last bool
+		l.server.peek(func() { last = !l.server.s.Flushable() })
+		if last {
+			l.server = nil
+			close(l.held)
+			<-l.release
+		}
+	}
+	return l.WriteCloser.Write(b)
+}
+
+func TestMultipathCloseDeliversTail(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cc, sc := mpConfig(), mpConfig()
+		cc.Multipath.MaxLanes, sc.Multipath.MaxLanes = 2, 2
+		e := newMemMPEnv(t, cc, sc)
+		r, w := net.Pipe()
+		lane := &tailLane{WriteCloser: w, held: make(chan struct{}), release: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(lane.release) })
+		defer release()
+		handled := e.openServerLane(t, t.Context(), r, lane)
+		lane.server = e.server
+		st, err := e.server.OpenBi(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := bytes.Repeat([]byte("abcd"), 64<<10)
+		if _, err := st.Write(want); err != nil {
+			t.Fatal(err)
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- e.server.CloseWithError(0x10, "") }()
+		in, err := e.client.AcceptBi(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-lane.held:
+		case err := <-closed:
+			t.Fatalf("close returned before the last lane write: %v", err)
+		}
+		// Advance virtual time beyond the short carrier linger, with
+		// the last write still pending and the close free to overtake it.
+		select {
+		case err := <-closed:
+			t.Fatalf("close overtook the tail: %v", err)
+		case <-time.After(400 * time.Millisecond):
+			release()
+		}
+		got, err := io.ReadAll(in)
+		var ae *ApplicationError
+		if !bytes.Equal(got, want) || !errors.As(err, &ae) || !ae.Remote || ae.ErrorCode != 0x10 {
+			t.Fatalf("read %d of %d bytes followed by %v", len(got), len(want), err)
+		}
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+		<-e.client.Done()
+		if err := <-handled; err != nil {
+			t.Fatal(err)
+		}
+		runtime.KeepAlive(st)
+	})
+}
 
 // slowAckConn is a client carrier on a slow path: what the server writes
 // is taken at once, as a socket's send buffer would, and delivered 400 ms

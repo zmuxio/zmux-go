@@ -14,8 +14,8 @@ type timers struct {
 	lastKeepRef  Time
 	keepCut      float64 // that wait is k x (1 - keepCut), keepCut in [0, j]
 	keepHas      bool
-	laneWait     Time // CONNECTION_CLOSE waits for lanes until then
-	grace        Time // resume grace
+	wait         closeWait // lane coverage or, on peer close, unread data
+	grace        Time      // resume grace
 	// writeLost bounds the wait for the inbound side after the only
 	// pipe's write side failed: records already read (a CONNECTION_CLOSE)
 	// still decide the end first.
@@ -51,8 +51,11 @@ func (s *Session) deadlines(withKeys bool) deadlineSlots {
 		return d
 	}
 	d.handshake, d.linger, d.writeLost = s.timers.handshake, s.timers.linger, s.timers.writeLost
+	if s.drain.carriersDone {
+		d.linger = s.timers.wait.deadline
+	}
 	if s.closeFr.waitLanes {
-		d.laneWait = s.timers.laneWait
+		d.laneWait = s.timers.wait.deadline
 	}
 	if !s.transportLive() {
 		return d
@@ -146,16 +149,28 @@ func (s *Session) handleDue(now Time) {
 	if s.state == StateClosed || s.expireHandshake() {
 		return
 	}
+	if s.drain.carriersDone && now >= s.timers.wait.deadline {
+		s.finishClose()
+		return
+	}
+	if w := &s.timers.wait; s.closeFr.waitLanes && now >= w.deadline && now < w.limit && s.closeRecoveryPending() {
+		// Reinjection or an acknowledgement restarts the inactivity interval.
+		w.deadline = w.limit
+		s.timers.linger = w.deadline.Add(CloseLimit)
+	}
 	if now >= s.timers.linger {
 		if s.state != StateClosing || !s.closeFr.sentAll || s.closeFr.lingering {
 			s.timers.linger = Never
+			if s.closeFr.lingering && s.drain.left > 0 && now < s.timers.wait.deadline {
+				s.closeCarriers()
+				return
+			}
 			s.finishClose()
 			return
 		}
 		// Step 1's wait ended without every carrier taking
 		// CONNECTION_CLOSE: linger from now, once.
-		s.closeFr.lingering = true
-		s.timers.linger = now.Add(s.lingerTimeout())
+		s.beginLinger()
 	}
 	if now >= s.timers.writeLost {
 		err := s.writeLostErr
@@ -169,7 +184,7 @@ func (s *Session) handleDue(now Time) {
 			return
 		}
 	}
-	if s.closeFr.waitLanes && now >= s.timers.laneWait {
+	if s.closeFr.waitLanes && now >= s.timers.wait.deadline {
 		s.endLaneWait()
 	}
 	if !s.transportLive() {

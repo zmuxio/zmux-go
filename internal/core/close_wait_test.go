@@ -30,9 +30,10 @@ type cwMsg struct {
 
 // cwLink is one direction of one lane: a fixed delay, order kept.
 type cwLink struct {
-	q    []cwMsg
-	rx   []byte // stream framing: bytes of a record not complete yet
-	dead bool
+	q      []cwMsg
+	rx     []byte // stream framing: bytes of a record not complete yet
+	dead   bool
+	silent bool
 }
 
 type cwSim struct {
@@ -118,7 +119,7 @@ func (m *cwSim) deliver(i int) {
 		return cmp.Or(cmp.Compare(a.pipe, b.pipe), cmp.Compare(a.lane, b.lane))
 	})
 	for _, k := range keys {
-		if l := m.links[k]; k.from == i^1 {
+		if l := m.links[k]; k.from == i^1 && !l.silent {
 			for len(l.q) > 0 && l.q[0].at <= m.now {
 				d := l.q[0].data
 				l.q = l.q[1:]
@@ -349,12 +350,11 @@ func (m *cwSim) dataPipe(i int) (uint64, bool) {
 	return 0, false
 }
 
-// A pipe that fails while CONNECTION_CLOSE waits for its PIPE_ACK: what
-// it carried goes again on the other pipe, and the close follows once that
-// copy is acknowledged, well within the wait's bound.
-func TestCloseWaitReinjectsFailedPipe(t *testing.T) {
+func closingWithData(t *testing.T, cfg [2]Config) (*cwSim, *cwReader, []byte, uint64) {
+	t.Helper()
 	info := CarrierInfo{Framing: FramingRecords}
-	m := newCWSim(t, cwMPConfigs(), info, 20*Millisecond)
+	m := newCWSim(t, cfg, info, 20*Millisecond)
+	m.seed([2]uint64{1, 2})
 	m.established()
 	if !m.end[0].feat.Multipath {
 		t.Fatal("no multipath")
@@ -383,7 +383,37 @@ func TestCloseWaitReinjectsFailedPipe(t *testing.T) {
 	if !c.closeFr.waitLanes {
 		t.Fatal("CONNECTION_CLOSE does not wait for the data in flight")
 	}
-	start, bound := m.now, c.timers.laneWait
+	return m, r, data, x
+}
+
+func TestCloseWaitSilentPipe(t *testing.T) {
+	cfg := cwMPConfigs()
+	cfg[0].SuspectFloor = 3 * Second
+	m, r, data, x := closingWithData(t, cfg)
+	m.link(0, x, 0).silent = true
+	start := m.now
+	c := m.end[0]
+	p := c.pipe(x)
+	// An ACK snapshot of earlier traffic can move the stall origin.
+	// Once suspicion fires, only the repair and its ACK are needed.
+	if !m.run(c.idleTimeout(), func() bool { return p.mp.suspects > 0 || m.closeSent(0) }) || p.mp.suspects == 0 {
+		t.Fatal("closed before the stall detector could reinject")
+	}
+	if !m.run(500*Millisecond, func() bool { r.read(); return m.closeSent(0) }) {
+		t.Fatal("close still waits for the original copy")
+	}
+	if m.now.Sub(start) < 2*Second || !bytes.Equal(r.got, data) || c.mp.retained != 0 {
+		t.Fatalf("close after %v with %d of %d bytes", m.now.Sub(start), len(r.got), len(data))
+	}
+}
+
+// A pipe that fails while CONNECTION_CLOSE waits for its PIPE_ACK: what
+// it carried goes again on the other pipe, and the close follows once that
+// copy is acknowledged, well within the wait's bound.
+func TestCloseWaitReinjectsFailedPipe(t *testing.T) {
+	m, r, data, x := closingWithData(t, cwMPConfigs())
+	c := m.end[0]
+	start, bound := m.now, c.timers.wait.deadline
 	m.fail(x)
 	if !m.run(2*Second, func() bool { r.read(); return m.closeSent(0) }) {
 		t.Fatal("the close did not end")
@@ -425,7 +455,7 @@ func cwSimultaneous(t *testing.T, m *cwSim) {
 			t.Fatalf("side %d: CONNECTION_CLOSE does not wait", i)
 		}
 	}
-	start, bound := m.now, m.end[0].timers.laneWait
+	start, bound := m.now, m.end[0].timers.wait.deadline
 	rtt := 2 * m.delay
 	if !m.run(2*Second, func() bool {
 		r[0].read()
@@ -482,5 +512,42 @@ func TestCloseWaitSimultaneousLanes(t *testing.T) {
 func (m *cwSim) seed(seeds [2]uint64) {
 	for i, s := range m.end {
 		s.rng = schedulingRand(seeds[i])
+	}
+}
+
+// Deliver four batches on a data lane well after lane zero could carry
+// the close. The receiver acknowledges each batch on the fast lane.
+func TestCloseWaitSlowLane(t *testing.T) {
+	m := newCWSim(t, cwConfigs(), CarrierInfo{Lanes: true}, 10*Millisecond)
+	m.established()
+	s := m.end[0]
+	st := laneStream(t, s, 1024)
+	r := cwReader{m: m, i: 1}
+	m.run(200*Millisecond, func() bool { r.read(); return false })
+	if _, err := s.Write(st, make([]byte, 1024), false); err != nil {
+		t.Fatal(err)
+	}
+	m.run(200*Millisecond, func() bool { r.read(); return false })
+	if len(r.got) != 2048 {
+		t.Fatal("lane setup did not drain")
+	}
+	var tail []byte
+	for i, ms := range []int64{600, 2100, 3600, 5100} {
+		data := cwPayload(1024, byte(i))
+		tail = append(tail, data...)
+		if n, err := s.Write(st, data, false); n != len(data) || err != nil {
+			t.Fatalf("write %d: %d, %v", i, n, err)
+		}
+		m.delay = ms * Millisecond
+		m.flush(0)
+	}
+	m.delay = 10 * Millisecond
+	s.Close(16, nil)
+	start := m.now
+	if !m.run(6*Second, func() bool { r.read(); return m.closeSent(0) }) || m.now.Sub(start) < 5100*Millisecond {
+		t.Fatalf("close after %v", m.now.Sub(start))
+	}
+	if !bytes.Equal(r.got[2048:], tail) {
+		t.Fatalf("delivered %d of %d tail bytes", len(r.got)-2048, len(tail))
 	}
 }

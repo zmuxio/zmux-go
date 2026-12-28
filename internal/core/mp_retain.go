@@ -180,6 +180,7 @@ func (s *Session) reinjectPipe(p *Pipe) {
 		return
 	}
 	episode := false
+	repair := s.closeFr.waitLanes && unackedStream(p)
 	for _, ol := range p.out.lanes {
 		for i := range ol.log.n {
 			e := ol.log.at(i)
@@ -207,6 +208,9 @@ func (s *Session) reinjectPipe(p *Pipe) {
 	if episode {
 		s.subtractLive(p)
 		s.pathStats().Reinjections++
+		if repair {
+			s.advanceCloseWait()
+		}
 	}
 	s.checkKeepaliveSettled(p)
 	s.wakeAllWriters()
