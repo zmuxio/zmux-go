@@ -573,3 +573,66 @@ func TestPathAdviceEventSubscriptions(t *testing.T) {
 		})
 	})
 }
+
+func TestHandleStreamsDrainsQueuedOffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := bubblePair(t, handlerConfig)
+		first := offerBidi(t, client)
+		last, err := client.TryOpenBi()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = last.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		got := make(chan *Stream, 2)
+		hold := make(chan struct{})
+		if err = server.HandleStreams(func(st *Stream) { got <- st; <-hold }, 1); err != nil {
+			t.Fatal(err)
+		}
+		in := <-got
+		if testPinID(t, in) != testPinID(t, first) {
+			t.Fatal("wrong first offer")
+		}
+		in.Stop(0)
+		_ = client.CloseWithError(42, "bye")
+		synctest.Wait()
+		close(hold)
+		in = <-got
+		var peer *ApplicationError
+		if _, err = in.Read(make([]byte, 1)); !errors.As(err, &peer) || peer.ErrorCode != 42 {
+			t.Fatalf("empty offer: %v", err)
+		}
+		synctest.Wait()
+		if server.handles != 0 || server.handlers.bidi.running != 0 || server.handlers.bidi.call != nil {
+			t.Fatal("handler or stream retained")
+		}
+	})
+}
+
+func TestHandleStreamsAfterPeerClose(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := bubblePair(t, handlerConfig)
+			offerBidi(t, client)
+			_ = client.CloseWithError(42, "bye")
+			synctest.Wait()
+			if err := server.HandleUniStreams(func(*ReceiveStream) { t.Error("unexpected uni") }, 1); err == nil {
+				t.Fatal("accepted an empty direction")
+			}
+			if local {
+				server.Abort(0, "")
+			}
+			calls := 0
+			err := server.HandleStreams(func(st *Stream) { calls++; st.Stop(0) }, 1)
+			synctest.Wait()
+			if local {
+				if err == nil || calls != 0 {
+					t.Fatalf("after abort: %v, calls %d", err, calls)
+				}
+			} else if err != nil || calls != 1 {
+				t.Fatalf("after peer close: %v, calls %d", err, calls)
+			}
+		})
+	}
+}

@@ -92,14 +92,19 @@ func (s *Session) stackRejectStream(st *Stream) {
 	s.stopRecv(st, wire.CodeRejected)
 }
 
+// HasAccept reports whether a handler can still claim an offer during a read drain.
+func (s *Session) HasAccept(bidi bool) bool {
+	return s.streamQueues != nil && s.acceptQ[typeIndex(bidi)].n != 0
+}
+
 // TryAccept pops an offered peer stream; ok is false when none waits.
-// The first call for unidirectional streams raises staged credit.
+// The first call for unidirectional streams raises staged credit while open.
 func (s *Session) TryAccept(bidi bool) (*Stream, bool) {
-	if s.state >= StateClosing {
-		return nil, false // the queue was discarded: accept fails
+	if s.state >= StateClosing && !s.drain.on {
+		return nil, false
 	}
 	t := typeIndex(bidi)
-	if !bidi {
+	if !bidi && !s.drain.on {
 		s.unstageUni()
 	}
 	if !s.Established() || s.streamQueues == nil {
@@ -110,6 +115,9 @@ func (s *Session) TryAccept(bidi bool) (*Stream, bool) {
 		return nil, false
 	}
 	st.accepted = true
+	if st.rcv.drainWait {
+		s.drainRead(st, true)
+	}
 	s.maybeDiscard(st)
 	if len(s.acceptW[t]) > 0 && s.acceptQ[t].n > 0 {
 		s.wake(s.acceptW[t][0])
@@ -361,7 +369,7 @@ func (s *Session) recvProgress(st *Stream) {
 			r.state = recvResetRead
 		}
 		s.maybeDiscard(st)
-		s.drainRead(st)
+		s.drainRead(st, false)
 	}
 	s.recvChanged(st)
 	s.streamCreditChanged(st)
@@ -489,7 +497,7 @@ func (s *Session) consume(st *Stream, dst []byte, limit int, loan bool, splice *
 		s.streamCreditChanged(st)
 		s.tuneConsume()
 		if r.drainWait {
-			s.drainRead(st)
+			s.drainRead(st, true)
 		}
 		if r.reset {
 			return n, data, false, nil
@@ -498,13 +506,13 @@ func (s *Session) consume(st *Stream, dst []byte, limit int, loan bool, splice *
 	if r.reset && r.readOff >= st.ext.resetRel {
 		r.state = recvResetRead
 		s.maybeDiscard(st)
-		s.drainRead(st)
+		s.drainRead(st, true)
 		return 0, Span{}, false, r.errState
 	}
 	if r.finKnown && r.readOff == r.final && !r.reset {
 		r.state = recvDataRead
 		s.maybeDiscard(st)
-		s.drainRead(st)
+		s.drainRead(st, true)
 		// Loan callers receive the final span first and EOF on the next call.
 		return n, data, !loan || n == 0, nil
 	}
@@ -555,7 +563,7 @@ func (s *Session) stopRecv(st *Stream, code uint64) {
 		s.bufSub(d)
 	}
 	if r.drainWait {
-		s.drainRead(st)
+		s.drainRead(st, false)
 	}
 	if r.finKnown {
 		r.readOff = r.final
@@ -647,7 +655,7 @@ func (s *Session) maybeDiscard(st *Stream) {
 	if !st.idSet || !st.sendDone() || !st.recvDone() {
 		return
 	}
-	if !st.local && !st.accepted && !st.stackReject && s.err == nil {
+	if !st.local && !st.accepted && !st.stackReject && (st.offered || s.err == nil) {
 		return
 	}
 	if st.ctl&ctlStop != 0 && st.ext.stopCode == wire.CodePacketError {
@@ -753,6 +761,7 @@ func (s *Session) releaseAll() {
 	// own exits, so its links never claim a membership the lists dropped.
 	drop := func(st *Stream) {
 		st.discarded = true
+		st.rcv.drainWait = false
 		st.notifyDirections(false, false)
 		s.endStreamDgrams(st)
 		s.releaseTuner(&st.rcv.tune)
@@ -771,8 +780,11 @@ func (s *Session) releaseAll() {
 		s.unlinkCopyMSD(st)
 		s.syncUnsent(st)
 	}
-	for _, st := range s.streams {
+	for id, st := range s.streams {
 		drop(st)
+		if !st.local && !st.accepted {
+			delete(s.streams, id)
+		}
 	}
 	for _, st := range s.provisionalStreams() {
 		st.reservePreamble(0)

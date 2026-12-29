@@ -98,3 +98,53 @@ func TestStallDeathOffBesideActive(t *testing.T) {
 		}
 	}
 }
+
+// A one-way sink takes the write but never returns an ACK.
+func TestCutPathTimers(t *testing.T) {
+	for _, spare := range []bool{false, true} {
+		cfg := DefaultConfig()
+		cfg.DeadTimeout = 12 * Second
+		s, p := stallSession(cfg, false, PipeLiveness{})
+		if spare {
+			s.pipes = append(s.pipes, &Pipe{id: 2, out: p.out, mp: &attach{out: OutActive, in: InNone, probOpt: -1, weight: 1}})
+		}
+		start := p.mp.tref()
+		suspect, death := start.Add(s.tSuspect(p)), start.Add(s.tDead(p))
+		if spare {
+			death = start.Add(s.tFail(p))
+		}
+		for _, step := range []struct {
+			at    Time
+			state OutState
+		}{{suspect - 1, OutActive}, {suspect, OutSuspect}, {death - 1, OutSuspect}, {death, OutFailed}} {
+			runTo(s, step.at)
+			if p.mp.out != step.state {
+				t.Fatalf("Go stall step=%d pipe=0 outbound one-way spare=%v: got %v want %v", step.at, spare, p.mp.out, step.state)
+			}
+		}
+	}
+}
+
+func TestCutDrainLimit(t *testing.T) {
+	r := newCutReplay(t, "multi", interruption{})
+	if !r.move() || !r.joinSteps() || !r.move() {
+		t.Fatal("join")
+	}
+	s := r.end[0]
+	p := s.pipe(r.second)
+	if p == nil {
+		t.Fatal("no second pipe")
+	}
+	if err := s.RemovePipe(p.id, true); err != nil {
+		t.Fatal(err)
+	}
+	deadline := r.now.Add(s.tFail(p))
+	s.HandleTimeout(deadline - 1)
+	if p.mp.out != OutDraining {
+		t.Fatalf("Go multi step=remove pipe=1 outbound block: before %v", p.mp.out)
+	}
+	s.HandleTimeout(deadline)
+	if p.mp.out != OutFailed || s.Err() != nil {
+		t.Fatalf("Go multi step=remove pipe=1 outbound block: at %v %v", p.mp.out, s.Err())
+	}
+}

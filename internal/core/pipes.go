@@ -52,6 +52,8 @@ type CarrierInfo struct {
 	// it. A backlog count alone (Backlog) is an estimation input, not a
 	// bound.
 	LowWater bool
+	// BatchBound limits a turn independently of the adapter's queue.
+	BatchBound bool
 	// Backlog: the carrier reports its unsent bytes (SetCarrierUnsent).
 	Backlog bool
 	// HalfClose: ending the write side makes the peer's read end (a

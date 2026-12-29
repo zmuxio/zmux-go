@@ -59,15 +59,15 @@ func TestCloseProgress(t *testing.T) {
 			if tc.limit > 0 {
 				s.LimitLaneWait(Time(tc.limit) * Time(Millisecond))
 			}
-			check := func(ms int, wait bool) {
+			check := func(at Time, wait bool) {
 				t.Helper()
-				s.HandleTimeout(Time(ms) * Time(Millisecond))
+				s.HandleTimeout(at)
 				if s.state != StateClosing || s.closeFr.waitLanes != wait || !s.closeFr.pending {
-					t.Fatalf("at %d ms: state=%v wait=%v pending=%v", ms, s.state, s.closeFr.waitLanes, s.closeFr.pending)
+					t.Fatalf("at %d ns: state=%v wait=%v pending=%v", at, s.state, s.closeFr.waitLanes, s.closeFr.pending)
 				}
 			}
 			for _, ms := range tc.acks {
-				check(ms, true)
+				check(Time(ms)*Time(Millisecond), true)
 				l.acked++
 				if tc.covered && ms == tc.end {
 					l.acked = l.elicitPos
@@ -75,9 +75,9 @@ func TestCloseProgress(t *testing.T) {
 				s.lanesAcked(p, l)
 			}
 			if !tc.covered {
-				check(tc.end-1, true)
+				check(Time(tc.end)*Time(Millisecond)-1, true)
 			}
-			check(tc.end, false)
+			check(Time(tc.end)*Time(Millisecond), false)
 		})
 	}
 }
@@ -90,6 +90,11 @@ func TestReadDrainProgress(t *testing.T) {
 	p.rtt().has, p.rtt().smoothed = true, 10*Millisecond
 	s.drain.on = true
 	s.closeWith(peerCloseError(&wire.Frame{App: true, Code: 16}), nil)
+	other, ok := s.TryAccept(true)
+	if !ok {
+		t.Fatal("missing queued stream")
+	}
+	s.Stop(other, 0)
 	if s.lingerTimeout() != 250*Millisecond {
 		t.Fatal("expected short carrier linger")
 	}

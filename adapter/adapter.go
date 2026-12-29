@@ -210,6 +210,11 @@ type NetConner interface{ NetConn() net.Conn }
 // mark less its count and the write in progress.
 type UnsentReporter interface{ Unsent() (n uint64, ok bool) }
 
+// BoundedSender reports whether the writer bounds its own unsent queue.
+// A bounded writer applies backpressure when the carrier cannot take
+// another unit and dispatches a full unit without waiting for more input.
+type BoundedSender interface{ BoundsUnsent() bool }
+
 // Aborter is a sending half that fails abruptly: Abort is used before
 // Close when a pipe fails, and after a graceful Close whose work (a
 // final flush, a TLS close_notify) has not ended within the close bound,

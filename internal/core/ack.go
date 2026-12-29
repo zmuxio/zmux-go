@@ -187,7 +187,9 @@ func byteSent(samples *fifo[sample], top uint64) (Time, bool) {
 	return 0, false
 }
 
-// rttEst is RFC 9002 Section 5 with a 300 s minimum filter.
+// MinRTTWindow is the lifetime of a minimum round trip sample.
+const MinRTTWindow = 300 * Second
+
 type rttEst struct {
 	has      bool
 	smoothed Duration
@@ -212,7 +214,7 @@ func (r *rttEst) update(sample, ackDelay, maxAckDelay Duration, now Time, quiet 
 	}
 	// The minimum of the last 300 s; a minimum older than that gives way
 	// to the current sample.
-	if !quiet && (sample <= r.min || now.Sub(r.minAt) > 300*Second) {
+	if !quiet && (sample <= r.min || now.Sub(r.minAt) > MinRTTWindow) {
 		r.min, r.minAt = sample, now
 	}
 	adj := sample

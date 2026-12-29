@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierio"
@@ -166,9 +167,11 @@ func TestHoldFirstFlightMessages(t *testing.T) {
 		return
 	}
 	defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
-	if _, err := s.AcceptBi(ctx); err != nil {
+	peer, err := s.AcceptBi(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
+	peer.Stop(0)
 	echoOnce(t, ctx, c, s)
 	if f := bx.first.Load(); f == nil || bytes.Contains(*f, []byte("hello")) || bx.single.Load() != 0 {
 		t.Fatalf("first batch of %d messages unexpectedly contained early application bytes, %d single writes", bx.firstBatch.Load(), bx.single.Load())
@@ -180,22 +183,24 @@ func TestHoldFirstFlightMessages(t *testing.T) {
 // counted, and the session still establishes.
 func TestHoldFirstFlightTimeout(t *testing.T) {
 	leakcheck.Check(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	a, b := net.Pipe()
-	cfg := holdConfig()
-	cfg.Timeouts.HandshakeTimeout = 200 * time.Millisecond
-	c, server := startHeld(t, ctx, NetPipe(a), NetPipe(b), cfg)
-	s := server()
-	if s == nil {
-		_ = c.Close()
-		return
-	}
-	defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
-	echoOnce(t, ctx, c, s)
-	if n := c.Stats().FirstFlightTimeouts; n != 1 {
-		t.Fatalf("FirstFlightTimeouts %d", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		a, b := net.Pipe()
+		cfg := holdConfig()
+		cfg.Timeouts.HandshakeTimeout = 200 * time.Millisecond
+		c, server := startHeld(t, ctx, NetPipe(a), NetPipe(b), cfg)
+		s := server()
+		if s == nil {
+			_ = c.Close()
+			return
+		}
+		defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
+		echoOnce(t, ctx, c, s)
+		if n := c.Stats().FirstFlightTimeouts; n != 1 {
+			t.Fatalf("FirstFlightTimeouts %d", n)
+		}
+	})
 }
 
 // Only the bootstrap initiator can hold its first flight.
@@ -211,21 +216,23 @@ func TestHoldFirstFlightConfig(t *testing.T) {
 // timer: nothing fires after the session ended.
 func TestHoldFirstFlightClosed(t *testing.T) {
 	leakcheck.Check(t)
-	a, b := net.Pipe()
-	defer func() { _ = b.Close() }()
-	cfg := holdConfig()
-	cfg.Timeouts.HandshakeTimeout = time.Hour
-	c, err := Start(context.Background(), NetPipe(a), RoleClient, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = c.Close()
-	waitDone(t, c)
-	held := lockedValue(c, func() bool { return c.firstTimer != nil })
-	if held {
-		t.Fatal("the first flight timer outlived the session")
-	}
-	if n := c.Stats().FirstFlightTimeouts; n != 0 {
-		t.Fatalf("FirstFlightTimeouts %d", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer func() { _ = b.Close() }()
+		cfg := holdConfig()
+		cfg.Timeouts.HandshakeTimeout = time.Hour
+		c, err := Start(context.Background(), NetPipe(a), RoleClient, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+		waitDone(t, c)
+		held := lockedValue(c, func() bool { return c.firstTimer != nil })
+		if held {
+			t.Fatal("the first flight timer outlived the session")
+		}
+		if n := c.Stats().FirstFlightTimeouts; n != 0 {
+			t.Fatalf("FirstFlightTimeouts %d", n)
+		}
+	})
 }

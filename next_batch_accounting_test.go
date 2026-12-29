@@ -107,37 +107,39 @@ func TestAccountingSaturatesOnRetirement(t *testing.T) {
 }
 
 func TestNextBatchHBootstrapAccounting(t *testing.T) {
-	a, b := net.Pipe()
-	cfg := &Config{Runtime: RuntimeConfig{Accounting: AccountingPolicy{Enabled: true}}}
-	client, server := pair(t, a, b, cfg, cfg)
-	first, _ := client.Pipe(0)
-	last, _ := server.Pipe(0)
-	x, err := first.Accounting()
-	if err != nil {
-		t.Fatal(err)
-	}
-	y, err := last.Accounting()
-	if err != nil {
-		t.Fatal(err)
-	}
-	echoOnce(t, t.Context(), client, server)
-	client.Abort(0, "")
-	server.Abort(0, "")
-	cs, err := x.Wait(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ss, err := y.Wait(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cs.Send) != 1 || len(ss.Receive) != 1 || cs.Send[0].Retired.Records == 0 || ss.Receive[0].Retired.Records == 0 {
-		t.Fatalf("bootstrap totals %+v / %+v", cs, ss)
-	}
-	after, err := first.Accounting()
-	if err != nil || after != x || after.Snapshot().Send[0] != cs.Send[0] {
-		t.Fatalf("retired attachment lost its accounting ticket: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		cfg := &Config{Runtime: RuntimeConfig{Accounting: AccountingPolicy{Enabled: true}}}
+		client, server := pair(t, a, b, cfg, cfg)
+		first, _ := client.Pipe(0)
+		last, _ := server.Pipe(0)
+		x, err := first.Accounting()
+		if err != nil {
+			t.Fatal(err)
+		}
+		y, err := last.Accounting()
+		if err != nil {
+			t.Fatal(err)
+		}
+		echoOnce(t, t.Context(), client, server)
+		client.Abort(0, "")
+		server.Abort(0, "")
+		cs, err := x.Wait(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss, err := y.Wait(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cs.Send) != 1 || len(ss.Receive) != 1 || cs.Send[0].Retired.Records == 0 || ss.Receive[0].Retired.Records == 0 {
+			t.Fatalf("bootstrap totals %+v / %+v", cs, ss)
+		}
+		after, err := first.Accounting()
+		if err != nil || after != x || after.Snapshot().Send[0] != cs.Send[0] {
+			t.Fatalf("retired attachment lost its accounting ticket: %v", err)
+		}
+	})
 }
 
 func TestAccountingTicketStartsAtCarrierHandoff(t *testing.T) {

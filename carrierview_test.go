@@ -50,6 +50,7 @@ var (
 		reflect.TypeFor[adapter.Aborter](),
 		reflect.TypeFor[adapter.BuffersWriter](),
 		reflect.TypeFor[adapter.UnsentReporter](),
+		reflect.TypeFor[adapter.BoundedSender](),
 		reflect.TypeFor[LaneSource](),
 		reflect.TypeFor[TLSRecordCarrier](),
 	}

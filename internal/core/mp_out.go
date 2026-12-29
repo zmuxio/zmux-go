@@ -253,7 +253,7 @@ func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 	w.pipe = p
 	// A multipath write call holds max(4 KiB, R_p x 50 ms), so that
 	// a pipe's queue stays within what its failure detection assumes.
-	w.recBound = int(min(max(s.rateOf(p)/20, 4<<10), batchRecBound))
+	w.recBound = int(min(max(s.rateOf(p)/20, 4<<10), float64(w.recBound)))
 	if !s.Established() {
 		// A held first flight may already have peer credit. Only the
 		// bootstrap lane can carry it. Retain its frames for later ACKs

@@ -555,6 +555,7 @@ func (s *Session) underPressure() bool {
 // Refuse closes a session the listener does not take by its policy
 // (CONNECTION_REFUSED after its own parameters).
 func (s *Session) Refuse(reason string) {
+	s.cancelAccepts()
 	s.closeTransport(&SessionError{Kind: CloseTransport, Code: wire.ConnectionRefused, Reason: reason})
 }
 

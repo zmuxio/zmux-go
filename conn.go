@@ -311,6 +311,12 @@ func (c *Conn) finishDrive(held *bool) {
 		c.shapeFaults = f
 		c.hk.warn("zmux: a Shaper, its factory or the HandshakeShaper panicked; the panic was contained (ShapingStats.Faults)")
 	}
+	// Accepting an empty offer can finish the read drain. Settle that
+	// change before publishing the end and rearming timers.
+	var deliveries []func()
+	if c.handlers != nil && c.ending == nil && c.s.State() != core.StateClosed {
+		deliveries = c.collectStreamsLocked()
+	}
 	closed := c.s.State() == core.StateClosed && !c.closing
 	if c.s.State() != core.StateClosed {
 		c.rearmLocked(c.writerIdle.Next())
@@ -318,10 +324,6 @@ func (c *Conn) finishDrive(held *bool) {
 	var timers [2]timeshim.Timer
 	if closed {
 		timers = c.recordEndLocked()
-	}
-	var deliveries []func()
-	if c.handlers != nil && !c.closing {
-		deliveries = c.collectStreamsLocked()
 	}
 	c.watchReceiveCreditLocked()
 	// Most turns have no carrier commands. Borrow delivery buffers only
@@ -1527,6 +1529,8 @@ func (c *Conn) closeSession(code ApplicationErrorCode, reason string) error {
 		c.ending = make(chan struct{})
 		reason = wire.TruncateReason(reason)
 		c.closeCode, c.closeMsg = code, reason
+		c.s.WakeAcceptWaiters(true)
+		c.s.WakeAcceptWaiters(false)
 		sig = core.NewSignal()
 		c.closeSig = sig
 	})
@@ -2672,6 +2676,9 @@ func (c *Conn) open(ctx context.Context, bidi, wait bool) (*handle, error) {
 }
 
 // AcceptBi returns the next bidirectional stream the peer opened.
+// After a peer close, queued streams remain available until the read drain
+// expires. Each acceptance counts as progress. Close and Abort discard
+// pending streams. Once the queue is empty, AcceptBi returns the session error.
 func (c *Conn) AcceptBi(ctx context.Context) (*Stream, error) {
 	if !c.ok() {
 		return nil, net.ErrClosed
@@ -2684,7 +2691,8 @@ func (c *Conn) AcceptBi(ctx context.Context) (*Stream, error) {
 }
 
 // AcceptUni returns the next unidirectional stream the peer opened.
-// The first call grants the staged unidirectional credit.
+// It drains queued streams after a peer close as AcceptBi does. While the
+// session is open, the first call grants staged unidirectional credit.
 func (c *Conn) AcceptUni(ctx context.Context) (*ReceiveStream, error) {
 	if !c.ok() {
 		return nil, net.ErrClosed
@@ -2715,7 +2723,17 @@ func (c *Conn) accept(ctx context.Context, bidi bool) (*handle, error) {
 		c.locked(func() {
 			if c.handlers != nil && c.handlers.stream(bidi).limit > 0 {
 				err = ErrHandlerRegistered
-			} else if st, ok := c.s.TryAccept(bidi); ok {
+				return
+			}
+			if c.ending != nil {
+				if c.s.Err() == nil {
+					err = &ApplicationError{ErrorCode: c.closeCode, ErrorMessage: c.closeMsg}
+				} else {
+					err = c.errLocked()
+				}
+				return
+			}
+			if st, ok := c.s.TryAccept(bidi); ok {
 				h = c.newHandle(st)
 			} else if e := c.s.Err(); e != nil {
 				err = sessionErr(e)

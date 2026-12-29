@@ -1384,7 +1384,13 @@ func TestCapCheckedAtConfirmed(t *testing.T) {
 // An Unmanaged first pipe has no join keys until its host declares it end to end.
 func TestDeclareEndToEndGates(t *testing.T) {
 	t.Parallel()
-	noDecl := func(c *Config) { c.Multipath.PipeAuth.EndToEnd = false; c.Timeouts.HandshakeTimeout = 2 * time.Second }
+	clk := timeshim.NewFake(time.Unix(1, 0))
+	domain := NewClockDomain(clk)
+	noDecl := func(c *Config) {
+		c.Runtime.ClockDomain = domain
+		c.Multipath.PipeAuth.EndToEnd = false
+		c.Timeouts.HandshakeTimeout = 2 * time.Second
+	}
 	e := newAtkEnv(t, atkOpts{client: noDecl, server: noDecl})
 	if !e.c.Info().JoinPending || !e.s.Info().JoinPending {
 		t.Fatal("join keys without a declaration")
@@ -1397,7 +1403,32 @@ func TestDeclareEndToEndGates(t *testing.T) {
 	if e.c.Info().JoinPending {
 		t.Fatal("pending after the declaration")
 	}
-	if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{}); err == nil {
+	pipe := NetPipe(e.dial(e.addr))
+	result := make(chan error, 1)
+	go func() {
+		_, err := e.c.AddPipe(e.ctx, pipe, PipeOptions{})
+		result <- err
+	}()
+	// A join held for keys updates the counter without publishing a session event.
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for e.s.Stats().JoinPending == 0 {
+		select {
+		case err := <-result:
+			t.Fatalf("join ended before the peer held it: %v", err)
+		case <-e.ctx.Done():
+			t.Fatal("peer did not hold the join")
+		case <-poll.C:
+		}
+	}
+	clk.Advance(DefaultJoinTimeout - time.Nanosecond)
+	select {
+	case err := <-result:
+		t.Fatalf("held join ended before the deadline: %v", err)
+	default:
+	}
+	clk.Advance(time.Nanosecond)
+	if err := <-result; err == nil {
 		t.Fatal("the peer has not declared: a join passed")
 	}
 	if e.s.Stats().JoinPending == 0 {

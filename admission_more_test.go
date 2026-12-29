@@ -272,38 +272,40 @@ func (m *firstMsgCarrier) Close() error {
 // bound it); Skip is 0 or all of it; VerdictMore is VerdictClose.
 func TestAdmissionFirstMessage(t *testing.T) {
 	leakcheck.Check(t)
-	msg := bytes.Repeat([]byte{1}, 40)
-	for _, x := range []struct {
-		name             string
-		adm              *Admission
-		seen             []int
-		accepted, closed uint64
-	}{
-		{"whole", &Admission{Peek: 1, MaxPeek: 64, Decide: seq(Decision{Verdict: VerdictAccept, Skip: 40, Variant: "w"})}, []int{40}, 1, 0},
-		{"replayed", &Admission{Peek: 1, MaxPeek: 64, Decide: seq(Decision{Verdict: VerdictAccept, Variant: "w"})}, []int{40}, 1, 0},
-		{"partial skip", &Admission{Peek: 1, MaxPeek: 64, Decide: seq(Decision{Verdict: VerdictAccept, Skip: 3, Variant: "w"})}, []int{40}, 0, 1},
-		{"default bound", &Admission{Peek: 1, Decide: seq(Decision{Verdict: VerdictAccept, Variant: "w"})}, []int{40}, 1, 0},
-		{"too long", &Admission{Peek: 1, MaxMessage: 39, Decide: seq(Decision{Verdict: VerdictAccept})}, nil, 0, 1},
-		{"more", &Admission{Peek: 1, MaxPeek: 64, Decide: seq(Decision{Verdict: VerdictMore, Need: 50, Variant: "w"})}, []int{40}, 0, 1},
-	} {
-		var seen []int
-		adm := x.adm
-		st, vs := admitOnce(t, adm, func() (PipeIO, func()) {
-			m := newFirstMsgCarrier(msg)
-			return PipeIO{R: m, W: m, Framing: FramingRecords}, func() { _ = m.Close() }
-		}, &seen)
-		if st.Accepted != x.accepted || st.Closed != x.closed || st.TooLarge != 0 || !equalInts(seen, x.seen) {
-			t.Fatalf("%s: stats %+v, Decide saw %v", x.name, st, seen)
+	synctest.Test(t, func(t *testing.T) {
+		msg := bytes.Repeat([]byte{1}, 40)
+		for _, x := range []struct {
+			name             string
+			adm              *Admission
+			seen             []int
+			accepted, closed uint64
+		}{
+			{"whole", &Admission{Peek: 1, MaxPeek: 64, Decide: seq(Decision{Verdict: VerdictAccept, Skip: 40, Variant: "w"})}, []int{40}, 1, 0},
+			{"replayed", &Admission{Peek: 1, MaxPeek: 64, Decide: seq(Decision{Verdict: VerdictAccept, Variant: "w"})}, []int{40}, 1, 0},
+			{"partial skip", &Admission{Peek: 1, MaxPeek: 64, Decide: seq(Decision{Verdict: VerdictAccept, Skip: 3, Variant: "w"})}, []int{40}, 0, 1},
+			{"default bound", &Admission{Peek: 1, Decide: seq(Decision{Verdict: VerdictAccept, Variant: "w"})}, []int{40}, 1, 0},
+			{"too long", &Admission{Peek: 1, MaxMessage: 39, Decide: seq(Decision{Verdict: VerdictAccept})}, nil, 0, 1},
+			{"more", &Admission{Peek: 1, MaxPeek: 64, Decide: seq(Decision{Verdict: VerdictMore, Need: 50, Variant: "w"})}, []int{40}, 0, 1},
+		} {
+			var seen []int
+			adm := x.adm
+			st, vs := admitOnce(t, adm, func() (PipeIO, func()) {
+				m := newFirstMsgCarrier(msg)
+				return PipeIO{R: m, W: m, Framing: FramingRecords}, func() { _ = m.Close() }
+			}, &seen)
+			if st.Accepted != x.accepted || st.Closed != x.closed || st.TooLarge != 0 || !equalInts(seen, x.seen) {
+				t.Fatalf("%s: stats %+v, Decide saw %v", x.name, st, seen)
+			}
+			var sum VariantStat
+			for _, v := range vs {
+				sum.Accepted += v.Accepted
+				sum.Closed += v.Closed
+			}
+			if sum.Accepted != st.Accepted || sum.Closed != st.Closed && x.name != "too long" {
+				t.Fatalf("%s: variants %+v do not add up", x.name, vs)
+			}
 		}
-		var sum VariantStat
-		for _, v := range vs {
-			sum.Accepted += v.Accepted
-			sum.Closed += v.Closed
-		}
-		if sum.Accepted != st.Accepted || sum.Closed != st.Closed && x.name != "too long" {
-			t.Fatalf("%s: variants %+v do not add up", x.name, vs)
-		}
-	}
+	})
 }
 
 func TestAdmissionMaxPeekConfig(t *testing.T) {
@@ -387,32 +389,34 @@ func (m *limitMsgCarrier) ReadMessage(limit int) (ReceivedMessage, error) {
 // one is refused before Decide, counted Closed.
 func TestAdmissionFirstMessageLimit(t *testing.T) {
 	leakcheck.Check(t)
-	msg := bytes.Repeat([]byte{1}, 40)
-	for _, x := range []struct {
-		adm              *Admission
-		accepted, closed uint64
-	}{
-		{&Admission{Peek: 1, MaxMessage: 39, Decide: seq(Decision{Verdict: VerdictAccept})}, 0, 1},
-		{&Admission{Peek: 1, MaxMessage: 40, Decide: seq(Decision{Verdict: VerdictAccept})}, 1, 0},
-		{&Admission{Peek: 1, Decide: seq(Decision{Verdict: VerdictAccept})}, 1, 0},
-	} {
-		var seen []int
-		var m *limitMsgCarrier
-		st, _ := admitOnce(t, x.adm, func() (PipeIO, func()) {
-			m = &limitMsgCarrier{firstMsgCarrier: newFirstMsgCarrier(msg)}
-			return PipeIO{R: m, W: m, Framing: FramingRecords}, func() { _ = m.Close() }
-		}, &seen)
-		want := x.adm.MaxMessage
-		if want == 0 {
-			want = MaxRecordSize
+	synctest.Test(t, func(t *testing.T) {
+		msg := bytes.Repeat([]byte{1}, 40)
+		for _, x := range []struct {
+			adm              *Admission
+			accepted, closed uint64
+		}{
+			{&Admission{Peek: 1, MaxMessage: 39, Decide: seq(Decision{Verdict: VerdictAccept})}, 0, 1},
+			{&Admission{Peek: 1, MaxMessage: 40, Decide: seq(Decision{Verdict: VerdictAccept})}, 1, 0},
+			{&Admission{Peek: 1, Decide: seq(Decision{Verdict: VerdictAccept})}, 1, 0},
+		} {
+			var seen []int
+			var m *limitMsgCarrier
+			st, _ := admitOnce(t, x.adm, func() (PipeIO, func()) {
+				m = &limitMsgCarrier{firstMsgCarrier: newFirstMsgCarrier(msg)}
+				return PipeIO{R: m, W: m, Framing: FramingRecords}, func() { _ = m.Close() }
+			}, &seen)
+			want := x.adm.MaxMessage
+			if want == 0 {
+				want = MaxRecordSize
+			}
+			if st.Accepted != x.accepted || st.Closed != x.closed || st.TooLarge != 0 {
+				t.Fatalf("MaxMessage %d: stats %+v", x.adm.MaxMessage, st)
+			}
+			if len(m.limits) == 0 || m.limits[0] != want {
+				t.Fatalf("MaxMessage %d: limits %v", x.adm.MaxMessage, m.limits)
+			}
 		}
-		if st.Accepted != x.accepted || st.Closed != x.closed || st.TooLarge != 0 {
-			t.Fatalf("MaxMessage %d: stats %+v", x.adm.MaxMessage, st)
-		}
-		if len(m.limits) == 0 || m.limits[0] != want {
-			t.Fatalf("MaxMessage %d: limits %v", x.adm.MaxMessage, m.limits)
-		}
-	}
+	})
 }
 
 func TestAdmissionOversizedFirstMessageRefusal(t *testing.T) {

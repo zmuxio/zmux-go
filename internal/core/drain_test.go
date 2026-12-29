@@ -31,25 +31,47 @@ func drainSession(t *testing.T, accept bool) (*Session, *Stream) {
 	return s, st
 }
 
-// After the peer's CONNECTION_CLOSE, CLOSED waits for the application to
-// read what an accepted stream holds, also without a pipe to send
-// CONNECTION_CLOSE on; a stream not yet accepted is discarded and accept
-// fails; the read ends the wait.
+// An outstanding accept can take the next stream even when the peer's
+// close was processed before the waiter ran.
 func TestReadDrainAfterPeerClose(t *testing.T) {
-	s, st := drainSession(t, true)
-	s.onClose(&wire.Frame{App: true, Code: 0x2a})
-	if s.state != StateClosing || s.drain.left != 1 {
-		t.Fatalf("state %v, %d streams to read", s.state, s.drain.left)
+	s := capacitySession()
+	sig := NewSignal()
+	s.WaitAccept(true, sig)
+	for _, id := range []uint64{1, 5} {
+		if e := onStreamTest(s, &wire.Frame{Kind: wire.KindStream, StreamID: id, Data: []byte{byte(id)}, Fin: true}); e != nil {
+			t.Fatal(e)
+		}
 	}
-	if _, ok := s.TryAccept(true); ok {
-		t.Fatal("accept took a stream after the close")
+	if _, e := s.onReset(&wire.Frame{Kind: wire.KindResetStream, StreamID: 9, Code: 7}, false); e != nil {
+		t.Fatal(e)
 	}
-	buf := make([]byte, 16)
-	if n, _, _ := s.Read(st, buf); n != 6 {
-		t.Fatalf("read %d bytes", n)
+	s.pipes[0].in, s.pipes[0].out = nil, nil
+	s.onClose(&wire.Frame{App: true, Code: 42})
+	if s.drain.left != 3 || !s.HasWakes() {
+		t.Fatalf("drain = %d", s.drain.left)
 	}
-	if s.state != StateClosed {
-		t.Fatalf("state %v after the last read", s.state)
+	s.CancelAcceptWait(true, sig)
+	for _, id := range []uint64{1, 5, 9} {
+		st, ok := s.TryAccept(true)
+		if !ok || st.id != id {
+			t.Fatalf("missing stream %d", id)
+		}
+		if _, err := s.Write(st, []byte("x"), false); !errors.Is(err, s.Err()) {
+			t.Fatalf("write: %v", err)
+		}
+		var buf [1]byte
+		n, fin, err := s.Read(st, buf[:])
+		if id == 9 {
+			var se *StreamError
+			if !errors.As(err, &se) || se.Kind != StreamReset || se.Code != 7 {
+				t.Fatalf("reset: %v", err)
+			}
+		} else if n != 1 || !fin || err != nil || buf[0] != byte(id) {
+			t.Fatalf("read %d %v %v", n, fin, err)
+		}
+	}
+	if _, ok := s.TryAccept(true); ok || s.Err().Code != 42 || s.state != StateClosed || s.drain.left != 0 {
+		t.Fatal("queue did not end with peer error")
 	}
 }
 
@@ -63,12 +85,40 @@ func TestReadDrainLinger(t *testing.T) {
 	}
 }
 
-// Streams offered but not accepted are not waited for.
-func TestReadDrainOnlyAccepted(t *testing.T) {
-	s, _ := drainSession(t, false)
-	s.onClose(&wire.Frame{App: true, Code: 0x2a})
-	if s.state != StateClosed {
-		t.Fatalf("state %v with only unaccepted streams", s.state)
+func TestReadDrainQueued(t *testing.T) {
+	for _, mode := range []string{"idle", "progress", "local"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _ := drainSession(t, false)
+			s.cfg.IdleTimeout = 3 * Second
+			s.onClose(&wire.Frame{App: true, Code: 42})
+			if s.drain.left != 2 || s.conn.buffered != 12 || s.Gauges().StreamsActive != 2 {
+				t.Fatalf("held %d streams, %d bytes", s.drain.left, s.conn.buffered)
+			}
+			start := s.now
+			switch mode {
+			case "idle":
+				s.HandleTimeout(start.Add(2*Second) - 1)
+				if s.state != StateClosing || s.drain.left != 2 {
+					t.Fatal("Go queued drain pipe=0 inbound idle expired early")
+				}
+				s.HandleTimeout(start.Add(2 * Second))
+			case "progress":
+				s.HandleTimeout(start.Add(1500 * Millisecond))
+				if _, ok := s.TryAccept(true); !ok {
+					t.Fatal("no stream")
+				}
+				s.HandleTimeout(start.Add(3*Second) - 1)
+				if s.state != StateClosing || s.drain.left != 2 {
+					t.Fatal("accept did not advance drain")
+				}
+				s.HandleTimeout(start.Add(3 * Second))
+			case "local":
+				s.Close(0, nil)
+			}
+			if _, ok := s.TryAccept(true); ok || s.state != StateClosed || s.drain.left != 0 || s.conn.buffered != 0 || s.Gauges().StreamsActive != 0 {
+				t.Fatalf("state %v, %d held, %d bytes", s.state, s.drain.left, s.conn.buffered)
+			}
+		})
 	}
 }
 
@@ -145,6 +195,45 @@ func TestReadDrainEndLinger(t *testing.T) {
 		s.HandleTimeout(s.now.Add(2 * Second))
 		if s.state != StateClosed {
 			t.Fatalf("reset=%v: state %v after the read drain deadline", reset, s.state)
+		}
+	}
+}
+
+func TestLocalCloseDropsOnlyUnacceptedDuringDrain(t *testing.T) {
+	s, st := drainSession(t, true)
+	s.onClose(&wire.Frame{App: true, Code: 42})
+	s.Close(0, nil)
+	if _, ok := s.TryAccept(true); ok || s.drain.left != 1 || s.conn.buffered != 6 {
+		t.Fatalf("held %d streams, %d bytes", s.drain.left, s.conn.buffered)
+	}
+	if n, _, _ := s.Read(st, make([]byte, 6)); n != 6 || s.state != StateClosed {
+		t.Fatalf("read %d, state %v", n, s.state)
+	}
+}
+
+func TestQueuedStopKeepsOfferUntilAcceptedOrDiscarded(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		s, _ := drainSession(t, false)
+		s.onClose(&wire.Frame{App: true, Code: 42})
+		for _, id := range []uint64{1, 5} {
+			st := s.StreamByID(id)
+			s.Stop(st, 0)
+			s.Stop(st, 0)
+		}
+		if s.drain.left != 2 || s.state != StateClosing || s.conn.buffered != 0 {
+			t.Fatalf("after stop: %d holds, %v, %d bytes", s.drain.left, s.state, s.conn.buffered)
+		}
+		if local {
+			s.Close(0, nil)
+		} else {
+			for _, id := range []uint64{1, 5} {
+				if st, ok := s.TryAccept(true); !ok || st.id != id {
+					t.Fatalf("missing %d", id)
+				}
+			}
+		}
+		if s.state != StateClosed || s.drain.left != 0 {
+			t.Fatalf("end: %d holds, %v", s.drain.left, s.state)
 		}
 	}
 }

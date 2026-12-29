@@ -197,6 +197,7 @@ func TestStreamSettingGettersAll(t *testing.T) {
 	if !isScheduler(st.Scheduler(), SchedulerSpreadETA()) || st.SendBuffer() != 100<<10 {
 		t.Fatalf("after the end: %T %d", st.Scheduler(), st.SendBuffer())
 	}
+	rs.Stop(0)
 	_ = client.Close()
 	<-client.Done()
 	if !isScheduler(st.Scheduler(), SchedulerSpreadETA()) || st.SendBuffer() != 100<<10 {

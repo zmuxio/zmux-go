@@ -10,6 +10,12 @@ const (
 	initialRate = 1e6 // bytes/s before the first sample
 )
 
+// Delivery history bounds shared with request-based carriers.
+const (
+	RateWindow = rateWindow
+	RateRounds = rateRounds
+)
+
 // rateEst is R_p of one outbound pipe.
 type rateEst struct {
 	samples []rateSmp

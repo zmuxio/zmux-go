@@ -399,6 +399,18 @@ type preparedPipe struct {
 	info    core.CarrierInfo
 }
 
+// Queue ownership follows the physical writer through record and prefix views.
+func queueOwner(w any) any {
+	for {
+		w = unprefixed(w)
+		sealed, ok := w.(*sealedWriter)
+		if !ok {
+			return w
+		}
+		w = sealed.lower.W
+	}
+}
+
 func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPipe, err error) {
 	err = hostCall(c.cfg.Logger, "carrier properties", func() error {
 		a.pd = c.newPipeDrv(id, p)
@@ -415,8 +427,12 @@ func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPi
 		if low {
 			a.pd.lowFloor, a.pd.lowSet = uint64(lowWater), uint64(lowWater)
 		}
-		a.info = carrierInfo(p, a.pd.tcp, low)
-		_, reports := p.W.(adapter.UnsentReporter)
+		owner := queueOwner(p.W)
+		bounded, ok := owner.(adapter.BoundedSender)
+		slotted := ok && bounded.BoundsUnsent()
+		a.info = carrierInfo(p, a.pd.tcp, low || slotted)
+		a.info.BatchBound = slotted
+		_, reports := owner.(adapter.UnsentReporter)
 		a.info.Backlog = reports || !a.pd.sharedSocket && a.pd.tcp.countsUnsent()
 		liveness, err := p.Liveness.core()
 		if err != nil {
@@ -1119,7 +1135,7 @@ func (c *Conn) writeLoop(start writerStart) {
 	}
 	// The carrier's unsent count: the half's own, else the TCP socket's.
 	var unsentOf func() (uint64, bool)
-	if u, ok := w.(adapter.UnsentReporter); ok {
+	if u, ok := queueOwner(w).(adapter.UnsentReporter); ok {
 		unsentOf = u.Unsent
 	} else if lo == nil && pd.tcp.rc != nil && !pd.sharedSocket {
 		unsentOf = pd.tcp.unsent

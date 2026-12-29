@@ -162,6 +162,8 @@ type exClient struct {
 	upSeq      uint64 // number of the next sealed piece
 	upFlight   int
 	upLimit    int
+	sizing     pieceSizing
+	openLimit  int
 	// downlink
 	ack       uint64 // smallest downlink number not received
 	deliv     uint64 // next piece to give to the reader
@@ -367,7 +369,7 @@ func (c *exClient) sealLocked(now time.Time) {
 	if len(c.ups) >= c.upLimit || c.finSeal {
 		return
 	}
-	due := c.wclosed || c.openLen == c.p.upPiece || c.openLen > 0 && !now.Before(c.openAt.Add(c.p.coalesce))
+	due := c.wclosed || c.openLen > 0 && (c.upLimit > 1 && len(c.ups) == 0 || c.openLen == c.openLimit || !now.Before(c.openAt.Add(c.p.coalesce)))
 	if !due {
 		return
 	}
@@ -631,6 +633,9 @@ func (c *exClient) applyLocked(a *exAttempt, r exResult, now time.Time) {
 		c.failLocked(errExchangeGone)
 		return
 	}
+	if a.kind == exKindUp && r.flags != exFlagBusy && st.retryAt.IsZero() {
+		c.sizing.delivered(len(a.data), c.upLimit, c.p.upPiece, st.since, now)
+	}
 	st.since = time.Time{}
 	if r.flags == exFlagBusy {
 		retry()
@@ -818,9 +823,12 @@ func (r *exClientReader) Close() error {
 // exClientWriter is the uplink half.
 type exClientWriter struct{ c *exClient }
 
+func (*exClientWriter) BoundsUnsent() bool { return true }
+
 func (w *exClientWriter) Write(p []byte) (int, error) {
 	c := w.c
 	c.mu.Lock()
+	c.sizing.largestWrite = max(c.sizing.largestWrite, len(p))
 	defer c.mu.Unlock()
 	total := 0
 	for len(p) > 0 {
@@ -830,26 +838,24 @@ func (w *exClientWriter) Write(p []byte) (int, error) {
 		case c.wclosed || c.ended:
 			return total, net.ErrClosed
 		}
-		space := c.p.upPiece - c.openLen
-		if space == 0 {
-			c.sealLocked(time.Now())
-			c.poke()
-			if c.openLen > 0 {
-				c.wc.Wait()
-			}
+		// Reserve a request slot before opening a piece. While all are
+		// busy, leave the next batch with the scheduler.
+		if len(c.ups) >= c.upLimit {
+			c.wc.Wait()
 			continue
 		}
-		n := min(space, len(p))
 		if c.openLen == 0 {
+			c.openLimit = c.sizing.size(c.p.upPiece, time.Now())
 			c.openAt = time.Now()
 			c.poke()
 		}
-		c.open = exGrow(c.open, c.openLen, c.openLen+n, c.p.upPiece, nil)
+		n := min(c.openLimit-c.openLen, len(p))
+		c.open = exGrow(c.open, c.openLen, c.openLen+n, c.openLimit, nil)
 		copy(c.open.b[c.openLen:], p[:n])
 		c.openLen += n
 		total += n
 		p = p[n:]
-		if c.openLen == c.p.upPiece {
+		if c.openLen == c.openLimit || c.upLimit > 1 && len(c.ups) == 0 {
 			c.sealLocked(time.Now())
 			c.poke()
 		}

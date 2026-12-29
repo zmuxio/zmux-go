@@ -300,3 +300,57 @@ func TestCloseReadDrainKeepsReceivedEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestAcceptQueuedAfterPeerClose(t *testing.T) {
+	for _, action := range []string{"accept", "close", "abort"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := bubblePair(t, bubbleConfig)
+				ctx := t.Context()
+				send, err := client.OpenUni(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = send.Write([]byte("tail")); err != nil {
+					t.Fatal(err)
+				}
+				if err = send.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err = client.CloseWithError(42, "bye"); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				select {
+				case <-server.Done():
+					t.Fatal("queued stream did not hold the drain")
+				default:
+				}
+				switch action {
+				case "accept":
+					recv, e := server.AcceptUni(ctx)
+					if e != nil {
+						t.Fatal(e)
+					}
+					if b, e := io.ReadAll(recv); e != nil || string(b) != "tail" {
+						t.Fatalf("tail %q, %v", b, e)
+					}
+				case "abort":
+					server.Abort(0, "")
+				case "close":
+					_ = server.Close()
+				}
+				var peer *ApplicationError
+				if _, e := server.AcceptUni(ctx); !errors.As(e, &peer) || !peer.Remote || peer.ErrorCode != 42 {
+					t.Fatalf("accept: %v", e)
+				}
+				synctest.Wait()
+				select {
+				case <-server.Done():
+				default:
+					t.Fatal("read drain still active")
+				}
+			})
+		})
+	}
+}

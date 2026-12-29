@@ -249,8 +249,8 @@ type recvPart struct {
 	stopSent bool
 	reset    bool
 	preDone  bool
-	// drainWait: the session waits for the application to read this
-	// part's buffered data and end before CLOSED (Session.readDrain).
+	// drainWait counts this stream until acceptance and consumption
+	// of its buffered data and end.
 	drainWait bool
 }
 

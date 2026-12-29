@@ -39,8 +39,14 @@ type handle struct {
 // newHandle makes the handle of st (under the lock).
 func (c *Conn) newHandle(st *core.Stream) *handle {
 	h := &handle{c: c, st: st}
-	c.handles++
-	st.SetObserver(h)
+	if c.s.State() == core.StateClosed {
+		// Accepting the last empty offer can end the session before its
+		// handle is installed. No later retirement will notify it.
+		h.syncCleanup()
+	} else {
+		c.handles++
+		st.SetObserver(h)
+	}
 	st.SetSignals(&h.rsig, &h.wsig, nil)
 	return h
 }

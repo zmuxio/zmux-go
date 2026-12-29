@@ -296,7 +296,9 @@ type SessionGauges struct {
 // Gauges returns the session's gauges.
 func (s *Session) Gauges() SessionGauges {
 	var g SessionGauges
-	g.StreamsActive = uint64(len(s.streams))
+	if s.state != StateClosed {
+		g.StreamsActive = uint64(len(s.streams))
+	}
 	g.SendBuffered, g.RecvBuffered = s.unsent-min(s.unsent, s.conn.leased), s.conn.buffered
 	if s.holdSends() {
 		g.SendBuffered = s.SendBufferedSum()

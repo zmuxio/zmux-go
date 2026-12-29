@@ -136,7 +136,12 @@ type exEnv struct {
 // use instead of the server's (a proxy in front of it).
 func newExEnv(t *testing.T, ccfg, scfg *exCfg, front func(origin string) string) *exEnv {
 	t.Helper()
-	e := &exEnv{lst: mustNewListener(&zmux.ListenerConfig{Config: mpConfig()})}
+	return newExEnvConfig(t, ccfg, scfg, front, mpConfig())
+}
+
+func newExEnvConfig(t *testing.T, ccfg, scfg *exCfg, front func(string) string, config *zmux.Config) *exEnv {
+	t.Helper()
+	e := &exEnv{lst: mustNewListener(&zmux.ListenerConfig{Config: config})}
 	e.h = newExHandler(t, e.lst, nil, scfg)
 	e.srv = httptest.NewServer(e.h)
 	e.tr = &http.Transport{MaxIdleConnsPerHost: 16}
@@ -151,7 +156,7 @@ func newExEnv(t *testing.T, ccfg, scfg *exCfg, front func(origin string) string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.client, err = zmux.Start(ctx, p, zmux.RoleClient, mpConfig()); err != nil {
+	if e.client, err = zmux.Start(ctx, p, zmux.RoleClient, config); err != nil {
 		t.Fatal(err)
 	}
 	if e.server, err = e.lst.Accept(ctx); err != nil {
@@ -654,10 +659,34 @@ func TestHTTPExchangeBodySize(t *testing.T) {
 				fronts = append(fronts, srv)
 				return srv.URL
 			}
-			// A long coalescing delay fills the pieces.
+			// Keep the long delay so a full piece can seal before the timer.
 			cfg := &exCfg{PSK: bytes.Repeat([]byte{9}, 32), Base64: b64, HoldTime: 2 * time.Second,
 				Coalesce: 200 * time.Millisecond}
-			e := newExEnv(t, cfg, cfg, front)
+			// Give both directions credit for the whole transfer so this
+			// checks request sizing independently of window growth.
+			config := mpConfig()
+			config.Windows.InitialStreamReceiveWindow = 4 << 20
+			config.Windows.InitialConnectionReceiveWindow = 4 << 20
+			e := newExEnvConfig(t, cfg, cfg, front, config)
+			// An idle slot sends immediately. Check the exact wire sizes
+			// independently of where the echo happens to split its writes.
+			q := exReq{kind: exKindDown}
+			key := newExKey(cfg.PSK, q.cid[:])
+			full := make([]byte, p.upPiece)
+			req := exRequest(key, &q.cid, exKindUp, 0, 0, 0, 0, new([exNonceLen]byte), full)
+			n := len(req)
+			if b64 {
+				n = b64Len(n)
+			}
+			resp := httptest.NewRecorder()
+			e.h.respond(resp, key, &q, 0, full)
+			wantResp := exRespHdr + p.downPiece
+			if b64 {
+				wantResp = b64Len(wantResp)
+			}
+			if n != body(p.upPiece) || resp.Body.Len() != wantResp {
+				t.Fatalf("full piece: request %d response %d", n, resp.Body.Len())
+			}
 			e.echo(t, 3<<20, 30*time.Second)
 			e.close(t)
 			for _, f := range fronts {
@@ -665,7 +694,9 @@ func TestHTTPExchangeBodySize(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if maxReq > 1_000_000 || maxResp > 1_000_000 || maxReq <= 0 || maxResp <= 0 {
+			// Both directions must form large pieces on the normal path.
+			if maxReq > int64(n) || maxResp > int64(resp.Body.Len()) ||
+				maxReq < int64(n/2) || maxResp < int64(resp.Body.Len()/2) {
 				t.Fatalf("largest request body %d, response body %d", maxReq, maxResp)
 			}
 		})

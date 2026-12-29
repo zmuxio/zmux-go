@@ -32,7 +32,8 @@ func (c *Conn) handlersLocked() *connHandlers {
 }
 
 // HandleStreams assigns queued and future peer bidirectional streams to f in
-// accept order. Each call runs in its own goroutine, with at most maxConcurrent
+// accept order, including queued streams during a peer close. Each call
+// runs in its own goroutine, with at most maxConcurrent
 // calls outstanding. The callback owns its stream and may retain it after return. A panic cancels
 // both directions with StreamCancelled. Registration is permanent and excludes
 // AcceptBi. Repeated registration and blocked or later AcceptBi calls
@@ -76,7 +77,7 @@ func (c *Conn) registerStreams(bidi bool, limit int, call func(*handle)) error {
 		if c.handlers != nil && c.handlers.stream(bidi).limit != 0 {
 			return ErrHandlerRegistered
 		}
-		if c.closing || c.s.State() >= core.StateClosing {
+		if c.closing || c.ending != nil || c.s.State() >= core.StateClosing && !c.s.HasAccept(bidi) {
 			return c.errLocked()
 		}
 		h := c.handlersLocked().stream(bidi)

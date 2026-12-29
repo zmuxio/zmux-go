@@ -315,10 +315,8 @@ type pendingCtl struct {
 	forceMaxData   bool
 }
 
-// On receipt of the peer's CONNECTION_CLOSE, CLOSED, which
-// releases the receive buffers, waits for progress until the
-// application has read what its opened and accepted streams received;
-// drainLeft counts those streams (recvPart.drainWait).
+// After a peer close, left counts streams still awaiting acceptance or
+// consumption of received data or ends (recvPart.drainWait).
 type drainState struct {
 	left         int
 	outstanding  int // reliable batches already in the carrier at close
@@ -807,7 +805,7 @@ func (s *Session) srtt() Duration {
 }
 
 // CloseLimit bounds how long a close waits for the carriers to take
-// CONNECTION_CLOSE; after it the carriers are closed and the session ends.
+// CONNECTION_CLOSE. Only carriers that missed the bound are aborted.
 const CloseLimit = Second
 
 // lingerTimeout is min(2 s, max(250 ms, 3 x SRTT)).
@@ -859,9 +857,10 @@ func (s *Session) closeWith(e *SessionError, fr *closeFrame) {
 	s.cancelShaping()
 	s.failAllStreams()
 	s.wakeAll()
-	s.discardAcceptQueues()
 	if s.drain.on {
 		s.startReadDrain()
+	} else {
+		s.discardAcceptQueues()
 	}
 	if fr == nil || !s.hasLiveOutbound() {
 		if s.drain.on {
@@ -922,9 +921,17 @@ func (s *Session) endLaneWait() {
 	s.wakeAllWriters()
 }
 
+func (s *Session) cancelAccepts() {
+	if s.state == StateClosing && s.drain.on {
+		s.discardAcceptQueues()
+		s.checkLingerDone()
+	}
+}
+
 // Close closes the session with an application error.
 // The reason is cut to the Reason Phrase bound (wire.TruncateReason).
 func (s *Session) Close(code uint64, reason []byte) {
+	s.cancelAccepts()
 	phrase := wire.TruncateReason(string(reason))
 	s.closeWith(&SessionError{Kind: CloseApplication, Code: code, Reason: phrase},
 		&closeFrame{app: true, code: code, reason: []byte(phrase)})
@@ -986,6 +993,7 @@ func (s *Session) closeSilently(e *SessionError, graceful bool) {
 	s.cancelShaping()
 	s.failAllStreams()
 	s.wakeAll()
+	s.discardAcceptQueues()
 	if graceful {
 		// Shut down write sides without frames, then linger reading.
 		for _, p := range s.pipes {
@@ -1041,6 +1049,9 @@ func (s *Session) finishClose() {
 		s.drain.outcome = DrainUnknown
 	}
 	s.state = StateClosed
+	s.discardAcceptQueues()
+	s.drain.left = 0
+	s.drain.on = false
 	s.cancelReceiveWaits()
 	s.cancelShaping()
 	s.laneTimers.Clear()

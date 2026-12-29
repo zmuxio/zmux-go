@@ -595,10 +595,26 @@ func TestRelativeStallDoesNotRebaseFailureClock(t *testing.T) {
 	pos := r.handoffControl(q, 0)
 	r.advance(r.base.Add(200 * Millisecond))
 	r.ack(q, pos, true)
+	const what = "Go multi step=stall pipe=0 outbound one-way"
+	r.advance(r.base.Add(360*Millisecond) - 1)
+	r.quiesce()
+	if p.mp.out != OutActive {
+		t.Fatal(what, "early suspicion")
+	}
+	before := len(r.events)
 	r.advance(r.base.Add(360 * Millisecond))
 	r.quiesce()
 	if p.mp.out != OutSuspect {
 		t.Fatal("did not enter suspicion at the relative deadline")
+	}
+	found := false
+	for _, e := range r.events[before:] {
+		if e.Mode == "suspect_reinjection" && e.Pipe == "q" && e.Length == 16 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal(what, "missing reinjection", r.events)
 	}
 	r.ack(q, q.out.lanes[0].pos, true)
 	failure := r.base.Add(52 * Second)

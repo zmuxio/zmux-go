@@ -630,15 +630,18 @@ type exServer struct {
 	upLen  int    // bytes in upOOO and upQ, and exPieceCost per piece in upOOO
 	upFin  uint64
 	// downlink
-	ack    uint64 // highest Down Ack received
-	asgEnd uint64 // highest assigned number plus one
-	fill   uint64 // lowest unassigned number: the piece bytes go to
-	curLen int
-	nheld  int    // held DOWN requests
-	finLow uint64 // lowest FIN piece, when finOK
-	mu     sync.Mutex
-	cid    [exCIDLen]byte
-	ended  bool
+	ack      uint64 // highest Down Ack received
+	asgEnd   uint64 // highest assigned number plus one
+	fill     uint64 // lowest unassigned number: the piece bytes go to
+	curLen   int
+	curLimit int
+	slots    int
+	sizing   pieceSizing
+	nheld    int    // held DOWN requests
+	finLow   uint64 // lowest FIN piece, when finOK
+	mu       sync.Mutex
+	cid      [exCIDLen]byte
+	ended    bool
 	// The flags of the uplink and the downlink, kept with ended.
 	upFinOK bool // uplink: upFin is set
 	rclosed bool // uplink: zmux closed the read side
@@ -650,10 +653,11 @@ type exServer struct {
 // buf (nil: an empty piece); every response written from it holds its own,
 // and whoever drops the last returns the piece's memory charge.
 type exAssign struct {
-	buf  *exBuf
-	data []byte
-	fin  bool
-	sent bool // a response took it at least once
+	buf    *exBuf
+	data   []byte
+	sentAt time.Time
+	fin    bool
+	sent   bool // a response took it at least once
 }
 
 func newExServer(h *ExchangeHandler, cid [exCIDLen]byte, key *exKey) *exServer {
@@ -799,13 +803,19 @@ func (c *exServer) serveRequest(w http.ResponseWriter, r *http.Request, q *exReq
 			h.respond(w, c.key, q, exFlagGone, nil)
 			return
 		}
-		for n, a := range c.pieces {
-			if n < q.ack {
+		for n := c.ack; n < q.ack; n++ {
+			if a := c.pieces[n]; a != nil {
+				if !a.sentAt.IsZero() {
+					c.sizing.delivered(len(a.data), max(1, c.slots), h.p.downPiece, a.sentAt, c.last)
+				}
 				c.releaseLocked(a)
 				delete(c.pieces, n)
 			}
 		}
 		c.ack = q.ack
+		if len(c.pieces) == 0 {
+			c.coalesceLocked(c.last)
+		}
 		c.wc.Broadcast()
 	}
 	c.completeLocked()
@@ -918,6 +928,9 @@ func (c *exServer) upLocked(q *exReq, buf *exBuf) byte {
 func (c *exServer) down(w http.ResponseWriter, r *http.Request, q *exReq, expired bool) {
 	h := c.h
 	n := q.seq
+	if n >= c.ack && n-c.ack < uint64(h.p.window) {
+		c.slots = max(c.slots, int(n-c.ack)+1)
+	}
 	var hold *time.Timer
 	defer func() {
 		if hold != nil {
@@ -973,7 +986,13 @@ func (c *exServer) down(w http.ResponseWriter, r *http.Request, q *exReq, expire
 			c.nheld--
 		}
 		if a != nil {
-			a.sent = true
+			if !a.sent {
+				c.wc.Broadcast()
+				a.sent = true
+				a.sentAt = time.Now()
+			} else {
+				a.sentAt = time.Time{}
+			}
 		}
 		if a != nil && a.buf != nil {
 			a.buf.ref() // the response's own: the piece may be released meanwhile
@@ -1025,13 +1044,12 @@ func (c *exServer) assignCurLocked() *exAssign {
 	return c.assignLocked(c.fill, buf, l, c.wclosed)
 }
 
-// coalesceLocked assigns piece fill when it is full, or when a request can
-// take it and its coalescing delay ran out; otherwise it arms the timer.
+// An idle direction with multiple slots can send a partial piece now.
 func (c *exServer) coalesceLocked(now time.Time) {
 	if c.curLen == 0 || c.ended {
 		return
 	}
-	if c.curLen >= c.h.p.downPiece || c.wclosed {
+	if c.curLen >= c.curLimit || c.wclosed {
 		c.assignCurLocked()
 		return
 	}
@@ -1039,7 +1057,7 @@ func (c *exServer) coalesceLocked(now time.Time) {
 		return
 	}
 	due := c.curAt.Add(c.h.p.coalesce)
-	if !now.Before(due) {
+	if c.slots > 1 && len(c.pieces) == 0 || !now.Before(due) {
 		c.assignCurLocked()
 		return
 	}
@@ -1108,10 +1126,12 @@ func (r *exServerReader) Close() error {
 // exServerWriter is the downlink half.
 type exServerWriter struct{ c *exServer }
 
+func (*exServerWriter) BoundsUnsent() bool { return true }
+
 func (w *exServerWriter) Write(p []byte) (int, error) {
 	c := w.c
-	lim := c.h.p.downPiece
 	c.mu.Lock()
+	c.sizing.largestWrite = max(c.sizing.largestWrite, len(p))
 	defer c.mu.Unlock()
 	total := 0
 	for len(p) > 0 {
@@ -1120,10 +1140,16 @@ func (w *exServerWriter) Write(p []byte) (int, error) {
 			return total, c.err
 		case c.wclosed || c.ended:
 			return total, net.ErrClosed
-		case c.fill >= c.ack+uint64(c.h.p.window):
+		case c.fill >= c.ack+uint64(c.h.p.window) || c.unsentLocked() > uint64(c.curLen):
+			// One piece may wait for its request. The replay window
+			// is not a queue of additional unsent pieces.
 			c.wc.Wait()
 			continue
 		}
+		if c.curLen == 0 {
+			c.curLimit = c.sizing.size(c.h.p.downPiece, time.Now())
+		}
+		lim := c.curLimit
 		n := min(lim-c.curLen, len(p))
 		next := exGrow(c.cur, c.curLen, c.curLen+n, lim, c.h.l.Adapter())
 		if next == nil {

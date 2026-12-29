@@ -125,9 +125,8 @@ type Exchange struct {
 	// long (30 s; negative: no deadline); zmux then recovers on its own.
 	Deadline time.Duration
 	// Coalesce is how long an UP piece waits for more bytes after its first
-	// byte while a request can take it. Zero is 2 ms; a negative value
-	// sends every piece at once, as httputil.ReverseProxy.FlushInterval
-	// does.
+	// byte (default 2 ms, negative disables waiting). With multiple slots
+	// the first write on an idle uplink goes immediately.
 	Coalesce time.Duration
 	// CacheBust gives a URL without {nonce} the NonceParam query parameter
 	// with a random value per request. It is on by default; zmux.SwitchOff
@@ -156,8 +155,8 @@ type ExchangeOptions struct {
 	// intermediary on the path.
 	HoldTime time.Duration
 	// Coalesce is how long a DOWN piece waits for more bytes after its
-	// first byte while a request can take it. Zero is 2 ms; a negative
-	// value sends every piece at once.
+	// first byte (default 2 ms, negative disables waiting). With multiple
+	// slots an idle downlink answers the first available request immediately.
 	Coalesce time.Duration
 	// DownWindow is the number of downlink pieces the server assigns ahead
 	// of the client's acknowledgement (32); requests beyond it get BUSY.

@@ -207,6 +207,12 @@ func (c sendCaps) Abort(cause error) {
 // record layer (TLSRecordCarrier, or a *tls.Conn).
 func (c sendCaps) TLSRecords() bool { return tlsRecords(c.writer()) }
 
+// BoundsUnsent preserves the sending half's admission policy.
+func (c sendCaps) BoundsUnsent() bool {
+	b, ok := c.h.(adapter.BoundedSender)
+	return ok && b.BoundsUnsent()
+}
+
 // Unsent is the viewed half's (adapter.UnsentReporter).
 func (c sendCaps) Unsent() (uint64, bool) {
 	if u, ok := c.h.(adapter.UnsentReporter); ok {

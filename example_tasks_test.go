@@ -88,6 +88,7 @@ func ExampleStream_SetPreamble() {
 		fmt.Println(err)
 		return
 	}
+	peer.Stop(0)
 	fmt.Printf("%s\n", peer.Preamble())
 	// Output: route=/chat
 }

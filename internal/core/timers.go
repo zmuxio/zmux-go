@@ -159,18 +159,17 @@ func (s *Session) handleDue(now Time) {
 		s.timers.linger = w.deadline.Add(CloseLimit)
 	}
 	if now >= s.timers.linger {
-		if s.state != StateClosing || !s.closeFr.sentAll || s.closeFr.lingering {
-			s.timers.linger = Never
-			if s.closeFr.lingering && s.drain.left > 0 && now < s.timers.wait.deadline {
-				s.closeCarriers()
-				return
-			}
-			s.finishClose()
+		if s.state == StateClosing && !s.CloseHandedOff() {
+			s.EndClose()
 			return
 		}
-		// Step 1's wait ended without every carrier taking
-		// CONNECTION_CLOSE: linger from now, once.
-		s.beginLinger()
+		s.timers.linger = Never
+		if s.closeFr.lingering && s.drain.left > 0 && now < s.timers.wait.deadline {
+			s.closeCarriers()
+			return
+		}
+		s.finishClose()
+		return
 	}
 	if now >= s.timers.writeLost {
 		err := s.writeLostErr

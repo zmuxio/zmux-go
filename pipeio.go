@@ -64,6 +64,8 @@ type MessageReader interface {
 //   - adapter.CarrierConner and adapter.LaneOpener: lanes;
 //   - EarlyClientCarrier and adapter.EarlyServerCarrier on W: carrier early data;
 //   - adapter.DatagramChannel: the carrier's datagram channel;
+//   - adapter.BoundedSender on W: the carrier controls admission to its
+//     send queue and can assemble a unit over several writes;
 //   - adapter.UnsentReporter on W and on a lane's writer: bytes not yet
 //     transmitted (a TCP connection, or a TLS one over it, reports the
 //     socket's where the platform has a query, Linux SIOCOUTQNSD);

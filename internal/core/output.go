@@ -444,6 +444,11 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	}
 	var w recWriter
 	w.init(b, ol.info.Framing, s.recMax(ol), limit)
+	if ol.info.BatchBound {
+		// Split the mark between one batch across the slots and one
+		// pending turn. A large indivisible record can still go alone.
+		w.recBound = int(min(uint64(w.recBound), s.NotsentLowat(p.id, s.lowWaterFloor())/2))
+	}
 	w.quality, w.qualityOn = s.ack, p
 	b.owner, b.provisional = ol, s.holdSends() && !s.earlyAccepted
 	b.trackProgress = p.member != nil && p.member.rotation != nil
@@ -869,11 +874,42 @@ func (s *Session) CloseHandedOff() bool {
 	return true
 }
 
-// EndClose ends a close that the carriers did not take in time: the
-// session enters CLOSED and every carrier is closed.
+// EndClose ends the handoff wait. Lane zero carries the close for the
+// whole pipe. Only pipes that took the complete batch get to linger.
 func (s *Session) EndClose() {
-	if s.state == StateClosing {
+	if s.state != StateClosing || s.CloseHandedOff() {
+		return
+	}
+	if s.drain.outcome == DrainPending {
+		s.drain.outcome = DrainUnknown
+	}
+	accepted := false
+	for _, p := range s.pipes {
+		if p.out == nil || p.out.failed {
+			continue
+		}
+		l := p.out.lane(0)
+		if l != nil && l.closeDone {
+			accepted = true
+			continue
+		}
+		if l == nil || !l.closeSent && !s.canCarryClose(p) {
+			continue
+		}
+		p.out.failed = true
+		if p.in != nil {
+			p.in.closed, p.in.ended = true, true
+		}
+		s.act(Action{Kind: ActAbort, Pipe: p.id, Dir: DirBidi})
+	}
+	if !accepted && s.drain.left == 0 {
 		s.finishClose()
+		return
+	}
+	s.closeFr.waitLanes = false
+	s.checkLingerDone()
+	if !accepted && s.state == StateClosing {
+		s.closeCarriers()
 	}
 }
 
@@ -966,7 +1002,7 @@ func (s *Session) closeSentOn() {
 	s.closeFr.pending = false
 	s.closeFr.sentAll = true
 	for _, p := range s.pipes {
-		if p.out == nil {
+		if p.out == nil || p.out.failed {
 			continue
 		}
 		for _, l := range p.out.lanes {
@@ -976,9 +1012,7 @@ func (s *Session) closeSentOn() {
 			}
 		}
 	}
-	// Step 1 waits at most the linger timeout for the carriers to take
-	// CONNECTION_CLOSE; lingering starts at the hand-off.
-	s.timers.linger = s.now.Add(s.lingerTimeout())
+	// Queueing the batch does not change the handoff deadline.
 	s.emitClosedEvent()
 }
 
@@ -1025,17 +1059,12 @@ func (s *Session) checkLingerDone() {
 	s.finishClose()
 }
 
-// startReadDrain marks the streams the application opened or accepted
-// that hold received data or an end (FIN or reset) it has not read, the
-// read drain running up to the end of the stream;
-// nothing arrives after the peer's close, so the count only falls
-// (drainRead, stopRecv).
+// startReadDrain counts each queued offer or unread stream once. An
+// offer holds the drain even when it has no bytes or end to read.
 func (s *Session) startReadDrain() {
 	for _, st := range s.streams {
-		if !st.hasR || !st.local && !st.accepted {
-			continue
-		}
-		if r := &st.rcv; !r.stopped && r.unread() {
+		queued := st.offered && !st.accepted
+		if r := &st.rcv; queued || (st.local || st.accepted) && st.hasR && !r.stopped && r.unread() {
 			r.drainWait = true
 			s.drain.left++
 		}
@@ -1044,27 +1073,38 @@ func (s *Session) startReadDrain() {
 
 // drainRead ends the wait for st once its buffered data and its end have
 // been read or dropped; the last one lets CLOSED proceed.
-func (s *Session) drainRead(st *Stream) {
+func (s *Session) drainRead(st *Stream, progress bool) {
 	r := &st.rcv
-	if r.drainWait && !r.stopped && s.closeFr.lingering {
+	if !r.drainWait || st.offered && !st.accepted {
+		return
+	}
+	if progress && s.closeFr.lingering {
 		s.advanceCloseWait()
 	}
-	if r.drainWait && (r.stopped || !r.unread()) {
+	if r.stopped || !r.unread() {
 		r.drainWait = false
 		s.drain.left--
 		s.checkLingerDone()
 	}
 }
 
-// discardAcceptQueues drops the peer streams not yet accepted when the
-// session closes: their data is released and accept
-// fails.
+// discardAcceptQueues releases offers that no application can take.
 func (s *Session) discardAcceptQueues() {
 	if s.streamQueues == nil {
 		return
 	}
 	for t := range s.acceptQ {
 		for st := s.acceptQ[t].pop(); st != nil; st = s.acceptQ[t].pop() {
+			st.offered = false
+			if st.rcv.drainWait {
+				st.rcv.drainWait = false
+				s.drain.left--
+			}
+			if q := st.dg; q != nil {
+				for len(q.q) > 0 {
+					s.dropReceivedDatagram(q.pop(s.dg))
+				}
+			}
 			if st.hasR {
 				if d := st.rcv.buf.clear(); d > 0 {
 					s.bufSub(d)
