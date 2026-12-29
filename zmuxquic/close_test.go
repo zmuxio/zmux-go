@@ -109,6 +109,15 @@ func closeDelivery(t *testing.T, via string, code zmux.ApplicationErrorCode, rea
 		t.Fatal(err)
 	}
 	_ = client.CloseWithError(code, reason)
+	// Consume the queued stream while the peer still retains its input.
+	peer, err := server.AcceptBi(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len("left open"))
+	if _, err := io.ReadFull(peer, buf); err != nil || string(buf) != "left open" {
+		t.Fatalf("open stream data %q: %v", buf, err)
+	}
 	select {
 	case err := <-read:
 		if err != nil {

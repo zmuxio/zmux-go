@@ -570,6 +570,8 @@ func TestRawCarrierHints(t *testing.T) {
 		t.Fatal(cerr, serr)
 	}
 	defer func() { _ = cp.W.Close(); _ = sp.W.Close() }()
+	// Neither TLS peer is reading close notifications on the synchronous pipe.
+	defer func() { _ = cl.Close() }()
 	if r, ok := cp.W.(zmux.TLSRecordCarrier); !ok || !r.TLSRecords() {
 		t.Fatal("the TLS hint is lost")
 	}

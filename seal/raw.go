@@ -302,6 +302,11 @@ func (w *rawWriter) Abort(cause error) {
 // reportingWriter forwards the carrier's own reports.
 type reportingWriter struct{ *rawWriter }
 
+func (w *reportingWriter) BoundsUnsent() bool {
+	b, ok := w.WriteCloser.(adapter.BoundedSender)
+	return ok && b.BoundsUnsent()
+}
+
 func (w *reportingWriter) Unsent() (uint64, bool) {
 	if u, ok := w.WriteCloser.(adapter.UnsentReporter); ok {
 		return u.Unsent()
