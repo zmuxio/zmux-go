@@ -305,7 +305,7 @@ func (q *qStream) Write(p []byte) (int, error) {
 // PreferFlatWrite lets the driver reuse its batch's contiguous buffer.
 func (q *qStream) PreferFlatWrite() {}
 
-// BoundsUnsent: a write returns once all but its last packet has left.
+// BoundsUnsent reports true: a write returns once all but its last packet has left.
 func (q *qStream) BoundsUnsent() bool { return true }
 
 // WriteBuffers writes a batch with one stream write (one locked copy).

@@ -32,7 +32,7 @@ func (w *wtWriter[S]) WriteBuffers(bufs [][]byte) (int, error) {
 	return carrier.WriteFlat(w, bufs)
 }
 
-// BoundsUnsent: a write returns once all but its last packet has left.
+// BoundsUnsent reports true: a write returns once all but its last packet has left.
 func (w *wtWriter[S]) BoundsUnsent() bool { return true }
 
 func (w *wtWriter[S]) Close() error {
