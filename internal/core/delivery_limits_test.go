@@ -28,7 +28,7 @@ func (r *limitsRig) send(n uint64, restricted bool) {
 	start := r.ol.pos
 	r.ol.pos += n
 	w := recWriter{anyElic: true, framing: FramingRecords}
-	w.deliveryRestricted, w.dataSpent = restricted, n
+	w.deliveryRestricted, w.newData = restricted, n > 0
 	r.a.onSent(r.p, r.ol, start, &w, r.s.now, 0)
 }
 

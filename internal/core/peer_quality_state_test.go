@@ -7,6 +7,7 @@ import (
 
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/wire"
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 func newQualitySenderMP(t *testing.T) *senderQualityFixture {
@@ -93,24 +94,46 @@ func TestPeerQualitySharedCarrierLoss(t *testing.T) {
 	wantLoss(t, "third", h.loss(t, "third", b), 3e6, 0, 200, 10)
 }
 
-// Bulk data that fills its records leaves room for the report that is due.
+// Bulk data that fills its records leaves room for the report that is due,
+// unless a shaper plans the pipe's records.
 func TestPeerQualityFullRecordLeavesRoom(t *testing.T) {
-	r := newSharedCreditRig(t, 1<<30)
-	s, p := r.s, r.s.pipes[0]
-	s.feat.PeerQuality = true
-	p.out.records = 1
-	r.stream(200 << 10)
-	s.queueQuality(p, MeasureDelivery(s.now.Add(-100*Millisecond), s.now, 1200), false)
-	b := GetBatch()
-	defer PutBatch(b)
-	if !s.PollTransmit(p.id, 0, b, DefaultBatch, s.now) || b.Len() < 65000 {
-		t.Fatalf("a batch of %d bytes, not a full record", b.Len())
-	}
-	if s.ack.qualitySeq != 1 {
-		t.Fatal("the full record carries no report")
-	}
-	if p.out.snd.qualityReport() != nil {
-		t.Fatal("the report is still due")
+	planned := func(uint64, uint8, int) shaping.Shaper { return &planShaper{} }
+	budget := windowBudget(10, 0, 0, 0)
+	for _, c := range []struct {
+		name    string
+		shape   func(*Session)
+		reports bool
+	}{
+		{"no shaping", func(*Session) {}, true},
+		{"another pipe shaped", func(s *Session) {
+			s.ConfigureShaper(func(uint64, uint8, int) shaping.Shaper { return nil }, &budget)
+		}, true},
+		{"shaped", func(s *Session) { s.ConfigureShaper(planned, &budget) }, false},
+		{"disabled again", func(s *Session) {
+			s.ConfigureShaper(planned, &budget)
+			s.ConfigureShaper(nil, nil)
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newSharedCreditRig(t, 1<<30)
+			s, p := r.s, r.s.pipes[0]
+			s.feat.PeerQuality = true
+			p.out.records = 1
+			c.shape(s)
+			r.stream(200 << 10)
+			s.queueQuality(p, MeasureDelivery(s.now.Add(-100*Millisecond), s.now, 1200), false)
+			b := GetBatch()
+			defer PutBatch(b)
+			if !s.PollTransmit(p.id, 0, b, DefaultBatch, s.now) || b.Len() < 65000 {
+				t.Fatalf("a batch of %d bytes, not a full record", b.Len())
+			}
+			if reported := s.ack.qualitySeq == 1; reported != c.reports {
+				t.Fatalf("the full record carries a report: %v", reported)
+			}
+			if due := p.out.snd.qualityReport() != nil; due == c.reports {
+				t.Fatalf("the report is still due: %v", due)
+			}
+		})
 	}
 }
 

@@ -450,9 +450,6 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		w.recBound = int(min(uint64(w.recBound), s.NotsentLowat(p.id, s.lowWaterFloor())/2))
 	}
 	w.quality, w.qualityOn = s.ack, p
-	if s.ack != nil && s.shp == nil && s.ack.qualityDue(p) {
-		w.reportRoom = min(reportRoom, w.recMax/4, limit/4)
-	}
 	b.owner, b.provisional = ol, s.holdSends() && !s.earlyAccepted
 	b.trackProgress = p.member != nil && p.member.rotation != nil
 	if s.ack != nil && s.hasPeer() && (p.out.snd.lim != nil || backlogBound(p) ||
@@ -484,6 +481,9 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 				b.shape = ps
 			}
 		}
+	}
+	if s.ack != nil && ps == nil && s.ack.qualityDue(p) {
+		w.reportRoom = min(reportRoom, w.recMax/4, limit/4)
 	}
 	if pipe == 0 && lane == 0 && !ol.tpSent {
 		if s.closeFr.pending && !s.closeFr.waitLanes {
@@ -539,6 +539,10 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	w.chargeGate()
 	if w.dataSpent > 0 {
 		s.tookTurn(p, ol)
+		w.newData = w.dataSpent > w.copied
+		// The bound of a backlog-bound carrier has no timer until it is found
+		// full: the next turn reads its count again.
+		w.capped = w.capped || w.dataRoom == 0 && backlogBound(p)
 	}
 	if b.n == 0 {
 		if len(b.incs) != 0 {
@@ -560,9 +564,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) bool {
 	lane, now := ol.lane, s.now
 	s.afterBatch(w, p, ol)
-	if !w.closed && !w.delayed && (w.capped || w.controlFull || w.dataSpent > 0 && w.dataRoom == 0 && backlogBound(p)) {
-		// The bound of a backlog-bound carrier has no timer until it is found
-		// full: the next turn reads its count again.
+	if !w.closed && !w.delayed && (w.capped || w.controlFull) {
 		s.wakeLaneWriter(p, ol)
 	}
 	if s.ack != nil {

@@ -389,7 +389,8 @@ type writeCtx struct {
 	pingWritten        bool // a PIPE_PING was written
 	suspPing           bool // it is the PIPE_PING of a suspicion
 	controlFull        bool // a queued control frame needs another batch
-	capped             bool // nextRecord stopped at recBound while data may wait
+	capped             bool // the batch's or the carrier's bound stopped it while data may wait
+	newData            bool // stream data other than redundant copies was written
 	deliveryRestricted bool
 	streamWrite        bool
 }

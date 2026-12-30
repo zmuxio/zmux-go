@@ -10,6 +10,7 @@ import (
 
 	"github.com/djylb/netx"
 	"github.com/djylb/timeshim"
+	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // reportingConn is a delayed carrier with an unsent count, which it may be
@@ -20,6 +21,17 @@ type reportingConn struct {
 }
 
 func (c reportingConn) Unsent() (uint64, bool) { return 0, c.tells }
+
+// flushShaper ends the carrier write with every record of 16000 bytes.
+type flushShaper struct{}
+
+func (flushShaper) Capabilities() shaping.Caps { return shaping.CapPlan }
+func (flushShaper) BeginRecords() shaping.RecordCursor {
+	return shaping.RecordFunc(func(shaping.RecordView) shaping.RecordPlan {
+		return shaping.RecordPlan{MaxLen: 16000, Flush: true}
+	})
+}
+func (flushShaper) OnEvent(*shaping.Event, *shaping.Effects) {}
 
 type wrapListener struct {
 	net.Listener
@@ -36,18 +48,25 @@ func (l wrapListener) Accept() (net.Conn, error) {
 
 // TestBacklogBoundKeepsWriting: one direction on a carrier with an unsent
 // count fills the round trip by itself. A turn that used up the bound once
-// left the writer asleep until the next acknowledgement.
+// left the writer asleep until the next acknowledgement, also when a shaper
+// splits the turn into several writes.
 func TestBacklogBoundKeepsWriting(t *testing.T) {
-	for _, tells := range []bool{true, false} {
+	for _, tc := range []struct{ tells, flush bool }{{true, false}, {false, false}, {true, true}} {
 		synctest.Test(t, func(t *testing.T) {
 			const rtt = 200 * time.Millisecond
 			const size = 4 << 20
 			carrier := func(c net.Conn) net.Conn {
-				return reportingConn{newDelayConn(c, rtt/2, 125e6, 64<<20), tells}
+				return reportingConn{newDelayConn(c, rtt/2, 125e6, 64<<20), tc.tells}
 			}
 			cfg := func() *Config {
 				c := mpConfig()
 				c.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+				if tc.flush {
+					c.Shaping.Shaper = &ShapingPolicy{
+						Factory: func(ShapedPipe) shaping.Shaper { return flushShaper{} },
+						Budget:  shaping.Lightweight,
+					}
+				}
 				return c
 			}
 			ln := netx.NewChanListener(nil, 0)
@@ -83,9 +102,9 @@ func TestBacklogBoundKeepsWriting(t *testing.T) {
 			}
 			_ = st.Close()
 			d := (<-got).Sub(start)
-			t.Logf("count %v: 4 MiB in %v", tells, d)
-			if d > 15*rtt {
-				t.Errorf("count %v: 4 MiB took %v, over 15 round trips", tells, d)
+			t.Logf("%+v: 4 MiB in %v", tc, d)
+			if d > 8*rtt {
+				t.Errorf("%+v: 4 MiB took %v, over 8 round trips", tc, d)
 			}
 		})
 	}

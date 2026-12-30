@@ -526,7 +526,7 @@ func (a *ackState) onSent(p *Pipe, ol *outLane, start uint64, w *recWriter, now 
 			limits |= limitRestricted
 		}
 		smp := sample{end: end, lead: end - so, rest: ps.so - end, sent: now, delivered: ps.cum,
-			deliveredAt: ps.deliveredAt, firstSentAt: ps.firstSentAt, epoch: epoch, bubble: bubble, limits: limits, backlog: so - min64(so, ps.cum), ahead: ahead, probe: w.suspPing, stream: w.dataSpent > w.copied}
+			deliveredAt: ps.deliveredAt, firstSentAt: ps.firstSentAt, epoch: epoch, bubble: bubble, limits: limits, backlog: so - min64(so, ps.cum), ahead: ahead, probe: w.suspPing, stream: w.newData}
 		if k := ps.samples.n; k >= ackKeepMany {
 			last := ps.samples.at(k - 1)
 			smp.limits |= last.limits

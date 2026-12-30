@@ -147,8 +147,8 @@ func (b *Batch) takePart(src *Batch, owner *outLane, lo, hi, n int) int {
 // part derives the completion context of a frozen layout part carrying recs
 // (rebased) from the frozen writer's: a whole copy (pipe, framing,
 // deliveryRestricted, ...), then only what differs per part:
-//   - recs, anyElic, elicEnd, activity, traffic, onlyPing describe the
-//     part's own records;
+//   - recs, anyElic, elicEnd, streamWrite, newData, activity, traffic,
+//     onlyPing describe the part's own records;
 //   - epochAnswer and the PIPE_PING facts (pingWritten, revalPing, suspPing)
 //     stay only on the part carrying that frame;
 //   - descs and abandonsSent start empty: submitFrozen appends the part's
@@ -171,6 +171,7 @@ func (c *writeCtx) part(recs []recMark, last bool) writeCtx {
 		}
 	}
 	p.streamWrite = flags&flagStream != 0
+	p.newData = c.newData && p.streamWrite
 	p.activity = flags&(flagTraffic|flagPingRequest|flagPingResponse) != 0
 	p.traffic = flags&flagTraffic != 0
 	p.onlyPing = flags&(flagTraffic|flagPingResponse) == 0

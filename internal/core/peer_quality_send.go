@@ -188,8 +188,8 @@ func qualityEntry(id uint64, q *MeasuredDelivery, now Time) wire.QualityEntry {
 
 // reportRoom is what a data record leaves for a report that is due: bulk data
 // that fills every record would otherwise keep the reports back for good. It
-// holds the entries of several pipes; what does not fit stays due. A session
-// with shaping leaves none, its reports take the place of padding.
+// holds the entries of several pipes; what does not fit stays due. A shaped
+// pipe leaves none, its reports take the place of padding.
 const reportRoom = 256
 
 // qualityDue reports whether a record of p may carry a report now and there
