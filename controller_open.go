@@ -310,7 +310,7 @@ func (ctl *SessionController) prepareBootstrap(setup context.Context, cfg *Confi
 		if err != nil {
 			return nil, err
 		}
-		work.demand.starts.started(work.key.cacheKey())
+		ctl.startHappened(work.demand, work.key.cacheKey())
 		r.Attempt, started = id, true
 		return openCandidate(ctx, r, candidate)
 	}, req)

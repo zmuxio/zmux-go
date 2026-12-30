@@ -43,7 +43,7 @@ func TestSendAccounting(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords, LowWater: true, Backlog: true}, row.fast)
+			m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords, LowWater: true}, row.fast)
 			m.seed([2]uint64{1, 2})
 			m.established()
 			cold := strings.HasPrefix(row.name, "S-5-auto")

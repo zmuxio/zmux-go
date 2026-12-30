@@ -432,8 +432,6 @@ func (c *Conn) preparePipe(id uint64, p, raw PipeIO, lowWater int) (a preparedPi
 		slotted := ok && bounded.BoundsUnsent()
 		a.info = carrierInfo(p, a.pd.tcp, low || slotted)
 		a.info.BatchBound = slotted
-		_, reports := owner.(adapter.UnsentReporter)
-		a.info.Backlog = reports || !a.pd.sharedSocket && a.pd.tcp.countsUnsent()
 		liveness, err := p.Liveness.core()
 		if err != nil {
 			return err

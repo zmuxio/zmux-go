@@ -202,7 +202,8 @@ type NetConner interface{ NetConn() net.Conn }
 
 // UnsentReporter is a sending half (or a lane's writer) that counts the
 // bytes its write calls took that the carrier has not yet transmitted; ok
-// false when it cannot tell. The driver queries it outside the session
+// false when it cannot tell: the first count declares the capability, and
+// until then the half is as one without it. The driver queries it outside the session
 // lock before each write, so a count is at most one write opportunity old
 // (PipeStats.QueuedBytes, the scheduler's Q_p, the limiter's base RTT).
 // A carrier with a backlog count and no low-water mark is not paced by the

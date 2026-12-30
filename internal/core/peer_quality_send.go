@@ -186,15 +186,41 @@ func qualityEntry(id uint64, q *MeasuredDelivery, now Time) wire.QualityEntry {
 		Delay: uint64(now.Sub(q.End) / Microsecond), Delivered: q.Bytes, Load: uint64(q.Load)}
 }
 
+// reportRoom is what a data record leaves for a report that is due: bulk data
+// that fills every record would otherwise keep the reports back for good. It
+// holds the entries of several pipes; what does not fit stays due. A session
+// with shaping leaves none, its reports take the place of padding.
+const reportRoom = 256
+
+// qualityDue reports whether a record of p may carry a report now and there
+// is something to report.
+func (a *ackState) qualityDue(p *Pipe) bool {
+	if !a.s.feat.PeerQuality || a.qualitySeq != 0 && a.s.now.Sub(a.qualityAt) < Second || !a.qualityOpen(p) || p.out.records == 0 {
+		return false
+	}
+	for _, q := range a.s.pipes {
+		if q.out != nil && (q.out.snd.qualityReport() != nil ||
+			lossReporter(q) && q.out.lanes[0].info.CounterSampler.Published() != q.out.snd.lossChecked) {
+			return true
+		}
+	}
+	return false
+}
+
+// qualityOpen reports whether the session and p's state admit a report.
+func (a *ackState) qualityOpen(p *Pipe) bool {
+	s := a.s
+	return s.state >= StateActive && s.state < StateClosing && !s.holdSends() && !s.carrierEarlyIn &&
+		(p.mp == nil || s.qualityPipeAdmits(p))
+}
+
 // qualityAdmits reports whether the open record, one the session writes
 // anyway on p, may carry a PIPE_QUALITY: not a setup record, the first
 // record of a pipe, a held direction, or a pipe the pipe state rules keep
 // for control only.
 func (a *ackState) qualityAdmits(w *recWriter, p *Pipe) bool {
-	s := a.s
-	return s.feat.PeerQuality && !w.setup && w.recBytes+w.pendLen(false) > 0 &&
-		s.state >= StateActive && s.state < StateClosing && !s.holdSends() && !s.carrierEarlyIn &&
-		p.out.records+uint64(w.recs) > 0 && (p.mp == nil || s.qualityPipeAdmits(p))
+	return a.s.feat.PeerQuality && !w.setup && w.recBytes+w.pendLen(false) > 0 &&
+		p.out.records+uint64(w.recs) > 0 && a.qualityOpen(p)
 }
 
 // qualityPipeAdmits applies the pipe state rules to a report: a DRAINING

@@ -189,6 +189,12 @@ func (w *rawWriter) CarrierSampler() *carrierstats.Sampler {
 	return carrierstats.SocketSampler(w.base.W)
 }
 
+// BoundsUnsent is the carrier's (adapter.BoundedSender).
+func (w *rawWriter) BoundsUnsent() bool {
+	b, ok := w.WriteCloser.(adapter.BoundedSender)
+	return ok && b.BoundsUnsent()
+}
+
 // ReportsFailure is the sending half of the carrier's (adapter.FailureReporter).
 func (w *rawWriter) ReportsFailure() bool {
 	f, ok := w.base.W.(adapter.FailureReporter)
@@ -299,13 +305,8 @@ func (w *rawWriter) Abort(cause error) {
 	}
 }
 
-// reportingWriter forwards the carrier's own reports.
+// reportingWriter forwards the carrier's own unsent count.
 type reportingWriter struct{ *rawWriter }
-
-func (w *reportingWriter) BoundsUnsent() bool {
-	b, ok := w.WriteCloser.(adapter.BoundedSender)
-	return ok && b.BoundsUnsent()
-}
 
 func (w *reportingWriter) Unsent() (uint64, bool) {
 	if u, ok := w.WriteCloser.(adapter.UnsentReporter); ok {

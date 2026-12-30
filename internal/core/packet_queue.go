@@ -83,7 +83,7 @@ type packetQueue struct {
 	maxPacket int
 	fin       bool
 	due       bool
-	closed    bool
+	listed    int // 1 + the index in Session.pkts; 0 while it holds no capsule
 }
 
 // EnablePacketStream makes st a packet stream whose packets carry at most
@@ -96,7 +96,24 @@ func (s *Session) EnablePacketStream(st *Stream, maxPacket int) {
 		s.packetQueues = new(packetQueues)
 	}
 	st.x().pkt = &packetQueue{st: st, capCap: wire.MaxCapsuleLen(maxPacket), maxPacket: maxPacket}
-	s.pkts = append(s.pkts, st.optional().pkt)
+}
+
+// listPacketQueue lists pq while it holds queued or committed capsules, so
+// that an idle or ended stream costs the session nothing.
+func (s *Session) listPacketQueue(pq *packetQueue) {
+	held := len(pq.q) != 0 || pq.suffix != nil || len(pq.committed) != 0
+	switch {
+	case held && pq.listed == 0:
+		s.pkts = append(s.pkts, pq)
+		pq.listed = len(s.pkts)
+	case !held && pq.listed != 0:
+		last := len(s.pkts) - 1
+		moved := s.pkts[last]
+		s.pkts[pq.listed-1], moved.listed = moved, pq.listed
+		s.pkts[last] = nil
+		s.pkts = s.pkts[:last]
+		pq.listed = 0
+	}
 }
 
 // PacketStats returns st's packet send counts.
@@ -162,6 +179,7 @@ func (s *Session) queueCapsule(pq *packetQueue, r DatagramRequest, plan datagram
 	}
 	pq.q = append(pq.q, e)
 	pq.queued += n
+	s.listPacketQueue(pq)
 	d.capsuleCount++
 	d.capsuleBytes += n
 	s.dispatchCapsules(pq)
@@ -248,6 +266,7 @@ func (s *Session) removeCapsule(pq *packetQueue, i int) capsuleEntry {
 	pq.q[len(pq.q)-1] = capsuleEntry{}
 	pq.q = pq.q[:len(pq.q)-1]
 	pq.queued -= e.n
+	s.listPacketQueue(pq)
 	if i == 0 && pq.suffix == nil {
 		s.endRoomTurn(pq.st)
 		s.packetDue(pq)
@@ -344,7 +363,7 @@ func (pq *packetQueue) committedUnsent() int {
 // packetDue schedules a dispatch of st's capsule queue at the end of the
 // owner turn (DispatchCapsules).
 func (s *Session) packetDue(pq *packetQueue) {
-	if !pq.due && !pq.closed && (len(pq.q) != 0 || pq.suffix != nil) {
+	if !pq.due && (len(pq.q) != 0 || pq.suffix != nil) {
 		pq.due = true
 		s.pktDue = append(s.pktDue, pq)
 	}
@@ -406,6 +425,7 @@ func (s *Session) stageCapsule(pq *packetQueue, room uint64) bool {
 	if last {
 		buf.Unref()
 		pq.suffix, pq.report, pq.cursor = nil, nil, 0
+		s.listPacketQueue(pq)
 		s.sendChanged(st)
 	}
 	return last
@@ -483,13 +503,7 @@ func (s *Session) closePacketQueue(pq *packetQueue, err error) {
 		s.releaseCapsule(c.n)
 	}
 	pq.committed = nil
-	pq.closed = true
-	for i, x := range s.pkts {
-		if x == pq {
-			s.pkts = append(s.pkts[:i], s.pkts[i+1:]...)
-			break
-		}
-	}
+	s.listPacketQueue(pq)
 }
 
 // closePacketQueues ends every packet stream's queue (session end).
@@ -526,6 +540,7 @@ func (s *Session) releaseWrittenCapsules(pq *packetQueue) {
 			s.wakeSendRoom(1)
 		}
 	}
+	s.listPacketQueue(pq)
 }
 
 // Ordinary datagrams also run the protected-entry and eviction scans,

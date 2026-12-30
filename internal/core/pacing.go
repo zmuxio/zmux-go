@@ -9,14 +9,14 @@ import "github.com/zmuxio/zmux-go/varint"
 // multipath session, or the single pipe with pipe acknowledgement), when
 // its carrier has neither a low-water mark nor an unsent count.
 func (s *Session) paced(p *Pipe) bool {
-	return s.ack != nil && p.out != nil && !p.out.lanes[0].info.LowWater && !p.out.lanes[0].info.Backlog
+	return s.ack != nil && p.out != nil && !p.out.lanes[0].info.LowWater && !p.out.backlog
 }
 
 // backlogBound reports a carrier that reports its unsent bytes but has no
 // low-water mark: the core bounds it as the mark would,
 // handing it at most the mark beyond what it holds.
 func backlogBound(p *Pipe) bool {
-	return p.out != nil && p.out.lanes[0].info.Backlog && !p.out.lanes[0].info.LowWater
+	return p.out != nil && p.out.backlog && !p.out.lanes[0].info.LowWater
 }
 
 // lowWaterFloor is the floor of a carrier's low-water mark: 32 KiB per

@@ -2,8 +2,10 @@ package zmux
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"time"
+	"weak"
 )
 
 // ErrRecoveryWait indicates a pending retry for missing directional coverage.
@@ -185,7 +187,7 @@ func (sc *SessionControl) rekeyedLocked(old, next *candidateRegistry) {
 	for _, c := range old.list {
 		key := candKey(c.CacheKey, c)
 		if _, used := next.recovery[key]; !used {
-			sc.demand.starts.started(key) // drops the key's suppression
+			sc.ctl.startHappened(&sc.demand, key) // drops the key's suppression
 		}
 	}
 	sc.c.s.NotifyCapacity()
@@ -263,18 +265,27 @@ func (cc *CarrierCache) suppressStart(key CarrierCacheKey, opp startOpportunity,
 			return
 		}
 	}
-	at := startSlot{owner: opp.owner, slot: opp.slot}
-	if counted, ok := e.suppressed[at]; ok && counted == opp {
+	if epoch, ok := e.suppressed[opp.startSlot]; ok && epoch == opp.epoch {
 		return
 	}
 	if e.suppressed == nil {
-		e.suppressed = make(map[startSlot]startOpportunity)
+		e.suppressed = make(map[startSlot]uint64)
 	}
 	for k := range e.suppressed {
 		if k.owner.Value() == nil {
 			delete(e.suppressed, k) // an ended demand owner
 		}
 	}
-	e.suppressed[at] = opp
+	e.suppressed[opp.startSlot] = opp.epoch
 	e.counters.suppress(reason)
+}
+
+// forgetSuppressed drops what owner's blocked starts on key counted: the
+// next one counts again.
+func (cc *CarrierCache) forgetSuppressed(key CarrierCacheKey, owner weak.Pointer[startOwner]) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if e := cc.m[key]; e != nil {
+		maps.DeleteFunc(e.suppressed, func(at startSlot, _ uint64) bool { return at.owner == owner })
+	}
 }

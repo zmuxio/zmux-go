@@ -93,6 +93,27 @@ func TestPeerQualitySharedCarrierLoss(t *testing.T) {
 	wantLoss(t, "third", h.loss(t, "third", b), 3e6, 0, 200, 10)
 }
 
+// Bulk data that fills its records leaves room for the report that is due.
+func TestPeerQualityFullRecordLeavesRoom(t *testing.T) {
+	r := newSharedCreditRig(t, 1<<30)
+	s, p := r.s, r.s.pipes[0]
+	s.feat.PeerQuality = true
+	p.out.records = 1
+	r.stream(200 << 10)
+	s.queueQuality(p, MeasureDelivery(s.now.Add(-100*Millisecond), s.now, 1200), false)
+	b := GetBatch()
+	defer PutBatch(b)
+	if !s.PollTransmit(p.id, 0, b, DefaultBatch, s.now) || b.Len() < 65000 {
+		t.Fatalf("a batch of %d bytes, not a full record", b.Len())
+	}
+	if s.ack.qualitySeq != 1 {
+		t.Fatal("the full record carries no report")
+	}
+	if p.out.snd.qualityReport() != nil {
+		t.Fatal("the report is still due")
+	}
+}
+
 // The baseline lives as long as a pipe uses the carrier; a carrier attached
 // again starts at its sample of that moment.
 func TestPeerQualityLossBaselineRetirement(t *testing.T) {

@@ -10,31 +10,6 @@ type unsentHalf struct{ io.WriteCloser }
 
 func (unsentHalf) Unsent() (uint64, bool) { return 0, true }
 
-// TestPreparePipeBacklogOnly: a sending half that implements UnsentReporter
-// and has no low-water mark of its own is backlog-bound: Backlog set,
-// LowWater clear. A half without the count has neither.
-func TestPreparePipeBacklogOnly(t *testing.T) {
-	for _, x := range []struct {
-		name    string
-		w       io.WriteCloser
-		backlog bool
-	}{
-		{"reporter", unsentHalf{nopWriter{}}, true},
-		{"plain", nopWriter{}, false},
-	} {
-		t.Run(x.name, func(t *testing.T) {
-			c := &Conn{cfg: &defaultDriverConfig}
-			a, err := c.preparePipe(0, PipeIO{R: io.NopCloser(nil), W: x.w}, PipeIO{W: x.w}, singleLowWater)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if a.info.Backlog != x.backlog || a.info.LowWater {
-				t.Fatalf("Backlog %v LowWater %v", a.info.Backlog, a.info.LowWater)
-			}
-		})
-	}
-}
-
 type boundedQueue struct{ unsentHalf }
 
 func (boundedQueue) BoundsUnsent() bool { return true }
@@ -47,8 +22,8 @@ func TestPreparedQueuePreservesBounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !a.info.Backlog || !a.info.LowWater {
-			t.Fatalf("%T: backlog %v low-water %v", writer, a.info.Backlog, a.info.LowWater)
+		if !a.info.LowWater {
+			t.Fatalf("%T: the queue lost its bound", writer)
 		}
 	}
 }
@@ -72,7 +47,7 @@ func TestPairedQueueUsesWriter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if a.info.LowWater != tc.bound || !a.info.Backlog {
+		if a.info.LowWater != tc.bound {
 			t.Fatalf("wrong bound for %T: %+v", tc.send, a.info)
 		}
 	}

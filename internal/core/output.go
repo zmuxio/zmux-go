@@ -450,6 +450,9 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		w.recBound = int(min(uint64(w.recBound), s.NotsentLowat(p.id, s.lowWaterFloor())/2))
 	}
 	w.quality, w.qualityOn = s.ack, p
+	if s.ack != nil && s.shp == nil && s.ack.qualityDue(p) {
+		w.reportRoom = min(reportRoom, w.recMax/4, limit/4)
+	}
 	b.owner, b.provisional = ol, s.holdSends() && !s.earlyAccepted
 	b.trackProgress = p.member != nil && p.member.rotation != nil
 	if s.ack != nil && s.hasPeer() && (p.out.snd.lim != nil || backlogBound(p) ||
@@ -557,7 +560,9 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) bool {
 	lane, now := ol.lane, s.now
 	s.afterBatch(w, p, ol)
-	if !w.closed && !w.delayed && (w.capped || w.controlFull) {
+	if !w.closed && !w.delayed && (w.capped || w.controlFull || w.dataSpent > 0 && w.dataRoom == 0 && backlogBound(p)) {
+		// The bound of a backlog-bound carrier has no timer until it is found
+		// full: the next turn reads its count again.
 		s.wakeLaneWriter(p, ol)
 	}
 	if s.ack != nil {
@@ -706,7 +711,8 @@ func (s *Session) NotsentLowat(pipe, floor uint64) uint64 {
 }
 
 // SetCarrierUnsent records the bytes the carrier of a lane holds unsent,
-// as its adapter reports them (an optional capability).
+// as its adapter reports them (an optional capability, declared by the
+// first count).
 func (s *Session) SetCarrierUnsent(pipe, lane, n uint64, now Time) {
 	if p := s.pipe(pipe); p != nil && p.out != nil {
 		if ol := p.out.lane(lane); ol != nil {
@@ -721,6 +727,7 @@ func (s *Session) SetCarrierUnsent(pipe, lane, n uint64, now Time) {
 				}
 			}
 			ol.unsent, ol.unsentKnown = n, true
+			p.out.backlog = true
 		}
 	}
 }
@@ -1538,7 +1545,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	}
 	hdr := wire.StreamHeaderLen(st.id, off, int(n), true)
 	fits := w.room() - hdr // plans a record (shaping)
-	room := w.dataFit(fits)
+	room := w.dataFit(fits - w.reportRoom)
 	if room <= 0 {
 		return chunkFull
 	}

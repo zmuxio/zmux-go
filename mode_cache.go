@@ -161,7 +161,7 @@ type cacheEntry struct {
 	episode    uint64
 	recovery   RecoveryCadence
 	demands    map[*Conn]struct{}
-	suppressed map[startSlot]startOpportunity // the opportunity each demand owner counted
+	suppressed map[startSlot]uint64 // the epoch of the opportunity each demand owner counted
 	waiters    []*Conn
 	token      uint64
 	peerRetry  time.Time

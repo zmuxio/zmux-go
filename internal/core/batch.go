@@ -410,7 +410,9 @@ type recWriter struct {
 	stopShape *pipeShape
 	quality   *ackState // PIPE_QUALITY source for the records of qualityOn
 	qualityOn *Pipe
-	sh        *pipeShape
+	// Bytes stream data leaves in the next record for a report that is due.
+	reportRoom int
+	sh         *pipeShape
 	// The shaping gate of the batch's pipe, read live: a gate that a
 	// record's plan sets in the middle of the batch applies to the data
 	// written after it.
@@ -982,6 +984,7 @@ func (w *recWriter) end() {
 	if a := w.quality; a != nil && a.qualityAdmits(w, w.qualityOn) {
 		a.writeQuality(w)
 	}
+	w.reportRoom = 0
 	if w.sh != nil && w.sh.planned && w.recBytes+w.pendLen(false) > 0 {
 		w.endShaped()
 	} else {

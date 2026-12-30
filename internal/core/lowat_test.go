@@ -39,8 +39,8 @@ func TestBacklogBoundCarrier(t *testing.T) {
 	s, _ := statsMP()
 	s.feat.Multipath, s.ack = true, newAckState(s)
 	p := s.pipes[0]
-	p.out.lanes[0].info.Backlog = true
 	setPathTime(s, Second)
+	s.SetCarrierUnsent(p.id, 0, 0, s.now) // the first count declares the capability
 	if s.paced(p) {
 		t.Fatal("a backlog-bound carrier is paced")
 	}
@@ -78,8 +78,8 @@ func TestBacklogGateSurvivesAck(t *testing.T) {
 	s, _ := statsMP()
 	s.feat.Multipath, s.ack = true, newAckState(s)
 	p := s.pipes[0]
-	p.out.lanes[0].info.Backlog = true
 	setPathTime(s, Second)
+	s.SetCarrierUnsent(p.id, 0, 0, s.now) // the first count declares the capability
 	mark := s.NotsentLowat(p.id, s.lowWaterFloor())
 	s.SetCarrierUnsent(p.id, 0, mark+1, s.now)
 	if got := s.paceRoom(p); got != 0 || !s.limHeld(p) {
@@ -112,7 +112,7 @@ func TestLowWaterCarrierIsNeverPaced(t *testing.T) {
 				s.ack = nil
 			}
 			p := s.pipes[0]
-			p.out.lanes[0].info.LowWater, p.out.lanes[0].info.Backlog = true, backlog
+			p.out.lanes[0].info.LowWater = true
 			if backlog {
 				s.SetCarrierUnsent(p.id, 0, 1<<30, s.now)
 			}

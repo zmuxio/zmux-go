@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/zmuxio/zmux-go/internal/wire"
@@ -256,5 +257,58 @@ func TestSpliceCapsulesWaitForWholeGroup(t *testing.T) {
 	wait = nil
 	if err := attempt(); err != nil || b.Used() != start+4096 || wait != nil {
 		t.Fatal(err, b.Used())
+	}
+}
+
+// The session lists a packet stream only while it holds capsules: idle and
+// ended streams leave no reference, however the stream ends.
+func TestPacketQueueListedWhileHolding(t *testing.T) {
+	ends := map[string]func(*Session, *Stream){
+		"reset":   func(s *Session, st *Stream) { s.Reset(st, 1) },
+		"stopped": func(s *Session, st *Stream) { s.onStopSending(st, 1) },
+		"delivered": func(s *Session, st *Stream) {
+			if err := s.Finish(st); err != nil {
+				t.Error(err)
+			}
+			s.DispatchCapsules()
+			s.sendTerminal(st, sendDataRecvd)
+		},
+	}
+	for name, end := range ends {
+		for _, packets := range []int{0, 1, 3} {
+			t.Run(fmt.Sprintf("%s/%d", name, packets), func(t *testing.T) {
+				s, st := packetSession(t, 100_000)
+				other, err := s.TryOpen(true, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.EnablePacketStream(other, 1000)
+				if len(s.pkts) != 0 {
+					t.Fatalf("%d idle streams listed", len(s.pkts))
+				}
+				for range packets {
+					tryPacket(t, s, st, CapsuleOnly, 1000)
+				}
+				tryPacket(t, s, other, CapsuleOnly, 1000)
+				end(s, st)
+				s.DispatchCapsules()
+				if name == "stopped" || name == "reset" {
+					s.sendTerminal(st, sendResetRecvd)
+				}
+				s.EnablePacketStream(st, 1000)
+				if len(s.pkts) != 1 || s.pkts[0].st != other || s.dg.capsuleCount != 1 {
+					t.Fatalf("%d streams listed, %d capsules", len(s.pkts), s.dg.capsuleCount)
+				}
+				s.releaseAll()
+				for _, pq := range s.pkts[:cap(s.pkts)] {
+					if pq != nil {
+						t.Fatal("an unlisted stream is still referenced")
+					}
+				}
+				if s.dg.capsuleCount != 0 || s.dg.capsuleBytes != 0 {
+					t.Fatalf("left %d capsules, %d bytes", s.dg.capsuleCount, s.dg.capsuleBytes)
+				}
+			})
+		}
 	}
 }

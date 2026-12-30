@@ -122,7 +122,7 @@ func TestSuppressionNeedWideningKeepsOpportunity(t *testing.T) {
 	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
 	var starts dueStarts
 	report := func() {
-		cache.suppressStart(key, starts.opportunity(key), BlockDialAfter, nil, time.Time{}, time.Time{})
+		cache.suppressStart(key, starts.opportunity(), BlockDialAfter, nil, time.Time{}, time.Time{})
 	}
 	count := func() uint64 { return cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter] }
 	starts.prepare(reconcilePlan{revision: 1, need: Send})
@@ -146,12 +146,25 @@ func TestSuppressionTakeoverCarriesRecoveryOpportunity(t *testing.T) {
 	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
 	var prev, next dueStarts
 	prev.prepare(reconcilePlan{revision: 1, need: Send})
-	cache.suppressStart(key, prev.opportunity(key), BlockDialAfter, nil, time.Time{}, time.Time{})
+	cache.suppressStart(key, prev.opportunity(), BlockDialAfter, nil, time.Time{}, time.Time{})
 	prev.transfer(&next, 2)
 	next.prepare(reconcilePlan{revision: 2, need: Send})
-	cache.suppressStart(key, next.opportunity(key), BlockDialAfter, nil, time.Time{}, time.Time{})
-	if n := cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter]; n != 1 {
+	cache.suppressStart(key, next.opportunity(), BlockDialAfter, nil, time.Time{}, time.Time{})
+	count := func() uint64 { return cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter] }
+	if n := count(); n != 1 {
 		t.Fatalf("takeover counted the recovery start %d times", n)
+	}
+	// What the predecessor ends afterwards is its own.
+	cache.forgetSuppressed(key, prev.opportunity().owner)
+	cache.suppressStart(key, next.opportunity(), BlockDialAfter, nil, time.Time{}, time.Time{})
+	if n := count(); n != 1 {
+		t.Fatalf("the predecessor ended its successor's opportunity: %d", n)
+	}
+	// The key's start under the successor ends the inherited opportunity.
+	cache.forgetSuppressed(key, next.opportunity().owner)
+	cache.suppressStart(key, next.opportunity(), BlockDialAfter, nil, time.Time{}, time.Time{})
+	if n := count(); n != 2 {
+		t.Fatalf("start after the takeover: %d suppressions, want 2", n)
 	}
 }
 

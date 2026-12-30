@@ -7,6 +7,7 @@ const quantum = 16384
 
 type schedLink struct {
 	prev, next *Stream
+	turn       uint64 // its place: a level is in the order of its turns
 	in         bool
 	connWait   bool
 	level      uint8
@@ -16,6 +17,7 @@ type schedLink struct {
 type scheduler struct {
 	head     *[8]*Stream
 	connWait *Stream
+	turns    uint64
 	mask     uint8
 }
 
@@ -41,21 +43,49 @@ func (st *Stream) sendable() bool {
 	return (st.pinned || st.openWant) && !st.opened || (!st.idSet && (sp.finWr || sp.q.end > sp.q.base))
 }
 
+// ensure gives a stream with something to send a new turn behind its level.
 func (sc *scheduler) ensure(st *Stream) {
 	if st.sch.in || st.sch.connWait || !st.sendable() {
 		return
 	}
+	sc.newTurn(st)
+	sc.link(st, nil)
+}
+
+func (sc *scheduler) newTurn(st *Stream) {
+	sc.turns++
+	st.sch.turn, st.sch.deficit = sc.turns, 0
+}
+
+// link puts st in its level at its turn. after, when set, is a stream just
+// linked, from which the search goes on.
+func (sc *scheduler) link(st, after *Stream) {
 	l := st.urgency
 	st.sch.level = l
 	st.sch.in = true
-	st.sch.deficit = 0
 	if sc.head == nil {
 		sc.head = new([8]*Stream)
 	}
-	if sc.head[l] == nil {
+	h := sc.head[l]
+	if h == nil {
 		sc.mask |= 1 << l
 	}
-	linkSched(&sc.head[l], st)
+	if h == nil || h.sch.prev.sch.turn < st.sch.turn {
+		linkSched(&sc.head[l], st)
+		return
+	}
+	at := h
+	if after != nil && after.sch.level == l && after.sch.turn < st.sch.turn {
+		at = after.sch.next
+	}
+	for at.sch.turn < st.sch.turn { // the last turn of the level is later
+		at = at.sch.next
+	}
+	next := at
+	linkSched(&next, st) // ahead of at
+	if at == h {
+		sc.head[l] = st
+	}
 }
 
 func linkSched(head **Stream, st *Stream) {
@@ -101,25 +131,46 @@ func unlinkSched(head **Stream, st *Stream) {
 	st.sch.prev, st.sch.next = nil, nil
 }
 
+// waitConnectionCredit takes st out of its level while the session has no
+// credit. It keeps its turn and what it used of its quantum: small refills
+// would otherwise all go to the stream that took the last one.
 func (sc *scheduler) waitConnectionCredit(st *Stream) {
 	if !st.sch.connWait {
-		sc.remove(st)
+		if st.sch.in {
+			sc.remove(st)
+		} else {
+			sc.newTurn(st)
+		}
 		st.sch.connWait = true
 		linkSched(&sc.connWait, st)
 	}
 }
 
 func (sc *scheduler) releaseConnectionCredit() {
-	for sc.connWait != nil {
-		sc.reinstate(sc.connWait)
+	var after *Stream
+	for st := sc.connWait; st != nil; st = sc.connWait {
+		if sc.resume(st, after) {
+			after = st
+		}
 	}
+}
+
+// resume returns a stream that waited for session credit to its turn.
+func (sc *scheduler) resume(st, after *Stream) bool {
+	sc.remove(st)
+	if !st.sendable() {
+		return false
+	}
+	sc.link(st, after)
+	return true
 }
 
 func (sc *scheduler) reinstate(st *Stream) {
 	if st.sch.connWait {
-		sc.remove(st)
+		sc.resume(st, nil)
+	} else {
+		sc.ensure(st)
 	}
-	sc.ensure(st)
 }
 
 func (sc *scheduler) reprio(st *Stream) {
@@ -129,11 +180,19 @@ func (sc *scheduler) reprio(st *Stream) {
 	}
 }
 
-// rotate moves the head of st's level to the next stream (end of turn).
+// rotate ends st's turn: it goes behind its level, also when streams ahead
+// of it were passed over.
 func (sc *scheduler) rotate(st *Stream) {
-	if st.sch.in && sc.head[st.sch.level] == st {
-		sc.head[st.sch.level] = st.sch.next
-		st.sch.deficit = 0
+	if !st.sch.in {
+		return
+	}
+	sc.newTurn(st)
+	head := &sc.head[st.sch.level]
+	if *head == st {
+		*head = st.sch.next
+	} else {
+		unlinkSched(head, st)
+		linkSched(head, st)
 	}
 }
 

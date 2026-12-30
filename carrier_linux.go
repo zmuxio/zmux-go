@@ -32,9 +32,6 @@ func tcpMinRTT(fd uintptr) (time.Duration, bool) {
 	return time.Duration(us) * time.Microsecond, us > 0
 }
 
-// countsUnsent: the platform counts the socket's unsent bytes (tcpUnsent).
-func (t tcpInfo) countsUnsent() bool { return t.rc != nil }
-
 const siocOutqNSD = 0x894B // SIOCOUTQNSD: bytes in the send queue not yet sent
 
 // tcpUnsent reads the bytes the socket holds unsent (SIOCOUTQNSD).

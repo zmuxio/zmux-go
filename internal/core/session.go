@@ -61,7 +61,7 @@ type workProbe struct {
 }
 
 type packetQueues struct {
-	pkts   []*packetQueue // packet streams with an open capsule queue
+	pkts   []*packetQueue // packet streams that hold capsules
 	pktDue []*packetQueue // queues to dispatch at the end of the turn
 }
 

@@ -49,13 +49,10 @@ type CarrierInfo struct {
 	Lanes bool
 	// LowWater: the carrier bounds its own unsent bytes with a low-water
 	// mark (TCP_NOTSENT_LOWAT); otherwise the carrier queue limiter paces
-	// it. A backlog count alone (Backlog) is an estimation input, not a
-	// bound.
+	// it, or the core bounds it by its reported count (SetCarrierUnsent).
 	LowWater bool
 	// BatchBound limits a turn independently of the adapter's queue.
 	BatchBound bool
-	// Backlog: the carrier reports its unsent bytes (SetCarrierUnsent).
-	Backlog bool
 	// HalfClose: ending the write side makes the peer's read end (a
 	// half-close, or a separate write half that is closed). Without it the
 	// peer's end may never arrive on a carrier whose close is whole, and the
@@ -222,6 +219,7 @@ type outDir struct {
 	snd         pipeSend
 	records     uint64 // records written
 	failed      bool
+	backlog     bool // the carrier reports its unsent bytes (SetCarrierUnsent)
 }
 
 type outLane struct {

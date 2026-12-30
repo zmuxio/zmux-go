@@ -99,7 +99,7 @@ func TestAffinityWaitingStartsCountOncePerOpportunity(t *testing.T) {
 	if n := inFlight(); n != 2 {
 		t.Fatalf("%d suppressions for two waiting starts of one attempt, want 2", n)
 	}
-	demand.starts.started(key)
+	ctl.startHappened(&demand, key)
 	ctl.suppressWaitingStarts(&demand, key, 2, ErrCarrierInFlight)
 	if n := inFlight(); n != 4 {
 		t.Fatalf("%d suppressions after the next attempt, want 4", n)

@@ -1204,7 +1204,7 @@ func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate,
 	if err := work.key.start(expired); err != nil {
 		return err
 	}
-	sc.demand.starts.started(work.key.cacheKey())
+	sc.ctl.startHappened(&sc.demand, work.key.cacheKey())
 	sc.noteAffinityStartLocked(work.affinity, candidate.ID)
 	sc.reservation = nil
 	return nil

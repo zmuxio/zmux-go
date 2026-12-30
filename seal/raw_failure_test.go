@@ -7,6 +7,27 @@ import (
 	"github.com/zmuxio/zmux-go"
 )
 
+type boundedHalf struct {
+	io.WriteCloser
+	bounds bool
+}
+
+func (h boundedHalf) BoundsUnsent() bool { return h.bounds }
+
+// A sealed carrier bounds what it accepted exactly as the carrier below
+// does, also one without lanes or an unsent count.
+func TestSealedWriterForwardsBound(t *testing.T) {
+	for _, bounds := range []bool{true, false} {
+		w := &rawWriter{WriteCloser: boundedHalf{bounds: bounds}}
+		if w.BoundsUnsent() != bounds {
+			t.Fatalf("base %v: sealed %v", bounds, w.BoundsUnsent())
+		}
+	}
+	if (&rawWriter{}).BoundsUnsent() {
+		t.Fatal("a plain carrier bounds what it accepted")
+	}
+}
+
 type reportingHalf struct {
 	io.ReadWriteCloser
 	reports bool
