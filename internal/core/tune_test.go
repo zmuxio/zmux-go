@@ -35,7 +35,7 @@ func TestTuneOutOfOrder(t *testing.T) {
 				t.Fatalf("rate sample %g", x)
 			}
 		}
-		if w := s.tuneGrow(tu, 1<<10, 0, ^uint64(0)); w > 1<<20 {
+		if w, _ := s.tuneGrow(tu, 1<<10, 0); w > 1<<20 {
 			t.Fatalf("window %d", w)
 		}
 	}
@@ -62,178 +62,99 @@ func checkTuneRecovery(t *testing.T, rtt Duration, bdp uint64) {
 	c.win = 1 << 20
 	c.tune = &tuner{}
 	off := c.win
-	sampleTune(s, c.tune, off)
-	for i := 0; i < 20 && c.win < bdp; i++ {
-		c.tune.sent(s, off, off+c.win, s.now, true, false)
+	c.adv = off
+	sampleTune(s, c.tune, off, off)
+	// A doubling needs one round trip to fill the window and one to measure it.
+	rounds := 0
+	for ; rounds < 40 && c.win < bdp; rounds++ {
+		s.applyTuned(off)
 		s.now = s.now.Add(rtt)
-		off += c.win
-		sampleTune(s, c.tune, off)
-		s.applyConnWindow(s.tuneGrow(c.tune, c.win, 0, ^uint64(0)))
+		n := c.adv - off
+		// The first packet of the round, then the rest of it.
+		sampleTune(s, c.tune, off+1, 1)
+		sampleTune(s, c.tune, c.adv, n-1)
+		off = c.adv
 	}
-	t.Logf("RTT %d ms, window %d B, BDP %d B", rtt/Millisecond, c.win, bdp)
+	t.Logf("RTT %d ms, window %d B, BDP %d B, %d round trips", rtt/Millisecond, c.win, bdp, rounds)
 	if c.win < bdp {
-		t.Fatalf("window %d after 20 round trips, below the path BDP %d", c.win, bdp)
+		t.Fatalf("window %d after %d round trips, below the path BDP %d", c.win, rounds, bdp)
 	}
 }
 
-// Time waiting for approval precedes the trial. Credit waits after the
-// larger window is granted count towards its measured delivery rate.
+// applyTuned tunes the session window and advertises it with everything up
+// to off consumed, as an update for a sender out of credit does.
+func (s *Session) applyTuned(off uint64) {
+	c := &s.conn
+	c.rel = off
+	s.tuneConnUpdate()
+	c.tune.sent(c.adv, off+c.win, true)
+	c.adv = off + c.win
+}
+
+// Neither the wait for approval nor the round trip that fills the larger
+// window is part of the trial.
 func TestTuneDelayedGrowthMeasurement(t *testing.T) {
 	const w = 1 << 20
 	s := &Session{}
 	s.conn.win = w
-	u := &tuner{trial: true}
+	u := &tuner{}
 	s.conn.tune = u
-	u.delivery.reference = 10 * w
 	s.cfg.WindowPredicate = true
-	s.growConnWindow(2 * w)
+	u.delivery.window, u.delivery.limited = w, 2
+	u.delivery.rates[7] = 10 * w
+	s.growConnWindow(2*w, u)
 	proposal, _, ok := s.WindowProposal()
 	if !ok || proposal != 2*w {
 		t.Fatal("missing growth proposal")
 	}
 	s.now = Time(500 * Millisecond)
 	s.ApplyWindowProposal(proposal, true)
-	u.delivery.data(s.now.Add(100*Millisecond), 2*w, 2*w, 2*w)
-	if u.delivery.validating || u.delivery.plateau || u.delivery.best != 20*w {
-		t.Fatalf("trial measured from before approval: %+v", u.delivery)
+	d := &u.delivery
+	if !d.validating || !d.settling {
+		t.Fatal("approved trial not started", d)
+	}
+	d.data(s.now.Add(40*Millisecond), w, w, 2*w)
+	u.sent(w, 3*w, false)
+	d.data(s.now.Add(50*Millisecond), 3*w, 2*w, 2*w)
+	if d.open {
+		t.Fatal("measured data within the first larger limit")
+	}
+	d.data(s.now.Add(100*Millisecond), 3*w+1, 1, 2*w)
+	d.data(s.now.Add(200*Millisecond), 5*w+1, 2*w, 2*w)
+	if d.validating || d.paused || d.last() != 20*w {
+		t.Fatalf("trial measured %.0f, want %d: %+v", d.last(), 20*w, d)
 	}
 }
 
-// TestTuneStalledLoopGrowsOneStep: a blocked credit loop that waited 30 s
-// on a stalled sender is not a round trip of the path; the window it
-// targets is far beyond the path's BDP, and the window moves only one
-// doubling towards it per update (a relay whose downstream stalled grew a
-// session window from 8 MB to the whole 1 GiB budget in one step).
-func TestTuneStalledLoopGrowsOneStep(t *testing.T) {
+// A sender that stalls for 30 s while blocked is not a longer path: its
+// rate is far below what the path just delivered.
+func TestTuneStalledSenderKeepsWindow(t *testing.T) {
 	s := &Session{}
 	s.SetCarrierMinRTT(10 * Millisecond)
 	c := &s.conn
 	c.win = 8 << 20
 	c.tune = &tuner{}
-	// The sender ran at 100 MB/s, then stalled, blocked at the limit.
-	s.now = 0
-	sampleTune(s, c.tune, 0)
+	sampleTune(s, c.tune, 1, 1)
 	s.now = Time(100 * Millisecond)
-	sampleTune(s, c.tune, 10<<20)
-	c.tune.sent(s, 10<<20, (10<<20)+1, s.now, true, false)
+	sampleTune(s, c.tune, 10<<20, 10<<20-1)
+	c.tune.outOfCredit(10 << 20)
 	s.now = s.now.Add(30 * Second)
-	sampleTune(s, c.tune, 10<<20+1)
-	if r, _ := observedRTT(s, c.tune); r < 30*Second {
-		t.Fatalf("the stalled loop was not sampled: %v", r)
-	}
-	if w := s.tuneGrow(c.tune, c.win, 0, ^uint64(0)); w > 2*c.win {
-		t.Fatalf("window %d after one update, more than double %d", w, c.win)
-	}
-}
-
-func TestTuneCreditLoopWindowMinimum(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		samples [2]Duration
-		base    Duration
-		want    Duration
-	}{
-		{name: "zero-after-positive", samples: [2]Duration{2 * Millisecond, 0}},
-		{name: "zero-before-positive", samples: [2]Duration{0, 2 * Millisecond}},
-		{name: "base-floor", samples: [2]Duration{2 * Millisecond, 0}, base: 600 * Microsecond, want: 600 * Microsecond},
-		{name: "positive-submicrosecond", samples: [2]Duration{2 * Millisecond, 500}, want: 500},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := &Session{now: Time(10 * Millisecond), mp: new(multiPath)}
-			tu := &tuner{}
-			sampleTune(s, tu, 0)
-			checkTuneRTT(t, s, tu, 0, false)
-			tu.sent(s, 0, 1, s.now, false, false)
-			sampleTune(s, tu, 1)
-			checkTuneRTT(t, s, tu, 0, false)
-			if tc.base > 0 {
-				tu.rttSeen[tu.idx], tu.rttSeenMask = tc.base, 1<<tu.idx
-			}
-			for i, sample := range tc.samples {
-				tu.sent(s, uint64(i+1), uint64(i+2), s.now.Add(-sample), true, false)
-				sampleTune(s, tu, uint64(i+2))
-			}
-			checkTuneRTT(t, s, tu, tc.want, true)
-		})
-	}
-}
-
-func TestTuneCreditLoopDiscardsBackwardsSample(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		previous Duration
-	}{
-		{name: "without-sample"},
-		{name: "with-sample", previous: 2 * Millisecond},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := &Session{now: Time(10 * Millisecond)}
-			tu := &tuner{}
-			sampleTune(s, tu, 0)
-			if tc.previous != 0 {
-				tu.sent(s, 0, 1, s.now.Add(-tc.previous), true, false)
-				sampleTune(s, tu, 1)
-			}
-			before := s.tn.loopMin
-			tu.sent(s, 1, 2, s.now, true, false)
-			s.now = s.now.Add(-500)
-			sampleTune(s, tu, 2)
-			if len(tu.pend) != 1 {
-				t.Fatal("backwards sample changed the pending generation")
-			}
-			if s.tn.loopMin != before {
-				t.Fatalf("backwards sample changed single-pipe loop minimum from %+v to %+v", before, s.tn.loopMin)
-			}
-			checkTuneRTT(t, s, tu, tc.previous, tc.previous != 0)
-		})
-	}
-}
-
-func TestTuneCreditLoopExpiresAfterFourWindows(t *testing.T) {
-	const window uint64 = 64 << 10
-	s := &Session{now: Time(10 * Millisecond), mp: new(multiPath)}
-	tu := &tuner{}
-	sampleTune(s, tu, 0)
-	tu.sent(s, 0, 1, s.now, true, false)
-	off := uint64(1)
-	sampleTune(s, tu, off)
-	checkTuneRTT(t, s, tu, 0, true)
-	for range len(tu.rates) - 1 {
-		s.now = s.now.Add(Millisecond)
-		off += window / 2
-		sampleTune(s, tu, off)
-		checkTuneRTT(t, s, tu, 0, true)
-	}
-	s.now = s.now.Add(Millisecond)
-	off += window / 2
-	sampleTune(s, tu, off)
-	checkTuneRTT(t, s, tu, 0, false)
-	if got := s.tuneGrow(tu, window, 0, ^uint64(0)); got != window {
-		t.Fatalf("window grew without an RTT or latency budget: %d", got)
-	}
-
-	tu.sent(s, off, off+1, s.now.Add(-2*Millisecond), true, false)
-	sampleTune(s, tu, off+1)
-	checkTuneRTT(t, s, tu, 2*Millisecond, true)
-	if got := s.tuneGrow(tu, window, 0, ^uint64(0)); got != 2*window {
-		t.Fatalf("window after the new sample = %d, want %d", got, 2*window)
-	}
-}
-
-func checkTuneRTT(t *testing.T, s *Session, tu *tuner, want Duration, present bool) {
-	t.Helper()
-	if got, ok := observedRTT(s, tu); got != want || ok != present {
-		t.Fatalf("autotune RTT = (%d ns, %t), want (%d ns, %t)", got, ok, want, present)
+	sampleTune(s, c.tune, 20<<20, 10<<20)
+	c.tune.outOfCredit(20 << 20)
+	s.now = s.now.Add(30 * Second)
+	sampleTune(s, c.tune, 30<<20, 10<<20)
+	if w, trial := s.tuneGrow(c.tune, c.win, 0); w != c.win || trial {
+		t.Fatalf("window %d, trial %v after two stalls, want %d", w, trial, c.win)
 	}
 }
 
 // TestTuneCarrierZeroIsSample: a reported carrier minimum of zero is a
-// sample and wins over the credit loop; no report leaves the loop minimum.
+// sample and wins over the session minimum; no report leaves that one.
 func TestTuneCarrierZeroIsSample(t *testing.T) {
 	s := &Session{}
 	s.tn.independent.update(5*Millisecond, 0)
 	if d, ok := s.tuneBaseRTT(&tuner{}); !ok || d != 5*Millisecond {
-		t.Fatalf("without a carrier minimum: %v, %v; want the loop minimum", d, ok)
+		t.Fatalf("without a carrier minimum: %v, %v; want the session minimum", d, ok)
 	}
 	s.SetCarrierMinRTT(0)
 	if d, ok := s.tuneBaseRTT(&tuner{}); !ok || d != 0 {
@@ -241,104 +162,45 @@ func TestTuneCarrierZeroIsSample(t *testing.T) {
 	}
 }
 
-func TestTuneUnblockedFrameBoundary(t *testing.T) {
-	for _, split := range []bool{false, true} {
-		s := &Session{}
-		s.cfg.LatencyBudget = 100 * Microsecond
-		s.SetCarrierMinRTT(4 * Microsecond)
-		tu := new(tuner)
-		sampleTune(s, tu, 0)
-		s.now = Time(Millisecond)
-		sampleTune(s, tu, 5_000_000)
-		tu.sent(s, 5_500_000, 5_500_001, s.now, false, false)
-		s.now = s.now.Add(s.cfg.LatencyBudget)
-		if split {
-			sampleTune(s, tu, 5_500_000)
-		}
-		sampleTune(s, tu, 5_500_001)
-		w := s.tuneGrow(tu, 500_000, 0, ^uint64(0))
-		t.Logf("split=%v loop mask %d, window %d", split, tu.loopSeenMask, w)
-		if tu.loopSeenMask != 0 || s.tn.loopMin.has || w != 500_000 {
-			t.Fatalf("split=%v loop mask %d, window %d", split, tu.loopSeenMask, w)
-		}
+// A sender that uses each quarter of credit as it arrives reports the old
+// limit after the next one was sent. That report still counts.
+func TestTuneBlockedBehindNewerCredit(t *testing.T) {
+	s, p := channelSession(t, nil, false)
+	st, e := s.lookupStream(streamID(0, true, s.role == RoleInitiator), true)
+	if e != nil || st == nil {
+		t.Fatal("the stream did not open", e)
 	}
-}
-
-func TestTuneBlockedAtCreditSend(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		early, stale bool
-	}{
-		{"current", true, false}, {"late", false, false}, {"stale", true, true},
+	c, r := &s.conn, &st.rcv
+	c.tune, r.tune = new(tuner), new(tuner)
+	c.rel, r.readOff = 1, 1
+	oldConn, oldStream := c.adv, r.adv
+	s.pend.maxData = true
+	s.queueCtl(st, ctlMaxStreamData)
+	publishReceiveCredit(s)
+	if c.adv != oldConn+1 || r.adv != oldStream+1 {
+		t.Fatal("credit did not advance")
+	}
+	for _, f := range []wire.Frame{
+		{Kind: wire.KindDataBlocked, Value: oldConn},
+		{Kind: wire.KindStreamDataBlocked, StreamID: st.id, Value: oldStream},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, p := channelSession(t, nil, false)
-			st, e := s.lookupStream(streamID(0, true, s.role == RoleInitiator), true)
-			if e != nil {
-				t.Fatal(e)
-			}
-			c, r := &s.conn, &st.rcv
-			c.tune, r.tune = new(tuner), new(tuner)
-			c.rel, r.readOff = 1, 1
-			oldConn, oldStream := c.adv, r.adv
-			block := func() {
-				for _, f := range []wire.Frame{
-					{Kind: wire.KindDataBlocked, Value: oldConn},
-					{Kind: wire.KindStreamDataBlocked, StreamID: st.id, Value: oldStream},
-				} {
-					if tc.stale {
-						f.Value--
-					}
-					if err := s.dispatch(p, &f, Input{}); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if tc.early {
-				block()
-			}
-			want := tc.early && !tc.stale
-			if s.pend.maxData != want || (st.ctl&ctlMaxStreamData != 0) != want {
-				t.Fatal("unexpected immediate credit update")
-			}
-			s.pend.maxData = true
-			s.queueCtl(st, ctlMaxStreamData)
-			publishReceiveCredit(s)
-			if c.adv != oldConn+1 || r.adv != oldStream+1 {
-				t.Fatal("credit did not advance")
-			}
-			if !tc.early {
-				block()
-			}
-			s.now = s.now.Add(5 * Millisecond)
-			c.recv, r.highest = c.adv, r.adv
-			s.tuneData(st, 1, true, true)
-			for _, tu := range []*tuner{c.tune, r.tune} {
-				if (tu.loopSeenMask != 0) != want || want && tu.loopSeen[0] != 5*Millisecond {
-					t.Fatalf("loop mask %d, samples %v", tu.loopSeenMask, tu.loopSeen)
-				}
-			}
-		})
+		if err := s.dispatch(p, &f, Input{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tu := range []*tuner{c.tune, r.tune} {
+		if !tu.delivery.blocked {
+			t.Fatal("blocked report lost", tu.delivery)
+		}
 	}
 }
 
-func sampleTune(s *Session, t *tuner, off uint64) {
+func sampleTune(s *Session, t *tuner, off, n uint64) {
 	w := s.conn.win
 	if w == 0 {
 		w = 64 << 10
 	}
-	s.tuneScopeData(t, off, off-min(t.high, off), w, true)
-}
-func observedRTT(s *Session, t *tuner) (Duration, bool) {
-	base, ok := s.tuneBaseRTT(t)
-	var loop Duration
-	has := false
-	for i, v := range t.loopSeen {
-		if t.loopSeenMask&(1<<i) != 0 && (!has || v < loop) {
-			loop, has = v, true
-		}
-	}
-	return max(base, loop), ok || has
+	s.tuneScopeData(t, off, n, w, true)
 }
 
 func TestTuneGapAndDuplicate(t *testing.T) {
@@ -350,81 +212,135 @@ func TestTuneGapAndDuplicate(t *testing.T) {
 	s.conn.recv = 40
 	s.tuneData(st, 16, true, true)
 	tu := st.rcv.tune
-	tu.sent(s, 40, 50, 0, true, false)
-	tu.sent(s, 40, 50, 1, true, false)
-	s.now = Time(5 * Millisecond)
+	tu.outOfCredit(40)
+	s.now = Time(3 * Millisecond)
 	s.tuneData(st, 8, false, false)
 	s.tuneData(st, 0, false, false)
-	if tu.delivered != 16 || tu.n != 0 || len(tu.pend) != 1 || tu.fresh {
-		t.Fatalf("gap or duplicate moved rate or loop: %+v", tu)
+	if tu.idx != 0 || tu.delivery.bytes != 0 {
+		t.Fatalf("gap or duplicate moved the rate: %+v", tu)
 	}
 	st.rcv.highest++
 	s.conn.recv++
 	s.tuneData(st, 1, true, true)
-	if tu.n != 1 || !tu.fresh || len(tu.pend) != 0 {
+	if tu.idx != 1 || tu.delivery.bytes != 1 {
 		t.Fatal("missing new-high sample")
 	}
 }
 
-func TestTunePlateauAndPathChange(t *testing.T) {
-	const w = 1_380_000
-	s := &Session{}
-	s.SetCarrierMinRTT(Microsecond)
-	u := &tuner{n: 1, started: true}
-	s.conn.win = w
-	s.conn.tune = u
-	u.rates[0] = 5e9
-	// One complete reference at 5 GB/s.
-	u.delivery.data(0, 1, 1, w)
-	u.delivery.data(Time(276*Microsecond), w, w-1, w)
-	u.high = w
-	s.now = Time(276 * Microsecond)
-	for i := range 2 {
-		old := u.high
-		u.sent(s, old, old+w/2, s.now, true, false)
-		s.now = s.now.Add(150 * Microsecond)
-		s.tuneScopeData(u, old+w/2, w/2, w, true)
-		if i == 0 && s.tuneGrow(u, w, 0, ^uint64(0)) != w {
-			t.Fatal("one exhaustion")
-		}
+// deliverySim feeds windows of data at given rates to deliveryEvidence.
+type deliverySim struct {
+	d   deliveryEvidence
+	at  Time
+	off uint64
+}
+
+// window delivers one full window at r bytes/ns from a sender that ran out
+// of credit if blocked.
+func (x *deliverySim) window(w, r uint64, blocked bool) {
+	if !x.d.open {
+		x.off = max(x.off, x.d.cut) + 1
+		x.d.data(x.at, x.off, 1, w)
 	}
-	next := s.tuneGrow(u, w, 0, ^uint64(0))
-	if u.delivery.validating {
-		t.Fatal("unfunded trial")
+	if blocked {
+		x.d.outOfCredit(x.off)
 	}
-	s.applyConnWindow(next)
-	if next != w+262144 || !u.delivery.validating {
-		t.Fatal("missing trial", next, u.delivery)
+	n := (w + r - 1) / r * r
+	x.at = x.at.Add(Duration(n / r))
+	x.off += n
+	x.d.data(x.at, x.off, n, w)
+}
+
+func (x *deliverySim) grow(from, w uint64) {
+	x.d.grew(from, w, true)
+	x.d.cut, x.d.settling = x.off, false
+}
+
+func TestTuneTrialOutcome(t *testing.T) {
+	const w = 8 << 20
+	x := &deliverySim{}
+	d := &x.d
+	x.window(w, 4, false)
+	x.window(w, 4, true)
+	if d.ready(Millisecond) {
+		t.Fatal("trial after one blocked window")
 	}
-	t.Logf("qualified %d -> %d", w, next)
-	// Deliver exactly 6 GB/s then alternate 5 and 6. The second 6 is
-	// no improvement on the fastest validated window.
-	rate := func(r uint64) {
-		n := ((next + r - 1) / r) * r
-		u.delivery.data(u.delivery.at.Add(Duration(n/r)), u.high+n, n, next)
-		u.high += n
+	x.window(w, 4, true)
+	if !d.ready(Millisecond) || d.last() != 4e9 {
+		t.Fatal("no trial for a blocked sender", d)
 	}
-	rate(6)
-	if u.delivery.best != 6e9 || u.delivery.validating {
-		t.Fatal(u.delivery)
+	x.grow(w, 2*w)
+	x.window(2*w, 6, true)
+	if d.paused || d.revert(0, 2*w) != 2*w || !d.ready(Millisecond) {
+		t.Fatal("gain not kept", d)
 	}
-	rate(5)
-	u.grew(next, true, u.delivery.at)
-	rate(6)
-	for range 3 {
-		rate(5)
-		rate(6)
-		u.fresh = true
-		u.duration = Millisecond
-		if !u.delivery.plateau || u.proposal(Microsecond, 5e9, next) != 0 {
-			t.Fatal("ratchet", u.delivery)
-		}
+	// No better than the best of the recent windows, so alternating rates
+	// cannot ratchet the window up.
+	x.window(2*w, 5, true)
+	x.grow(2*w, 4*w)
+	x.window(4*w, 6, true)
+	if !d.paused || d.ready(Millisecond) || d.revert(0, 4*w) != 4*w || d.revert(w, 4*w) != 3*w ||
+		d.revert(2*w, 3*w) != 2*w || d.revert(2*w, 4*w) != 4*w {
+		t.Fatal("trial without gain not undone once", d)
 	}
-	u.sent(s, u.high, u.high+1, s.now, true, false)
-	s.SetCarrierMinRTT(200 * Millisecond)
-	s.refreshEvidence(u)
-	if u.delivery.plateau || u.delivery.best != 0 || u.fresh || len(u.pend) != 0 {
-		t.Fatal("inherited old path")
+	start, windows := x.at, 0
+	for d.paused {
+		x.window(2*w, 5, true)
+		windows++
+	}
+	if x.at.Sub(start) < steadyPause || windows < steadyWindows || !d.ready(Millisecond) {
+		t.Fatal("pause", x.at.Sub(start), windows, d)
+	}
+	// The path slowed down. The next trial comes sooner, and
+	// the earlier rates are no bar for it.
+	x.grow(2*w, 4*w)
+	x.window(4*w, 5, true)
+	d.revert(0, 4*w)
+	d.revert(2*w, 4*w)
+	x.at = x.at.Add(changedPause)
+	x.off = max(x.off, d.cut)
+	d.open = false
+	for range changedWindows {
+		x.window(2*w, 1, true)
+	}
+	if !d.ready(Millisecond) || d.ready(Second) {
+		t.Fatal("no trial for a changed path beyond the horizon", d)
+	}
+	x.grow(2*w, 4*w)
+	x.window(4*w, 2, true)
+	if d.paused || d.undo {
+		t.Fatal("an earlier path set the bar", d)
+	}
+	// An interrupted trial does not leave its window behind.
+	x.grow(4*w, 8*w)
+	d.reset()
+	if d.revert(0, 8*w) != 8*w || d.revert(4*w, 8*w) != 4*w || d.last() != 0 {
+		t.Fatal("interrupted trial kept", d)
+	}
+}
+
+// The burst that fills a larger window is not a gain: a reader that takes
+// data at a constant rate gives the trial the same rate as before.
+func TestTuneSlowReaderKeepsWindow(t *testing.T) {
+	const w = 1 << 20
+	d := &deliveryEvidence{}
+	at := Time(0)
+	d.data(at, 1, 1, w)
+	at = at.Add(100 * Millisecond)
+	d.outOfCredit(w)
+	d.data(at, w+1, w, w)
+	at = at.Add(100 * Millisecond)
+	d.outOfCredit(2 * w)
+	d.data(at, 2*w+1, w, w)
+	d.grew(w, 2*w, true)
+	d.cut, d.settling = 4*w, false // the grant that carries the growth
+	d.data(at.Add(Microsecond), 4*w, 2*w-1, 2*w)
+	if d.open {
+		t.Fatal("measured the burst")
+	}
+	d.data(at.Add(100*Millisecond), 4*w+1, 1, 2*w)
+	d.data(at.Add(300*Millisecond), 6*w+1, 2*w, 2*w)
+	if !d.paused || d.revert(0, 2*w) != 2*w || d.revert(w, 2*w) != w {
+		t.Fatal("slow reader grew the window", d)
 	}
 }
 
@@ -434,14 +350,14 @@ func TestTunePredicateReplacement(t *testing.T) {
 	s.conn.win = 1 << 20
 	s.conn.tune = &tuner{}
 	s.SetCarrierMinRTT(Millisecond)
-	s.growConnWindow(2 << 20)
+	s.growConnWindow(2<<20, nil)
 	w, _, ok := s.WindowProposal()
 	if !ok {
 		t.Fatal("missing proposal")
 	}
 	s.SetCarrierMinRTT(2 * Millisecond)
 	s.refreshEvidence(s.conn.tune)
-	s.growConnWindow(w)
+	s.growConnWindow(w, nil)
 	s.ApplyWindowProposal(w, true)
 	if s.conn.win != 1<<20 || !s.HasWindowProposal() {
 		t.Fatal("stale approval", s.conn.win)
@@ -487,7 +403,7 @@ func TestTuneClassEvidence(t *testing.T) {
 	check(60 * Millisecond)
 	s.tuneData(st, 1, false, false)
 	check(500 * Millisecond)
-	if st.rcv.tune.delivered != 32 || s.conn.tune.delivered != 32 {
+	if st.rcv.tune.delivery.bytes != 0 || s.conn.tune.delivery.bytes != 0 {
 		t.Fatal("gap advanced service")
 	}
 	s.SetPipeCarrierMinRTT(slow.id, 0)

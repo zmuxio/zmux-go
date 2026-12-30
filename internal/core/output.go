@@ -1149,7 +1149,7 @@ func (s *Session) writeControl(w *recWriter) {
 			}
 			if t := s.conn.tune; t != nil && v > s.conn.adv {
 				s.refreshEvidence(t)
-				t.sent(s, s.conn.adv, v, s.now, s.conn.recv == s.conn.adv, s.conn.peerBlock)
+				t.sent(s.conn.adv, v, s.conn.recv == s.conn.adv)
 			}
 			s.conn.adv = v
 			s.conn.peerBlock = false
@@ -1238,8 +1238,10 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 	id := st.id
 	if st.ctl&ctlMaxStreamData != 0 {
 		r := &st.rcv
-		s.tuneStreamUpdate(st)
-		v := r.readOff + r.window
+		if !r.finKnown && !r.stopped {
+			s.tuneStreamUpdate(st)
+		}
+		v := max(r.readOff+r.window, r.adv)
 		if !r.finKnown && !r.stopped && (v > r.adv || st.forceMSD) {
 			if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(v), true, v <= r.adv,
 				func(b []byte) []byte { return wire.AppendMaxStreamData(b, id, v) }) {
@@ -1252,7 +1254,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 			}
 			if r.tune != nil && v > r.adv {
 				s.refreshEvidence(r.tune)
-				r.tune.sent(s, r.adv, v, s.now, r.highest == r.adv, r.blockedAtLimit())
+				r.tune.sent(r.adv, v, r.highest == r.adv)
 			}
 			r.adv = max64(r.adv, v)
 			st.forceMSD = false

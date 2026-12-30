@@ -466,6 +466,7 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 		if s.conn.blockSeen.repeated(f.Value) && !s.feat.Multipath {
 			s.charge()
 		}
+		s.conn.tune.outOfCredit(f.Value)
 		if f.Value == s.conn.adv {
 			s.conn.peerBlock = true
 			s.connCreditChanged()
@@ -489,6 +490,7 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 			st.rcv.state == recvRecv {
 			s.charge()
 		}
+		st.rcv.tune.outOfCredit(f.Value)
 		s.streamCreditChanged(st)
 	case wire.KindStreamsBlocked:
 		t := typeIndex(f.Bidi)

@@ -35,7 +35,7 @@ func TestGrowthFullBudget(t *testing.T) {
 			t.Fatal("last quote", s.connAllowance())
 		}
 		if grow {
-			s.growConnWindow(window)
+			s.growConnWindow(window, nil)
 			publishReceiveCredit(s)
 		}
 		if s.conn.adv != window || b.room() != receiveCreditCost*m+1 {
@@ -46,7 +46,7 @@ func TestGrowthFullBudget(t *testing.T) {
 		for i := range rounds {
 			s.SetNow(Time(Duration(i+1) * 100 * Millisecond))
 			if grow {
-				s.growConnWindow(window + 1)
+				s.growConnWindow(window+1, nil)
 				if s.conn.win != window || s.connAllowance() != window {
 					t.Fatal("extra position", i)
 				}
@@ -201,7 +201,7 @@ func TestGrowthRevalidatePredicate(t *testing.T) {
 	cfg.Budget = b
 	s := admitBudgetSession(t, cfg)
 	before := s.conn.win
-	s.growConnWindow(before + 1)
+	s.growConnWindow(before+1, nil)
 	w, _, ok := s.WindowProposal()
 	b.SetLimit(b.Used() + receiveCreditCost*cfg.Local.MaxRecordSize + 2)
 	if !ok {
@@ -349,15 +349,16 @@ func TestGrowthSecondUnreadTurn(t *testing.T) {
 		t.Fatal("first turnover", s.conn.held, b.Snapshot())
 	}
 	s.bufAdd(m)
-	if s.conn.held != m-partial || b.Used() != b.Limit() || b.peak != b.Limit() || b.sequence.Load() != 1 {
-		t.Fatal("partial second turnover", s.conn.held, b.Snapshot())
+	// Pressure retires the unused optional position at once.
+	held, used := s.conn.held, b.Used()
+	if held != m-partial || s.conn.funded != w || used != b.Limit()-receiveCreditCost || b.peak != b.Limit() || b.sequence.Load() != 1 {
+		t.Fatal("partial second turnover", held, s.conn.funded, b.Snapshot())
 	}
-	s.bufSub(m - partial)
-	if s.conn.held != 0 || b.Used() != b.Limit() {
+	s.bufSub(held)
+	if s.conn.held != 0 || b.Used() != used {
 		t.Fatal("unpaid positions refunded")
 	}
-	s.bufSub(m + partial)
-	// Pressure retires the optional position once outstanding credit allows it.
+	s.bufSub(2*m - held)
 	b.SetLimit(2 * base)
 	if s.conn.funded != w || b.Used() != base || b.sequence.Load() != 2 {
 		t.Fatal("replacement did not settle", b.Snapshot())

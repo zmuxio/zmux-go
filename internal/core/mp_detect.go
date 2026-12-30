@@ -547,10 +547,9 @@ func (s *Session) checkResumed() {
 	}
 	s.endSuspension()
 	// A replacement path cannot validate a sample from the lost one.
-	s.tn = tuneState{}
-	s.releaseTuner(&s.conn.tune)
+	s.pathChange()
+	s.tn = tuneState{path: s.tn.path, asking: s.tn.asking, obsolete: s.tn.obsolete}
 	for _, st := range s.streams {
-		s.releaseTuner(&st.rcv.tune)
 		st.snd.forgetDemand()
 	}
 	s.enterService()

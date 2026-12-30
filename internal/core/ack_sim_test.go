@@ -171,14 +171,13 @@ type simResult struct {
 	maxQueue     Duration
 	recsPerSec   float64
 	swin, cwin   uint64 // receiver's stream and session windows
-	loop         Duration
 	// The server's direction (bidi).
 	revRate, revGoodput float64
 }
 
 func (r simResult) String() string {
 	return fmt.Sprintf("srtt %v min_rtt %v R_p %.1f MB/s goodput %.1f MB/s PIPE_ACK %.0f/s records %.0f/s",
-		time.Duration(r.srtt), time.Duration(r.minRTT), r.rate/1e6, r.goodput/1e6, r.acksPerSec, r.recsPerSec) + fmt.Sprintf(" win %dK/%dK loop %v", r.swin>>10, r.cwin>>10, time.Duration(r.loop)) + r.rev()
+		time.Duration(r.srtt), time.Duration(r.minRTT), r.rate/1e6, r.goodput/1e6, r.acksPerSec, r.recsPerSec) + fmt.Sprintf(" win %dK/%dK", r.swin>>10, r.cwin>>10) + r.rev()
 }
 
 func (r simResult) rev() string {
@@ -470,7 +469,7 @@ func runSim(t testing.TB, sc simCfg) simResult {
 	secs := float64(sc.dur-sc.dur/4) / 1e9
 	res := simResult{srtt: r.smoothed, minRTT: r.min, rate: p.out.snd.re.value(),
 		goodput: float64(read-readWarm) / secs, acksPerSec: float64(sv.acks-acksWarm) / secs,
-		recsPerSec: float64(c.recs-recsWarm) / secs, cwin: sv.s.conn.win, loop: sv.s.tn.loopMin.v,
+		recsPerSec: float64(c.recs-recsWarm) / secs, cwin: sv.s.conn.win,
 		ackTime: c.s.feat.AckTime, maxQueue: up.maxQueue}
 	if rs != nil {
 		res.swin = rs.rcv.window

@@ -1,9 +1,10 @@
 package core
 
-// Receive-window auto-tuning:
-// each window is the arrival rate times max(K x RTT_min, B) and never
-// shrinks. One tuner per scope (a stream's receiving part, the session),
-// allocated with the scope's first data.
+// Receive-window auto-tuning: each window is the arrival rate times
+// max(K x RTT_min, B). It does not follow a falling rate. A blocked sender
+// also gets trials of twice the window; one without a gain is undone. One
+// tuner per scope (a stream's receiving part, the session), allocated with
+// the scope's first data.
 
 const (
 	tuneK     = 4
@@ -15,31 +16,12 @@ type tuner struct {
 	path, pressure uint64
 	rates          [4]float64  // arrival-rate samples, bytes/s
 	rttSeen        [4]Duration // multipath: largest pipe_min_rtt per rate interval
-	// loopSeen is the smallest blocked credit-loop sample per rate
-	// interval: a round trip with none of this scope's data queued at
-	// the sender, so a queue cannot raise it.
-	loopSeen                                                     [4]Duration
-	idx                                                          int
-	n                                                            int // samples taken (up to 4 counted)
-	t0                                                           Time
-	off0                                                         uint64
-	pend                                                         []tunePending
-	last                                                         Time
-	high, advertised, delivered, firstBytes, generation, barrier uint64
-	crossed, firstInterval, exhaustions                          int
-	duration                                                     Duration
-	delivery                                                     deliveryEvidence
-	started                                                      bool
-	// The masks have one presence bit per slot; zero is a valid sample.
-	rttSeenMask, loopSeenMask uint8
-	fresh, trial              bool
-}
-
-type tunePending struct {
-	oldLimit              uint64
-	sentAt                Time
-	blocked, exhausted    bool
-	generation, delivered uint64
+	idx            int
+	t0, last       Time
+	off0           uint64
+	delivery       deliveryEvidence
+	rttSeenMask    uint8 // one presence bit per slot; zero is a valid sample
+	started        bool
 }
 
 // minFilter is a 300 s windowed minimum that keeps its value while no
@@ -58,14 +40,15 @@ func (m *minFilter) update(d Duration, now Time) {
 
 // tuneState is the session's RTT input.
 type tuneState struct {
-	path                 uint64
-	carrierMin           Duration // the carrier's own minimum RTT, valid when hasCarrierMin
-	loopMin, independent minFilter
-	proposal             uint64 // session window growth awaiting the predicate
-	obsolete             bool
-	hasCarrierMin        bool
-	paused               bool // growth paused from the buffer cap until below half
-	asking               bool
+	path          uint64
+	carrierMin    Duration // the carrier's own minimum RTT, valid when hasCarrierMin
+	independent   minFilter
+	proposal      uint64 // session window growth awaiting the predicate
+	owner         *tuner // whose trial the pending session window growth serves, if any
+	obsolete      bool
+	hasCarrierMin bool
+	paused        bool // growth paused from the buffer cap until below half
+	asking        bool
 }
 
 // SetCarrierMinRTT reports the bootstrap carrier's minimum RTT (TCP_INFO
@@ -84,7 +67,6 @@ func (s *Session) tunePingSample(d Duration) {
 	if s.mp == nil && !s.tn.hasCarrierMin && prev.has && prev.v != s.tn.independent.v {
 		s.pathChange()
 	}
-	s.tn.loopMin.update(d, s.now)
 }
 func (s *Session) tuneAckSample(d Duration) { s.tunePingSample(d) }
 
@@ -181,12 +163,10 @@ func (s *Session) tuneScopeData(t *tuner, off, n, w uint64, advance bool) {
 	if r, ok := s.tuneBaseRTT(t); ok {
 		iv = max(iv, r)
 	}
-	if t.started && len(t.pend) == 0 && now.Sub(t.last) >= MulD(iv, 4) {
-		t.invalidate()
+	if (t.started || t.rttSeenMask != 0) && now.Sub(t.last) >= MulD(iv, 4) {
 		t.started = false
 		t.rttSeenMask = 0
 		t.rates = [4]float64{}
-		t.delivery.bytes, t.delivery.window, t.delivery.reference = 0, 0, 0
 	}
 	t.last = now
 	if s.mp != nil {
@@ -204,50 +184,7 @@ func (s *Session) tuneScopeData(t *tuner, off, n, w uint64, advance bool) {
 	if d, ok := s.tuneBaseRTT(t); ok {
 		iv = max(rateFloor, d)
 	}
-	t.delivered += n
 	t.delivery.data(now, off, n, w)
-	t.high = off
-	crossed := 0
-	var eligible *tunePending
-	for i := range t.pend {
-		p := &t.pend[i]
-		if off <= p.oldLimit {
-			break
-		}
-		crossed++
-		if p.generation <= t.barrier || now < p.sentAt || !p.blocked {
-			continue
-		}
-		eligible = p
-	}
-	if crossed != 0 {
-		if t == s.conn.tune && t.trial {
-			s.cancelProposal()
-		}
-		t.fresh = eligible != nil
-		if eligible != nil {
-			if eligible.exhausted {
-				if t.exhaustions == 0 || t.n-t.firstInterval >= len(t.rates) {
-					t.firstInterval, t.firstBytes, t.exhaustions = t.n, eligible.delivered, 0
-				}
-				t.exhaustions++
-			}
-			d := now.Sub(eligible.sentAt)
-			t.duration, t.crossed = d, t.n
-			if s.mp == nil {
-				s.tn.loopMin.update(d, now)
-			}
-			mask := uint8(1) << t.idx
-			if t.loopSeenMask&mask == 0 || d < t.loopSeen[t.idx] {
-				t.loopSeen[t.idx] = d
-				t.loopSeenMask |= mask
-			}
-		}
-		t.pend = t.pend[:copy(t.pend, t.pend[crossed:])]
-		if len(t.pend) == 0 {
-			releaseObservations(s, &t.pend)
-		}
-	}
 	if !t.started {
 		t.started, t.t0, t.off0 = true, now, off
 		return
@@ -256,71 +193,55 @@ func (s *Session) tuneScopeData(t *tuner, off, n, w uint64, advance bool) {
 		t.idx = (t.idx + 1) % len(t.rates)
 		t.rates[t.idx] = float64(off-t.off0) * 1e9 / float64(el)
 		t.rttSeenMask &^= 1 << t.idx
-		t.loopSeenMask &^= 1 << t.idx
-		t.n++
 		t.t0, t.off0 = now, off
 	}
 }
 
-// grow is on_send_update's window rule; it returns the new window.
-func (s *Session) tuneGrow(t *tuner, window, maxWindow, allowance uint64) uint64 {
-	if t == nil {
-		return window
-	}
-	s.refreshEvidence(t)
-	fresh := t.fresh
-	t.fresh = false
-	if t.n == 0 || s.tn.paused || s.underPressure() || s.conn.buffered >= s.bufferCap() {
-		return window
-	}
-	var r float64
-	for _, x := range t.rates {
-		r = max(r, x)
-	}
+// tuneHorizon is the time of arrivals that the scope's window should hold.
+func (s *Session) tuneHorizon(t *tuner) Duration {
 	base, _ := s.tuneBaseRTT(t)
-	target := r * float64(max(s.cfg.LatencyBudget, MulD(base, tuneK))) / 1e9
-	t.fresh = fresh
-	proposal := t.proposal(base, r, window)
-	t.fresh = false
-	ceiling := min(2*window, allowance)
+	return max(s.cfg.LatencyBudget, MulD(base, tuneK))
+}
+
+// tuneGrow is on_update's window rule: the new window, and whether it is a
+// trial.
+func (s *Session) tuneGrow(t *tuner, window, maxWindow uint64) (uint64, bool) {
+	if s.tn.paused || s.underPressure() || s.conn.buffered >= s.bufferCap() {
+		return window, false
+	}
+	ceiling := 2 * window
 	if maxWindow != 0 {
 		ceiling = min(ceiling, maxWindow)
 	}
-	goal := max(target, proposal)
-	if goal <= float64(window) || ceiling <= window {
-		return window
+	if ceiling <= window {
+		return window, false
 	}
-	if goal < float64(ceiling) {
-		ceiling = uint64(goal)
+	horizon := s.tuneHorizon(t)
+	target := max(t.rates[0], t.rates[1], t.rates[2], t.rates[3]) * float64(horizon) / 1e9
+	switch {
+	case target >= float64(ceiling):
+		return ceiling, false
+	case t.delivery.ready(horizon):
+		return ceiling, true
 	}
-	if ceiling > window {
-		t.trial = target < float64(ceiling)
-		if t != s.conn.tune {
-			t.grew(ceiling, t.trial, s.now)
-		}
-	}
-	return max(window, ceiling)
+	return max(window, uint64(target)), false
 }
 
-// Freeze eligibility and exhaustion independently at the credit write.
-func (t *tuner) sent(s *Session, oldLimit, limit uint64, now Time, exhausted, blocked bool) {
-	if limit <= oldLimit || limit <= t.advertised {
-		return
+// outOfCredit records that the sender used all of limit in the scope.
+func (t *tuner) outOfCredit(limit uint64) {
+	if t != nil {
+		t.delivery.outOfCredit(limit)
 	}
-	t.generation++
-	t.advertised = limit
-	if n := len(t.pend); n == cap(t.pend) && !observationRoom(s, &t.pend, max(1, 2*n)) {
-		// The credit is already on the wire. Do not infer a fresh
-		// blocked interval by crossing a missing generation.
-		t.invalidate()
-		releaseObservations(s, &t.pend)
-		if t == s.conn.tune {
-			s.cancelProposal()
-		}
-		t.trial = false
-		return
+}
+
+// sent records an advertised limit that raised old.
+func (t *tuner) sent(old, limit uint64, exhausted bool) {
+	if exhausted {
+		t.outOfCredit(old)
 	}
-	t.pend = append(t.pend, tunePending{oldLimit: oldLimit, sentAt: now, blocked: blocked || exhausted, exhausted: exhausted, generation: t.generation, delivered: t.delivered})
+	if t.delivery.settling {
+		t.delivery.cut, t.delivery.settling = limit, false
+	}
 }
 
 // connAllowance settles turnover first and quotes the remaining growth.
@@ -367,9 +288,9 @@ func (s *Session) tuneData(st *Stream, n uint64, streamHigh, connHigh bool) {
 	}
 	if c.tune != nil {
 		s.tuneScopeData(c.tune, c.recv, n, c.win, connHigh)
-		if s.tn.proposal > c.win && c.tune.trial && (!c.tune.started || c.tune.n-c.tune.crossed >= len(c.tune.rates) || c.tune.fresh) {
-			s.cancelProposal()
-		}
+	}
+	if s.growthStale() {
+		s.cancelGrowth()
 	}
 	cp := s.bufferCap()
 	switch {
@@ -397,21 +318,39 @@ func (s *Session) tuneStreamUpdate(st *Stream) {
 	if x := st.ext; x != nil && x.initWin != 0 {
 		maxW = x.maxWin
 	}
-	s.settleHeld()
-	allowance := s.conn.funded
-	if s.cfg.receiveHold == 0 {
-		allowance = s.connAllowance()
-	}
-	w := s.tuneGrow(r.tune, r.window, maxW, allowance)
-	if w > r.window {
+	s.refreshEvidence(r.tune)
+	if w := r.tune.delivery.revert(r.readOff, r.window); w != r.window {
 		s.localWindowChanged(st, r.window, w)
 		r.window = w
-		// The session window follows: at least 1.5 x the stream window.
-		cw := min(2*s.conn.win, w+w/2)
-		if s.cfg.ConnWindowCap > 0 {
-			cw = min64(cw, s.cfg.ConnWindowCap)
-		}
-		s.growConnWindow(cw)
+	}
+	w, trial := s.tuneGrow(r.tune, r.window, maxW)
+	if w == r.window {
+		return
+	}
+	// The session window goes first, to at least 1.5 x the stream window:
+	// it backs what the stream may take.
+	cw := min(2*s.conn.win, w+w/2)
+	if s.cfg.ConnWindowCap > 0 {
+		cw = min64(cw, s.cfg.ConnWindowCap)
+	}
+	var owner *tuner
+	if trial {
+		owner = r.tune
+	}
+	// While the session tries a larger window itself, that one has to do.
+	if t := s.conn.tune; !trial || t == nil || !t.delivery.validating {
+		s.growConnWindow(cw, owner)
+	}
+	s.settleHeld()
+	if s.cfg.receiveHold == 0 {
+		w = min(w, s.conn.win)
+	} else {
+		w = min(w, s.conn.funded)
+	}
+	if w > r.window {
+		r.tune.delivery.grew(r.window, w, trial)
+		s.localWindowChanged(st, r.window, w)
+		r.window = w
 	}
 }
 
@@ -421,13 +360,25 @@ func (s *Session) tuneConnUpdate() {
 	if c.tune == nil {
 		return
 	}
-	s.growConnWindow(s.tuneGrow(c.tune, c.win, s.cfg.ConnWindowCap, ^uint64(0)))
+	s.refreshEvidence(c.tune)
+	if w := c.tune.delivery.revert(c.rel, c.win); w != c.win {
+		// What the application or the budget was asked for counted from the
+		// larger window.
+		s.cancelGrowth()
+		c.win = w
+	}
+	w, trial := s.tuneGrow(c.tune, c.win, s.cfg.ConnWindowCap)
+	var owner *tuner
+	if trial {
+		owner = c.tune
+	}
+	s.growConnWindow(w, owner)
 }
 
 // growConnWindow raises the session window to w, or proposes it to the
 // application's predicate (allow_connection_window_increase), which runs
 // outside every lock; its answer applies if the proposal is still current.
-func (s *Session) growConnWindow(w uint64) {
+func (s *Session) growConnWindow(w uint64, owner *tuner) {
 	c := &s.conn
 	// Take complete automatic steps only. Truncating each target to
 	// the last free position would leave no slack for a second record
@@ -440,10 +391,11 @@ func (s *Session) growConnWindow(w uint64) {
 			if s.tn.asking {
 				s.tn.obsolete = true
 			}
-			s.tn.proposal = w
+			s.tn.proposal, s.tn.owner = w, owner
 		}
 		return
 	}
+	s.tn.owner = owner
 	s.applyConnWindow(w)
 }
 
@@ -483,6 +435,10 @@ func (s *Session) applyConnWindow(w uint64) {
 	if w <= c.win || s.state >= StateClosing {
 		return
 	}
+	if s.growthStale() {
+		s.cancelGrowth()
+		return
+	}
 	s.settleHeld()
 	if s.underPressure() {
 		s.reclaimReceiveWindow()
@@ -504,10 +460,10 @@ func (s *Session) applyConnWindow(w uint64) {
 		w = min(w, c.funded)
 	}
 	if w > c.win {
-		c.win = w
 		if t := c.tune; t != nil {
-			t.grew(w, t.trial, s.now)
+			t.delivery.grew(c.win, w, s.tn.owner != nil)
 		}
+		c.win = w
 	}
 	s.connCreditChanged()
 }
@@ -522,7 +478,7 @@ func (s *Session) reclaimReceiveWindow() {
 	c := &s.conn
 	if b.Pressure() {
 		if c.tune != nil {
-			c.tune.invalidate()
+			c.tune.delivery.reset()
 		}
 		// Reclaim the shortfall to the hysteresis exit, once against the
 		// funded amount. Outstanding grants remain backed until consumed.
@@ -534,12 +490,11 @@ func (s *Session) reclaimReceiveWindow() {
 			retire := (excess + receiveCreditCost - 1) / receiveCreditCost
 			c.win = min(c.win, max(s.initConnWin, c.funded-min(c.funded, retire)))
 		}
-		c.growWait.Cancel()
-		c.growTo, c.growWait = 0, nil
-		s.cancelProposal()
+		s.cancelGrowth()
 	}
-	if c.funded > c.win && c.buffered == 0 && c.rx.queued == 0 {
-		keep := max(c.win, c.adv-min(c.adv, c.settled))
+	if c.funded > c.win {
+		// Buffered bytes that released their credit carry their own backing.
+		keep := max(c.win, c.adv-min(c.adv, c.settled+(c.buffered-c.held)))
 		if keep < c.funded {
 			s.shrinkReceive(c.funded - keep)
 			c.funded = keep

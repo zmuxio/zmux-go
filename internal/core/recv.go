@@ -662,7 +662,7 @@ func (s *Session) maybeDiscard(st *Stream) {
 		return
 	}
 	st.discarded = true
-	s.releaseTuner(&st.rcv.tune)
+	s.dropTuner(&st.rcv)
 	st.releaseIndex()
 	st.cnt.received = st.receivedBytes()
 	st.rcv.arrived.freeIndex()
@@ -753,7 +753,7 @@ func (s *Session) failAllStreams() {
 
 // releaseAll drops every buffer of the session (CLOSED).
 func (s *Session) releaseAll() {
-	s.releaseTuner(&s.conn.tune)
+	s.conn.tune = nil
 	s.closePacketQueues()
 	s.closeDatagramSends()
 	s.closeDatagramReceives()
@@ -764,7 +764,7 @@ func (s *Session) releaseAll() {
 		st.rcv.drainWait = false
 		st.notifyDirections(false, false)
 		s.endStreamDgrams(st)
-		s.releaseTuner(&st.rcv.tune)
+		s.dropTuner(&st.rcv)
 		if st.hasR {
 			st.cnt.received = st.receivedBytes()
 			st.rcv.arrived.freeIndex()

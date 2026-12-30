@@ -29,8 +29,8 @@ func TestLateAckSamplesOnlyStalePipes(t *testing.T) {
 
 	first := Time(200 * Millisecond)
 	ack(Time(100*Millisecond), first, late)
-	if p.rtt().latestAt != first || !p.rtt().has || !s.tn.loopMin.has {
-		t.Fatalf("first late entry gave no sample: rttAt %d, has %v, tune %v", p.rtt().latestAt, p.rtt().has, s.tn.loopMin.has)
+	if p.rtt().latestAt != first || !p.rtt().has || !s.tn.independent.has {
+		t.Fatalf("first late entry gave no sample: rttAt %d, has %v, tune %v", p.rtt().latestAt, p.rtt().has, s.tn.independent.has)
 	}
 
 	soon := first.Add(500 * Millisecond)

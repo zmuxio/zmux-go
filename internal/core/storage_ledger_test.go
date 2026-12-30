@@ -139,34 +139,6 @@ func TestBudgetObservationLifetimes(t *testing.T) {
 	}
 }
 
-func TestBudgetPendingCredit(t *testing.T) {
-	const unit = uint64(unsafe.Sizeof(tunePending{}))
-	s := capacitySession()
-	b := NewBudget(3 * unit)
-	s.cfg.Budget = b
-	u := new(tuner)
-	s.conn.tune = u
-	u.sent(s, 0, 1, 0, true, false)
-	if b.Used() != unit || s.Memory().LiveUniqueBacking != unit {
-		t.Fatal("first credit")
-	}
-	u.sent(s, 1, 2, 1, true, false)
-	if b.Used() != 0 || u.pend != nil || u.advertised != 2 || u.barrier != 2 || b.Pressure() {
-		t.Fatal("lost credit or stale observation")
-	}
-	u.sent(s, 2, 3, 2, true, false)
-	s.pathChange()
-	s.refreshEvidence(u)
-	if b.Used() != 0 {
-		t.Fatal("path changed")
-	}
-	u.sent(s, 3, 4, 3, true, false)
-	s.finishClose()
-	if b.Used() != 0 {
-		t.Fatal("close")
-	}
-}
-
 func TestReceivePieceSparePaid(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Budget = NewBudget(8 << 20)
