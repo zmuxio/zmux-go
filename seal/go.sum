@@ -1,8 +1,8 @@
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
-github.com/djylb/lifecycle v0.0.0-20261226232457-ae5f727f046b h1:Lc6VEijzRFZ4MYwQLdxatgAnKGOWdduXJwiVP/3V3JE=
-github.com/djylb/lifecycle v0.0.0-20261226232457-ae5f727f046b/go.mod h1:wNqR12e2VROb+pRVNJUsL3xUxg24/r0xblyHpfpmHW0=
-github.com/djylb/netx v0.0.0-20261226232130-18733d09a3cb h1:l9nNeReChveAfCKbkdTCBluYl4L2FWnMEXTWQ2HVQos=
-github.com/djylb/netx v0.0.0-20261226232130-18733d09a3cb/go.mod h1:S/lZqoPGbYJZJhvNPH6nW0GdVWuhLSG2fG3QNWMheSU=
+github.com/djylb/lifecycle v0.0.0-20270102171805-49e4326a2a23 h1:+P4IgD3ol+zcEohLIvP3UaAQaCjoM/0zL9OmzFAIUAY=
+github.com/djylb/lifecycle v0.0.0-20270102171805-49e4326a2a23/go.mod h1:Qs8zSvUSAoo5DTFYv2j1RfV0CHQO+UX1yz5o0OxCFJg=
+github.com/djylb/netx v0.0.0-20270102171850-eac7cae8b701 h1:lMHGszbd9k8QZSz99V/29pK6LQrHA2uALMVc5YMjpCQ=
+github.com/djylb/netx v0.0.0-20270102171850-eac7cae8b701/go.mod h1:JoHWP2sC0cZ2yTh3Mb23wQICW94pZhnJySimrjjIHMM=
 github.com/djylb/timeshim v0.0.0-20261226232457-5156a130fac1 h1:sS7B6AJjLQahHBVKCKexKAgM3NzXwtvU7YA2uidnVpU=
 github.com/djylb/timeshim v0.0.0-20261226232457-5156a130fac1/go.mod h1:j7cDAWjZ1mtzrSZo+g7lGl66eP83TSPR9iei3Wtz75Q=
 github.com/flynn/noise v1.1.0 h1:KjPQoQCEFdZDiP03phOvGi11+SVVhBG2wOWAorLsstg=
@@ -18,8 +18,8 @@ github.com/pkg/diff v0.0.0-20210226163009-20ebb0f2a09e/go.mod h1:pJLUxLENpZxwdsK
 github.com/rogpeppe/go-internal v1.9.0/go.mod h1:WtVeX8xhTBvf0smdhujwtBcq4Qrzq/fJaraNFVN+nFs=
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
 github.com/rogpeppe/go-internal v1.16.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
-github.com/zmuxio/zmux-go v1.6.25 h1:9SaVARGwpw5yXx/Fovvvw3eOLCwppiT+HUuQsodM9NU=
-github.com/zmuxio/zmux-go v1.6.25/go.mod h1:SisWpUizYpQim8HfNioeL82E4cFaPow0AaORH0bZkTU=
+github.com/zmuxio/zmux-go v1.7.0 h1:KWxJ5XiztVjwxl32PdfVmYEnpnOnuIUg0oo4BoCVF9I=
+github.com/zmuxio/zmux-go v1.7.0/go.mod h1:N/nI6ZklmsUbbB9nC5QisL02n8BTR4kVB4soS9nuuC4=
 golang.org/x/crypto v0.0.0-20210322153248-0c34fe9e7dc2/go.mod h1:T9bdIzuCu7OtxOm1hfPfRQxPLYneinmdGuTeoZ9dtd4=
 golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
 golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=
