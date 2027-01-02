@@ -246,6 +246,7 @@ func TestSweep(t *testing.T) {
 // Traffic that a transfer over fresh pipes does not show: earlier traffic,
 // many small streams, the end of a stream, a drop to a fraction.
 func TestBindingScenarios(t *testing.T) {
+	skipUnderRace(t)
 	const kib, mib, ms = 1 << 10, 1 << 20, Millisecond
 	fast := steadyRate(8 * mib)
 	slows := func(to float64) func(Duration) float64 { return dropRate(300*ms, 8*mib, to) }

@@ -788,6 +788,7 @@ func TestAckSimSparseRecordRTT(t *testing.T) {
 // moved R_p off 1 MB/s and the transfer ran at in-flight cap over an RTT
 // stretched by the reverse queue).
 func TestAckSimHeldTurnsKeepSamples(t *testing.T) {
+	skipUnderRace(t)
 	t.Parallel()
 	sc := simCfg{framing: FramingRecords, maxRecord: 65525, rate: 50e6, rtt: 200 * Millisecond, dur: 20 * Second,
 		bidi: true, multipath: true, claim: true}

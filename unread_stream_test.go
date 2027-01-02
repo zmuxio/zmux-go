@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/zmuxio/zmux-go/internal/israce"
 )
 
 // settled is longer than any retransmission, probe or credit exchange of
@@ -96,6 +98,9 @@ func TestUnreadStreamLeavesWorkspace(t *testing.T) {
 		for j, w := range unreadWriters {
 			if c.streams == 1 && (i+j)%2 != 0 {
 				continue
+			}
+			if israce.On && (i+j)%5 != 0 {
+				continue // a sample; all run without the race detector
 			}
 			synctest.Test(t, func(t *testing.T) {
 				b := NewMemoryBudget(-1)

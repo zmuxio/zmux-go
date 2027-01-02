@@ -190,6 +190,7 @@ func randomTuneRun(t *testing.T, seed uint64, ramp *rampReceiver) float64 {
 // slower, but the fifth percentile stays above that of a window that doubles,
 // which is the pace of a sender's own slow start (RFC 9002).
 func TestTuneRandom(t *testing.T) {
+	skipUnderRace(t)
 	const runs = 768
 	var tuned, triples, doubles [runs]float64
 	var sum, want float64

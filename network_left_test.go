@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/djylb/netx"
+	"github.com/zmuxio/zmux-go/internal/israce"
 )
 
 // leftEnv is a session with one pipe over a path with the given round trip.
@@ -126,6 +127,9 @@ func TestNetworkChangedResendsInTime(t *testing.T) {
 // A former network that still carries keeps its pipe, and the report has
 // little sent again that a new pipe alone has not.
 func TestNetworkChangedKeepsWorkingPipe(t *testing.T) {
+	if israce.On {
+		t.Skip("a long simulation: runs without the race detector")
+	}
 	for _, rtt := range []time.Duration{20 * time.Millisecond, 80 * time.Millisecond, 300 * time.Millisecond} {
 		for _, bulk := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%v/bulk=%t", rtt, bulk), func(t *testing.T) {

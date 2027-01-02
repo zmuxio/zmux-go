@@ -50,6 +50,7 @@ func (w *rateWatch) delivered(d Duration) float64 {
 // A transfer has a rate for the cache although its own limiter holds it back
 // or a download keeps the queue of its bottleneck from emptying.
 func TestDeliveryRateOnSharedLink(t *testing.T) {
+	skipUnderRace(t)
 	const rate = 2.5e6
 	for _, cross := range []bool{false, true} {
 		for _, counts := range []bool{true, false} {
@@ -110,6 +111,7 @@ func TestDeliveryRateOnSharedLink(t *testing.T) {
 // that fill the old windows have passed at the new rate, and a window that
 // started before them has closed.
 func TestDeliveryRateAfterSlowdown(t *testing.T) {
+	skipUnderRace(t)
 	const rate = 2.5e6
 	for _, cross := range []bool{false, true} {
 		for _, counts := range []bool{true, false} {
