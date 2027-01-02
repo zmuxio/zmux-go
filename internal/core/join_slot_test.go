@@ -42,7 +42,7 @@ func startSlotJoin(t *testing.T, m *cwSim, mode join.Mode, refuse bool, named ..
 		t.Fatal(err)
 	}
 	pj, status := b.OpenHello(h, m.info.Framing, binding)
-	if status != JoinAccepted {
+	if pj == nil || status != JoinAccepted {
 		t.Fatal(status)
 	}
 	if len(named) > 0 {
