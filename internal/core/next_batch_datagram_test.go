@@ -186,7 +186,7 @@ func TestNextBatchE3FailedPathReleasesDatagramBudget(t *testing.T) {
 	s, first, second := queueDatagramReplica(t)
 	out, _ := s.PollChannel(first.id, first.chUse, nil, s.now)
 	s.ChannelDone(out, s.now)
-	if len(out) != 1 || len(second.datagramCopies) != 1 || s.dg.copyBytes == 0 {
+	if len(out) != 1 || second.datagramCopies.n != 1 || s.dg.copyBytes == 0 {
 		t.Fatal("the second path did not reserve a queued replica")
 	}
 	s.failPipe(second, wire.PipeFailed, errors.New("carrier closed"))

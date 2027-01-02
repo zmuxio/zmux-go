@@ -27,7 +27,7 @@ func TestClassifiedReaderUsesNetBudget(t *testing.T) {
 						extra = receiveFlightSize(nil)
 					}
 					b.SetLimit(b.Used() + extra)
-					before := e.server.Stats().Memory.CarrierCommitted
+					before := e.server.Diagnostics().Memory.CarrierCommitted
 					x, y := net.Pipe()
 					defer func() { _ = x.Close() }()
 					done := make(chan error, 1)
@@ -49,7 +49,7 @@ func TestClassifiedReaderUsesNetBudget(t *testing.T) {
 						t.Fatalf("send %v, setup %v, stats %+v", err, setup, e.lst.Stats())
 					}
 					synctest.Wait()
-					after := e.server.Stats().Memory.CarrierCommitted
+					after := e.server.Diagnostics().Memory.CarrierCommitted
 					if after != before+uint64(receiveFlightSize(y)) || b.Used() > b.Limit() || e.lst.Stats().Joins != 1 {
 						t.Errorf("carrier bytes %d -> %d, used %d of %d, stats %+v", before, after, b.Used(), b.Limit(), e.lst.Stats())
 					}

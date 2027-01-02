@@ -189,6 +189,7 @@ type exReqState struct {
 	cancel   context.CancelFunc
 	backoff  time.Duration
 	inflight bool
+	partial  bool // UP closed below its target
 }
 
 type exUp struct {
@@ -376,6 +377,7 @@ func (c *exClient) sealLocked(now time.Time) {
 	u := &exUp{seq: c.upSeq, fin: c.wclosed}
 	u.backoff = c.p.backoff.Min
 	if c.openLen > 0 {
+		u.partial = c.openLen < c.openLimit
 		u.buf, u.data = c.open, c.open.b[:c.openLen]
 		c.open, c.openLen = nil, 0
 	}
@@ -634,7 +636,11 @@ func (c *exClient) applyLocked(a *exAttempt, r exResult, now time.Time) {
 		return
 	}
 	if a.kind == exKindUp && r.flags != exFlagBusy && st.retryAt.IsZero() {
-		c.sizing.delivered(len(a.data), c.upLimit, c.p.upPiece, st.since, now)
+		if st.partial {
+			c.sizing.partial(st.since, now)
+		} else {
+			c.sizing.delivered(len(a.data), c.upLimit, c.p.upPiece, st.since, now)
+		}
 	}
 	st.since = time.Time{}
 	if r.flags == exFlagBusy {
@@ -828,7 +834,7 @@ func (*exClientWriter) BoundsUnsent() bool { return true }
 func (w *exClientWriter) Write(p []byte) (int, error) {
 	c := w.c
 	c.mu.Lock()
-	c.sizing.largestWrite = max(c.sizing.largestWrite, len(p))
+	c.sizing.offered(len(p))
 	defer c.mu.Unlock()
 	total := 0
 	for len(p) > 0 {

@@ -22,6 +22,8 @@ import (
 const (
 	// DefaultKeepAlivePeriod is the default Liveness.KeepAlivePeriod.
 	DefaultKeepAlivePeriod = time.Duration(core.DefaultKeepAlive)
+	// DefaultMaxPreamble is the default Config.MaxPreamble.
+	DefaultMaxPreamble = core.DefaultPreamble
 	// DefaultMaxIdleTimeout is the default Config.Timeouts.MaxIdleTimeout.
 	DefaultMaxIdleTimeout = time.Duration(core.DefaultIdleTimeout)
 	// DefaultProbeJitter is the default Liveness.ProbeJitter.
@@ -39,9 +41,9 @@ const (
 	// DefaultJoinTimeout is the default Config.Timeouts.JoinTimeout and
 	// ListenerLimits.PendingJoinTimeout.
 	DefaultJoinTimeout = time.Duration(core.DefaultHandshakeTimeout)
-	// MaxJoinTimeout is the longest Config.Timeouts.JoinTimeout,
-	// ListenerLimits.PendingJoinTimeout, ChangeRequest.Timeout and
-	// ControllerLimits.AttemptTimeout. An endpoint keeps accepting the previous
+	// MaxJoinTimeout is the longest a join may take from its first message,
+	// and so the longest Config.Timeouts.JoinTimeout and
+	// ListenerLimits.PendingJoinTimeout. An endpoint keeps accepting the previous
 	// epoch for three of these after it moves to a new one, so a join that
 	// started on the old epoch can still finish.
 	MaxJoinTimeout = time.Duration(core.MaxJoinDeadline)
@@ -94,6 +96,11 @@ type Config struct {
 	// none; otherwise at most MaxStreamCredit. A finite memory
 	// budget grants them in funded batches.
 	MaxIncomingUniStreams int64
+	// MaxPreamble is the largest preamble (open info and TLVs, encoded)
+	// accepted on a stream the peer opens, which the peer learns in the
+	// handshake. Zero is DefaultMaxPreamble (4096); the maximum is 8160.
+	// A smaller initial stream receive window lowers it to that window.
+	MaxPreamble int
 	// EnableDatagrams announces max_datagram_frame_size for incoming datagrams.
 	EnableDatagrams bool
 	Scheduling      Scheduling
@@ -109,11 +116,6 @@ type Config struct {
 
 // Scheduling controls stream placement and path monitoring.
 type Scheduling struct {
-	// RTTEvidenceValidity and MinRTTEvidenceValidity are the lifetimes of
-	// current and minimum protocol RTT evidence. Zero uses 30 s and 300 s
-	// respectively. Negative durations are invalid.
-	RTTEvidenceValidity    time.Duration
-	MinRTTEvidenceValidity time.Duration
 	// QueueDelayWindow is the sliding ACK Time window. Zero uses 30 s.
 	// Negative durations are invalid.
 	QueueDelayWindow time.Duration
@@ -157,13 +159,11 @@ type DatagramConfig struct {
 	Limiter DatagramLimiter
 	// Defaults are the outgoing session defaults for each Flow.
 	Defaults DatagramSendOptions
-	// SendQueue, ReceiveQueue, StreamQueue (per
-	// stream) and ReceiveBytes size the datagram queues. Zero is
-	// 64, 128, 32 and 1 MiB (an empty queue would drop every datagram). A
-	// negative StreamQueue sets no per-stream count, leaving the
-	// session bounds; a negative value of the others is invalid.
-	// ReceiveBytes bounds payload across the session queue, all
-	// streams, unopened streams and datagrams awaiting a limiter decision.
+	// SendQueue, ReceiveQueue and StreamQueue (per stream) add a bound on
+	// the number of datagrams to the byte bounds below. Zero or a negative
+	// value sets no count, so that bursts of small packets are limited by
+	// the memory they take. To keep a given number of datagrams, set the
+	// count here and leave the bytes at their default.
 	// SendQueue counts queued originals, committed unsent capsules,
 	// pending copies and unsettled native submissions. The eviction rules
 	// for SendBytes also apply to the count. StreamQueue
@@ -172,34 +172,45 @@ type DatagramConfig struct {
 	// FrameSize caps the encoded incoming DATAGRAM frame. Zero
 	// uses the default. It applies when EnableDatagrams is set.
 	FrameSize int
-	// DedupWindow is the receive deduplication window. Zero selects 1024.
+	// DedupWindow is the receive deduplication window in datagrams. Zero
+	// follows the datagrams received during the last seconds, within the
+	// memory budget. A positive value of at least 64 fixes the window. While
+	// the memory budget refuses that width, the window is narrower.
 	DedupWindow int
 	// CopyLimit caps the total sends of an original datagram, including
-	// replicas. Zero uses the configured default of two. One disables replicas.
+	// replicas. Zero sets no cap. One disables replicas.
 	CopyLimit int
-	// CopyBudgetPercent sets the outgoing discretionary replica budget rate.
-	// The default is 20. Explicit zero disables extra copies.
+	// CopyBudgetPercent limits the copies that DatagramAdaptive and stream
+	// redundancy decide on, as a share of the outgoing payload. The default
+	// is 20. Explicit zero disables them. DatagramDuplicate is a request by
+	// the application and takes nothing from this budget.
 	CopyBudgetPercent Change[int]
 	ReceiveQueue      int
 	StreamQueue       int
-	ReceiveBytes      int64
-	// SendBytes limits payload across session and stream queues,
+	// ReceiveBytes bounds the session queue, all streams, unopened
+	// streams and datagrams awaiting a limiter decision. Every datagram
+	// takes its payload plus a fixed overhead of a few hundred bytes, here
+	// and in SendBytes and StreamReceiveBytes. Zero is 1 MiB.
+	ReceiveBytes int64
+	// SendBytes limits the memory of session and stream queues, payload and
+	// the overhead described at ReceiveBytes,
 	// including unsent capsules, pending replicas and native submissions.
 	// The oldest eligible originals leave first. When protected entries
 	// prevent admission, ordinary datagrams are refused without eviction.
 	// Packet streams instead evict all eligible entries and keep the new
 	// packet even if protected entries put the session over its limits.
 	// An oversized datagram may occupy the queue alone. Replicas never
-	// displace originals. Zero selects 1 MiB. Negative values are invalid.
+	// displace originals, and waiting ones leave first.
+	// Zero selects 1 MiB. Negative values are invalid.
 	SendBytes int64
-	// StreamReceiveBytes bounds the payload bytes each stream holds per
-	// direction: its received datagram queue, and on the send side its
+	// StreamReceiveBytes bounds the memory each stream holds per
+	// direction, payload and the overhead described at ReceiveBytes: its received datagram queue, and on the send side its
 	// queued and in-flight datagrams together with its PacketStream
 	// capsules not yet written. A packet that would exceed it drops the
 	// oldest droppable entries until it fits, each counted as dropped; a
 	// single packet larger than it is kept alone. Zero is
 	// DefaultDatagramStreamBytes (512 KiB); a negative value is unlimited,
-	// leaving the counts and the session limits as the bounds.
+	// leaving the session limits as the bounds.
 	StreamReceiveBytes int64
 	// QueueDelay is the target queueing delay of every datagram
 	// queue (the send queue, the session receive queue and each stream's):
@@ -275,7 +286,7 @@ type Hooks struct {
 	// context: 0 selects 10 s, negative is unbounded.
 	BeforeActiveTimeout time.Duration
 	// Tracer receives session events on a goroutine of its own, through a
-	// backlog of 256 events per session that is not configurable.
+	// backlog of Tracer.Backlog events per session.
 	Tracer *Tracer
 	// Logger receives what the application would otherwise not see: a
 	// warning when the last pipe of a direction is removed while streams
@@ -318,7 +329,10 @@ type MultipathConfig struct {
 	// (a fraction of a millisecond is rounded up). Zero is no resume; a
 	// negative value is invalid. Resume needs a secret source (PipeAuth),
 	// and a server session a Listener. The client can restore coverage with
-	// a session controller or an explicit capacity change.
+	// a session controller or an explicit capacity change. The
+	// controller dials as soon as the last pipe does not answer. That pipe
+	// stays until the new one delivers, or for Liveness.DeadTimeout. The
+	// grace period begins once the last pipe is gone.
 	ResumeTimeout time.Duration
 	// JoinEarlyHello is the size of a Hello's first batch in bytes: 0 takes
 	// 8 KiB; a negative value sends no first batch. Larger batches outgrow
@@ -328,9 +342,13 @@ type MultipathConfig struct {
 	SteadyAttachments int
 	// JoinHeadroom defaults to eight. A pointer to zero disables headroom.
 	JoinHeadroom *int
-	// LocalCarriers defaults to twice the initial attachment envelope.
+	// LocalCarriers defaults to twice the attachment limit, or twice
+	// the unretired attachments of both ends while they exceed it.
 	LocalCarriers int
-	// PendingPeerJoins defaults to four.
+	// PendingPeerJoins bounds the peer's Joins that wait for confirmation,
+	// and the AuthorizeJoin calls in progress; a further Join waits for a
+	// call to end within its join timeout. It defaults to
+	// SteadyAttachments + JoinHeadroom, at least four.
 	PendingPeerJoins int
 	StabilityPolicy  StabilityPolicy
 	AuthorizeJoin    JoinAuthorizer
@@ -386,8 +404,8 @@ type Windows struct {
 	// bytes. Zero is automatic: a 64 MiB floor that grows within the memory
 	// budget; a negative value is invalid.
 	MaxStreamReceiveWindow int64
-	// LatencyBudget is the B of window auto-tuning. Zero is 100 us (tuning
-	// needs a positive budget); a negative value is invalid.
+	// LatencyBudget is the queueing below the session that the sender's
+	// limiter allows. Zero is 100 us; a negative value is invalid.
 	LatencyBudget time.Duration
 	// InitialConnectionReceiveWindow is the initial session window, in
 	// bytes. Zero is 1 MiB; a negative value is invalid.
@@ -454,7 +472,7 @@ type PipeAuth struct {
 	// after establishment with Conn.Security().SetJoinSecret, for example once it
 	// authenticated the peer over the session. Until then no join key
 	// exists: local joins fail with ErrJoinPending and the peer's
-	// joins are held (SessionStats.JoinPending) for at most
+	// joins are held (JoinDetails.WaitedForKeys) for at most
 	// JoinTimeout, then closed silently; a session that loses its
 	// pipes before the secret cannot resume. It combines with Exporter
 	// as a static PSK does, and the peer may have the same bytes as a
@@ -591,8 +609,12 @@ func (c *Config) coreConfig(role, transport core.Role) (core.Config, error) {
 	return cc, err
 }
 
-func configRange(path string, value, low, high any) error {
-	return fmt.Errorf("%s=%v: use a value in [%v, %v]: %w", path, value, low, high, ErrInvalidConfig)
+func configRange(path string, value, high any) error {
+	return fmt.Errorf("%s=%v: use a value in [0, %v]: %w", path, value, high, ErrInvalidConfig)
+}
+
+func configError(format string, args ...any) error {
+	return fmt.Errorf(format+": %w", append(args, ErrInvalidConfig)...)
 }
 
 func configNonnegative(path string, value any) error {
@@ -604,12 +626,6 @@ func configNonnegative(path string, value any) error {
 func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	cc := core.DefaultConfig()
 	cc.Role, cc.TransportRole = role, transport
-	if c.Scheduling.RTTEvidenceValidity != 0 {
-		cc.RTTEvidenceValidity = core.Duration(c.Scheduling.RTTEvidenceValidity)
-	}
-	if c.Scheduling.MinRTTEvidenceValidity != 0 {
-		cc.MinRTTEvidenceValidity = core.Duration(c.Scheduling.MinRTTEvidenceValidity)
-	}
 	cc.PathAdvice = c.Hooks.Tracer != nil && c.Hooks.Tracer.Event != nil
 	cc.TraceStreams = c.Hooks.Tracer != nil && c.Hooks.Tracer.Event != nil && c.Hooks.Tracer.StreamEvents
 	l := &cc.Local
@@ -618,12 +634,6 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	}
 	p := &c.Scheduling
 	cc.QueueDelayWindow = core.Duration(p.QueueDelayWindow)
-	if c.Scheduling.RTTEvidenceValidity < 0 {
-		return cc, configNonnegative("Config.Scheduling.RTTEvidenceValidity", c.Scheduling.RTTEvidenceValidity)
-	}
-	if c.Scheduling.MinRTTEvidenceValidity < 0 {
-		return cc, configNonnegative("Config.Scheduling.MinRTTEvidenceValidity", c.Scheduling.MinRTTEvidenceValidity)
-	}
 	if c.Scheduling.QueueDelayWindow < 0 {
 		return cc, configNonnegative("Config.Scheduling.QueueDelayWindow", c.Scheduling.QueueDelayWindow)
 	}
@@ -631,13 +641,13 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 		return cc, configNonnegative("Config.Windows.LatencyBudget", c.Windows.LatencyBudget)
 	}
 	if c.Windows.InitialStreamReceiveWindow < 0 || c.Windows.InitialStreamReceiveWindow > varint.MaxVarint {
-		return cc, configRange("Config.Windows.InitialStreamReceiveWindow", c.Windows.InitialStreamReceiveWindow, 0, int64(varint.MaxVarint))
+		return cc, configRange("Config.Windows.InitialStreamReceiveWindow", c.Windows.InitialStreamReceiveWindow, int64(varint.MaxVarint))
 	}
 	if c.Windows.MaxStreamReceiveWindow < 0 {
 		return cc, configNonnegative("Config.Windows.MaxStreamReceiveWindow", c.Windows.MaxStreamReceiveWindow)
 	}
 	if c.Windows.InitialConnectionReceiveWindow < 0 || c.Windows.InitialConnectionReceiveWindow > varint.MaxVarint {
-		return cc, configRange("Config.Windows.InitialConnectionReceiveWindow", c.Windows.InitialConnectionReceiveWindow, 0, int64(varint.MaxVarint))
+		return cc, configRange("Config.Windows.InitialConnectionReceiveWindow", c.Windows.InitialConnectionReceiveWindow, int64(varint.MaxVarint))
 	}
 	if c.Windows.MaxConnectionReceiveWindow < 0 {
 		return cc, configNonnegative("Config.Windows.MaxConnectionReceiveWindow", c.Windows.MaxConnectionReceiveWindow)
@@ -648,12 +658,6 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	if c.Windows.SendBuffer < 0 {
 		return cc, configNonnegative("Config.Windows.SendBuffer", c.Windows.SendBuffer)
 	}
-	if c.Datagram.SendQueue < 0 {
-		return cc, configNonnegative("Config.Datagram.SendQueue", c.Datagram.SendQueue)
-	}
-	if c.Datagram.ReceiveQueue < 0 {
-		return cc, configNonnegative("Config.Datagram.ReceiveQueue", c.Datagram.ReceiveQueue)
-	}
 	if c.Datagram.ReceiveBytes < 0 {
 		return cc, configNonnegative("Config.Datagram.ReceiveBytes", c.Datagram.ReceiveBytes)
 	}
@@ -661,22 +665,25 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 		return cc, configNonnegative("Config.Datagram.SendBytes", c.Datagram.SendBytes)
 	}
 	if c.Multipath.MaxLanes < 0 || uint64(c.Multipath.MaxLanes) > varint.MaxVarint {
-		return cc, configRange("Config.Multipath.MaxLanes", c.Multipath.MaxLanes, 0, int64(varint.MaxVarint))
+		return cc, configRange("Config.Multipath.MaxLanes", c.Multipath.MaxLanes, int64(varint.MaxVarint))
 	}
 	if c.Multipath.ResumeTimeout < 0 {
 		return cc, configNonnegative("Config.Multipath.ResumeTimeout", c.Multipath.ResumeTimeout)
 	}
 	if c.Timeouts.JoinTimeout < 0 || c.Timeouts.JoinTimeout > MaxJoinTimeout {
-		return cc, configRange("Config.Timeouts.JoinTimeout", c.Timeouts.JoinTimeout, 0, MaxJoinTimeout)
+		return cc, configRange("Config.Timeouts.JoinTimeout", c.Timeouts.JoinTimeout, MaxJoinTimeout)
 	}
 	if c.Scheduling.OverflowDelay < 0 {
 		return cc, configNonnegative("Config.Scheduling.OverflowDelay", c.Scheduling.OverflowDelay)
 	}
 	if c.Scheduling.SpreadChunk < 0 || c.Scheduling.SpreadChunk > math.MaxInt32 {
-		return cc, configRange("Config.Scheduling.SpreadChunk", c.Scheduling.SpreadChunk, 0, math.MaxInt32)
+		return cc, configRange("Config.Scheduling.SpreadChunk", c.Scheduling.SpreadChunk, math.MaxInt32)
 	}
 	if c.Runtime.Accounting.SourceLimit < 0 {
 		return cc, configNonnegative("Config.Runtime.Accounting.SourceLimit", c.Runtime.Accounting.SourceLimit)
+	}
+	if t := c.Hooks.Tracer; t != nil && t.Backlog < 0 {
+		return cc, configNonnegative("Config.Hooks.Tracer.Backlog", t.Backlog)
 	}
 	if !validScheduler(p.Scheduler) {
 		return cc, fmt.Errorf("%w: Config.Scheduling.Scheduler=%T, use nil or a scheduler constructor", ErrInvalidConfig, p.Scheduler)
@@ -739,11 +746,16 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	case c.MaxIncomingUniStreams > 0:
 		cc.StagedUni, l.MaxStreamsUni = false, uint64(c.MaxIncomingUniStreams)
 	}
-	// The preamble limit: 4096, or the initial stream window when smaller
-	// (at most the sender's own initial stream windows).
+	if c.MaxPreamble < 0 || c.MaxPreamble > wire.MaxPreambleSize {
+		return cc, configRange("Config.MaxPreamble", c.MaxPreamble, wire.MaxPreambleSize)
+	}
+	if c.MaxPreamble > 0 {
+		l.Preamble = uint64(c.MaxPreamble)
+	}
+	// The protocol wants at most the sender's own initial stream windows.
 	l.Preamble = min(l.Preamble, l.MaxStreamDataBidiRem, l.MaxStreamDataUni)
 	if c.Datagram.FrameSize < 0 || c.Datagram.FrameSize > wire.MaxRecordSize {
-		return cc, configRange("Config.Datagram.FrameSize", c.Datagram.FrameSize, 0, wire.MaxRecordSize)
+		return cc, configRange("Config.Datagram.FrameSize", c.Datagram.FrameSize, wire.MaxRecordSize)
 	}
 	if c.Datagram.FrameSize > 0 {
 		cc.DatagramFrameCap = uint64(c.Datagram.FrameSize)
@@ -752,13 +764,8 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 		l.Has |= wire.HasDatagram
 		l.MaxDatagramFrameSize = cc.DatagramFrameCap
 	}
-	setInt := func(dst *int, v int) {
-		if v > 0 {
-			*dst = v
-		}
-	}
-	if c.Datagram.DedupWindow != 0 && (c.Datagram.DedupWindow < 64 || c.Datagram.DedupWindow > 16384) {
-		return cc, fmt.Errorf("%w: Config.Datagram.DedupWindow=%d, use zero or [64, 16384]", ErrInvalidConfig, c.Datagram.DedupWindow)
+	if c.Datagram.DedupWindow != 0 && c.Datagram.DedupWindow < 64 {
+		return cc, fmt.Errorf("%w: Config.Datagram.DedupWindow=%d, use zero or at least 64", ErrInvalidConfig, c.Datagram.DedupWindow)
 	}
 	if err := c.Datagram.Defaults.validateAt("Config.Datagram.Defaults"); err != nil {
 		return cc, err
@@ -766,23 +773,17 @@ func (c *Config) coreSettings(role, transport core.Role) (core.Config, error) {
 	if c.Datagram.CopyLimit < 0 {
 		return cc, configNonnegative("Config.Datagram.CopyLimit", c.Datagram.CopyLimit)
 	}
-	if c.Datagram.CopyLimit > 0 {
-		cc.DatagramCopyLimit = c.Datagram.CopyLimit
-	}
+	cc.DatagramCopyLimit = c.Datagram.CopyLimit
 	if rate, set := c.Datagram.CopyBudgetPercent.get(); set {
 		if rate < 0 || rate > 100 {
-			return cc, configRange("Config.Datagram.CopyBudgetPercent", rate, 0, 100)
+			return cc, configRange("Config.Datagram.CopyBudgetPercent", rate, 100)
 		}
 		cc.ReplicaPercent = rate
 	}
-	setInt(&cc.DgramWindow, c.Datagram.DedupWindow)
-	setInt(&cc.DgramSendQ, c.Datagram.SendQueue)
-	setInt(&cc.DgramRecvQ, c.Datagram.ReceiveQueue)
-	if c.Datagram.StreamQueue < 0 {
-		cc.DgramStreamQ = -1 // no per-stream count
-	} else {
-		setInt(&cc.DgramStreamQ, c.Datagram.StreamQueue)
-	}
+	cc.DgramWindow = c.Datagram.DedupWindow
+	cc.DgramSendQ = max(0, c.Datagram.SendQueue)
+	cc.DgramRecvQ = max(0, c.Datagram.ReceiveQueue)
+	cc.DgramStreamQ = max(0, c.Datagram.StreamQueue)
 	if c.Datagram.ReceiveBytes > 0 {
 		cc.DgramRecvSize = uint64(c.Datagram.ReceiveBytes)
 	}

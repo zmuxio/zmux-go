@@ -1,6 +1,7 @@
 package zmux
 
 import (
+	"cmp"
 	"log/slog"
 	"math"
 	"slices"
@@ -14,9 +15,8 @@ import (
 
 // Tracer receives session events. Its functions
 // run serially and in order on a goroutine of the session, never under a
-// lock; the session never waits for them: each session has a backlog of
-// 256 events, fixed and not configurable, and an event that finds it full
-// is dropped and counted (the Tracer observes; an application that must not lose
+// lock; the session never waits for them: an event that finds the
+// session's Backlog full is dropped and counted (the Tracer observes; an application that must not lose
 // events reads NextEvent, whose queue never drops). Established, Dropped
 // and Closed take no room of the backlog and are never dropped. Wait and
 // Done do not wait for the Tracer (nor for Pick or
@@ -41,6 +41,9 @@ type Tracer struct {
 	// StreamEvents enables per-frame placement and receive-gap events in Event
 	// for multipath sessions. These events share the Tracer's drop accounting.
 	StreamEvents bool
+	// Backlog is how many events of a session may wait for the Tracer
+	// before further ones are dropped and counted. Zero is 256.
+	Backlog int
 }
 
 // Pick is a custom scheduling policy. It runs outside every
@@ -63,25 +66,42 @@ type PickRequest struct {
 	Urgency      Urgency
 }
 
-// PickPipe is a pipe as a custom policy sees it (values only).
+// PickPipe is a pipe as a custom scheduler sees it. Names and meanings are
+// those of PipeStats. A new pipe has no measurements yet: a scheduler that
+// never picks such a pipe never learns what it can do.
 type PickPipe struct {
-	PipeID    PipeID
-	SRTT      time.Duration
-	RTTVar    time.Duration
-	Rate      uint64 // delivery rate estimate, bytes per second
-	Unsent    uint64 // Q_p: handed to the carrier and not taken yet, plus its own unsent count where reported
-	InFlight  uint64
-	Priority  uint64
-	Weight    uint64
-	State     OutboundState
-	Writable  bool
-	Standby   bool
-	Saturated bool
-	Probation bool
-	Eligible  bool // under tier gating: the built-in policies choose among these
-	// ShapingActive: a Shaper is active on the pipe.
+	// The pipe.
+	PipeID PipeID
+	// PipeSend.State.
+	State OutboundState
+	// PipeRTT.Smoothed.
+	RTT Reading[time.Duration]
+	// PipeRTT.Variation.
+	RTTVariation Reading[time.Duration]
+	// PipeSend.Capacity.
+	Capacity Reading[uint64]
+	// PipeSend.BytesInFlight.
+	BytesInFlight uint64
+	// What already waits on this pipe in front of newly placed data: bytes
+	// being written and bytes queued in the carrier.
+	BytesAhead uint64
+	// Lower is preferred.
+	Priority uint64
+	// Share among pipes of equal Priority.
+	Weight uint64
+	// The built-in schedulers choose only among pipes where this is true.
+	AcceptsNewData bool
+	// The carrier takes bytes at this moment.
+	Writable bool
+	// The pipe is kept in reserve.
+	Standby bool
+	// The pipe must prove itself before it is used normally.
+	OnProbation bool
+	// All pipes of this priority are full.
+	TierSaturated bool
+	// A shaper is active on the pipe.
 	ShapingActive bool
-	// ShapingWeight is the weight the pipe's Shaper set; 0: none.
+	// The weight the shaper set.
 	ShapingWeight uint32
 }
 
@@ -102,8 +122,8 @@ type customPolicy struct{ p Pick }
 
 func (customPolicy) policy() core.Policy { return core.PolicyCustom }
 
-// traceBacklog is the tracer's backlog per session: the events waiting for
-// the Tracer, fixed. The established, dropped and closed calls take none of it.
+// traceBacklog is the default Tracer.Backlog. The established, dropped and
+// closed calls take none of it.
 const traceBacklog = 256
 
 // warnQueueMax bounds the warnings waiting for the Logger per session: a
@@ -124,7 +144,7 @@ type hooks struct {
 	log     *slog.Logger
 	warns   []string    // warnings for log, queued under the session lock
 	q       []traceItem // from qh: the calls waiting for the Tracer
-	logLost uint64      // warnings dropped at a full queue (SessionStats.LogLinesDropped)
+	logLost uint64      // warnings dropped at a full queue (SessionDiagnostics.LogLinesDropped)
 	qh      int
 	nev     int // the events among them: the backlog's fill
 	mu      sync.Mutex
@@ -215,7 +235,7 @@ func (h *hooks) trace(it traceItem) {
 	case it.est:
 		h.estQ = true
 		h.q = slices.Insert(h.q, h.qh, it)
-	case h.nev >= traceBacklog:
+	case h.nev >= cmp.Or(h.tr.Backlog, traceBacklog):
 		if n := len(h.q); n > h.qh && h.q[n-1].lost > 0 {
 			h.q[n-1].lost++
 		} else {
@@ -365,7 +385,23 @@ func (h *hooks) runPick() {
 	c := h.c
 	var req core.PickRequest
 	var ok bool
-	c.locked(func() { ok = c.s.TakePick(&req) })
+	type readings struct {
+		rtt, variation core.Reading[core.Duration]
+		capacity       core.Reading[float64]
+	}
+	var measured []readings // of req.Pipes
+	var now core.Time
+	c.locked(func() {
+		if ok = c.s.TakePick(&req); !ok {
+			return
+		}
+		now = c.clk.now()
+		measured = make([]readings, len(req.Pipes))
+		for i, p := range req.Pipes {
+			m := &measured[i]
+			m.rtt, m.variation, m.capacity = c.s.PickReadings(p.Pipe)
+		}
+	})
 	if !ok {
 		return
 	}
@@ -376,10 +412,11 @@ func (h *hooks) runPick() {
 	}
 	pipes := make([]PickPipe, len(req.Pipes))
 	for i, p := range req.Pipes {
-		pipes[i] = PickPipe{PipeID: PipeID(p.Pipe), State: OutboundState(p.State), SRTT: time.Duration(p.SRTT),
-			RTTVar: time.Duration(p.RTTVar), Rate: rateBytes(p.Rate), Unsent: p.Unsent, InFlight: p.InFlight,
-			Writable: p.Writable, Priority: p.Priority, Standby: p.Standby, Saturated: p.Saturated,
-			Probation: p.Probation, Eligible: p.Eligible, Weight: p.Weight,
+		m := &measured[i]
+		pipes[i] = PickPipe{PipeID: PipeID(p.Pipe), State: OutboundState(p.State), BytesAhead: p.Unsent, BytesInFlight: p.InFlight,
+			RTT: durationReading(c.clk, now, m.rtt), RTTVariation: durationReading(c.clk, now, m.variation), Capacity: rateReading(c.clk, now, m.capacity),
+			Writable: p.Writable, Priority: p.Priority, Standby: p.Standby, TierSaturated: p.Saturated,
+			OnProbation: p.Probation, AcceptsNewData: p.Eligible, Weight: p.Weight,
 			ShapingActive: p.Shaping, ShapingWeight: p.ShapingW}
 	}
 	out := make([]PickAnswer, len(reqs))

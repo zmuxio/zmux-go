@@ -92,7 +92,7 @@ func (a *budgetAllowance) replaceGrant(old, next, floor, credit, prepaid int64, 
 type logicalMemory struct {
 	preQueued, gapPinned                                          uint64
 	reserved, preFlight, flight, send, recv, outstanding, foreign uint64
-	entries, received, sending, capacity                          uint64
+	entries, received, sending                                    uint64
 }
 
 // SessionMemory is a detached cut. Capacity gauges can overlap each
@@ -104,8 +104,8 @@ type SessionMemory struct {
 	CoreCommitted, CarrierCommitted                                                        uint64
 	LiveUniqueBacking, UnfulfilledCreditReserve, MetadataReserve, UnspentProgressWorkspace uint64
 	ReservedUncommitted, PreambleInFlight, FlightBytes, Foreign                            uint64
-	Loaned, CarrierBacking, DatagramBacking, DatagramMetadata, ReceiveDescriptorCapacity   uint64
-	SendBuffered, Retained, RecvBuffered, OutstandingCredit                                uint64
+	Loaned, CarrierBacking, DatagramBacking, DatagramMetadata                              uint64
+	BytesUnsent, BytesRetained, BytesUnread, OutstandingCredit                             uint64
 	DatagramSendBytes, DatagramReceiveBytes, DatagramReceiveEntries                        uint64
 }
 
@@ -129,9 +129,8 @@ func (s *Session) logicalCut() logicalMemory {
 		v.flight, v.preFlight = s.mp.retained, s.mp.preFlight
 	}
 	if d := s.dg; d != nil {
-		v.entries, v.received = d.recvEntries, d.recvSize
+		v.entries, v.received = d.recvEntries, d.recvSize-min(d.recvSize, d.recvEntries*uint64(receiveEntryCost))
 		v.sending = uint64(d.sendBytes + d.copyBytes + d.nativeBytes + d.capsuleBytes)
-		v.capacity = s.descriptorCapacity() * uint64(receiveEntryCost)
 	}
 	return v
 }
@@ -176,7 +175,6 @@ func (s *Session) PublishMemory() {
 	t.entries += next.entries - old.entries
 	t.received += next.received - old.received
 	t.sending += next.sending - old.sending
-	t.capacity += next.capacity - old.capacity
 	*s.published = next
 	b.generation++
 	b.unlock()
@@ -207,8 +205,8 @@ func (r *reserveTotals) snapshot(generation, hi, lo uint64, v logicalMemory) Ses
 		CoreCommitted: n - min(n, r.carrier), CarrierCommitted: r.carrier,
 		LiveUniqueBacking: project(upper, live), UnfulfilledCreditReserve: r.credit, MetadataReserve: project(mh, ml), UnspentProgressWorkspace: r.workspace,
 		ReservedUncommitted: v.reserved, PreambleInFlight: v.preFlight, FlightBytes: v.flight, Foreign: v.foreign,
-		Loaned: r.loaned, CarrierBacking: r.carrier, DatagramBacking: r.datagram - min(r.datagram, metadata), DatagramMetadata: metadata + r.descriptor, ReceiveDescriptorCapacity: v.capacity,
-		SendBuffered: v.send, Retained: v.flight - min(v.flight, v.preFlight), RecvBuffered: v.recv, OutstandingCredit: v.outstanding,
+		Loaned: r.loaned, CarrierBacking: r.carrier, DatagramBacking: r.datagram - min(r.datagram, metadata), DatagramMetadata: metadata + r.descriptor,
+		BytesUnsent: v.send, BytesRetained: v.flight - min(v.flight, v.preFlight), BytesUnread: v.recv, OutstandingCredit: v.outstanding,
 		DatagramSendBytes: v.sending, DatagramReceiveBytes: v.received, DatagramReceiveEntries: v.entries,
 	}
 }

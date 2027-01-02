@@ -38,14 +38,15 @@ func TestDatagramReceiveAcrossStreams(t *testing.T) {
 		}
 	}
 	t.Logf("held=%d backing=%d drops=%d", held, s.datagramMemory.charged(), s.stats.DatagramsDroppedRecv)
-	if held != cfg.DgramRecvSize || held != s.dg.recvSize || s.datagramMemory.charged() != held+s.dg.recvEntries*uint64(receiveEntryCost) {
+	used := recvCharge(s.dg.recvEntries, held)
+	if cfg.DgramRecvSize-used >= recvCharge(1, 16<<10) || used != s.dg.recvSize || s.datagramMemory.charged() != used {
 		t.Fatal("receive budget mismatch")
 	}
 }
 
 func TestDatagramReceiveEviction(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.DgramRecvSize = 10
+	cfg.DgramRecvSize = recvCharge(2, 10)
 	if err := cfg.ReserveReceive(); err != nil {
 		t.Fatal(err)
 	}
@@ -62,22 +63,22 @@ func TestDatagramReceiveEviction(t *testing.T) {
 	s.queueDatagram(st, entry(6))
 	s.queueDatagram(nil, entry(4))
 	s.queueDatagram(nil, entry(2))
-	if st.dg.size != 6 || s.dg.session.size != 2 {
+	if st.dg.size != recvCharge(1, 6) || s.dg.session.size != recvCharge(1, 2) {
 		t.Fatal("arrival lost the tie break")
 	}
-	if s.queueDatagram(nil, entry(11)) || s.dg.recvSize != 8 {
+	if s.queueDatagram(nil, entry(int(cfg.DgramRecvSize)+1)) || s.dg.recvSize != recvCharge(2, 8) {
 		t.Fatal("oversize evicted existing data")
 	}
 	st.discarded = true
 	s.endStreamDgrams(st)
 	s.stageReceive(s.newStream(true, false), 0, 0, entry(5), 0, false)
 	pending := s.TakeLimitedDatagrams(nil)
-	if len(pending) != 1 || s.dg.recvSize != 7 || st.dg.size != 0 {
+	if len(pending) != 1 || s.dg.recvSize != recvCharge(2, 7) || st.dg.size != 0 {
 		t.Fatal("ended flow escaped eviction")
 	}
-	s.dg.window.advance(1, cfg.DgramWindow)
+	s.advanceDatagramWindow(1)
 	s.stageReceive(nil, 9, 1, entry(4), Time(Second), true)
-	if s.dg.recvSize != 6 || s.DeliverDatagram(pending[0], false) {
+	if s.dg.recvSize != recvCharge(2, 6) || s.DeliverDatagram(pending[0], false) {
 		t.Fatal("evicted limiter ticket still live")
 	}
 	p := pendingHead(&s.dg.held)
@@ -92,7 +93,7 @@ func TestDatagramReceiveEviction(t *testing.T) {
 
 func TestSessionCapsuleProtection(t *testing.T) {
 	s, st := packetSession(t, 3000)
-	s.cfg.DatagramSendBytes = 1000
+	s.cfg.DatagramSendBytes = sendCharge(1, 1000)
 	s.feat.Preamble = true
 	tryPacket(t, s, st, CapsuleOnly, 1000)
 	if _, err := s.PinID(st); err != nil {
@@ -100,12 +101,12 @@ func TestSessionCapsuleProtection(t *testing.T) {
 	}
 	st.snd.sent = st.snd.q.end - 1
 	s.syncUnsent(st)
-	if s.datagramSendRoom() != 999 || s.makePacketRoom(nil, 1000) {
+	if s.datagramSendRoom() != sendCharge(0, 999) || s.makePacketRoom(nil, 1000) {
 		t.Fatal("committed capsule was evictable")
 	}
 	st.snd.sent = st.snd.q.end
 	s.syncUnsent(st)
-	if s.datagramSendRoom() != 1000 {
+	if s.datagramSendRoom() != sendCharge(1, 1000) {
 		t.Fatal("sent capsule still counted")
 	}
 }
@@ -148,9 +149,9 @@ func TestDatagramBackingOwnership(t *testing.T) {
 }
 
 func TestPacketSessionProtectedBytes(t *testing.T) {
-	s, st := packetSession(t, 3000)
+	s, st := packetSession(t, 1<<20)
 	defer s.finishClose()
-	s.cfg.DatagramSendBytes = 1500
+	s.cfg.DatagramSendBytes = sendCharge(4, 1500)
 	tryPacket(t, s, st, CapsuleOnly, 1000)
 	_, wait, err := s.SendPacket(DatagramRequest{
 		Stream: st, Payload: make([]byte, 100), At: s.now, Representation: CapsuleOnly,
@@ -162,23 +163,24 @@ func TestPacketSessionProtectedBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	tryPacket(t, s, st, CapsuleOnly, 200)
-	// Even dropping both eligible entries would leave only 400 bytes.
-	err = s.TrySendDatagram(nil, 0, make([]byte, 500), DatagramOptions{}, s.Now())
+	// Even dropping both eligible entries would leave too little.
+	const large = 401 + 2*sendEntryCost - sendEntryCost
+	err = s.TrySendDatagram(nil, 0, make([]byte, large), DatagramOptions{}, s.Now())
 	if !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) ||
 		s.dg.sendBytes != 100 || s.dg.capsuleBytes != 1300 || s.PacketStats(st).DroppedOverflow != 0 {
 		t.Fatalf("refusal changed existing entries: %v, %+v", err, s.PacketStats(st))
 	}
 	// The same new payload as a Z3 datagram must displace both entries.
-	if f := tryPacket(t, s, st, DatagramOrCapsule, 500); f != PacketDatagram ||
-		s.dg.sendBytes != 500 || s.dg.capsuleBytes != 1100 || s.datagramSendRoom() != -100 ||
+	if f := tryPacket(t, s, st, DatagramOrCapsule, large); f != PacketDatagram ||
+		s.dg.sendBytes != large || s.dg.capsuleBytes != 1100 || s.datagramSendRoom() != -1 ||
 		s.stats.DatagramSendDrops.QueueOverflow != 2 || s.PacketStats(st).DroppedOverflow != 1 {
 		t.Fatalf("datagram form %v, remaining %d, %+v", f, s.datagramSendRoom(), s.PacketStats(st))
 	}
-	if f := tryPacket(t, s, st, CapsuleOnly, 500); f != PacketCapsuleQueued ||
-		s.dg.sendCount != 0 || s.dg.capsuleBytes != 1600 || s.PacketStats(st).DroppedOverflow != 2 {
+	if f := tryPacket(t, s, st, CapsuleOnly, large); f != PacketCapsuleQueued ||
+		s.dg.sendCount != 0 || s.dg.capsuleBytes != 1100+large || s.PacketStats(st).DroppedOverflow != 2 {
 		t.Fatalf("capsule form %v, remaining %d, %+v", f, s.datagramSendRoom(), s.PacketStats(st))
 	}
-	if !s.CancelCapsule(st, wait) || s.datagramSendRoom() != 0 {
+	if !s.CancelCapsule(st, wait) || s.datagramSendRoom() != sendCharge(1, 100)-1 {
 		t.Fatal("blocking entry lost or charged incorrectly")
 	}
 }
@@ -194,15 +196,15 @@ func TestPacketSessionProtectedSlots(t *testing.T) {
 		t.Fatalf("protected slot: %v, %d capsules", err, s.dg.capsuleCount)
 	}
 	tryPacket(t, s, st, DatagramOrCapsule, 20)
-	if s.dg.capsuleCount != 1 || s.dg.sendCount != 1 || !s.DatagramQueueFull() || s.PacketStats(st).DroppedOverflow != 1 {
+	if s.dg.capsuleCount != 1 || s.dg.sendCount != 1 || s.datagramSendSlots() > 0 || s.PacketStats(st).DroppedOverflow != 1 {
 		t.Fatalf("protected slot lost or stale original retained: %+v", s.PacketStats(st))
 	}
 }
 
 func TestPacketSessionStreamBeforeGlobalOrder(t *testing.T) {
-	s, st := packetSession(t, 1200)
+	s, st := packetSession(t, uint64(sendCharge(2, 1200)))
 	defer s.finishClose()
-	s.cfg.DatagramSendBytes = 1300
+	s.cfg.DatagramSendBytes = sendCharge(3, 1300)
 	tryPacket(t, s, st, CapsuleOnly, 1000)
 	if err := s.TrySendDatagram(nil, 0, make([]byte, 100), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
@@ -217,14 +219,14 @@ func TestPacketSessionStreamBeforeGlobalOrder(t *testing.T) {
 
 func TestLimiterSharesDestination(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.DgramRecvSize = 13
+	cfg.DgramRecvSize = recvCharge(3, 13)
 	s, _ := channelSessionWithConfig(t, cfg, nil, false)
 	defer s.finishClose()
 	a, b := s.newStream(true, false), s.newStream(true, false)
 	s.queueDatagram(a, receivedDgram{data: make([]byte, 4)})
 	s.queueDatagram(b, receivedDgram{data: make([]byte, 6)})
 	s.stageReceive(a, 0, 0, receivedDgram{data: make([]byte, 4)}, 0, false)
-	if len(a.dg.q) != 0 || b.dg.size != 6 || s.dg.recvSize != 10 {
+	if len(a.dg.q) != 0 || b.dg.size != recvCharge(1, 6) || s.dg.recvSize != recvCharge(2, 10) {
 		t.Fatal("evicted wrong destination")
 	}
 	order, at := a.dg.order, s.now
@@ -241,8 +243,8 @@ func TestReceiveDescriptorCharge(t *testing.T) {
 	s := admitBudgetSession(t, cfg)
 	defer s.finishClose()
 	// The pending and ready entries each include one receivedDgram.
-	if strconv.IntSize == 64 && (receiveEntryCost != 352 || s.descriptorCapacity() != 2978) {
-		t.Fatalf("descriptor charge %d, capacity %d", receiveEntryCost, s.descriptorCapacity())
+	if strconv.IntSize == 64 && receiveEntryCost != 352 {
+		t.Fatalf("descriptor charge %d", receiveEntryCost)
 	}
 	e, ok := s.retainReceivedDatagram(0, nil, nil)
 	if !ok || s.datagramMemory.charged() != uint64(receiveEntryCost) {
@@ -256,19 +258,19 @@ func TestReceiveDescriptorCharge(t *testing.T) {
 
 func TestEmptyReceiveDescriptorLimit(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.DgramRecvSize = 1
-	cfg.DgramStreamQ = -1
+	const limit = 100
+	cfg.DgramRecvSize = recvCharge(limit, 0)
 	cfg.Budget = NewBudget(UnlimitedBudget)
 	s := admitBudgetSession(t, cfg)
 	st := s.newStream(true, false)
-	for range s.descriptorCapacity() {
+	for range 2 * limit {
 		e, ok := s.retainReceivedDatagram(0, nil, nil)
 		if !ok || !s.queueDatagram(st, e) {
 			t.Fatal("early refusal")
 		}
 	}
-	if _, ok := s.retainReceivedDatagram(0, nil, nil); ok || s.dg.recvSize != 0 {
-		t.Fatal("unfunded descriptor")
+	if len(st.dg.q) != limit || s.stats.DatagramsDroppedRecv != limit || s.datagramMemory.charged() != cfg.DgramRecvSize {
+		t.Fatalf("%d empty datagrams held, %d dropped", len(st.dg.q), s.stats.DatagramsDroppedRecv)
 	}
 	for len(st.dg.q) > 0 {
 		s.RecvStreamDatagram(st)
@@ -282,7 +284,7 @@ func TestDatagramFundingStates(t *testing.T) {
 	cfg := DefaultConfig()
 	b := NewBudget(24 << 20)
 	cfg.Budget = b
-	cfg.DatagramSendBytes = 8
+	cfg.DatagramSendBytes = sendCharge(2, 8)
 	if err := cfg.ReserveReceive(); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +343,7 @@ func TestDatagramFundingStates(t *testing.T) {
 func TestDatagramOldestFittingWake(t *testing.T) {
 	s := New(DefaultConfig(), 0)
 	d := s.dgState()
-	d.sendBytes = s.cfg.DatagramSendBytes - 4
+	d.sendBytes = s.cfg.DatagramSendBytes - sendCharge(2, 4)
 	d.sendCount = 1
 	big, small := NewSignal(), NewSignal()
 	d.sendW = []datagramWait{{big, nil, 5}, {small, nil, 4}}

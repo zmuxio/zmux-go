@@ -1,9 +1,11 @@
 package zmux
 
 import (
+	"cmp"
 	"errors"
 	"maps"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -48,9 +50,9 @@ type CooldownStarted struct {
 func (e CooldownStarted) CandidateKey() CarrierCacheKey { return e.Key }
 func (CooldownStarted) cooldownEvent()                  {}
 
-// CooldownReset reports a cooldown cleared by a host reset, continuous
-// full-direction health or survival of a member that joined at or after
-// the last fault. A zero episode identifies imported state.
+// CooldownReset reports a host reset, a healthy or quiet interval, or
+// survival of a member that joined at or after the last fault.
+// A zero episode identifies imported state.
 type CooldownReset struct {
 	Key     CarrierCacheKey
 	Episode uint64
@@ -99,10 +101,11 @@ type CooldownSubscription struct {
 	dropped uint64 // guarded by cache.mu
 }
 
-// CooldownEvents subscribes to future local cooldown commits.
-// Close the subscription when finished.
-func (cc *CarrierCache) CooldownEvents() *CooldownSubscription {
-	sub := &CooldownSubscription{cache: cc, events: make(chan CooldownEvent, 64)}
+// CooldownEvents subscribes to future local cooldown commits. Up to backlog
+// of them (zero: 64, negative: none) wait for the receiver; Dropped counts
+// the rest. Close the subscription when finished.
+func (cc *CarrierCache) CooldownEvents(backlog int) *CooldownSubscription {
+	sub := &CooldownSubscription{cache: cc, events: make(chan CooldownEvent, max(cmp.Or(backlog, 64), 0))}
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	if cc.cooldownSubscribers == nil {
@@ -175,6 +178,7 @@ func (cc *CarrierCache) RetryMetrics(key string, kind CarrierKind, variant strin
 		return RetryMetrics{}
 	}
 	now := cc.nowLocked()
+	cc.resetCooldownIfDueLocked(e.key, e, now)
 	c := &e.counters
 	out := RetryMetrics{AttemptedStarts: c.starts, Faults: c.faults}
 	out.Suppressions = maps.Clone(c.suppressions)
@@ -275,7 +279,7 @@ func (cc *CarrierCache) armCooldownResetLocked(key CarrierCacheKey, e *cacheEntr
 			due = earliest(due, since)
 		}
 		if !due.IsZero() {
-			due = cooldownHealthDeadline(e.cooling, due, cc.config().healthReset)
+			due = cooldownHealthDeadline(e, due, cc.config().healthReset)
 		}
 	}
 	if h.timer != nil && due.Equal(h.timer.due) {
@@ -302,11 +306,8 @@ func (cc *CarrierCache) armCooldownResetLocked(key CarrierCacheKey, e *cacheEntr
 	})
 }
 
-func cooldownHealthDeadline(c cacheCooling, healthySince time.Time, interval time.Duration) time.Time {
-	if healthySince.Before(c.measuredAt()) {
-		healthySince = c.measuredAt()
-	}
-	return healthySince.Add(interval)
+func cooldownHealthDeadline(e *cacheEntry, healthySince time.Time, interval time.Duration) time.Time {
+	return latest(healthySince, e.lastFault()).Add(interval)
 }
 
 func (h *cooldownHealth) stop() {
@@ -316,9 +317,18 @@ func (h *cooldownHealth) stop() {
 	}
 }
 
+func (e *cacheEntry) healthResetDue(now time.Time) bool {
+	return e.health != nil && e.health.timer != nil && !now.Before(e.health.timer.due)
+}
+
 func (cc *CarrierCache) resetCooldownIfDueLocked(key CarrierCacheKey, e *cacheEntry, now time.Time) {
-	if e.health != nil && e.health.timer != nil && !now.Before(e.health.timer.due) {
+	if e.healthResetDue(now) {
 		cc.resetCooldownLocked(key, e, now)
+	} else if e.cooling.committed() && now.Sub(e.cooling.until) >= cc.config().healthReset {
+		// Idle expiry supplies no new evidence for retention or merge ordering.
+		point := e.cooling.cachePoint
+		cc.resetCooldownLocked(key, e, now)
+		e.cooling.cachePoint = point
 	}
 }
 
@@ -326,8 +336,13 @@ func (cc *CarrierCache) resetCooldownLocked(key CarrierCacheKey, e *cacheEntry, 
 	if !e.cooling.committed() {
 		return
 	}
+	// A completed wait already started the hold. A cancelled wait never will.
+	var completed time.Time
+	if !now.Before(e.cooling.until) {
+		completed = e.cooling.until
+	}
 	episode := e.episode
-	e.cooling = cacheCooling{Short: e.cooling.Short}
+	e.cooling = cacheCooling{Short: e.cooling.Short, until: completed}
 	e.cooling.At = now
 	e.episode = 0
 	e.health.stop()
@@ -339,8 +354,8 @@ func (c cacheCooling) committed() bool { return c.Level != 0 || c.nominal != 0 }
 
 // ResetCooldown clears the key's ordinary cooldown (level, backoff, retry time
 // and short-drop marks) and its recovery cadence. Scoring history, peer retry
-// deadlines and in-flight attempts are kept. Hosts call it when they learn
-// that the network changed. It reports whether there was anything to clear.
+// deadlines and in-flight attempts are kept. It reports whether there was
+// anything to clear. After a network change, NetworkChanged is enough.
 func (cc *CarrierCache) ResetCooldown(key string, kind CarrierKind, variant string) bool {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
@@ -374,16 +389,52 @@ func (cc *CarrierCache) ResetCooldowns() int {
 	return n
 }
 
+// NetworkChanged lets every candidate be tried once at once. Call it when the
+// network changed or the system woke from sleep, as often as the host is told
+// so. Attempts in progress began on the old network: they are stopped and
+// begin again. An attempt that an earlier call let start goes on, and another
+// one starts beside it, at least the shortest wait of RecoveryBackoff after
+// it; calls until then let one start together. So attempts succeed however
+// often it is called. A candidate whose attempt fails then waits as long as it
+// would have without the call: the attempt does not lengthen the wait it came
+// before. A time the peer asked to wait until still holds.
+func (cc *CarrierCache) NetworkChanged() {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	now := cc.nowLocked()
+	cc.changedAt = now
+	for _, e := range cc.m {
+		endEarly(&e.cooling.until, &e.cooling.cut, now)
+		e.openPause = openPause{}
+		endEarly(&e.recovery.RetryAt, &e.recovery.cut, now)
+		if e.drops.until.After(now) {
+			e.drops.until = now
+		}
+		e.change.due = true
+		for _, a := range slices.Clone(e.attempts) {
+			if a.began.IsZero() {
+				continue
+			}
+			a.outdated = true
+			if !a.granted {
+				cc.stopLocked(e, a)
+			}
+		}
+	}
+	cc.signalLocked()
+}
+
 func (cc *CarrierCache) clearCooldownLocked(k CarrierCacheKey, e *cacheEntry, now time.Time) bool {
 	cleared := e.cooling.committed()
+	e.openPause = openPause{}
 	cc.resetCooldownLocked(k, e, now)
 	if len(e.cooling.Short) != 0 {
 		e.cooling.Short = nil
 		e.cooling.cachePoint = cachePoint{At: now}
 		cleared = true
 	}
-	if e.recovery != (RecoveryCadence{}) {
-		e.recovery = RecoveryCadence{}
+	if e.recovery != (RecoveryCadence{}) || e.drops != (dropRun{}) {
+		e.recovery, e.drops = RecoveryCadence{}, dropRun{}
 		cleared = true
 	}
 	return cleared

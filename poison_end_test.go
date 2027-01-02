@@ -30,10 +30,7 @@ func TestSessionDrivePanicDuringCompletion(t *testing.T) {
 	if !ok {
 		t.Fatal("missing bootstrap")
 	}
-	view, err := c.Membership().Capacity()
-	if err != nil {
-		t.Fatal(err)
-	}
+	changed := c.Membership().Changed()
 	fault := c.drive(func() bool {
 		if c.timer != nil {
 			c.timer.Stop()
@@ -49,7 +46,7 @@ func TestSessionDrivePanicDuringCompletion(t *testing.T) {
 	}
 	waitDone(t, c)
 	waitDone(t, peer)
-	for _, done := range []<-chan struct{}{pipe.Done(), view.Changed, c.Context().Done()} {
+	for _, done := range []<-chan struct{}{pipe.Done(), changed, c.Context().Done()} {
 		select {
 		case <-done:
 		default:

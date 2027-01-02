@@ -8,10 +8,12 @@ import (
 	"net"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/zmuxio/zmux-go"
 	"github.com/zmuxio/zmux-go/carrier"
 )
 
@@ -24,7 +26,7 @@ func TestPoolDialUsesDestinationUDPFamily(t *testing.T) {
 			e := newEnvAt(t, tc.address, mpConfig())
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			pool := NewConnPool(e.ln.Addr().String(), e.cli, nil, nil, carrier.PoolLimits{})
+			pool := NewConnPool(e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, carrier.PoolLimits{})
 			defer pool.Shutdown()
 			pc, err := pool.pool.Dial(ctx)
 			if err != nil {
@@ -61,7 +63,7 @@ func TestPoolDialPreservesHostnameWithoutChangingCallerTLS(t *testing.T) {
 	address := net.JoinHostPort("localhost", strconv.Itoa(e.ln.Addr().(*net.UDPAddr).Port))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	pool := NewConnPool(address, cfg, nil, nil, carrier.PoolLimits{})
+	pool := NewConnPool(address, cfg, nil, zmux.DialOptions{}, carrier.PoolLimits{})
 	defer pool.Shutdown()
 	pc, err := pool.pool.Dial(ctx)
 	if err != nil {
@@ -75,7 +77,9 @@ func TestPoolDialPreservesHostnameWithoutChangingCallerTLS(t *testing.T) {
 }
 
 func TestOwnedFamilySocketSurvivesZeroRTTRejection(t *testing.T) {
-	exerciseRejectedEarlyConnection(t, dialAddr)
+	exerciseRejectedEarlyConnection(t, func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, early bool) (*quic.Conn, <-chan struct{}, error) {
+		return dialAddr(ctx, addr, tlsConf, conf, early, nil)
+	})
 }
 func exerciseRejectedEarlyConnection(t *testing.T, dial func(context.Context, string, *tls.Config, *quic.Config, bool) (*quic.Conn, <-chan struct{}, error)) {
 	t.Helper()
@@ -156,5 +160,31 @@ func exerciseRejectedEarlyConnection(t *testing.T, dial func(context.Context, st
 	data, err := io.ReadAll(received)
 	if err != nil || string(data) != "ok" {
 		t.Fatalf("post-rejection data=%q err=%v", data, err)
+	}
+}
+
+func TestPoolAndCandidateSocketSetup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	denied := errors.New("socket setup denied")
+	d := &net.Dialer{ControlContext: func(_ context.Context, network, addr string, _ syscall.RawConn) error {
+		if network != "udp4" || addr != "127.0.0.1:9" {
+			t.Errorf("control %s %s", network, addr)
+		}
+		return denied
+	}}
+	opts := zmux.DialOptions{Dialer: d}
+	cfg := &quic.Config{CongestionControl: quic.CongestionControlPrague}
+	if QUICConfig(cfg).CongestionControl != cfg.CongestionControl {
+		t.Fatal("changed congestion control")
+	}
+	pool := NewConnPool("127.0.0.1:9", &tls.Config{}, cfg, opts, carrier.PoolLimits{})
+	defer pool.Shutdown()
+	if _, err := pool.OpenPipe(ctx); !errors.Is(err, denied) {
+		t.Fatal(err)
+	}
+	c := Candidate("127.0.0.1:9", &tls.Config{}, cfg, d)
+	if _, err := c.Opener(ctx, zmux.OpenRequest{}); !errors.Is(err, denied) {
+		t.Fatal(err)
 	}
 }

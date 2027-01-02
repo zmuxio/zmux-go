@@ -197,9 +197,61 @@ func TestBatchDataRoomAcrossRecords(t *testing.T) {
 	w.dataRoom = 2500
 	s.writeData(&w, p, p.out.lane(0))
 	w.end()
-	// The limiter lets the chunk that reaches its room through whole.
-	if got := sum(recordData(t, b)); got < 2500 || got >= 2500+1000 {
-		t.Fatalf("%d data bytes in %d records, want 2500 plus at most one record", got, len(b.recs))
+	// What is left below a packet waits.
+	if got := sum(recordData(t, b)); got > 2500 || got <= 2500-packetBytes || len(b.recs) < 2 {
+		t.Fatalf("%d data bytes in %d records, want 2500 less at most a packet", got, len(b.recs))
 	}
 	b.release()
+}
+
+// A bounded multi-stream carrier can packetize the whole write. A socket
+// low-water mark alone still leaves later requests behind that write.
+func TestMultipathFirstBatch(t *testing.T) {
+	bounded := CarrierInfo{LowWater: true, BatchBound: true, Lanes: true}
+	for _, tc := range []struct {
+		name            string
+		info            CarrierInfo
+		lane            uint64
+		measured, whole bool
+	}{
+		{"tcp", CarrierInfo{LowWater: true}, 0, false, false},
+		{"bounded single stream", CarrierInfo{LowWater: true, BatchBound: true}, 0, false, false},
+		{"unbounded lanes", CarrierInfo{Lanes: true}, 0, false, false},
+		{"bootstrap", bounded, 0, false, true},
+		{"data lane", bounded, 1, false, true},
+		{"measured slow", bounded, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newCWSim(t, cwMPConfigs(), tc.info, 200*Millisecond)
+			m.established()
+			s := m.end[0]
+			p := s.pipes[0]
+			if tc.lane != 0 {
+				p.out.lanes = append(p.out.lanes, &outLane{lane: tc.lane, confirmed: true, info: CarrierInfo{Lanes: true}})
+			}
+			if tc.measured {
+				p.path().setRate(s.now, 1000, true)
+			}
+			if _, ok := s.rateOf(p); ok != tc.measured {
+				t.Fatalf("rate available: %v", ok)
+			}
+			const payload = 12 << 10
+			st := laneStream(t, s, payload)
+			defer s.Release(st)
+			b := GetBatch()
+			defer PutBatch(b)
+			if !s.PollTransmit(0, tc.lane, b, DefaultBatch, s.now) {
+				t.Fatal("no first write")
+			}
+			n := b.Len()
+			s.WriteDone(b, n, nil, s.now)
+			sent := streamApplicationBytes(st, 0, st.snd.sent)
+			if tc.whole && sent != payload {
+				t.Fatalf("split first write after %d of %d bytes", sent, payload)
+			}
+			if !tc.whole && (sent == 0 || n > 4<<10) {
+				t.Fatalf("first write: %d bytes including %d data", n, sent)
+			}
+		})
+	}
 }

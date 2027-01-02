@@ -124,7 +124,7 @@ func (s *Session) drainedJoins(drain []MemberID) int {
 func (s *Session) replacementRoom(removing int) int {
 	m := s.mp
 	steadyRoom := s.maintenanceJoinRoom() - m.reservedJoins
-	return max(0, min(max(steadyRoom, 0)+removing, s.joinCap(true)-s.ownGoing()-m.reservedJoins))
+	return max(0, min(max(steadyRoom, 0)+removing, s.localJoinRoom()))
 }
 
 func (s *Session) allowCapacityBatch(n int, directions Directions, removing int, need Directions) error {
@@ -135,18 +135,15 @@ func (s *Session) allowCapacityBatch(n int, directions Directions, removing int,
 	if s.now < m.backoffUntil {
 		return ErrCapacityBlocked
 	}
-	if directions&need == 0 {
-		if n > s.replacementRoom(removing) {
-			return ErrCapacityBlocked
-		}
-		return nil
+	room := s.localJoinRoom()
+	if directions&need == 0 && min(n, room) > s.replacementRoom(removing) {
+		return ErrCapacityBlocked
 	}
-	room := s.joinCap(true) - s.ownGoing() - m.reservedJoins
 	if n > room {
-		// A suspended session may reclaim one failed or redundant path
-		// for a Join supplying missing coverage.
-		if n != room+1 || s.state != StateSuspended ||
-			!s.makeRoom(true, directions&DirectionReceive != 0, directions&DirectionSend != 0) {
+		// A reduced cap leaves no free slots, but one-for-one changes
+		// can still use each distinct eligible target exactly once.
+		_, slots := s.replacementSlots(true, directions)
+		if n > room+slots {
 			return ErrCapacityBlocked
 		}
 	}
@@ -198,15 +195,19 @@ func (s *Session) BeginRecoveryBatch(revision uint64) (*CapacityBatch, error) {
 }
 
 // RecoveryNeed excludes all provisional members of this transaction. A
-// partial confirmation cannot hide work from another alternative.
+// partial confirmation cannot hide work from another alternative. Nor does a
+// pipe count that a join of this transaction replaces: the peer may have
+// retired it already, and without the join neither would be left.
 func (b *CapacityBatch) RecoveryNeed() Directions {
-	var covered Directions
+	var replaced []uint64
 	for _, p := range b.s.pipes {
-		if p.member == nil || p.member.batch != b {
-			c, _ := b.s.directionCoverage(p)
-			covered |= c
+		if p.member != nil && p.member.batch == b && p.mp.replace != 0 {
+			replaced = append(replaced, p.mp.replace-1)
 		}
 	}
+	covered, _ := b.s.coverage(func(p *Pipe) bool {
+		return p.member != nil && p.member.batch == b || slices.Contains(replaced, p.id)
+	})
 	return b.s.RequiredDirections() &^ covered
 }
 

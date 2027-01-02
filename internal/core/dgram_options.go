@@ -14,6 +14,10 @@ const (
 
 const DatagramRequireNative = 2
 
+// datagramRecordOnly is the carrier of a datagram that a channel refused for
+// its size. Its data begins with the Sequence it was given there.
+const datagramRecordOnly = 3
+
 type DatagramDeadlineMode uint8
 
 const (

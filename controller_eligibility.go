@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"time"
@@ -96,7 +97,7 @@ func (sc *SessionControl) eligibilityScopeLocked() eligibilityScope {
 
 // SetCandidateEligibility validates and publishes one eligibility snapshot
 // atomically. ErrInvalidConfig indicates an invalid entry or duplicate key,
-// ErrEligibilityOrder indicates a late update, and ErrStaleDecision indicates
+// ErrEligibilityOrder indicates a late update, and a StaleReferenceError names
 // an invalid evidence reference. A rejected update leaves the previous facts
 // and sequence unchanged. Accepted facts belong to this binding, including
 // across target updates. A new binding starts empty. An accepted retry time
@@ -125,16 +126,14 @@ func (sc *SessionControl) SetCandidateEligibility(update EligibilityUpdate) erro
 		stamp := sc.eligibility.stamp
 		switch {
 		case update.Generation == 0 || update.Sequence == 0:
-			return ErrInvalidConfig
+			return configError("EligibilityUpdate generation %d, sequence %d: both start at 1", update.Generation, update.Sequence)
 		case update.Generation < stamp.generation ||
 			update.Generation == stamp.generation && update.Sequence <= stamp.sequence:
 			return ErrEligibilityOrder
-		case len(update.Qualifications) > 2*len(sc.ctl.candidates().list):
-			return ErrInvalidConfig
 		}
 		now := sc.c.clk.source().Now()
 		scope := sc.eligibilityScopeLocked()
-		facts := make(map[eligibilityKey]directionDegradation, len(update.Qualifications))
+		facts := make(map[eligibilityKey]directionDegradation)
 		if update.Generation == stamp.generation {
 			for key, fact := range sc.eligibility.degraded {
 				if fact.retry.active(scope, now) {
@@ -144,17 +143,29 @@ func (sc *SessionControl) SetCandidateEligibility(update EligibilityUpdate) erro
 		}
 		for i, q := range update.Qualifications {
 			candidate := sc.ctl.candidate(q.Candidate)
-			if candidate.ID == "" || q.Direction != Send && q.Direction != Receive ||
-				candidateDirections(candidate)&q.Direction == 0 || q.State > EligibilityDegraded ||
-				q.State != EligibilityDegraded && !q.RetryAt.IsZero() ||
-				slices.ContainsFunc(update.Qualifications[:i], func(previous CandidateQualification) bool {
-					return previous.Candidate == q.Candidate && previous.Direction == q.Direction
-				}) {
-				return ErrInvalidConfig
+			problem := ""
+			switch {
+			case candidate.ID == "":
+				problem = "the candidate is not registered"
+			case q.Direction != Send && q.Direction != Receive:
+				problem = "the direction must be Send or Receive"
+			case candidateDirections(candidate)&q.Direction == 0:
+				problem = "the candidate's layout lacks the direction"
+			case q.State > EligibilityDegraded:
+				problem = "unknown state"
+			case q.State != EligibilityDegraded && !q.RetryAt.IsZero():
+				problem = "RetryAt needs EligibilityDegraded"
+			case slices.ContainsFunc(update.Qualifications[:i], func(previous CandidateQualification) bool {
+				return previous.Candidate == q.Candidate && previous.Direction == q.Direction
+			}):
+				problem = "the candidate and direction appear twice"
+			}
+			if problem != "" {
+				return configError("EligibilityUpdate.Qualifications[%d], candidate %q: %s", i, q.Candidate, problem)
 			}
 			if (q.State != EligibilityUnknown || q.Reference != (QualityReference{})) &&
 				!sc.validQualificationLocked(q.Candidate, q.Direction, q.Reference, now) {
-				return ErrStaleDecision
+				return &StaleReferenceError{q.Reference, fmt.Sprintf("Qualifications[%d].Reference", i)}
 			}
 			key := eligibilityKey{q.Candidate, q.Direction}
 			switch q.State {
@@ -182,15 +193,15 @@ func (sc *SessionControl) SetCandidateEligibility(update EligibilityUpdate) erro
 }
 
 func (sc *SessionControl) validQualificationLocked(id CandidateID, direction Directions, ref QualityReference, now time.Time) bool {
-	if ref.direction != direction || ref.until.IsZero() || now.Before(ref.observed) ||
+	if ref.binding == nil || ref.binding.direction != direction ||
 		!sc.validQualityReferenceLocked(ref, now) {
 		return false
 	}
-	member := sc.c.s.CandidateIdentity(core.MemberID(ref.member))
+	member := sc.c.s.CandidateIdentity(core.MemberID(ref.binding.member))
 	if member == nil || CandidateID(member.Candidate) != id {
 		return false
 	}
-	h, ok := sc.c.s.PipeHealth(uint64(ref.pipe))
+	h, ok := sc.c.s.PipeHealth(uint64(ref.binding.pipe))
 	if !ok || !h.PeerAttached {
 		return false
 	}

@@ -103,7 +103,7 @@ func TestInteropQUICChannelGoClient(t *testing.T) {
 			t.Fatalf("unexpected echo for %d: %x", i, d)
 		}
 	}
-	if s := c.Stats(); s.DatagramsReceivedChannel != n {
+	if s := c.Diagnostics().Datagrams; s.ReceivedNatively != n {
 		t.Fatalf("channel counts: %+v", s)
 	}
 	_ = c.Close()
@@ -143,7 +143,7 @@ func TestInteropQUICChannelGoServer(t *testing.T) {
 		}
 	}
 	checkChannelStats(t, p.Expect(t, "STATS "), n)
-	if s := c.Stats(); s.DatagramsReceivedChannel != n {
+	if s := c.Diagnostics().Datagrams; s.ReceivedNatively != n {
 		t.Fatalf("channel counts: %+v", s)
 	}
 	if err := p.Wait(t); err != nil {

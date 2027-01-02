@@ -17,6 +17,9 @@ type DatagramCapacityNotifier interface {
 	carrierio.DatagramCapacityNotifier
 }
 
+// UnknownDatagramLimit marks a channel without a known structural limit.
+const UnknownDatagramLimit = carrierio.UnknownDatagramLimit
+
 // DatagramChannel is the datagram channel of a pipe's carrier, an optional
 // capability of a PipeIO half: an unreliable datagram
 // service of the carrier besides the reliable stream that is the pipe, such
@@ -34,8 +37,11 @@ type DatagramChannel interface {
 	ChannelStreamID() (id uint64, ok bool)
 	// ChannelDatagramCapacity returns the structural payload limit and
 	// the room available now, both including any Pipe Stream ID. A limit
-	// of zero disables the channel. A negative limit means setup has not
-	// determined the capacity yet. Only the room changes with path MTU.
+	// of zero disables the channel and -1 means setup is pending.
+	// Use UnknownDatagramLimit when only room is known. Positive limits
+	// must be hard bounds. Path MTU affects only room: a datagram above a
+	// room that is not zero does not use the channel until the room grows.
+	// Zero means that the channel takes none for the moment.
 	// The driver reads this snapshot outside the session lock.
 	ChannelDatagramCapacity() (limit, room int)
 	// SendChannelDatagram sends one channel datagram. It may block while
@@ -200,15 +206,11 @@ type MessageWriter interface {
 // socket under a half through it (Unsent).
 type NetConner interface{ NetConn() net.Conn }
 
-// UnsentReporter is a sending half (or a lane's writer) that counts the
-// bytes its write calls took that the carrier has not yet transmitted; ok
-// false when it cannot tell: the first count declares the capability, and
-// until then the half is as one without it. The driver queries it outside the session
-// lock before each write, so a count is at most one write opportunity old
-// (PipeStats.QueuedBytes, the scheduler's Q_p, the limiter's base RTT).
-// A carrier with a backlog count and no low-water mark is not paced by the
-// limiter: the core bounds it at the low-water mark, handing it at most the
-// mark less its count and the write in progress.
+// UnsentReporter counts accepted bytes still awaiting transmission.
+// A failed query withdraws the lane's count. A successful zero reports
+// an empty queue. The driver queries outside the lock before each write.
+// Without a carrier bound, incomplete coverage requires ACK pacing where
+// available. A new count restores coverage for that lane.
 type UnsentReporter interface{ Unsent() (n uint64, ok bool) }
 
 // BoundedSender reports whether the writer bounds its own unsent queue.

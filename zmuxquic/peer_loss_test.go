@@ -104,16 +104,15 @@ func testPeerDownloadLoss(t *testing.T, pause time.Duration) {
 			t.Fatal(err)
 		}
 		for _, o := range dst[:read.Count] {
-			loss := o.PhysicalLoss
-			if loss == nil || loss.Lost == 0 {
+			loss, _ := o.Loss.Last()
+			if loss.Lost == 0 {
 				continue
 			}
-			if o.Source != zmux.QualityPeer || o.Direction != zmux.Receive || loss.EvidenceSource != zmux.QualityPeer {
+			if o.Direction != zmux.Receive {
 				t.Fatalf("loss observation = %+v", o)
 			}
-			rate, ok := loss.Rate()
-			if !ok || rate > 0.5 || loss.Interval < 900*time.Millisecond || loss.SampledAt.After(time.Now()) {
-				t.Fatalf("peer loss = %+v", loss)
+			if loss.Rate() > 0.5 || o.Loss.Interval() < 900*time.Millisecond || o.Loss.At().After(time.Now()) {
+				t.Fatalf("peer loss = %v", o.Loss)
 			}
 			return
 		}

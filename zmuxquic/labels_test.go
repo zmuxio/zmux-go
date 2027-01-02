@@ -35,7 +35,7 @@ func TestGoroutineLabels(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, testQUIC(nil), false)
+	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, testQUIC(nil))
 	if err != nil {
 		t.Fatal(err)
 	}

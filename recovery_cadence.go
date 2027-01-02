@@ -3,6 +3,7 @@ package zmux
 import (
 	"errors"
 	"maps"
+	"math/bits"
 	"slices"
 	"time"
 	"weak"
@@ -13,22 +14,74 @@ var ErrRecoveryWait = errors.New("zmux: recovery_wait")
 
 // RecoveryCadence is the current process-local retry interval for a candidate.
 type RecoveryCadence struct {
-	RetryAt          time.Time
+	RetryAt time.Time
+	// Nominal is the bound the wait was drawn under, Sampled the wait.
 	Nominal, Sampled time.Duration
 	Advances         uint64
+
+	round uint64        // which draw of the cache it is
+	since time.Time     // when the first failed attempt of the sequence began
+	least time.Duration // the configured minimum
+	usual time.Duration // how long an attempt may take to succeed, or zero
+	cut   time.Time     // the end of the wait that NetworkChanged ended early
+
+	notBefore time.Time // when the start that NetworkChanged granted is due
 }
 
-// gate is the recovery time gate for a session whose latest useful start
-// is cutoff. The cap applies only to a wait drawn before the cutoff, so the
-// session gets one start at the cutoff and later failures keep the cadence.
-func (r RecoveryCadence) gate(cutoff time.Time) time.Time {
-	if !cutoff.IsZero() && cutoff.Before(r.RetryAt) && cutoff.After(r.RetryAt.Add(-r.Sampled)) {
-		return cutoff
+// dropRun is a run of rounds in which pipes that the peer accepted were lost
+// within the observation window. A round begins with the loss of a pipe that
+// joined after the round before had begun: pipes lost together, or by one
+// interruption at different times, are one round.
+type dropRun struct {
+	began time.Time     // the first loss of the latest round
+	paced time.Duration // the waits the run has had
+	until time.Time     // when the last of them ended
+}
+
+// gate is the recovery time gate for a session that ends at grace without a
+// pipe. Its wait is bounded by half of what was left when the wait was
+// drawn: whatever time an attempt takes, one starts with at least that and
+// not much more than twice that left. One more starts when once to twice the
+// usual time of an attempt is left; the draw of the wait spreads it, since
+// hosts that lost the same peer together also end together.
+func (r RecoveryCadence) gate(grace time.Time) time.Time {
+	return latest(r.pace(grace), r.notBefore)
+}
+
+func (r RecoveryCadence) pace(grace time.Time) time.Time {
+	drawn := r.RetryAt.Add(-r.Sampled)
+	if grace.IsZero() || !drawn.Before(grace) {
+		return r.RetryAt
 	}
-	return r.RetryAt
+	gate, left := r.RetryAt, grace.Sub(drawn)
+	if bound := max(left/2, r.least); bound < r.Nominal {
+		gate = drawn.Add(r.share(bound))
+	}
+	if r.usual != 0 && r.usual < left {
+		if last := grace.Add(r.share(r.usual) - 2*r.usual); last.After(drawn) {
+			gate = earliest(gate, last)
+		}
+	}
+	return gate
 }
 
-var recoveryBackoff = ResolvedBackoff{Min: time.Second, Max: time.Minute, Jitter: 1}
+// share is the part of d that the draw took of the nominal wait.
+func (r RecoveryCadence) share(d time.Duration) time.Duration {
+	hi, lo := bits.Mul64(uint64(r.Sampled), uint64(d))
+	part, _ := bits.Div64(hi, lo, uint64(r.Nominal))
+	return time.Duration(part)
+}
+
+// sameRound reports whether r and o are the wait one failure drew, whatever
+// NetworkChanged made of it since.
+func (r RecoveryCadence) sameRound(o RecoveryCadence) bool {
+	return r.round == o.round
+}
+
+func (cc *CarrierCache) nextRoundLocked() uint64 {
+	cc.rounds++
+	return cc.rounds
+}
 
 func (cc *CarrierCache) signalLocked() {
 	if cc.changed != nil {
@@ -98,7 +151,12 @@ func (cc *CarrierCache) removeWaiterLocked(e *cacheEntry, c *Conn) bool {
 	return true
 }
 
-func (cc *CarrierCache) advanceRecovery(key CarrierCacheKey, journal *outageJournal) {
+// advanceRecovery paces the key after a recovery attempt that began at
+// started failed or was not answered in time. Attempts keep apart by half of
+// the time since the first failed one began, so that the session returns
+// within half of the outage again. The attempt's own duration is part of that distance. An attempt
+// that NetworkChanged let precede the end of a wait does not lengthen that wait.
+func (cc *CarrierCache) advanceRecovery(key CarrierCacheKey, started time.Time, journal *outageJournal) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	e := cc.m[key]
@@ -113,10 +171,20 @@ func (cc *CarrierCache) advanceRecovery(key CarrierCacheKey, journal *outageJour
 			undo.recovered, undo.priorRecovery = true, e.recovery
 		}
 	}
-	nominal := recoveryBackoff.NextNominal(e.recovery.Nominal)
-	sampled := sampleWait(cc.config().recoverySamples, recoveryBackoff, nominal)
+	p, now := cc.config(), cc.nowLocked()
+	b := p.recoveryBackoff
+	since := e.recovery.since
+	if since.IsZero() {
+		since = started
+	}
+	nominal := min(max(now.Sub(since)/2-now.Sub(started), b.Min), b.Max)
+	sampled := sampleWait(p.recoverySamples, b, nominal)
 	sampled = sampled.Truncate(cc.clockDomain.resolution())
-	e.recovery = RecoveryCadence{Advances: e.recovery.Advances, Nominal: nominal, Sampled: sampled, RetryAt: cc.nowLocked().Add(sampled)}
+	if left := e.recovery.cut.Sub(now); left > 0 {
+		sampled = min(sampled, left)
+	}
+	e.recovery = RecoveryCadence{RetryAt: now.Add(sampled), Nominal: nominal, Sampled: sampled,
+		Advances: e.recovery.Advances, round: cc.nextRoundLocked(), since: since, least: b.Min, usual: e.usual()}
 	incrementRetryCount(&e.recovery.Advances)
 	if undo != nil {
 		undo.recovery = e.recovery
@@ -124,7 +192,55 @@ func (cc *CarrierCache) advanceRecovery(key CarrierCacheKey, journal *outageJour
 	cc.signalLocked()
 }
 
-func (cc *CarrierCache) confirmRecovery(key CarrierCacheKey) {
+// paced reports whether the failure of a draws no wait: one was drawn when it
+// became overdue, or NetworkChanged came after it.
+func (cc *CarrierCache) paced(a *keyAttempt) bool {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return a != nil && (a.overdue || a.outdated)
+}
+
+// paceDropLocked paces the key after a pipe the peer had accepted was lost
+// after lived, within the observation window. The first round of a run costs
+// no wait. From the second on attempts keep apart by half of the waits the
+// run has had, the time a pipe lived included: pipes lost at once are
+// replaced less and less often, and one that lived longer than the wait is
+// replaced at once. The waits grow up to the window even where Max is less,
+// which is chosen for a peer that cannot be reached. The run ends when a pipe survives the window or none was
+// lost for as long.
+func (cc *CarrierCache) paceDropLocked(e *cacheEntry, p *cacheParams, now time.Time, lived time.Duration) {
+	run, joined := &e.drops, now.Add(-lived)
+	if run.until.IsZero() || joined.Sub(run.until) >= p.dropWindow {
+		*run = dropRun{began: now, until: now}
+		return
+	}
+	if joined.Before(run.began) {
+		return // lost by the interruption that began the round
+	}
+	run.began = now
+	b := p.recoveryBackoff
+	nominal := min(max(run.paced/2, b.Min), max(b.Max, p.dropWindow))
+	if lived >= nominal {
+		run.until = now
+		return
+	}
+	wait := max(sampleWait(p.recoverySamples, b, nominal).Truncate(cc.clockDomain.resolution())-lived, 0)
+	run.paced += wait
+	run.until = now.Add(wait)
+	if wait == 0 || e.recovery.RetryAt.After(run.until) {
+		return
+	}
+	e.recovery = RecoveryCadence{RetryAt: run.until, Nominal: nominal, Sampled: wait,
+		Advances: e.recovery.Advances, round: cc.nextRoundLocked(), since: e.recovery.since, least: b.Min, usual: e.usual()}
+	incrementRetryCount(&e.recovery.Advances)
+	cc.signalLocked()
+}
+
+// confirmRecovery ends the key's wait after an attempt that took this long
+// succeeded: the peer accepts again, so every session that waits may try. The
+// wait after an accepted pipe was lost stays, for it does not depend on
+// whether the peer accepts.
+func (cc *CarrierCache) confirmRecovery(key CarrierCacheKey, took time.Duration) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	e := cc.m[key]
@@ -132,7 +248,9 @@ func (cc *CarrierCache) confirmRecovery(key CarrierCacheKey) {
 		return
 	}
 	cc.relinkLocked(e, true)
-	if !e.recovery.RetryAt.IsZero() {
+	e.took = [...]time.Duration{took, e.took[0]}
+	paced := e.drops.until.After(cc.nowLocked()) && e.recovery.RetryAt.Equal(e.drops.until)
+	if !e.recovery.RetryAt.IsZero() && !paced {
 		e.recovery = RecoveryCadence{}
 		cc.signalLocked()
 	}
@@ -179,15 +297,26 @@ func (sc *SessionControl) recoveryKeysLocked() map[CarrierCacheKey]bool {
 }
 
 // rekeyedLocked moves the binding to the candidate table next, which
-// replaced old: the recovery demand follows the new keys, start
-// suppressions of keys no candidate uses any longer are dropped, and the
-// session plans again.
+// replaced old: the recovery demand follows the new keys, attempts under an
+// old key are stopped, start suppressions of keys no candidate uses any longer
+// are dropped, and the session plans again.
 func (sc *SessionControl) rekeyedLocked(old, next *candidateRegistry) {
 	sc.updateRecoveryLocked()
 	for _, c := range old.list {
 		key := candKey(c.CacheKey, c)
 		if _, used := next.recovery[key]; !used {
 			sc.ctl.startHappened(&sc.demand, key) // drops the key's suppression
+		}
+	}
+	for _, tx := range slices.Clone(sc.c.activeChanges()) {
+		for _, a := range slices.Clone(tx.attempts) {
+			if a != nil && !a.done && a.work != nil && a.work.ctl == sc.ctl && !a.view.Started.IsZero() &&
+				next.candidate(a.view.Candidate).CacheKey != a.work.key.cacheKey().Key {
+				if a.view.Cause == AttemptRecovery {
+					a.work.key.leave()
+				}
+				a.finishLocked(ReasonNoLongerNeeded, nil, 0)
+			}
 		}
 	}
 	sc.c.s.NotifyCapacity()
@@ -224,12 +353,20 @@ func (cc *CarrierCache) joinWaiter(key CarrierCacheKey, c *Conn) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	e := cc.m[key]
-	if e == nil || !e.inFlight && len(e.waiters) == 0 {
+	if e == nil || e.flying() == nil && len(e.waiters) == 0 {
 		return
 	}
 	if _, live := e.demands[c]; live && !slices.Contains(e.waiters, c) {
 		cc.addWaiterLocked(e, c)
 	}
+}
+
+// othersWait reports whether a session other than c waits for the key.
+func (cc *CarrierCache) othersWait(key CarrierCacheKey, c *Conn) bool {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	e := cc.m[key]
+	return e != nil && slices.ContainsFunc(e.waiters, func(w *Conn) bool { return w != c })
 }
 
 func (cc *CarrierCache) withdrawWaiter(key CarrierCacheKey, c *Conn) {
@@ -251,7 +388,7 @@ func (cc *CarrierCache) withdrawWaiter(key CarrierCacheKey, c *Conn) {
 // recovery start (recovery non-nil) counts only while recovery's demand is
 // live and its due time arrived: the later of its effective recovery time
 // gate and its race stagger.
-func (cc *CarrierCache) suppressStart(key CarrierCacheKey, opp startOpportunity, reason BlockReason, recovery *Conn, cutoff, stagger time.Time) {
+func (cc *CarrierCache) suppressStart(key CarrierCacheKey, opp startOpportunity, reason BlockReason, recovery *Conn, grace, stagger time.Time) {
 	if reason == BlockNone {
 		return
 	}
@@ -261,7 +398,7 @@ func (cc *CarrierCache) suppressStart(key CarrierCacheKey, opp startOpportunity,
 	defer cc.evictLocked(e)
 	if recovery != nil {
 		now := cc.nowLocked()
-		if _, live := e.demands[recovery]; !live || now.Before(latest(e.recovery.gate(cutoff), stagger)) {
+		if _, live := e.demands[recovery]; !live || now.Before(latest(e.cadence().gate(grace), stagger)) {
 			return
 		}
 	}

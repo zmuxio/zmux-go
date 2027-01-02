@@ -18,6 +18,10 @@ func TestSpliceDropForDatagramReasons(t *testing.T) {
 		zmux.DatagramDropSequenceExhausted: SpliceDropSequenceExhausted,
 		zmux.DatagramDropFlowClosed:        SpliceDropFlowClosed,
 		zmux.DatagramDropCoDel:             SpliceDropCoDel,
+		zmux.DatagramDropTooLarge:          SpliceDropTooLarge,
+		zmux.DatagramDropMemory:            SpliceDropBlocked,
+		zmux.DatagramDropCarrier:           SpliceDropBlocked,
+		zmux.DatagramDropNotNegotiated:     SpliceDropNoPath,
 	} {
 		err := fmt.Errorf("send: %w", zmux.DatagramDroppedError{Reason: reason})
 		if got := spliceDropFor(err); got != want {

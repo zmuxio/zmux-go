@@ -91,10 +91,11 @@ func TestEstablishHandshakeName(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var mu sync.Mutex
-	var names []string
+	var names, variants []string
 	sh := func(v *shaping.HandshakeView, p *shaping.UnitPlan) bool {
 		mu.Lock()
 		names = append(names, v.Handshake+"/"+v.Message)
+		variants = append(variants, v.Variant)
 		mu.Unlock()
 		if v.Handshake != "future_handshake" {
 			return false
@@ -105,7 +106,9 @@ func TestEstablishHandshakeName(t *testing.T) {
 	f := newFixture(t)
 	f.client.Shaper, f.server.Shaper = sh, sh
 	a, b := net.Pipe()
-	cp, sp, cerr, serr := establishPair(t, ctx, &f.client, &f.server, zmux.NetPipe(a), zmux.NetPipe(b))
+	dialed, accepted := zmux.NetPipe(a), zmux.NetPipe(b)
+	dialed.Variant, accepted.Variant = "dialed", "accepted"
+	cp, sp, cerr, serr := establishPair(t, ctx, &f.client, &f.server, dialed, accepted)
 	if cerr != nil || serr != nil {
 		t.Fatal(cerr, serr)
 	}
@@ -123,6 +126,9 @@ func TestEstablishHandshakeName(t *testing.T) {
 	}
 	if len(names) != 3 {
 		t.Fatalf("asked %v", names)
+	}
+	if want := []string{"dialed", "accepted", "dialed"}; !slices.Equal(variants, want) {
+		t.Fatalf("variants %q, want %q", variants, want)
 	}
 }
 

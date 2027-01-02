@@ -192,6 +192,9 @@ func (bp *bootstrap) finish(p PipeIO, o setupOutcome, readDone <-chan struct{}) 
 	if o.kind != setupPublish && o.kind != setupHandoff && phase >= bootIdentified {
 		bp.abandon(o.err)
 	}
+	if o.kind != setupPublish && o.kind != setupHandoff && !bp.owner.settle() {
+		return // it gave way
+	}
 	bp.l.count(o)
 }
 
@@ -381,9 +384,10 @@ func closeFrame(reason *closeReason) []byte {
 }
 
 // drainPresentation keeps the receiving half alive after the final write
-// so a TCP close with unread data cannot reset away the close record.
+// so a TCP close with unread data cannot reset away the close record. No
+// session measured a round trip yet.
 func drainPresentation(clk timeshim.Clock, p PipeIO, half *halfCloser, readDone <-chan struct{}) {
-	ctx, cancel := timeshim.WithTimeout(context.Background(), clk, carrierio.Linger(0))
+	ctx, cancel := timeshim.WithTimeout(context.Background(), clk, carrierio.Linger(carrierio.UnknownRTT))
 	defer cancel()
 	defer closePipe(p)
 	stop := interruptOnCancel(ctx, func() { closePipe(p) })

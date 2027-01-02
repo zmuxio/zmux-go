@@ -72,9 +72,9 @@ func run(args []string, out io.Writer) error {
 func config() *zmux.Config { return &zmux.Config{EnableDatagrams: true} }
 
 func stats(c *zmux.Conn) string {
-	s := c.Stats()
+	s, native := c.Stats().Datagrams, c.Diagnostics().Datagrams
 	return fmt.Sprintf("STATS sent=%d sentch=%d recv=%d recvch=%d",
-		s.DatagramsSent, s.DatagramsSentChannel, s.DatagramsReceived, s.DatagramsReceivedChannel)
+		s.Sent, native.SentNatively, s.Received, native.ReceivedNatively)
 }
 
 func serve(ctx context.Context, certFile, keyFile string, out io.Writer) error {

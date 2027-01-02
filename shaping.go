@@ -133,7 +133,7 @@ func (view Shaping) Limits() shaping.Limits {
 
 // Readings returns the readings of the session's shaping accounts:
 // a pipe account as the sum over the session's attachments, retired ones
-// included (PipeStats.Shaping has those of one pipe).
+// included (Pipe.Shaping has those of one pipe).
 func (view Shaping) Readings() shaping.Readings {
 	c := view.c
 	if !c.ok() {
@@ -146,7 +146,7 @@ func (view Shaping) Readings() shaping.Readings {
 }
 
 // Meters returns the session's shaping readings that are not
-// accounts (ShapingReadings has those).
+// accounts (Readings has those).
 func (view Shaping) Meters() shaping.Meters {
 	c := view.c
 	if !c.ok() {

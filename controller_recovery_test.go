@@ -17,7 +17,7 @@ import (
 
 func recoveryTestCandidate(id CandidateID, key string, dir Directions) Candidate {
 	return Candidate{
-		ID: id, CacheKey: key, Kind: CarrierRaw,
+		ID: id, CacheKey: key, Kind: CarrierByteStream,
 		Layout: []AttachmentSpec{{Directions: dir}},
 		Opener: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, ErrInvalidConfig },
 	}
@@ -59,10 +59,10 @@ func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 			t.Fatal(err)
 		}
 		failure := AttemptSnapshot{Candidate: out.ID, Cause: AttemptRecovery, Started: clk.Now(), Result: AttemptResult{Reason: ReasonDialFailed, Attribution: AttributionCarrier}}
-		env.client.locked(func() { old.observeAttemptLocked(failure, key, 0) })
+		env.client.locked(func() { old.observeAttemptLocked(failure, key, nil, 0) })
 		score := func() RecoveryCadence { return cache.Score(key.Key, key.Kind, key.Variant).Recovery }
 		initial := score()
-		if initial.Advances != 1 || initial.Sampled != time.Second/2 {
+		if initial.Advances != 1 || initial.Sampled != 750*time.Millisecond {
 			t.Fatalf("send demand after receive registration: %+v", initial)
 		}
 		next, err := makeController("new", []Candidate{in, out}).TakeOver(old, SessionTarget{}, ManageOptions{})
@@ -73,14 +73,14 @@ func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 			t.Fatalf("handoff changed the shared sequence: %+v -> %+v", initial, got)
 		}
 		// The observation retains its issuing owner across the handoff.
-		env.client.locked(func() { old.observeAttemptLocked(failure, key, 0) })
-		if got := score(); got.Advances != 2 || got.Nominal != 2*time.Second || got.Sampled != time.Second/2 {
+		env.client.locked(func() { old.observeAttemptLocked(failure, key, nil, 0) })
+		if got := score(); got.Advances != 2 || got.Nominal != time.Second || got.Sampled != 625*time.Millisecond {
 			t.Fatalf("late failure: %+v", got)
 		}
 		if err := next.Release(); err != nil {
 			t.Fatal(err)
 		}
-		env.client.locked(func() { old.observeAttemptLocked(failure, key, 0) })
+		env.client.locked(func() { old.observeAttemptLocked(failure, key, nil, 0) })
 		if got := score(); got != (RecoveryCadence{}) {
 			t.Fatalf("advanced without demand: %+v", got)
 		}
@@ -88,7 +88,7 @@ func TestSharedDirectionDemandAcrossTakeover(t *testing.T) {
 		// sharer of the key still consumes late carrier evidence.
 		cache.setRecoveryDemand(env.server, key, true)
 		defer cache.setRecoveryDemand(env.server, key, false)
-		env.client.locked(func() { old.observeAttemptLocked(failure, key, 0) })
+		env.client.locked(func() { old.observeAttemptLocked(failure, key, nil, 0) })
 		if got := score(); got.Advances != 1 || got.Sampled != time.Second {
 			t.Fatalf("late failure with a different live session: %+v", got)
 		}
@@ -128,10 +128,10 @@ func TestFeedbackTransferKeepsMemberKey(t *testing.T) {
 		})
 		advanceClock(clk, time.Second)
 		env.client.locked(next.stopFeedbackLocked)
-		if got := cache.Score("repair", CarrierRaw, "").ExposureSeconds; got < 2.99 || got > 3 {
+		if got := cache.Score("repair", CarrierByteStream, "").ExposureSeconds; got < 2.99 || got > 3 {
 			t.Fatalf("member key exposure %v", got)
 		}
-		if got := cache.Score("destination", CarrierRaw, "").ExposureSeconds; got != 0 {
+		if got := cache.Score("destination", CarrierByteStream, "").ExposureSeconds; got != 0 {
 			t.Fatalf("successor key exposure %v", got)
 		}
 	})
@@ -184,7 +184,7 @@ func TestUnattributedRecoveryFailureSchedulesRetry(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for i, wait := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		for i, wait := range []time.Duration{time.Second, time.Second, time.Second, 1500 * time.Millisecond} {
 			synctest.Wait()
 			v, err := sc.Snapshot()
 			if err != nil {
@@ -193,7 +193,7 @@ func TestUnattributedRecoveryFailureSchedulesRetry(t *testing.T) {
 			if got := starts.Load(); got != int32(i+1) || v.NextRetry.IsZero() || !errors.Is(v.Block, ErrInvalidConfig) {
 				t.Fatalf("after %d failures: starts %d, next %v, block %v", i+1, got, v.NextRetry, v.Block)
 			}
-			if got := cache.Score("k", CarrierRaw, ""); got.CooldownLevel != 0 || got.Recovery.Nominal != wait {
+			if got := cache.Score("k", CarrierByteStream, ""); got.CooldownLevel != 0 || got.Recovery.Nominal != wait {
 				t.Fatalf("unattributed failure: %+v", got)
 			}
 			advanceClock(clk, wait)
@@ -218,7 +218,8 @@ func TestZeroDrawRecoveryRetriesAtOnce(t *testing.T) {
 		for range 3 {
 			draws <- 1
 		}
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, RecoverySamples: draws})
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, RecoverySamples: draws,
+			RecoveryBackoff: Backoff{Jitter: Set(1.0)}})
 		c := recoveryTestCandidate("one", "k", Send)
 		var starts atomic.Int32
 		c.Opener = func(context.Context, OpenRequest) ([]PipeIO, error) {
@@ -230,7 +231,7 @@ func TestZeroDrawRecoveryRetriesAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		// The first failure drew zero; the second waits its 2 s draw.
+		// The first failure drew zero; the second waits its 1 s draw.
 		if got := starts.Load(); got != 2 {
 			t.Fatalf("starts after a zero draw: %d", got)
 		}
@@ -303,19 +304,20 @@ func TestLossReferenceExpiresOnSessionClock(t *testing.T) {
 		carrierstats.Sample(sampler)
 		synctest.Wait()
 		env.client.locked(func() { env.client.pipes.get(0).sampler = sampler })
-		sample := sc.memberRead(t, id).Paths[0].Send
-		if sample.PhysicalLoss == nil {
+		loss := pipeStatsOf(t, env.client, 0).Send.Loss
+		ref, ok := loss.Reference()
+		if !ok || !loss.current {
 			t.Fatal("missing native interval")
 		}
-		target := SessionTarget{Replace: []ReplaceIntent{{Members: []MemberID{id}, Observations: []QualityReference{sample.LossReference}}}}
-		advanceClock(clk, sample.PhysicalLoss.ValidUntil.Sub(clk.Now())-time.Nanosecond)
+		target := SessionTarget{Replace: []ReplaceIntent{{Members: []MemberID{id}, Observations: []QualityReference{ref}}}}
+		advanceClock(clk, ref.until.Sub(clk.Now())-time.Nanosecond)
 		env.client.peek(func() { err = sc.checkQualityLocked(target, true) })
 		if err != nil {
 			t.Fatalf("before expiry: %v", err)
 		}
 		advanceClock(clk, time.Nanosecond)
 		env.client.peek(func() { err = sc.checkQualityLocked(target, true) })
-		if !errors.Is(err, ErrStaleDecision) || sc.memberRead(t, id).Paths[0].Send.PhysicalLoss != nil {
+		if !errors.Is(err, ErrStaleDecision) {
 			t.Fatalf("at expiry: %v", err)
 		}
 		runtime.KeepAlive(counts)

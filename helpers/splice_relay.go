@@ -69,6 +69,8 @@ type spliceRelay struct {
 	currentReady                      bool
 	flush                             bool
 	streamCapsules                    bool
+	tailMark                          uint64
+	tailMarked, tailBlocked           bool
 }
 
 func (d *spliceRelay) run(ctx context.Context) SpliceDirection {
@@ -226,8 +228,52 @@ func (d *spliceRelay) observe(ctx context.Context) bool {
 		d.sealReliableForReset(ctx)
 	case d.source.FIN:
 		d.fin = true
+		if d.source.End {
+			d.markTail()
+		}
 	}
 	return d.stopped
+}
+
+// markTail fixes the datagrams that precede the source's FIN: those that
+// arrived by the time its reliable data was read. They are forwarded
+// first; the later ones only follow the flow.
+func (d *spliceRelay) markTail() {
+	if d.tailMarked {
+		return
+	}
+	d.tailMarked = true
+	streamref.Get(d.input).Peek(func() {
+		d.tailMark = streamref.Get(d.input).Core().SpliceDatagramMark()
+	})
+}
+
+func (d *spliceRelay) tailQueued() (queued bool) {
+	streamref.Get(d.input).Peek(func() {
+		queued = streamref.Get(d.input).Core().SpliceDatagramBefore(streamref.Get(d.input).Stream(), d.tailMark)
+	})
+	return queued
+}
+
+// holdsFIN reports a datagram from before the source's FIN that can still
+// go ahead of the target's. One that a hook delays, a pause stops or the
+// queue budget refuses does not hold the FIN.
+func (d *spliceRelay) holdsFIN() bool {
+	if d.pause != nil {
+		return false
+	}
+	now := streamref.Get(d.input).Now()
+	for _, g := range d.pendingDG {
+		if !g.late && (g.permit != nil || g.runnable(now)) {
+			return true
+		}
+	}
+	return !d.dgEnded && !d.tailBlocked && d.tailQueued()
+}
+
+// fallbackSealed reports whether g comes too late to become a capsule.
+func (d *spliceRelay) fallbackSealed(g *spliceGroup) bool {
+	return d.finished || g.late || d.source.Reset != nil
 }
 
 func (d *spliceRelay) sealReliableForReset(ctx context.Context) {
@@ -876,7 +922,8 @@ func (d *spliceRelay) readEnd(ctx context.Context, err error) {
 	case err == nil:
 	case errors.Is(err, io.EOF):
 		d.fin = true
-		if d.current == nil && len(d.pendingReliable) == 0 {
+		d.markTail()
+		if d.current == nil && len(d.pendingReliable) == 0 && !d.holdsFIN() {
 			d.end(ctx, SpliceEnd{Kind: SpliceFinished})
 		}
 	default:
@@ -1056,6 +1103,9 @@ func (d *spliceRelay) reliableStep(ctx context.Context) bool {
 		return true
 	}
 	if d.source.End {
+		if d.tailMarked && d.holdsFIN() {
+			return false
+		}
 		r := d.read(ctx, 1, 0, true)
 		d.readEnd(ctx, r.end)
 		return r.end != nil

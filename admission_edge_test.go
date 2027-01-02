@@ -95,11 +95,11 @@ func TestPeekMessageLateTimer(t *testing.T) {
 }
 
 // TestTakePendingLimitRejects refuses a further carrier of an accepted
-// arrival whose source has no free slot as the first carrier is refused:
+// arrival without a free slot as the first carrier is refused:
 // through the reject policy, as pending_limit.
 func TestTakePendingLimitRejects(t *testing.T) {
 	got := make(chan RejectInfo, 1)
-	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Limits: ListenerLimits{MaxPendingPerSource: 2},
+	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Limits: ListenerLimits{MaxPending: 2},
 		OnReject: func(i RejectInfo) RejectAction { got <- i; return RejectClose }})
 	defer func() { _ = lst.Close() }()
 	src := netip.MustParseAddrPort("192.0.2.1:1")
@@ -108,7 +108,7 @@ func TestTakePendingLimitRejects(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Release()
-	// Keep both source slots occupied until the refusal is observed.
+	// Keep both slots occupied until the refusal is observed.
 	ctx, cancel := context.WithCancel(context.Background())
 	var running []chan struct{}
 	var peers []net.Conn

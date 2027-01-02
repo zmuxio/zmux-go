@@ -21,8 +21,9 @@ func (b *blockedLimit) repeated(limit uint64) bool {
 type connFlow struct {
 	preQueued uint64
 	// Receiving.
-	tune *tuner
-	rx   recvMemory
+	rx    recvMemory
+	use   windowUse
+	taken uint64 // read, as far as it counts for use
 	// Sending.
 	sendMax         uint64 // peer's MAX_DATA
 	sent            uint64 // sum of the highest offsets sent
@@ -30,6 +31,11 @@ type connFlow struct {
 	blockedReported uint64
 	creditAt        Time // when credit last arrived while data waited for it
 	creditHeld      int  // streams awaiting credit that may go on any pipe (holdCredit)
+	// Written payload not sent yet (syncWaiting): all of it, the part beyond
+	// the windows of its own streams, and that of streams not opened, by type.
+	payload       uint64
+	streamBlocked uint64
+	unopened      [2]uint64
 	// Send-buffer water-filling.
 	leased    uint64
 	smallHeld uint64 // bytes held by small directions
@@ -97,6 +103,9 @@ func (s *Session) bufAdd(n uint64) {
 	c := &s.conn
 	c.buffered += n
 	c.held += n
+	if c.buffered >= s.bufferCap() {
+		s.tn.paused = true
+	}
 	s.releaseOnReceipt()
 	s.connCreditChanged()
 }

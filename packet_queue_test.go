@@ -62,7 +62,7 @@ func testPacketTryBounded(t *testing.T, name string) {
 	if st.DroppedOverflow == 0 || st.PendingCapsuleBytes > DefaultDatagramStreamBytes+1000 {
 		t.Fatalf("zero window: %+v", st)
 	}
-	if u := client.Stats().SendBuffered; u > uint64(wire.MaxCapsuleLen(1000)) {
+	if u := client.Stats().Send.BytesUnsent; u > uint64(wire.MaxCapsuleLen(1000)) {
 		t.Fatalf("%d bytes unsent in the stream", u)
 	}
 	last, got := -1, 0
@@ -83,19 +83,15 @@ func testPacketTryBounded(t *testing.T, name string) {
 	if uint64(got) != st.SentCapsules || uint64(got)+st.DroppedOverflow != n || st.PendingCapsuleBytes != 0 {
 		t.Fatalf("received %d, %+v", got, st)
 	}
-	cst := client.Stats()
-	if cst.CapsulesSent != uint64(got) || cst.CapsuleBytesSent != uint64(got)*1000 ||
-		cst.CapsulesDroppedSend.QueueOverflow != st.DroppedOverflow || cst.DatagramsDroppedSend != 0 {
+	cst := client.Diagnostics()
+	if cst.Capsules.Sent != uint64(got) || cst.Capsules.BytesSent != uint64(got)*1000 ||
+		cst.Capsules.Drops.QueueOverflow != st.DroppedOverflow || client.Stats().Datagrams.DroppedSending != 0 {
 		t.Fatalf("session stats %+v", cst)
 	}
 }
 
 // fillWindow writes until the peer's stream window is used up and the
 // queue holds packets, returning the next sequence number.
-// fillQueue sets both the session and stream queue bounds above everything fillWindow and the
-// tests after it queue, so none of their packets is evicted.
-const fillQueue = 1024
-
 func fillWindow(t *testing.T, w *PacketStream) int {
 	t.Helper()
 	for i := 0; ; i++ {
@@ -132,7 +128,7 @@ func TestPacketStreamBlockingWriteInQueue(t *testing.T) {
 func testPacketBlocking(t *testing.T, cancel bool) {
 	t.Helper()
 	a, b := net.Pipe()
-	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true, Datagram: DatagramConfig{SendQueue: fillQueue, StreamQueue: fillQueue}}
+	cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true}
 	client, server := pair(t, a, b, cfg, cfg)
 	ctx := t.Context()
 	cs, ss := openPackets(t, ctx, client, server)
@@ -225,7 +221,7 @@ func TestPacketStreamQueuedDeadline(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true, Datagram: DatagramConfig{SendQueue: fillQueue, StreamQueue: fillQueue}}
+		cfg := &Config{Runtime: RuntimeConfig{ClockDomain: NewClockDomain(timeshim.Real)}, EnableDatagrams: true}
 		client, server := pair(t, a, b, cfg, cfg)
 		ctx := t.Context()
 		cs, ss := openPackets(t, ctx, client, server)

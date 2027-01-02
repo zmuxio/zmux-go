@@ -10,7 +10,8 @@ import (
 type timers struct {
 	handshake    Time
 	linger       Time
-	lastActivity Time // last event that restarted the idle timer
+	lastActivity Time     // last event that restarted the idle timer
+	idleLate     Duration // how late the keep-alive of this idle period went out
 	lastKeepRef  Time
 	keepCut      float64 // that wait is k x (1 - keepCut), keepCut in [0, j]
 	keepHas      bool
@@ -66,9 +67,9 @@ func (s *Session) deadlines(withKeys bool) deadlineSlots {
 	d.lane, d.held = s.laneTimers.Next(), s.heldDeadline()
 	if s.ack != nil {
 		d.ack = s.ack.nextTimeout()
-		d.pace, d.quality = s.paceDeadline(), s.qualityTimers.Next()
+		d.pace = s.paceDeadline()
 	}
-	d.quality = min(d.quality, s.timingTimers.Next())
+	d.quality = min(s.qualityTimers.Next(), s.timingTimers.Next())
 	if s.multipathActive() {
 		s.setMultipathDeadlines(&d, withKeys)
 	}
@@ -210,8 +211,8 @@ func (s *Session) handleDue(now Time) {
 	s.datagramReportTimeout(now)
 	if s.ack != nil {
 		s.paceTimeout(now)
-		s.expireQuality(now)
 	}
+	s.expireQuality(now)
 }
 
 // sessionTimeout is the earliest deadline of the session itself (resume
@@ -231,7 +232,7 @@ func (s *Session) sessionInputDeadline() Time {
 	}
 	if s.Established() && s.state != StateSuspended {
 		if d := s.idleTimeout(); d > 0 {
-			t = minT(t, s.timers.lastActivity.Add(d))
+			t = minT(t, s.idleAt(d))
 		}
 		if at, ok := s.keepAliveAt(); ok && s.ping.outstanding == 0 && s.timers.lastKeepRef != s.timers.lastActivity {
 			t = minT(t, at)
@@ -259,11 +260,23 @@ func (s *Session) sessionTimers(now Time) bool {
 		s.wakeAllWriters()
 	}
 	if s.ping.outstanding != 0 && now >= s.ping.expires {
-		s.pingExpired()
+		s.pingTimedOut()
 	}
 	if s.Established() && s.state != StateSuspended {
 		if d := s.idleTimeout(); d > 0 {
-			if at := s.timers.lastActivity.Add(d); at != Never && now >= at {
+			at := s.idleAt(d)
+			if probe, ok := s.keepAliveAt(); ok && probe < at && at <= now &&
+				s.ping.outstanding == 0 && s.timers.lastKeepRef != s.timers.lastActivity {
+				// This timer runs late. The keep-alive goes out first, and
+				// its answer has the time it would have had.
+				s.timers.idleLate = now.Sub(probe)
+				at = s.idleAt(d)
+			}
+			if at != Never && now >= at {
+				if s.idleSuspends() {
+					s.suspend(nil)
+					return true
+				}
 				s.idleExpired()
 				return false
 			}
@@ -271,11 +284,17 @@ func (s *Session) sessionTimers(now Time) bool {
 		if at, ok := s.keepAliveAt(); ok && s.ping.outstanding == 0 && now >= at &&
 			s.timers.lastKeepRef != s.timers.lastActivity {
 			s.timers.lastKeepRef = s.timers.lastActivity
+			s.ping.keepRequest = true
 			s.ping.want = true
 			s.wakeAllWriters()
 		}
 	}
 	return true
+}
+
+// idleAt is when the session has been idle for its effective idle timeout d.
+func (s *Session) idleAt(d Duration) Time {
+	return s.timers.lastActivity.Add(d).Add(s.timers.idleLate)
 }
 
 // noteActivity owns the keep-alive jitter draw. Reading a deadline never
@@ -288,6 +307,10 @@ func (s *Session) noteActivity(at Time) {
 	if tm.lastActivity == at && tm.keepHas {
 		return
 	}
+	if tm.lastActivity != at {
+		s.ping.keepRequest, s.ping.keepSent = false, false
+		tm.idleLate = 0
+	}
 	tm.lastActivity, tm.keepCut = at, 0
 	tm.keepHas = s.cfg.KeepAlive > 0
 	if tm.keepHas && s.cfg.ProbeJitter > 0 {
@@ -295,23 +318,51 @@ func (s *Session) noteActivity(at Time) {
 	}
 }
 
-// keepAliveAt returns when the next keep-alive falls due:
-// the period k is KeepAlive capped at half the effective idle timeout, and
-// each restart of the timer draws its wait from [k x (1 - j), k] with the
-// probe jitter j.
-func (s *Session) keepAliveAt() (Time, bool) {
-	k := s.cfg.KeepAlive
-	if k <= 0 {
-		return 0, false
-	}
+// KeepAlive is the keep-alive period in force, 0 when off: at most half the
+// effective idle timeout, since a longer one could not keep the session open.
+func (s *Session) KeepAlive() Duration {
+	k := max(s.cfg.KeepAlive, 0)
 	if d := s.idleTimeout(); d > 0 {
 		k = min(k, d/2)
 	}
+	return k
+}
+
+// keepAliveAt returns when the next keep-alive falls due: each restart of
+// the timer draws its wait from [k x (1 - j), k] with the period k and the
+// probe jitter j.
+func (s *Session) keepAliveAt() (Time, bool) {
+	if s.cfg.KeepAlive <= 0 {
+		return 0, false
+	}
+	k := s.KeepAlive()
 	tm := &s.timers
 	if c := tm.keepCut; c > 0 {
 		k = Duration(float64(k) * (1 - c))
 	}
 	return tm.lastActivity.Add(k), true
+}
+
+// idleSuspends preserves the resume window across a common stall.
+// Explicit stall policies keep their existing idle-timeout semantics.
+func (s *Session) idleSuspends() bool {
+	if !s.feat.Resume || s.mp == nil {
+		return false
+	}
+	for _, p := range s.pipes {
+		a := p.mp
+		if a == nil || p.out == nil || !a.liveOut() || a.keepaliveOnly() {
+			continue
+		}
+		_, dt := s.deadParams(a)
+		if a.out == OutSuspect && a.suspHeld {
+			dt = a.suspDead
+		}
+		if dt != 0 || p.effectiveOut() {
+			return false
+		}
+	}
+	return true
 }
 
 // idleExpired closes on the idle timeout.

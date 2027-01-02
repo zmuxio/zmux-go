@@ -9,7 +9,7 @@ import (
 // An entry whose ACK Delay is above the peer's maximum gives an RTT sample
 // on a pipe that never had one and on a pipe without one for 1 s, and no
 // other: a peer whose acknowledgements are always late must
-// not leave the pipe, and the window auto-tuning it feeds, without an RTT.
+// not leave the pipe without an RTT.
 func TestLateAckSamplesOnlyStalePipes(t *testing.T) {
 	s := capacitySession()
 	a := newAckState(s)
@@ -22,15 +22,16 @@ func TestLateAckSamplesOnlyStalePipes(t *testing.T) {
 		end += 100
 		ol.pos, ol.acked, ps.so = end, end, end
 		ps.samples = fifo[sample]{}
-		ps.samples.push(sample{end: end, sent: sent, firstSentAt: sent, deliveredAt: sent})
+		ps.samples.push(sample{end: end, sent: sent})
 		a.advanced(p, ol, wire.AckEntry{Position: end, Delay: uint64(delay / Microsecond)}, now)
 	}
 	late := 2 * a.peerDelay
 
 	first := Time(200 * Millisecond)
 	ack(Time(100*Millisecond), first, late)
-	if p.rtt().latestAt != first || !p.rtt().has || !s.tn.independent.has {
-		t.Fatalf("first late entry gave no sample: rttAt %d, has %v, tune %v", p.rtt().latestAt, p.rtt().has, s.tn.independent.has)
+	_, tune := p.path().recentMin(first)
+	if p.rtt().latestAt != first || !p.rtt().has || !tune {
+		t.Fatalf("first late entry gave no sample: rttAt %d, has %v, tune %v", p.rtt().latestAt, p.rtt().has, tune)
 	}
 
 	soon := first.Add(500 * Millisecond)
@@ -61,7 +62,7 @@ func TestLateAckAfterMultipathStarts(t *testing.T) {
 		end += 100
 		ol.pos, ol.acked, ps.so = end, end, end
 		ps.samples = fifo[sample]{}
-		ps.samples.push(sample{end: end, sent: sent, firstSentAt: sent, deliveredAt: sent})
+		ps.samples.push(sample{end: end, sent: sent})
 		a.advanced(p, ol, wire.AckEntry{Position: end, Delay: uint64(delay / Microsecond)}, now)
 	}
 	first := Time(200 * Millisecond)
@@ -70,7 +71,8 @@ func TestLateAckAfterMultipathStarts(t *testing.T) {
 		t.Fatalf("single-pipe sample at %d", p.rtt().latestAt)
 	}
 	s.mp = &multiPath{}
-	p.mp = &attach{out: OutActive, in: InOpen, probOpt: -1, weight: 1, rtt: s.initialRTT(p.id)}
+	p.mp = &attach{out: OutActive, in: InOpen, probOpt: -1, weight: 1}
+	p.mp.rtt = s.initialRTT(p.id)
 	if p.rtt().latestAt != 0 || p.rtt().latest != 0 {
 		t.Fatal("the attachment's estimator starts with a sample")
 	}
@@ -85,35 +87,21 @@ func TestLateAckAfterMultipathStarts(t *testing.T) {
 	}
 }
 
-func TestAckRTTEvidenceValidity(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		current, minimum Duration
-	}{
-		{"default", 30 * Second, 300 * Second},
-		{"configured", 2 * Second, 4 * Second},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := DefaultConfig()
-			if tc.name == "configured" {
-				cfg.RTTEvidenceValidity = tc.current
-				cfg.MinRTTEvidenceValidity = tc.minimum
-			}
-			s, p := probeSession(cfg)
-			s.EnableMemberFeedback()
-			a := newAckState(s)
-			ol, ps := p.out.lanes[0], &p.out.snd
-			ol.pos, ol.acked, ps.so = 100, 100, 100
-			sampled := Time(2 * Second)
-			ps.samples = fifo[sample]{}
-			ps.samples.push(sample{end: 100, sent: sampled.Add(-Millisecond)})
-			s.SetNow(sampled)
-			a.advanced(p, ol, wire.AckEntry{Position: 100}, sampled)
-			got := s.DirectionQuality(p.id)
-			if got.RTT == 0 || got.Minimum == 0 ||
-				got.RTTExpiry != sampled.Add(tc.current) || got.MinimumExpiry != sampled.Add(tc.minimum) {
-				t.Fatalf("RTT evidence: %+v", got)
-			}
-		})
+// The evidence of a round trip lasts as long as the path's own reading.
+func TestAckRTTEvidenceExpiry(t *testing.T) {
+	s, p := probeSession(DefaultConfig())
+	s.EnableMemberFeedback()
+	a := newAckState(s)
+	ol, ps := p.out.lanes[0], &p.out.snd
+	ol.pos, ol.acked, ps.so = 100, 100, 100
+	sampled := Time(2 * Second)
+	ps.samples = fifo[sample]{}
+	ps.samples.push(sample{end: 100, sent: sampled.Add(-Millisecond)})
+	s.SetNow(sampled)
+	a.advanced(p, ol, wire.AckEntry{Position: 100}, sampled)
+	got, r := s.DirectionQuality(p.id), p.rtt()
+	if got.RTT == 0 || got.Minimum == 0 || got.RTTExpiry <= sampled ||
+		got.RTTExpiry != r.latestV.expires || got.MinimumExpiry != r.minV.expires {
+		t.Fatalf("RTT evidence: %+v, path %+v", got, r)
 	}
 }

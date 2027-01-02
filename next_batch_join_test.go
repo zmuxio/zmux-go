@@ -145,7 +145,7 @@ func TestReplacingJoinAuthorizerKeepsPendingAuthorization(t *testing.T) {
 		}
 		e.addPipe(t, PipeOptions{})
 		second := <-newAuthorizer
-		view, err := e.server.Membership().Capacity()
+		view, err := capacityOf(e.server)
 		if err != nil || view.AuthGeneration != first.AuthGeneration || second.AuthGeneration != first.AuthGeneration {
 			t.Fatalf("authorization generation changed: %d, %d, %+v, %v", first.AuthGeneration, second.AuthGeneration, view, err)
 		}

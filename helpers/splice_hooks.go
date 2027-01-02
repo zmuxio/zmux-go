@@ -103,20 +103,22 @@ type SpliceLimits struct {
 
 func (l SpliceLimits) defaults(unit int) (SpliceLimits, error) {
 	if unit <= 0 || unit > math.MaxInt/2 || l.OutputBytes > math.MaxInt-unit {
-		return l, zmux.ErrInvalidConfig
+		return l, fmt.Errorf("%w: SpliceLimits.OutputBytes=%d or the largest unit, %d bytes, is out of range", zmux.ErrInvalidConfig, l.OutputBytes, unit)
 	}
 	if l.OutputBytes == 0 {
 		l.OutputBytes = max(256<<10, unit)
 	}
 	for _, p := range []struct {
+		name  string
 		field *int
 		def   int
 	}{
-		{&l.BackingBytes, max(1<<20, unit+l.OutputBytes)}, {&l.Segments, 256},
-		{&l.ReliableCleanupSlots, 1}, {&l.DatagramCleanupSlots, 4}, {&l.QueueItems, 64}, {&l.QueueBytes, max(4<<20, unit)},
+		{"BackingBytes", &l.BackingBytes, max(1<<20, unit+l.OutputBytes)}, {"Segments", &l.Segments, 256},
+		{"ReliableCleanupSlots", &l.ReliableCleanupSlots, 1}, {"DatagramCleanupSlots", &l.DatagramCleanupSlots, 4},
+		{"QueueItems", &l.QueueItems, 64}, {"QueueBytes", &l.QueueBytes, max(4<<20, unit)},
 	} {
 		if *p.field < 0 {
-			return l, zmux.ErrInvalidConfig
+			return l, fmt.Errorf("%w: SpliceLimits.%s=%d is negative", zmux.ErrInvalidConfig, p.name, *p.field)
 		}
 		if *p.field == 0 {
 			*p.field = p.def

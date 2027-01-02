@@ -207,13 +207,13 @@ func TestFirstBytesMatchWrittenParameters(t *testing.T) {
 	sp, _ := s.Pipe(0)
 	cp, _ := c.Pipe(0)
 	for deadline := time.Now().Add(5 * time.Second); ; {
-		ss, _ := sp.Stats()
-		cs, _ := cp.Stats()
-		if ss.BytesSent == cs.BytesReceived {
+		ss := sp.Stats()
+		cs := cp.Stats()
+		if ss.Send.BytesSent == cs.Receive.BytesReceived {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("server sent %d bytes, client received %d", ss.BytesSent, cs.BytesReceived)
+			t.Fatalf("server sent %d bytes, client received %d", ss.Send.BytesSent, cs.Receive.BytesReceived)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

@@ -151,6 +151,7 @@ func (b *Batch) takePart(src *Batch, owner *outLane, lo, hi, n int) int {
 //     onlyPing describe the part's own records;
 //   - epochAnswer and the PIPE_PING facts (pingWritten, revalPing, suspPing)
 //     stay only on the part carrying that frame;
+//   - relief stays on the last part, which is behind the frame it stands for;
 //   - descs and abandonsSent start empty: submitFrozen appends the part's
 //     own frames rebased to its records, reusing the consumed prefix;
 //   - closed, laneOnly, capped and controlFull are the build's outcome and
@@ -183,6 +184,7 @@ func (c *writeCtx) part(recs []recMark, last bool) writeCtx {
 	}
 	if !last {
 		p.closed, p.laneOnly, p.capped, p.controlFull = false, false, false, false
+		p.relief = false
 	}
 	p.delayed = false
 	return p

@@ -1,7 +1,9 @@
 package core
 
 import (
+	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"testing"
 )
 
@@ -39,92 +41,161 @@ func TestSplitPairingWithdraw(t *testing.T) {
 	}
 }
 
-// Pending-carrier limits: a full listener
-// with none stalled refuses a new carrier, a full source refuses.
-func TestPendingCarriers(t *testing.T) {
-	p := PendingCarriers{MaxTotal: 4, MaxPerSource: 2}
-	enter := func(src netip.Prefix) (*PendingSlot, EnterResult) {
-		sl, ev, r := p.Enter(src)
-		if ev != nil {
-			t.Fatal("an Enter evicted without a stalled carrier")
+// One source may take every slot while no other asks. Once all are taken, a
+// new source displaces the newest carriers of the one that holds the most,
+// down to equal shares; a source cannot displace itself.
+func TestPendingCarriersShares(t *testing.T) {
+	p := PendingCarriers{MaxTotal: 6}
+	var closed []int
+	n := 0
+	enter := func(src string) *PendingSlot {
+		n++
+		id := n
+		var s *PendingSlot
+		s, evicted := p.Enter(key(src), func() { closed = append(closed, id); p.Leave(s) })
+		if evicted != nil {
+			evicted()
 		}
-		return sl, r
+		return s
 	}
-	a, _ := enter(key("x"))
-	enter(key("x"))
-	if _, r := enter(key("x")); r != EnterSourceFull {
-		t.Fatalf("a third carrier of a full source: %v", r)
+	for range 6 {
+		if enter("x") == nil {
+			t.Fatal("a free slot was refused")
+		}
 	}
-	enter(key("y"))
-	d, _ := enter(key("z"))
-	if _, r := enter(key("w")); r != EnterFull || p.Total() != 4 {
-		t.Fatalf("a carrier beyond a full total with none stalled: %v, total %d", r, p.Total())
+	if enter("x") != nil {
+		t.Fatal("a source displaced itself")
 	}
-	p.Leave(a)
-	p.Leave(a) // twice: no effect
-	if p.Total() != 3 || p.Held(key("x")) != 1 {
-		t.Fatalf("Leave: total %d, x holds %d", p.Total(), p.Held(key("x")))
+	for range 3 {
+		if enter("y") == nil {
+			t.Fatal("refused below an equal share")
+		}
 	}
-	if _, r := enter(key("w")); r != EnterOK {
-		t.Fatalf("after Leave: %v", r)
+	if !slices.Equal(closed, []int{6, 5, 4}) || p.Held(key("x")) != 3 || p.Held(key("y")) != 3 {
+		t.Fatalf("displaced %v, x holds %d, y holds %d", closed, p.Held(key("x")), p.Held(key("y")))
 	}
-	p.Leave(d)
-	unlimited := PendingCarriers{MaxTotal: -1, MaxPerSource: 1 << 20}
+	if enter("x") != nil || enter("y") != nil {
+		t.Fatal("a source displaced another beyond its equal share")
+	}
+	z := enter("z") // 3+3+0: takes one
+	if z == nil || p.Held(key("x"))+p.Held(key("y")) != 5 || p.Total() != 6 {
+		t.Fatalf("a third source: x %d, y %d, total %d", p.Held(key("x")), p.Held(key("y")), p.Total())
+	}
+	z2 := enter("z") // 2+3+1: y's newest gives way
+	if z2 == nil || p.Held(key("x")) != 2 || p.Held(key("y")) != 2 {
+		t.Fatalf("x %d, y %d", p.Held(key("x")), p.Held(key("y")))
+	}
+	if enter("z") != nil {
+		t.Fatal("a source took more than its share")
+	}
+	// 2+2+2+0: the newest of one source, then the oldest of those one ahead.
+	w := enter("w")
+	if w == nil || enter("w") == nil || !slices.Equal(closed[len(closed)-2:], []int{2, 8}) {
+		t.Fatalf("displaced %v", closed)
+	}
+	p.Leave(w)
+	p.Leave(w) // twice: no effect
+	if p.Total() != 5 || p.Peak() != 6 {
+		t.Fatalf("after Leave: total %d, peak %d", p.Total(), p.Peak())
+	}
+	if enter("x") == nil {
+		t.Fatal("the slot given back is not free")
+	}
+	p.Leave(z)
+	p.Leave(z2)
+	if p.Held(key("z")) != 0 || len(p.sources) != 3 {
+		t.Fatalf("a source without slots is still counted: %d sources", len(p.sources))
+	}
+	unlimited := PendingCarriers{MaxTotal: -1}
 	for i := range 5000 {
-		if _, _, r := unlimited.Enter(key("x")); r != EnterOK {
-			t.Fatalf("unlimited total refused carrier %d: %v", i, r)
+		if s, _ := unlimited.Enter(key("x"), nil); s == nil {
+			t.Fatalf("unlimited total refused carrier %d", i)
 		}
 	}
 }
 
-// TestPendingCarriersStall checks that stalled carriers keep their slots,
-// that a source holds at most MaxPerSource - 1 of them and the listener
-// half of MaxTotal, and that a new carrier at a full total evicts the
-// oldest stalled one.
-func TestPendingCarriersStall(t *testing.T) {
-	p := PendingCarriers{MaxTotal: 6, MaxPerSource: 3}
-	var evicted []int
-	stall := func(src netip.Prefix, n int) (*PendingSlot, bool) {
-		sl, _, r := p.Enter(src)
-		if r != EnterOK {
-			t.Fatalf("Enter %d: %v", n, r)
+// Sources with one carrier each share the slots equally: the oldest carrier
+// gives way to a new source, and a source that holds one cannot take two.
+func TestPendingCarriersManySources(t *testing.T) {
+	p := PendingCarriers{MaxTotal: 4}
+	var closed []int
+	for i := range 8 {
+		s, evicted := p.Enter(key(string([]byte{'a' + byte(i)})), func() { closed = append(closed, i) })
+		if s == nil {
+			t.Fatalf("source %d was refused", i)
 		}
-		return sl, p.Stall(sl, func() { evicted = append(evicted, n) })
+		if evicted != nil {
+			evicted()
+		}
 	}
-	x1, ok1 := stall(key("x"), 1)
-	_, ok2 := stall(key("x"), 2)
-	x3, ok3 := stall(key("x"), 3)
-	if !ok1 || !ok2 || ok3 {
-		t.Fatalf("stalls of a source with a limit of 3: %v %v %v", ok1, ok2, ok3)
+	if !slices.Equal(closed, []int{0, 1, 2, 3}) {
+		t.Fatalf("displaced %v", closed)
 	}
-	p.Leave(x3)
-	_, ok4 := stall(key("y"), 4)
-	_, ok5 := stall(key("z"), 5)
-	if !ok4 || ok5 {
-		t.Fatalf("stalls up to half of the total: %v %v", ok4, ok5)
+	// Those four have not ended their work: no fifth one is displaced.
+	if s, _ := p.Enter(key("z"), nil); s != nil || p.leaving != 4 {
+		t.Fatalf("admitted beyond the carriers that leave: %d leaving", p.leaving)
 	}
-	// Total: x1 x2 y4 (stalled) and z5: 4 of 6.
-	p.Enter(key("a"))
-	p.Enter(key("b"))
-	sl, ev, r := p.Enter(key("c"))
-	if r != EnterOK || sl == nil || ev == nil {
-		t.Fatalf("a full total with stalled carriers: %v", r)
+}
+
+// Stalled carriers keep their slots; a new carrier of any source displaces
+// the oldest before any other carrier.
+func TestPendingCarriersStall(t *testing.T) {
+	p := PendingCarriers{MaxTotal: 6}
+	var evicted []int
+	enter := func(src string, n int) *PendingSlot {
+		var sl *PendingSlot
+		sl, f := p.Enter(key(src), func() { evicted = append(evicted, n); p.Leave(sl) })
+		if f != nil {
+			f()
+		}
+		return sl
 	}
-	ev()
-	if len(evicted) != 1 || evicted[0] != 1 || p.Held(key("x")) != 1 || p.Total() != 6 {
-		t.Fatalf("evicted %v, x holds %d, total %d", evicted, p.Held(key("x")), p.Total())
+	x1, x2, x3 := enter("x", 1), enter("x", 2), enter("x", 3)
+	if !p.Stall(x1) || p.Stall(x1) || !p.Stall(x2) || !p.Stall(x3) || !p.Stall(enter("y", 4)) {
+		t.Fatal("not stalled once each")
 	}
-	p.Leave(x1) // evicted already: no effect
-	if p.Total() != 6 || p.Peak() != 6 {
-		t.Fatalf("after eviction: total %d, peak %d, want both 6", p.Total(), p.Peak())
+	enter("y", 5)
+	enter("y", 6)
+	p.Unstall(x1)
+	if sl := enter("y", 7); sl == nil || !slices.Equal(evicted, []int{2}) || p.Total() != 6 {
+		t.Fatalf("displaced %v, total %d", evicted, p.Total())
 	}
-	p.Leave(sl)
-	if p.Total() != 5 || p.Peak() != 6 {
-		t.Fatalf("after release: total %d, peak %d, want 5 and 6", p.Total(), p.Peak())
+	p.Leave(x2) // displaced already: no effect
+	if p.Total() != 6 || p.leaving != 0 || p.Held(key("x")) != 2 || p.Stall(x2) {
+		t.Fatalf("after displacement: total %d, x holds %d", p.Total(), p.Held(key("x")))
 	}
-	one := PendingCarriers{MaxPerSource: 1}
-	s1, _, _ := one.Enter(key("x"))
-	if one.Stall(s1, nil) {
-		t.Fatal("a source with a limit of 1 stalled a carrier")
+}
+
+// The source that holds the most is found as shares grow and shrink.
+func TestPendingCarriersHeaviest(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	p := PendingCarriers{MaxTotal: 64}
+	var held []*PendingSlot
+	for range 20000 {
+		src := key(string(rune('a' + r.IntN(1+r.IntN(12)))))
+		most, own := 0, p.Held(src)
+		for _, s := range p.sources {
+			most = max(most, s.slots.Len())
+		}
+		full := p.Total() == 64
+		s, _ := p.Enter(src, nil)
+		p.leaving = 0
+		if (s == nil) != (full && most <= own) || p.Total() > 64 || len(p.levels) > 0 && p.levels[len(p.levels)-1].Len() == 0 {
+			t.Fatalf("full %v, most %d, own %d: admitted %v, total %d", full, most, own, s != nil, p.Total())
+		}
+		if s != nil {
+			held = append(held, s)
+		}
+		for r.IntN(3) == 0 && len(held) > 0 {
+			i := r.IntN(len(held))
+			p.Leave(held[i])
+			held = slices.Delete(held, i, i+1)
+		}
+	}
+	for _, s := range held {
+		p.Leave(s)
+	}
+	if p.Total() != 0 || len(p.sources) != 0 || len(p.levels) != 0 {
+		t.Fatalf("left over: total %d, %d sources, %d levels", p.Total(), len(p.sources), len(p.levels))
 	}
 }

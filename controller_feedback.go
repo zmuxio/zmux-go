@@ -19,25 +19,25 @@ type memberFeedback struct {
 }
 
 // observeAttemptLocked charges a finished attempt to key, the key it was
-// admitted under, whatever the candidate's current key is.
-func (sc *SessionControl) observeAttemptLocked(a AttemptSnapshot, key CarrierCacheKey, peerRetry time.Duration) {
+// admitted under, whatever the candidate's current key is. progress is its
+// place on that key, if it has one.
+func (sc *SessionControl) observeAttemptLocked(a AttemptSnapshot, key CarrierCacheKey, progress *keyAttempt, peerRetry time.Duration) {
 	if !sc.ctl.candidates().registered(a.Candidate) {
 		return
 	}
 	journal := sc.provisionalLocked()
 	if a.Result.Attribution == AttributionCarrier {
-		_ = sc.ctl.cache.applyFeedback(key, CacheFailed, CarrierObservation{}, cacheFeedback{retry: peerRetry, settledHandshake: a.HandshakeSucceeded, journal: journal})
+		_ = sc.ctl.cache.applyFeedback(key, CacheFailed, CarrierObservation{}, cacheFeedback{retry: peerRetry, settledHandshake: a.HandshakeSucceeded, journal: journal, attempt: progress})
 	}
 	// Pacing is independent of attribution: every started recovery that
-	// failed schedules the next one while the session still lacks a pipe.
-	if a.Cause == AttemptRecovery && !a.Started.IsZero() && recoveryFailed(a.Result.Reason) {
-		if sc.c.control == sc {
-			sc.updateRecoveryLocked()
-		}
-		sc.ctl.cache.advanceRecovery(key, journal)
+	// failed schedules the next one while the session still lacks a pipe. An
+	// overdue one has done so, and NetworkChanged has ended the wait of an outdated one.
+	if a.Cause == AttemptRecovery && !a.Started.IsZero() && recoveryFailed(a.Result.Reason) &&
+		!sc.ctl.cache.paced(progress) {
+		sc.paceRecoveryLocked(a, key, journal)
 	}
 	if a.Result.Reason == ReasonConfirmed {
-		sc.ctl.cache.confirmRecovery(key)
+		sc.ctl.cache.confirmRecovery(key, a.Finished.Sub(a.Started))
 		// A superseded binding's confirmation on the same cache still ends the
 		// current binding's outage, whose journal the takeover carried.
 		if owner := sc.c.control; owner != nil && owner.ctl.cache == sc.ctl.cache {
@@ -54,6 +54,35 @@ func (sc *SessionControl) observeAttemptLocked(a AttemptSnapshot, key CarrierCac
 		}
 		sc.commitAffinityLocked()
 	}
+}
+
+func (sc *SessionControl) paceRecoveryLocked(a AttemptSnapshot, key CarrierCacheKey, journal *outageJournal) {
+	if sc.c.control == sc {
+		sc.updateRecoveryLocked()
+	}
+	sc.ctl.cache.advanceRecovery(key, a.Started, journal)
+}
+
+// attemptOverdueLocked is told that the answer of a is overdue.
+func (sc *SessionControl) attemptOverdueLocked(a *Attempt) {
+	if a.view.Cause == AttemptRecovery && !sc.ctl.cache.paced(a.work.key.attempt) {
+		sc.paceRecoveryLocked(a.view, a.work.key.cacheKey(), sc.provisionalLocked())
+	}
+	a.work.overdue(a.deadlineAt())
+	if sc.holdsRecoveryLocked(a) {
+		a.finishLocked(ReasonNoLongerNeeded, nil, 0)
+	}
+}
+
+// holdsRecoveryLocked reports whether a is an overdue growth or replacement
+// attempt while the session lacks a direction: its batch keeps the recovery
+// from starting.
+func (sc *SessionControl) holdsRecoveryLocked(a *Attempt) bool {
+	if a == nil || a.done || !a.overdue || a.tx != sc.batch || a.tx.cause == AttemptRecovery {
+		return false
+	}
+	covered, _ := sc.c.s.Coverage(nil)
+	return sc.c.s.RequiredDirections()&^covered != 0
 }
 
 // recoveryFailed reports whether a terminal reason leaves the need unmet
@@ -127,17 +156,12 @@ func (sc *SessionControl) observeMembersLocked(edges []core.MemberHealthChange) 
 		}
 		if edge.Failed && !f.failedRound {
 			f.failedRound = true
-			outcome := CacheLateDrop
+			outcome, lived := CacheLateDrop, time.Duration(0)
 			if !f.window.IsZero() {
-				outcome = CacheShortDrop
+				outcome, lived = CacheShortDrop, max(at.Sub(f.window.Add(-f.windowLength)), 0)
 				f.window = time.Time{}
 			}
-			// A drop stays retractable until the session regains a pipe
-			// without an outage in between.
-			if sc.onset == nil {
-				sc.onset = newOutageJournal(sc.ctl.cache)
-			}
-			_ = sc.ctl.cache.applyFeedback(f.key, outcome, CarrierObservation{At: at}, cacheFeedback{fault: edge.PhysicalFault, journal: sc.onset})
+			sc.chargeDropLocked(f.key, outcome, CarrierObservation{At: at, Duration: lived}, edge)
 		}
 		if !f.stable && stable {
 			if f.window.IsZero() {
@@ -162,10 +186,63 @@ func (sc *SessionControl) observeMembersLocked(edges []core.MemberHealthChange) 
 		} else if sc.inOutage {
 			sc.connectivityLocked()
 		}
+		if tx := sc.batch; tx != nil {
+			for _, a := range tx.attempts {
+				if sc.holdsRecoveryLocked(a) {
+					go a.supersede() // after this pass over the session's events
+				}
+			}
+		}
 	}
 	if len(edges) != 0 {
 		sc.armFeedbackLocked()
 		sc.commitAffinityLocked()
+	}
+}
+
+// chargeDropLocked charges a lost member to its key. After the peer's notice
+// it first waits for what the carrier tells as it closes: pipes that one
+// connection took with it are one fault, and the notice does not say so.
+func (sc *SessionControl) chargeDropLocked(key CarrierCacheKey, outcome CacheOutcome, ob CarrierObservation, edge core.MemberHealthChange) {
+	cache := sc.ctl.cache
+	charge := func(fault *core.PhysicalFault) {
+		// A drop stays retractable until the session regains a pipe
+		// without an outage in between.
+		if sc.onset == nil {
+			sc.onset = newOutageJournal(cache)
+		}
+		_ = cache.applyFeedback(key, outcome, ob, cacheFeedback{fault: fault, journal: sc.onset, member: true})
+	}
+	if edge.Notified != 0 {
+		if pd := sc.c.pipes.get(edge.Notified - 1); pd != nil && pd.fault == nil {
+			cache.awaitFault(key, 1)
+			pd.awaitFaultLocked(func(fault *core.PhysicalFault) {
+				charge(fault)
+				cache.awaitFault(key, -1)
+			})
+			return
+		}
+	}
+	charge(edge.PhysicalFault)
+}
+
+// awaitFaultLocked calls f once: with the fault that the carrier reports, or
+// with nil once its work has ended or it ignores its close.
+func (pd *pipeDrv) awaitFaultLocked(f func(*core.PhysicalFault)) {
+	c := pd.c
+	pd.fault = f
+	none := func() { c.locked(func() { pd.faultLocked(nil) }) }
+	clk := c.clk.source()
+	pd.faultTimer = timeshim.AfterFuncAt(clk, clk.Now().Add(c.s.PipeLinger(pd.id)), none)
+	// The last of the work may have ended already, with the lock held here.
+	pd.gs.addAfterIO(func() { go none() })
+}
+
+func (pd *pipeDrv) faultLocked(fault *core.PhysicalFault) {
+	if f := pd.fault; f != nil {
+		pd.fault = nil
+		pd.faultTimer.Stop()
+		f(fault)
 	}
 }
 

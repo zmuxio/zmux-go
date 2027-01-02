@@ -65,7 +65,9 @@ type OpenRequest struct {
 
 // CarrierOpener returns ownership of all returned resources including
 // partial results returned with an error. Its context is bounded by the
-// attempt deadline, which may move earlier if the session suspends.
+// attempt deadline, which may move earlier if the session suspends, and ends
+// at once when the attempt is no longer needed. A controller may call the
+// opener of a candidate again while an earlier call still waits.
 type CarrierOpener func(context.Context, OpenRequest) ([]PipeIO, error)
 
 // MemberSpec declares one proposed member.
@@ -82,7 +84,9 @@ type ChangeRequest struct {
 	Drain          []MemberID
 	PolicyRevision uint64
 	Observed       uint64
-	// Timeout bounds the batch (zero: the join timeout). At its deadline,
+	// Timeout bounds the batch, the openers included (zero: the join
+	// timeout). A join ends MaxJoinTimeout after it began even if the batch
+	// has longer. At the batch's deadline,
 	// once input already received is applied, a batch Commit would accept
 	// is committed and any other is rolled back with
 	// context.DeadlineExceeded.
@@ -94,6 +98,7 @@ type ChangeRequest struct {
 type ChangeResult struct {
 	Draining []MemberID
 	Capacity CapacitySnapshot
+	changed  <-chan struct{} // of a refused commit: the next change after it
 }
 
 var (
@@ -171,8 +176,8 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if req.Timeout < 0 || req.Timeout > MaxJoinTimeout {
-		return nil, fmt.Errorf("%w: invalid change timeout", ErrInvalidConfig)
+	if req.Timeout < 0 {
+		return nil, configNonnegative("ChangeRequest.Timeout", req.Timeout)
 	}
 	plans := slices.Clone(req.Add)
 	ready := make([]core.ChangeMember, len(plans))
@@ -207,7 +212,7 @@ func (c *Conn) beginChange(ctx context.Context, req ChangeRequest, cause Attempt
 			}
 		}
 		if c.nextCapacityBatch == ^uint64(0) {
-			return nil, ErrInvalidConfig
+			return nil, configError("the session's capacity change identifiers are used up")
 		}
 		timeout := req.Timeout
 		if timeout == 0 {
@@ -301,7 +306,7 @@ func (tx *CapacityChange) commitLocked(admitRetirement func([]uint64) error) (Ch
 	c := tx.c
 	ids, err := tx.batch.CommitWithRetirement(admitRetirement)
 	if err != nil {
-		return ChangeResult{Capacity: c.capacityLocked()}, apiErr(err)
+		return ChangeResult{Capacity: c.capacityLocked(), changed: c.changedLocked()}, apiErr(err)
 	}
 	for _, id := range ids {
 		c.events.push(Event{Kind: EventDrainCommitted, BindingGeneration: tx.generation, Batch: tx.id, Member: MemberID(id)})
@@ -484,6 +489,8 @@ type AttemptSnapshot struct {
 type Attempt struct {
 	ctx           *attemptDeadline
 	deadlineTimer timeshim.Timer
+	overdueTimer  timeshim.Timer // of a controller's attempt
+	overdueAt     time.Time
 	life          context.Context
 	tx            *CapacityChange
 	member        *core.Member
@@ -498,7 +505,12 @@ type Attempt struct {
 	observer      *SessionControl
 	work          *controllerWork
 	done          bool
+	overdue       bool // not answered in the usual time
 }
+
+// openerFence refuses an opener's start, or reports when its answer is
+// overdue. stop ends the attempt for another one.
+type openerFence func(deadline time.Time, stop func()) (overdue time.Time, err error)
 
 // StartMember invokes an opener once for the indexed layout.
 func (tx *CapacityChange) StartMember(index int, open CarrierOpener) (*Attempt, error) {
@@ -507,17 +519,20 @@ func (tx *CapacityChange) StartMember(index int, open CarrierOpener) (*Attempt, 
 
 // beforeStart is an internal fence evaluated by the session owner before
 // publishing an attempt or invoking any user work.
-func (tx *CapacityChange) startMember(index int, open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
+func (tx *CapacityChange) startMember(index int, open CarrierOpener, beforeStart openerFence, work *controllerWork) (*Attempt, error) {
 	if tx == nil {
 		return nil, net.ErrClosed
 	}
-	if open == nil || index < 0 || index >= len(tx.plans) {
-		return nil, ErrInvalidConfig
+	if open == nil {
+		return nil, configError("StartMember needs an opener")
+	}
+	if index < 0 || index >= len(tx.plans) {
+		return nil, configRange("member index", index, len(tx.plans)-1)
 	}
 	return tx.startAttempt(index, tx.plans[index], core.ChangeMember{}, open, beforeStart, work)
 }
 
-func (tx *CapacityChange) startAlternative(plan MemberSpec, open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
+func (tx *CapacityChange) startAlternative(plan MemberSpec, open CarrierOpener, beforeStart openerFence, work *controllerWork) (*Attempt, error) {
 	if tx.cause != AttemptRecovery {
 		return nil, errControllerBatchLayout
 	}
@@ -529,7 +544,7 @@ func (tx *CapacityChange) startAlternative(plan MemberSpec, open CarrierOpener, 
 }
 
 func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.ChangeMember,
-	open CarrierOpener, beforeStart func(expired bool) error, work *controllerWork) (*Attempt, error) {
+	open CarrierOpener, beforeStart openerFence, work *controllerWork) (*Attempt, error) {
 	var a *Attempt
 	var err error
 	driveErr := tx.c.drive(func() bool {
@@ -537,7 +552,7 @@ func (tx *CapacityChange) startAttempt(index int, plan MemberSpec, alt core.Chan
 		if a == nil && work != nil && work.round != nil && work.round.refusalWatch == nil && !errors.Is(err, errRecoveryNoLongerNeeded) {
 			// Observe capacity at the refusal, before the controller refunds
 			// its reservations and parks the recovery round.
-			_, work.round.refusalWatch = tx.c.s.WatchCapacity()
+			work.round.refusalWatch = tx.c.s.WatchCapacity()
 		}
 		return true
 	})
@@ -638,7 +653,7 @@ func (tx *CapacityChange) reserveMember(index int, alt core.ChangeMember) (*core
 	return m, r, Directions(m.Expected), nil
 }
 
-func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expired bool) error) {
+func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart openerFence) {
 	c := a.tx.c
 	if beforeStart != nil {
 		controllerOpenerBarrier(c)
@@ -675,12 +690,12 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expi
 			// happened yet: the deadline may refuse the start. It is checked
 			// after the key's own gates (in flight, cooling, retry), so a
 			// start held by both reports the key's reason.
-			expired := !c.clk.source().Now().Before(a.deadlineAt())
-			err := context.DeadlineExceeded
+			var overdue time.Time
+			var err error
 			if beforeStart != nil {
-				err = beforeStart(expired)
-			} else if !expired {
-				err = nil
+				overdue, err = beforeStart(a.deadlineAt(), a.supersede)
+			} else if !c.clk.source().Now().Before(a.deadlineAt()) {
+				err = context.DeadlineExceeded
 			}
 			if err != nil {
 				reason := ReasonCancelled
@@ -695,6 +710,9 @@ func (a *Attempt) run(plan MemberSpec, open CarrierOpener, beforeStart func(expi
 			a.observer = c.control
 			a.view.ID, a.view.Started, a.view.Need = c.nextAttempt, c.clk.source().Now(), need
 			c.events.push(Event{Kind: EventRedialCalled, BindingGeneration: a.tx.generation, Batch: a.tx.id, Attempt: a.view.ID, Member: MemberID(a.member.ID)})
+			if beforeStart != nil {
+				a.armOverdueLocked(overdue)
+			}
 			request = OpenRequest{Attempt: a.view.ID, Cause: a.view.Cause, Need: a.view.Need, Stage: OpenJoin,
 				Layout: slices.Clone(plan.Attachments), Credential: a.tx.credential, Lifetime: a.life}
 		}
@@ -943,7 +961,11 @@ func (a *Attempt) finishLocked(reason AttemptReason, err error, peerRetry time.D
 			if reason == ReasonConfirmed {
 				a.observeHandshakeLocked()
 			}
-			a.observer.observeAttemptLocked(a.view, key, peerRetry)
+			var progress *keyAttempt
+			if a.work != nil {
+				progress = a.work.key.attempt
+			}
+			a.observer.observeAttemptLocked(a.view, key, progress, peerRetry)
 		}
 	}
 	if a.work != nil {
@@ -951,6 +973,10 @@ func (a *Attempt) finishLocked(reason AttemptReason, err error, peerRetry time.D
 	}
 	a.deadlineTimer.Stop()
 	a.deadlineTimer = nil
+	if a.overdueTimer != nil {
+		a.overdueTimer.Stop()
+		a.overdueTimer = nil
+	}
 	if reason == ReasonDeadline {
 		a.ctx.end(context.DeadlineExceeded)
 	} else {
@@ -1000,6 +1026,11 @@ func (a *Attempt) Cancel() error {
 	}
 	a.tx.c.locked(func() { a.finishLocked(ReasonCancelled, context.Canceled, 0) })
 	return nil
+}
+
+// supersede ends an attempt that another one takes the place of.
+func (a *Attempt) supersede() {
+	a.tx.c.locked(func() { a.finishLocked(ReasonNoLongerNeeded, nil, 0) })
 }
 
 func (a *Attempt) reservePhysical(ps []PipeIO) error {

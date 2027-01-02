@@ -155,7 +155,7 @@ func TestShapingPadPlacement(t *testing.T) {
 			open := openBudget()
 			s.setShapeLimits(s.cfg.ShapeLimits, &open)
 			s.shapeSess()
-			ps := &pipeShape{s: s, sh: nopShaper{}, planned: true, sizeField: true, plan: shaping.RecordPlan{UnitPlan: tc.plan}}
+			ps := &pipeShape{s: s, p: &Pipe{}, sh: nopShaper{}, planned: true, sizeField: true, plan: shaping.RecordPlan{UnitPlan: tc.plan}}
 			b := GetBatch()
 			defer PutBatch(b)
 			defer s.DiscardBatch(b)

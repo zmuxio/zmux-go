@@ -2,7 +2,6 @@ package core
 
 import (
 	"math"
-	"slices"
 
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/varint"
@@ -50,25 +49,21 @@ func (s *Session) SetPacketEgressPolicy(st *Stream, policy *PacketEgressPolicy) 
 	st.x().packetEgress = policy
 	if s.dg != nil {
 		if f := s.dg.flows[st]; f != nil {
-			for i, o := range slices.Backward(f.queue) {
-				if o.egress.Guarded() && o.egress.policy != policy {
-					s.dropDatagramAt(f, i, DatagramDropNoEligiblePath)
-				}
-			}
+			s.dropDatagrams(f, func(o *outDgram) (DatagramDropReason, bool) {
+				return DatagramDropNoEligiblePath, o.egress.Guarded() && o.egress.policy != policy
+			})
 		}
 	}
 	if pq := st.optional().pkt; pq != nil {
-		for i, e := range slices.Backward(pq.q) {
-			if e.egress.Guarded() && e.egress.policy != policy {
-				s.dropCapsule(pq, i, DatagramDropNoEligiblePath, nil)
-			}
-		}
+		s.dropCapsules(pq, DatagramDropNoEligiblePath, func(e *capsuleEntry) bool {
+			return e.egress.Guarded() && e.egress.policy != policy
+		})
 		s.packetDue(pq)
 	}
 	return nil
 }
 
-// packetPathMax uses structural capacity. A negative result means that
+// packetPathMax is what the path takes as it is now. A negative result means that
 // the representation is unavailable. DATAGRAM results include its Flow, Context
 // and sequence, so each request subtracts its prefix separately.
 func (s *Session) packetPathMax(p *Pipe, form uint8) int {
@@ -78,7 +73,7 @@ func (s *Session) packetPathMax(p *Pipe, form uint8) int {
 		if c.Limit <= 0 || s.peerMaxDgram == 0 {
 			return -1
 		}
-		return min(max(0, c.Limit-wire.ChannelDatagramLen(c.HasID, c.ID, 0)), int(s.peerMaxDgram)-1)
+		return min(max(0, c.size()-wire.ChannelDatagramLen(c.HasID, c.ID, 0)), int(s.peerMaxDgram)-1)
 	case PacketEgressRecord:
 		if !s.recordDatagramFits(p, 0) {
 			return -1
@@ -182,7 +177,7 @@ func (s *Session) guardedDatagramPath(o *outDgram, writer *Pipe, shaped bool) da
 	if !native && s.limHeld(g.pipe) {
 		return datagramPath{}
 	}
-	path, writable := s.datagramPlacementFor(g.pipe, writer, n, native, o.deadline, shaped)
+	path, writable := s.datagramPlacementFor(g.pipe, writer, n, native, o.deadline, shaped, s.owdBase())
 	if !writable {
 		return datagramPath{}
 	}

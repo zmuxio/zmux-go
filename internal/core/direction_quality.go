@@ -41,14 +41,21 @@ type QualityObservation struct {
 	ValidFor Duration
 }
 
+// SendQuality is what the send direction of a pipe offers as evidence.
+type SendQuality struct {
+	MeasuredQuality
+	Delivery       MeasuredDelivery
+	DeliveryExpiry Time
+	Generation     uint64
+	Advisory       PathQualityReason
+}
+
+// MeasuredQuality holds the protocol RTT readings. The versions change when
+// the readings they count are withdrawn, which ends every reference to them.
 type MeasuredQuality struct {
-	Generation                                  uint64
 	RTTVersion, MinimumVersion, DeliveryVersion uint64
 	RTT, Minimum                                Duration
 	RTTAt, MinimumAt, RTTExpiry, MinimumExpiry  Time
-	Delivery                                    MeasuredDelivery
-	DeliveryExpiry                              Time
-	Advisory                                    PathQualityReason
 	HasRTT, HasMinimum                          bool
 }
 
@@ -67,8 +74,7 @@ func (s *Session) unrestrictedDeliveryStream(p *Pipe, st *Stream) bool {
 }
 
 func (s *Session) deliveryUnrestricted(p *Pipe) bool {
-	return p.sh == nil && p.out.snd.re.lo == 0 && !s.paced(p) &&
-		(p.mp == nil || p.mp.peerAttached(p.id) && maySend(p, false))
+	return p.mp == nil || p.mp.peerAttached(p.id) && maySend(p, false)
 }
 
 func (s *Session) deliveryTopology() uint64 {
@@ -78,16 +84,14 @@ func (s *Session) deliveryTopology() uint64 {
 	return 0
 }
 
-func (s *Session) DirectionQuality(id uint64) MeasuredQuality {
-	var m MeasuredQuality
+func (s *Session) DirectionQuality(id uint64) SendQuality {
 	p := s.pipe(id)
 	if p == nil || p.out == nil || p.pathQuality() == nil {
-		return m
+		return SendQuality{}
 	}
 	q := p.mp.quality
-	m = q.measured
-	m.Generation, m.Advisory = q.generation, q.advice
-	return m
+	return SendQuality{MeasuredQuality: q.measured, Delivery: p.out.delivered, DeliveryExpiry: p.out.deliveredUntil,
+		Generation: q.generation, Advisory: q.advice}
 }
 
 // MeasurementField distinguishes the evidence used to authorize a change.
@@ -105,32 +109,24 @@ const (
 
 // SetDirectionObserver installs the host driver's internal publication hook.
 // It runs synchronously under the session owner and does no I/O.
-func (s *Session) SetDirectionObserver(observe func(pipe uint64, dir Directions, field MeasurementField, lane uint64, measured *MeasuredQuality)) {
-	s.directionObserver = observe
+func (s *Session) SetDirectionObserver(observe func(pipe uint64, dir Directions, field MeasurementField, lane uint64)) {
+	s.directionObserver, s.observing = observe, true
 }
 
 func (s *Session) publishDirection(p *Pipe, dir Directions, field MeasurementField, lane uint64) {
 	if s.canPublishDirection() {
-		s.directionObserver(p.id, dir, field, lane, nil)
+		s.directionObserver(p.id, dir, field, lane)
 	}
 }
 
 func (s *Session) canPublishDirection() bool {
-	return s.directionObserver != nil && !s.carrierEarlyIn && s.state >= StateActive && s.state < StateClosing
+	return s.observing && !s.carrierEarlyIn && s.state >= StateActive && s.state < StateClosing
 }
 
 // Plain sessions and single-pipe sessions without path advice still have an
 // ACK estimator. Project its samples without enabling placement estimation.
-func (s *Session) publishUntrackedRTT(p *Pipe, r *rttEst, now Time, newMinimum bool) {
-	if !s.canPublishDirection() {
-		return
-	}
-	m := MeasuredQuality{RTT: r.smoothed, HasRTT: true, HasMinimum: true, RTTAt: now, RTTExpiry: now.Add(s.cfg.RTTEvidenceValidity),
-		Minimum: r.min, MinimumAt: r.minAt, MinimumExpiry: r.minAt.Add(s.cfg.MinRTTEvidenceValidity)}
-	s.directionObserver(p.id, DirectionSend, CurrentRTTEvidence, 0, &m)
-	if newMinimum {
-		s.directionObserver(p.id, DirectionSend, MinimumRTTEvidence, 0, &m)
-	}
+func (s *Session) publishUntrackedRTT(p *Pipe, _ *rttEst, _ Time, _ bool) {
+	s.publishDirection(p, DirectionSend, CurrentRTTEvidence, 0)
 }
 
 // WithdrawMeasurement invalidates all outstanding observations of the field.
@@ -155,13 +151,14 @@ func (s *Session) WithdrawMeasurement(id uint64, field MeasurementField) {
 		m.HasMinimum = false
 		m.MinimumVersion++
 	case DeliveryEvidence:
-		if p.out != nil {
-			p.out.snd.delivery.discard()
-		}
-		if m.Delivery.Interval <= 0 {
+		if p.out == nil {
 			return
 		}
-		m.Delivery = MeasuredDelivery{}
+		p.out.snd.delivery.discard()
+		if p.out.delivered.Interval <= 0 {
+			return
+		}
+		p.out.delivered = MeasuredDelivery{}
 		m.DeliveryVersion++
 	default:
 		return
@@ -188,6 +185,8 @@ func (s *Session) RecordProtocolRTT(id uint64, rtt Duration, at, expires Time) {
 	s.observedQuality(p, QualityObservation{RTT: rtt, HasRTT: true, At: at, ValidFor: valid})
 }
 
+// RecordMinimumRTT notes that there is a minimum to refer to. Its value is the
+// estimator's; baseRTT has the one the host sees.
 func (s *Session) RecordMinimumRTT(id uint64, rtt Duration, at, expires Time) {
 	p := s.pipe(id)
 	if p == nil || p.pathQuality() == nil {
@@ -197,11 +196,7 @@ func (s *Session) RecordMinimumRTT(id uint64, rtt Duration, at, expires Time) {
 	if rtt < 0 {
 		return
 	}
-	changed := !m.HasMinimum || m.Minimum != rtt || m.MinimumAt != at
 	m.Minimum, m.MinimumAt, m.MinimumExpiry, m.HasMinimum = rtt, at, expires, true
-	if changed {
-		s.publishDirection(p, DirectionSend, MinimumRTTEvidence, 0)
-	}
 	s.NotifyCapacity()
 }
 
@@ -210,10 +205,10 @@ func (s *Session) RecordMinimumRTT(id uint64, rtt Duration, at, expires Time) {
 // point and closes at a later one, after a whole round trip of R_p's count
 // and at least the peer's maximum ACK delay, or at the first advance
 // past 1 s when the round trip is longer. The closing advance opens the
-// next window, so consecutive windows share their boundary. An idle pipe, a
-// change of topology or direction generation, a multipath pipe that is not
-// active and a withdrawal discard the open window: a window never spans a
-// gap or a multipath stall.
+// next window, so consecutive windows share their boundary. A pipe that ran
+// empty without data to send, a change of topology or direction generation, a
+// multipath pipe that is not active and a withdrawal discard the open window:
+// a window never spans a gap or a multipath stall.
 type deliveryWindow struct {
 	// due: the first advance at or after it is examined; R_p's round end
 	// is examined as well. 0 while no window is open.
@@ -239,13 +234,16 @@ type deliveryWindow struct {
 
 // deliveryLimits are what keeps a batch's bytes from proving a backlog: an
 // application-limited moment or a block by peer credit in flight when it was
-// sent, or stream data whose share of the pipe is not proven.
+// sent, or stream data whose share of the pipe is not proven. limitLocal is a
+// hold of this endpoint that data waited for while the window was open, or
+// whose gap lies within it.
 type deliveryLimits uint8
 
 const (
 	limitBubble deliveryLimits = 1 << iota
 	limitRestricted
 	limitCredit
+	limitLocal
 )
 
 func (w *deliveryWindow) discard() { *w = deliveryWindow{} }
@@ -301,12 +299,15 @@ func (a *ackState) deliveryAdvance(p *Pipe, e wire.AckEntry, now Time, roundEnd 
 		s.openDelivery(p, at, now, peer, timed, roundEnd, false)
 		return
 	}
-	round := ps.re.round > w.round
+	round := p.path().re.round > w.round
 	if d >= floor && (round || d >= deliveryWindowTarget) {
 		bytes := ps.cum - w.cum
 		sample := measuredDelivery(w.start, at, d, bytes)
-		sample.Load = s.deliveryLoad(p, w.limits, w.carried)
-		s.publishDelivery(p, sample, now.Add(rateWindow), w.chained)
+		sample.Load = s.deliveryLoad(w.limits, w.carried)
+		// A handoff from now on closes the next window, behind what is in
+		// flight.
+		next := max(bytes, ps.so-ps.cum+uint64(s.cfg.SpreadChunk))
+		s.publishDelivery(p, sample, now.Add(p.path().term(now, next, perSecond(bytes, d))), w.chained)
 		s.openDelivery(p, at, now, peer, timed, roundEnd, true)
 		return
 	}
@@ -320,33 +321,71 @@ func (a *ackState) deliveryAdvance(p *Pipe, e wire.AckEntry, now Time, roundEnd 
 // openDelivery opens p's window at an advance received at, arriving now.
 func (s *Session) openDelivery(p *Pipe, at, now Time, peer uint64, timed, roundEnd, chained bool) {
 	ps := &p.out.snd
-	round := ps.re.round
+	round := p.path().re.round
 	if !roundEnd {
 		round++
 	}
 	ps.delivery = deliveryWindow{due: now.Add(deliveryWindowTarget), start: at, opened: now, peer: peer, cum: ps.cum, round: round,
 		topology: s.deliveryTopology(), generation: p.sendGeneration(), open: true, timed: timed, chained: chained}
+	if ps.cum < ps.heldUntil {
+		ps.delivery.limits = limitLocal
+	}
 }
 
-// deliveryLoad classifies a closing window: peer credit and local limits
-// blocking at its end, else Backlogged when it acknowledges stream data
-// (carried) and no batch it acknowledges was limited, CreditLimited when one
-// was sent behind a credit block, and ApplicationLimited when one was sent
-// in a bubble and nothing waits now.
-func (s *Session) deliveryLoad(p *Pipe, limits deliveryLimits, carried bool) LoadEvidence {
+// deliveryLoad classifies a closing window: CreditLimited when peer credit
+// blocks at its end or one of its batches was sent behind such a block,
+// ApplicationLimited when one was sent in a bubble and nothing waits now,
+// LocallyLimited when this endpoint held the pipe back while data waited, and
+// Backlogged when it acknowledges stream data (carried) without any limit.
+func (s *Session) deliveryLoad(limits deliveryLimits, carried bool) LoadEvidence {
 	switch {
-	case s.connCreditHolds():
+	case s.connCreditHolds() || limits&limitCredit != 0:
 		return LoadCreditLimited
-	case p.sh != nil || p.out.snd.re.lo > 0 || s.paced(p):
+	case limits&limitBubble != 0:
+		if s.unsent == 0 {
+			return LoadApplicationLimited
+		}
+		return LoadUnknown // data waited for a part of the window
+	case limits&limitLocal != 0:
 		return LoadLocallyLimited
 	case limits == 0 && carried:
 		return LoadBacklogged
-	case limits&limitCredit != 0:
-		return LoadCreditLimited
-	case limits&limitBubble != 0 && s.unsent == 0:
-		return LoadApplicationLimited
 	default:
 		return LoadUnknown
+	}
+}
+
+// heldLocally reports whether this endpoint's limiter or shaper holds p back.
+// A full carrier (pipeSend.gated) is the path's limit.
+func (s *Session) heldLocally(p *Pipe, now Time) bool {
+	return p.out != nil && p.out.snd.lim != nil && p.out.snd.lim.held || p.sh.holding(now)
+}
+
+// heldWithData notes that data for p waits for this endpoint's limiter or
+// shaper: no window shows a rate until bytes sent after the hold arrive. A
+// probe of the limiter must not end the last rate shown, which lives on until a
+// window can confirm it: through the probe, the round trip that brings the gap
+// back with the window it falls in, and the next window.
+func (s *Session) heldWithData(p *Pipe) {
+	o := p.out
+	if l := o.snd.lim; l != nil && !p.sh.holding(s.now) {
+		if pp := s.limParams(p); l.fills(&pp) {
+			return
+		}
+	}
+	o.snd.heldUntil = o.snd.so + 1
+	o.snd.delivery.limits |= limitLocal
+	last := o.delivered
+	if l := o.snd.lim; l == nil || !l.probing() || last.Load != LoadBacklogged || s.now >= o.deliveredUntil {
+		return
+	}
+	until := o.snd.lim.pr.since.Add(o.snd.lim.pr.length).Add(last.Interval).Add(p.path().term(s.now, last.Bytes, last.BytesPerSecond))
+	if until <= o.deliveredUntil {
+		return
+	}
+	o.deliveredUntil = until
+	if p.pathQuality() != nil {
+		s.observedQuality(p, QualityObservation{At: last.End, Rate: last.BytesPerSecond, ValidFor: until.Sub(last.End)})
 	}
 }
 
@@ -359,32 +398,40 @@ func measuredDelivery(start, end Time, d Duration, bytes uint64) MeasuredDeliver
 	return MeasuredDelivery{Start: start, End: end, Interval: d, Bytes: bytes, BytesPerSecond: float64(bytes) * 1e9 / float64(d)}
 }
 
-// publishDelivery publishes a closed window to the peer report, the
-// direction's measurement and the candidate cache; chained: it starts where
-// the previous published window of p ended.
+// publishDelivery keeps a closed window as the direction's measurement and
+// publishes it to the peer report; chained: it starts where the previous
+// published window of p ended. The candidate cache gets what the path can
+// carry: the rate of a backlogged window, or the measured capacity when this
+// endpoint held data back.
 func (s *Session) publishDelivery(p *Pipe, observation MeasuredDelivery, expires Time, chained bool) {
 	if s.feat.PeerQuality {
 		s.queueQuality(p, observation, chained)
 	}
-	q := p.pathQuality()
-	if q == nil {
-		if s.canPublishDirection() {
-			s.directionObserver(p.id, DirectionSend, DeliveryEvidence, 0, &MeasuredQuality{Delivery: observation, DeliveryExpiry: expires})
-		}
+	p.out.delivered, p.out.deliveredUntil = observation, expires
+	s.measured(p)
+	s.publishDirection(p, DirectionSend, DeliveryEvidence, 0)
+	if p.pathQuality() == nil {
 		return
 	}
-	q.measured.Delivery = observation
-	q.measured.DeliveryExpiry = expires
-	s.publishDirection(p, DirectionSend, DeliveryEvidence, 0)
-	capacity := 0.0
-	if observation.Load == LoadBacklogged {
-		capacity = observation.BytesPerSecond
-	}
-	var valid Duration
+	ob := QualityObservation{At: observation.End}
 	if expires != 0 {
-		valid = expires.Sub(observation.End)
+		ob.ValidFor = expires.Sub(observation.End)
 	}
-	s.observedQuality(p, QualityObservation{At: observation.End, Rate: capacity, ValidFor: valid})
+	switch observation.Load {
+	case LoadBacklogged:
+		ob.Rate = observation.BytesPerSecond
+	case LoadLocallyLimited:
+		// The window shows what this endpoint sent, not what the path takes. The
+		// limiter keeps testing a capacity as long as it has held. The cache
+		// cannot, and keeps it only as long as the rate of a window, or as the
+		// rate that it replaces.
+		if c := p.path().capacity(); c.Current(s.now) && c.At > p.out.ratedAt {
+			until := min(c.Until, max(c.At.Add(ob.ValidFor), p.out.ratedUntil))
+			ob = QualityObservation{At: c.At, Rate: c.Value, ValidFor: until.Sub(c.At)}
+		}
+	case LoadUnknown, LoadApplicationLimited, LoadCreditLimited:
+	}
+	s.observedQuality(p, ob)
 }
 
 func (s *Session) observedQuality(p *Pipe, ob QualityObservation) {
@@ -392,6 +439,9 @@ func (s *Session) observedQuality(p *Pipe, ob QualityObservation) {
 		return
 	}
 	s.NotifyCapacity()
+	if ob.Rate > 0 {
+		p.out.ratedAt, p.out.ratedUntil = ob.At, ob.At.Add(ob.ValidFor)
+	}
 	if ob.HasRTT || ob.Rate > 0 {
 		ob.Member = p.member.ID
 		s.qualityUpdates = append(s.qualityUpdates, ob)

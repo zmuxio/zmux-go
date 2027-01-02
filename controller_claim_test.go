@@ -42,7 +42,7 @@ func newClaimEnvProbing(t *testing.T, liveness Liveness) *claimEnv {
 	})
 	env := newMemMPEnv(t, client, server)
 	cleanupFakeMPEnv(t, env, clk)
-	env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
+	env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 	return &claimEnv{mpEnv: env, t: t, clk: clk, cfg: client}
 }
 
@@ -52,7 +52,7 @@ func (e *claimEnv) add(o PipeOptions) PipeID {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	p.Carrier = CarrierRaw
+	p.Carrier = CarrierByteStream
 	pipe, err := e.client.AddPipe(e.t.Context(), p, o)
 	if err != nil {
 		e.t.Fatal(err)
@@ -62,7 +62,7 @@ func (e *claimEnv) add(o PipeOptions) PipeID {
 
 func (e *claimEnv) candidate(id CandidateID, dirs ...Directions) Candidate {
 	open := testMemberOpener(e.mpEnv)
-	return Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, Layout: testMemberSpec(id, dirs...).Attachments,
+	return Candidate{ID: id, CacheKey: string(id), Kind: CarrierByteStream, Layout: testMemberSpec(id, dirs...).Attachments,
 		Opener: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 			e.opens++
 			if e.fail {
@@ -102,7 +102,7 @@ func (e *claimEnv) settle() { advanceClock(e.clk, time.Second) }
 
 func (e *claimEnv) members() []MemberSnapshot {
 	e.t.Helper()
-	v, err := e.client.Membership().Capacity()
+	v, err := capacityOf(e.client)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestClaimMergesPipesIntoOneMember(t *testing.T) {
 				t.Errorf("feedback %+v", sc.feedback)
 			}
 		})
-		if s := cache.Score("split", CarrierRaw, ""); s.CooldownLevel != 0 || !s.CoolingUntil.IsZero() {
+		if s := cache.Score("split", CarrierByteStream, ""); s.CooldownLevel != 0 || !s.CoolingUntil.IsZero() {
 			t.Fatalf("the retired ID counted as a failure: %+v", s)
 		}
 		setClaimTarget(t, sc, claimTarget(1, 1, "split"))
@@ -364,7 +364,7 @@ func TestClaimRefusals(t *testing.T) {
 		pair := testMember(t, e.mpEnv, "", Send, Receive).Pipes
 		e.client.locked(func() {
 			for _, id := range append(pair, draining) {
-				e.client.pipes.get(uint64(id)).hc.io.Carrier = CarrierRaw
+				e.client.pipes.get(uint64(id)).hc.io.Carrier = CarrierByteStream
 			}
 		})
 		e.settle()
@@ -428,7 +428,7 @@ func TestClaimUnconfirmedPipe(t *testing.T) {
 		near, far := net.Pipe()
 		defer func() { _ = far.Close() }()
 		p := NetPipe(near)
-		p.Carrier = CarrierRaw
+		p.Carrier = CarrierByteStream
 		go func() { _, _ = e.client.AddPipe(t.Context(), p, PipeOptions{}) }()
 		synctest.Wait()
 		members := e.members()
@@ -449,7 +449,7 @@ func TestClaimPeerPipe(t *testing.T) {
 		e.settle()
 		e.server.locked(func() {
 			for _, id := range []uint64{0, uint64(id)} {
-				e.server.pipes.get(id).hc.io.Carrier = CarrierRaw
+				e.server.pipes.get(id).hc.io.Carrier = CarrierByteStream
 			}
 		})
 		ctl := e.controller("", e.candidate("x", Both))
@@ -480,7 +480,7 @@ func TestClaimDuringCapacityChange(t *testing.T) {
 		first, second := e.controller("1", x, slow), e.controller("2", e.candidate("x", Both))
 		begin := func() *CapacityChange {
 			t.Helper()
-			v, err := e.client.Membership().Capacity()
+			v, err := capacityOf(e.client)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -502,7 +502,7 @@ func TestClaimDuringCapacityChange(t *testing.T) {
 			t.Fatalf("claim of a draining member: %v", err)
 		}
 		added := startTestMember(t, tx, testMemberOpener(e.mpEnv)).Pipes[0]
-		e.client.locked(func() { e.client.pipes.get(uint64(added)).hc.io.Carrier = CarrierRaw })
+		e.client.locked(func() { e.client.pipes.get(uint64(added)).hc.io.Carrier = CarrierByteStream })
 		if err := sc.Claim(claimOf("x", added)); !errors.Is(err, ErrChangePending) {
 			t.Fatalf("claim of an uncommitted member: %v", err)
 		}
@@ -699,7 +699,7 @@ func TestMaintainThreeAfterCarrierLoss(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if s := cache.Score("x", CarrierRaw, ""); s.CooldownLevel != 1 || s.CoolingUntil.IsZero() {
+		if s := cache.Score("x", CarrierByteStream, ""); s.CooldownLevel != 1 || s.CoolingUntil.IsZero() {
 			t.Fatalf("loss did not start cooldown: %+v", s)
 		}
 		advanceClock(e.clk, time.Second-time.Nanosecond)

@@ -41,7 +41,7 @@ func TestServeTakeover(t *testing.T) {
 	go func() { _ = Serve(ctx, lst, ln); close(done) }()
 	defer func() { cancel(); _ = ln.Close(); _ = lst.Close(); <-done }()
 
-	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
+	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}

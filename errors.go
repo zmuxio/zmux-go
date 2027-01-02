@@ -400,7 +400,7 @@ var (
 	// not hold the pipe, or released its hold while waiting.
 	ErrPipeNotHeld = core.ErrPipeNotHeld
 	// ErrPipeDirection means the attachment has no send direction.
-	ErrPipeDirection = errors.New("zmux: pipe has no send direction")
+	ErrPipeDirection = core.ErrPipeDirection
 	// ErrPipeAborted is what Pipe.Wait returns for a pipe this endpoint
 	// removed abruptly with Pipe.Abort or to make room for another.
 	// It also matches ErrPipeGone through errors.Is.
@@ -510,9 +510,25 @@ func apiErr(err error) error {
 	return err
 }
 
-// ErrDrainIncomplete reports that Shutdown could not confirm stream
-// completion and local handoff. Wait reports the terminal session cause.
+// ErrDrainIncomplete reports that a close ended before the streams'
+// output had been handed to the carriers. DrainError has the amount.
 var ErrDrainIncomplete = errors.New("zmux: incomplete session drain")
+
+// DrainError is the error of a Close, CloseWithError or Shutdown that left
+// output behind. It matches ErrDrainIncomplete.
+type DrainError struct {
+	// UnsentBytes is the stream data the application wrote and no carrier
+	// took. It is 0 when only the end of a stream was not sent, a stream was
+	// left open, or a carrier failed while taking data.
+	UnsentBytes uint64
+}
+
+func (e *DrainError) Error() string {
+	return fmt.Sprintf("%v: %d bytes of stream data were not sent", ErrDrainIncomplete, e.UnsentBytes)
+}
+
+// Unwrap returns ErrDrainIncomplete.
+func (e *DrainError) Unwrap() error { return ErrDrainIncomplete }
 
 // DrainOutcome describes local handoff, independent of peer consumption.
 type DrainOutcome core.DrainOutcome

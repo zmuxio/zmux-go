@@ -57,14 +57,14 @@ func TestJoinSecretServerLate(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- e.tryPipe(5 * time.Second) }()
 		synctest.Wait()
-		if n := e.server.Stats().JoinPending; n != 1 {
+		if n := e.server.Diagnostics().Joins.WaitedForKeys; n != 1 {
 			t.Fatalf("%d pending joins, want 1", n)
 		}
 		mustSet(t, e.server, joinSecret)
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-		if st := e.server.Stats(); st.JoinAuthFailures != 0 || st.JoinPending != 1 {
+		if st := e.server.Diagnostics().Joins; st.NotAuthentic != 0 || st.WaitedForKeys != 1 {
 			t.Fatalf("stats %+v", st)
 		}
 	})
@@ -100,7 +100,7 @@ func TestJoinSecretMismatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	waitTestEvent(t, ctx, e.server, "join authentication failure", func(ev Event) bool { return ev.Kind == EventJoinAuthFailed })
-	if n := e.server.Stats().JoinAuthFailures; n != 1 {
+	if n := e.server.Diagnostics().Joins.NotAuthentic; n != 1 {
 		t.Fatalf("%d authentication failures, want 1", n)
 	}
 }
@@ -213,7 +213,7 @@ func TestJoinSecretHoldTimeout(t *testing.T) {
 				t.Fatalf("the held join was answered with %d bytes beyond the parameters", len(b)-n)
 			}
 		}
-		if st := e.server.Stats(); st.JoinPending != 1 || st.JoinAuthFailures != 0 {
+		if st := e.server.Diagnostics().Joins; st.WaitedForKeys != 1 || st.NotAuthentic != 0 {
 			t.Fatalf("stats %+v", st)
 		}
 	})

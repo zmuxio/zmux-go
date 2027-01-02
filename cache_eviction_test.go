@@ -24,7 +24,7 @@ func evictionCache(t *testing.T, opts CarrierCacheOptions) *CarrierCache {
 	return cc
 }
 
-func ek(name string) CarrierCacheKey { return CarrierCacheKey{Key: name, Kind: CarrierRaw} }
+func ek(name string) CarrierCacheKey { return CarrierCacheKey{Key: name, Kind: CarrierByteStream} }
 
 // checkPinInvariant asserts that an entry is in the LRU order exactly when
 // it is not pinned, and that the order is consistent.
@@ -108,7 +108,7 @@ func evictedEvents(events []CooldownEvent) []CarrierEvicted {
 // E1, E14.
 func TestCacheEvictsLeastRecentlyUsed(t *testing.T) {
 	cc := evictionCache(t, CarrierCacheOptions{MaxEntries: 3})
-	sub := cc.CooldownEvents()
+	sub := cc.CooldownEvents(0)
 	defer sub.Close()
 	for _, n := range "ABCD" {
 		report(t, cc, ek(string(n)), CacheUsable)
@@ -129,20 +129,20 @@ func TestCacheUseDefinition(t *testing.T) {
 		name, evicted string
 		use           func(*CarrierCache)
 	}{
-		{"score", "B", func(cc *CarrierCache) { cc.Score("A", CarrierRaw, "") }},
+		{"score", "B", func(cc *CarrierCache) { cc.Score("A", CarrierByteStream, "") }},
 		{"internal scoring", "B", func(cc *CarrierCache) {
 			cc.mu.Lock()
 			cc.scoreLocked(ek("A"), cc.config(), cc.nowLocked())
 			cc.scoreLocked(ek("missing"), cc.config(), cc.nowLocked())
 			cc.mu.Unlock()
 		}},
-		{"retry metrics", "A", func(cc *CarrierCache) { cc.RetryMetrics("A", CarrierRaw, "") }},
+		{"retry metrics", "A", func(cc *CarrierCache) { cc.RetryMetrics("A", CarrierByteStream, "") }},
 		{"export", "A", func(cc *CarrierCache) {
 			if _, err := cc.Export(); err != nil {
 				panic(err)
 			}
 		}},
-		{"reset cooldown", "A", func(cc *CarrierCache) { cc.ResetCooldown("A", CarrierRaw, ""); cc.ResetCooldowns() }},
+		{"reset cooldown", "A", func(cc *CarrierCache) { cc.ResetCooldown("A", CarrierByteStream, ""); cc.ResetCooldowns() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cc := evictionCache(t, CarrierCacheOptions{MaxEntries: 3})
@@ -150,7 +150,7 @@ func TestCacheUseDefinition(t *testing.T) {
 				report(t, cc, ek(string(n)), CacheUsable)
 			}
 			tc.use(cc)
-			cc.Score("E", CarrierRaw, "")
+			cc.Score("E", CarrierByteStream, "")
 			if s := cc.Stats(); s.Entries != 3 {
 				t.Fatalf("scoring created an entry: %+v", s)
 			}
@@ -163,10 +163,10 @@ func TestCacheUseDefinition(t *testing.T) {
 // E4, E14.
 func TestCacheEvictedCoolingKeyIsFresh(t *testing.T) {
 	cc := evictionCache(t, CarrierCacheOptions{MaxEntries: 2})
-	sub := cc.CooldownEvents()
+	sub := cc.CooldownEvents(0)
 	defer sub.Close()
 	report(t, cc, ek("A"), CacheFailed)
-	retry := cc.Score("A", CarrierRaw, "").CoolingUntil
+	retry := cc.Score("A", CarrierByteStream, "").CoolingUntil
 	if retry.IsZero() {
 		t.Fatal("A is not cooling")
 	}
@@ -177,10 +177,10 @@ func TestCacheEvictedCoolingKeyIsFresh(t *testing.T) {
 	if len(ev) != 1 || ev[0] != (CarrierEvicted{Key: ek("A"), EvictedAt: evictionStart, Level: 1, RetryAt: retry}) {
 		t.Fatalf("events %+v", ev)
 	}
-	if got, want := cc.Score("A", CarrierRaw, ""), cacheScore(nil, cc.config(), evictionStart); got.Score != want.Score || !got.CoolingUntil.IsZero() || got.CooldownLevel != 0 {
+	if got, want := cc.Score("A", CarrierByteStream, ""), cacheScore(nil, cc.config(), evictionStart); got.Score != want.Score || !got.CoolingUntil.IsZero() || got.CooldownLevel != 0 {
 		t.Fatalf("score %+v", got)
 	}
-	if m := cc.RetryMetrics("A", CarrierRaw, ""); m.Faults != 0 || m.Elapsed != nil {
+	if m := cc.RetryMetrics("A", CarrierByteStream, ""); m.Faults != 0 || m.Elapsed != nil {
 		t.Fatalf("metrics %+v", m)
 	}
 	r, _, err := cc.admitChecked(ek("A"), AttemptGrowth, nil, time.Time{}, nil)
@@ -280,13 +280,13 @@ func TestCacheJournalSettlesOnlyItsEntry(t *testing.T) {
 			report(t, cc, ek("B"), CacheUsable)
 			wantEvicted(t, cc, "A")
 			report(t, cc, ek("A"), CacheFailed) // a fresh entry with its own round
-			before := cc.Score("A", CarrierRaw, "")
+			before := cc.Score("A", CarrierByteStream, "")
 			if settle == "commit" {
 				j.commit()
 			} else {
 				j.retract()
 			}
-			after := cc.Score("A", CarrierRaw, "")
+			after := cc.Score("A", CarrierByteStream, "")
 			if after.CooldownLevel != before.CooldownLevel || after.Attempts != before.Attempts || after.CooldownLevel != 1 {
 				t.Fatalf("journal touched the new entry: before %+v after %+v", before, after)
 			}
@@ -304,7 +304,7 @@ func snapshotDoc(t *testing.T, rows ...cacheSnapshotEntry) []byte {
 }
 
 func snapshotRow(name string, at time.Time) cacheSnapshotEntry {
-	return cacheSnapshotEntry{Key: name, Kind: CarrierRaw.String(),
+	return cacheSnapshotEntry{Key: name, Kind: CarrierByteStream.String(),
 		History: cacheHistory{cachePoint: cachePoint{At: at}, Attempts: 1, Success: 1}}
 }
 
@@ -313,7 +313,7 @@ func TestCacheImportTruncation(t *testing.T) {
 	t1, t2, t3 := evictionStart.Add(-3*time.Hour), evictionStart.Add(-2*time.Hour), evictionStart.Add(-time.Hour)
 	t.Run("newest evidence kept", func(t *testing.T) {
 		cc := evictionCache(t, CarrierCacheOptions{MaxEntries: 2})
-		sub := cc.CooldownEvents()
+		sub := cc.CooldownEvents(0)
 		defer sub.Close()
 		row := snapshotRow("A", t1)
 		row.Cooling.At, row.Cooling.Level, row.Cooling.NominalMS = t1, 1, 1000

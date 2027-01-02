@@ -56,54 +56,94 @@ func (e *mpEnv) openServerLane(t *testing.T, ctx context.Context, r net.Conn, w 
 	return handled
 }
 
-// A standalone HandleLane whose lane the retiring driver holds for a
-// graceful close's abort bound returns once its own context ends: the
-// cancellation settles the pending abort instead of waiting for its timer.
-func TestHandleLaneCancelSettlesGraceAbort(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cc, sc := mpConfig(), mpConfig()
-		cc.Multipath.MaxLanes, sc.Multipath.MaxLanes = 4, 4
-		cc.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
-		sc.Runtime.ClockDomain = cc.Runtime.ClockDomain
-		// The client's carrier has no half-close: reading the peer's
-		// CONNECTION_CLOSE retires it gracefully at once.
-		ln := netx.NewChanListener(nil, 0)
-		e := startMPEnv(t, cc, &ListenerConfig{Config: sc, InstanceID: []byte("instance")}, ln,
-			func(ctx context.Context) (net.Conn, error) {
-				nc, err := ln.Dial(ctx, nil)
-				return struct{ net.Conn }{nc}, err
-			})
-		x, w := net.Pipe()
-		laneCtx, cancelLane := context.WithCancel(t.Context())
-		defer cancelLane()
-		handled := e.openServerLane(t, laneCtx, x, w)
-		var pd *pipeDrv
-		e.client.peek(func() { pd = e.client.pipes.get(0) })
+// slowEnd returns the error that ends a Read only once the gate opens.
+type slowEnd struct {
+	net.Conn
+	gate chan struct{}
+}
 
-		// The server closes: the client reads its CONNECTION_CLOSE and
-		// retires pipe 0 gracefully, its abort due after the linger.
-		go func() { _ = e.server.Close() }()
-		armed := false
-		for i := 0; i < 200 && !armed; i++ {
-			time.Sleep(time.Millisecond) // well inside the linger (>= 250ms)
-			e.client.peek(func() { armed = pd.retiring && pd.graceT != nil })
-		}
-		if !armed {
-			t.Fatal("pipe 0 not retired gracefully")
-		}
+func (r slowEnd) Read(b []byte) (int, error) {
+	n, err := r.Conn.Read(b)
+	if err != nil {
+		<-r.gate
+	}
+	return n, err
+}
 
+// A standalone HandleLane whose pipe retires gracefully returns as soon as its
+// lane has ended, not at the abort bound, whether its context ends before the
+// retirement, after it or not at all.
+func TestHandleLaneEndsWithinGrace(t *testing.T) {
+	for _, when := range []string{"before", "after", "never"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { testLaneWithinGrace(t, when) })
+		})
+	}
+}
+
+func testLaneWithinGrace(t *testing.T, when string) {
+	t.Helper()
+	cc, sc := mpConfig(), mpConfig()
+	cc.Multipath.MaxLanes, sc.Multipath.MaxLanes = 4, 4
+	cc.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+	sc.Runtime.ClockDomain = cc.Runtime.ClockDomain
+	// The client's carrier has no half-close: reading the peer's
+	// CONNECTION_CLOSE retires it gracefully at once.
+	ln := netx.NewChanListener(nil, 0)
+	e := startMPEnv(t, cc, &ListenerConfig{Config: sc, InstanceID: []byte("instance")}, ln,
+		func(ctx context.Context) (net.Conn, error) {
+			nc, err := ln.Dial(ctx, nil)
+			return struct{ net.Conn }{nc}, err
+		})
+	x, w := net.Pipe()
+	gate := make(chan struct{})
+	laneCtx, cancelLane := context.WithCancel(t.Context())
+	defer cancelLane()
+	handled := e.openServerLane(t, laneCtx, slowEnd{x, gate}, w)
+	var pd *pipeDrv
+	e.client.peek(func() { pd = e.client.pipes.get(0) })
+	if when == "before" {
 		cancelLane()
 		synctest.Wait()
-		var err error
-		select {
-		case err = <-handled:
-		default:
-			t.Error("HandleLane still waits for the grace abort timer after its context ended")
-			time.Sleep(2 * time.Hour) // let the timer release the bubble
-			err = <-handled
-		}
-		if err != nil {
-			t.Errorf("HandleLane after its pipe retired: %v", err)
-		}
-	})
+	}
+
+	// The server closes: the client reads its CONNECTION_CLOSE and
+	// retires pipe 0 gracefully, its abort due after the linger.
+	go func() { _ = e.server.Close() }()
+	armed := func() (ok bool) {
+		e.client.peek(func() { ok = pd.retiring && pd.graceT != nil })
+		return ok
+	}
+	for i := 0; i < 200 && !armed(); i++ {
+		time.Sleep(time.Millisecond) // well inside the linger (>= 250ms)
+	}
+	if !armed() {
+		t.Fatal("pipe 0 not retired gracefully")
+	}
+	if when == "after" {
+		cancelLane()
+	}
+	synctest.Wait()
+	select {
+	case err := <-handled:
+		t.Error("HandleLane returned before its reader:", err)
+		return
+	default:
+	}
+	close(gate)
+	synctest.Wait()
+	if !armed() {
+		t.Fatal("the abort bound passed")
+	}
+	var err error
+	select {
+	case err = <-handled:
+	default:
+		t.Error("HandleLane waits for the abort bound although its lane has ended")
+		time.Sleep(2 * time.Hour) // let the timer release the bubble
+		err = <-handled
+	}
+	if err != nil {
+		t.Errorf("HandleLane after its pipe retired: %v", err)
+	}
 }

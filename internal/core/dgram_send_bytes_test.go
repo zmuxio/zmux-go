@@ -13,12 +13,11 @@ import (
 // each requested copy not made counts once as degraded by budget.
 func TestDatagramCopiesShareSendBytes(t *testing.T) {
 	s, a, _, _ := adaptiveDatagramPaths(t)
-	s.cfg.DatagramCopyLimit = 3
 	err := s.TrySendDatagram(nil, 0, []byte("shared bound"), DatagramOptions{Copy: DatagramDuplicate, Copies: 3}, s.now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.cfg.DatagramSendBytes = s.dg.sendBytes // exactly the queued original
+	s.cfg.DatagramSendBytes = sendCharge(1, s.dg.sendBytes) // exactly the queued original
 	out, _ := s.PollChannel(a.id, a.chUse, nil, s.now)
 	if len(out) != 1 {
 		t.Fatalf("%d originals sent, want 1", len(out))
@@ -40,7 +39,6 @@ func TestDatagramCopyIndependenceDropped(t *testing.T) {
 	for _, p := range []*Pipe{b, c} {
 		p.out.lanes[0].info.FateDomain = a.out.lanes[0].info.FateDomain
 	}
-	s.cfg.DatagramCopyLimit = 3
 	err := s.TrySendDatagram(nil, 0, []byte("x"), DatagramOptions{Copy: DatagramDuplicate, Copies: 3, Independent: true, HasIndependent: true}, s.now)
 	if err != nil {
 		t.Fatal(err)
@@ -56,23 +54,23 @@ func TestDatagramCopyIndependenceDropped(t *testing.T) {
 	}
 }
 
-// send_bytes counts payload bytes, never the capacity of the buffers that
-// hold them.
-func TestDatagramSendBytesCountsPayload(t *testing.T) {
+// send_bytes counts payload bytes and a fixed cost per datagram, never the
+// capacity of the buffers that hold them.
+func TestDatagramSendBytesCharge(t *testing.T) {
 	s, _ := channelSession(t, nil, false)
 	for range 5 {
 		if err := s.TrySendDatagram(nil, 0, make([]byte, 100), DatagramOptions{}, s.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if s.dg.sendBytes != 500 || s.datagramSendRoom() != s.cfg.DatagramSendBytes-500 {
+	if s.dg.sendBytes != 500 || s.datagramSendRoom() != s.cfg.DatagramSendBytes-sendCharge(5, 500) {
 		t.Fatalf("send bytes %d for 500 payload bytes", s.dg.sendBytes)
 	}
 }
 
 // Originals, copies waiting for dispatch and native submissions share one
-// send_queue count: a copy that finds it full is not made, never evicts
-// an original, and counts once as degraded by budget.
+// send_queue count. A waiting copy gives way to an original and counts
+// once as degraded by budget.
 func TestDatagramCopiesShareSendQueue(t *testing.T) {
 	s, a, b, _ := adaptiveDatagramPaths(t)
 	s.cfg.DgramSendQ = 2
@@ -81,23 +79,18 @@ func TestDatagramCopiesShareSendQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, _ := s.PollChannel(a.id, a.chUse, nil, s.now)
-	if len(out) != 1 || len(b.datagramCopies) != 1 {
-		t.Fatalf("%d originals, %d copies", len(out), len(b.datagramCopies))
+	if len(out) != 1 || b.datagramCopies.n != 1 {
+		t.Fatalf("%d originals, %d copies", len(out), b.datagramCopies.n)
 	}
 	// The native original and the queued copy fill the count.
-	if s.datagramSendSlots() != 0 || !s.DatagramQueueFull() {
+	if s.datagramSendSlots() != 0 {
 		t.Fatalf("send slots %d with a native original and a queued copy", s.datagramSendSlots())
 	}
 	s.ChannelDone(out, s.now)
 	s.cfg.DgramSendQ = 1
 	err = s.TrySendDatagram(nil, 0, []byte("y"), DatagramOptions{Copy: DatagramDuplicate, Copies: 2}, s.now)
-	if !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) {
-		t.Fatalf("original beside a full queue of copies: %v", err)
-	}
-	// The queued copy holds the only slot: the new original evicts no
-	// copy and drops as an overflow.
-	if s.dg.sendCount != 0 || len(b.datagramCopies) != 1 || s.stats.DatagramSendDrops.QueueOverflow != 1 {
-		t.Fatalf("queued originals %d, copies %d, overflow %d", s.dg.sendCount, len(b.datagramCopies), s.stats.DatagramSendDrops.QueueOverflow)
+	if err != nil || s.dg.sendCount != 1 || b.datagramCopies.n != 0 || s.stats.DatagramCopyBudgetDropped != 1 {
+		t.Fatalf("original behind a copy: %v, queued originals %d, copies %d, degraded %d", err, s.dg.sendCount, b.datagramCopies.n, s.stats.DatagramCopyBudgetDropped)
 	}
 }
 
@@ -105,7 +98,6 @@ func TestDatagramCopiesShareSendQueue(t *testing.T) {
 // degraded by path; an Adaptive packet there requests none.
 func TestDatagramDuplicateSinglePathCountsPath(t *testing.T) {
 	s, p := channelSession(t, &testChannel{max: 1200}, true)
-	s.cfg.DatagramCopyLimit = 3
 	send := func(o DatagramOptions) {
 		t.Helper()
 		if err := s.TrySendDatagram(nil, 0, []byte("x"), o, s.now); err != nil {
@@ -157,12 +149,12 @@ func TestDatagramWrittenRecordOriginalNotHeld(t *testing.T) {
 	if err := s.TrySendDatagram(nil, 0, []byte("payload"), options, s.now); err != nil {
 		t.Fatal(err)
 	}
-	s.cfg.DatagramSendBytes = s.dg.sendBytes
+	s.cfg.DatagramSendBytes = sendCharge(1, s.dg.sendBytes)
 	if frames := drainRequested(t, s, first); !slices.Contains(frames, wire.KindDatagram) {
 		t.Fatalf("first pipe sent %v", frames)
 	}
-	if len(second.datagramCopies) != 1 || s.stats.DatagramCopyBudgetDropped != 0 {
-		t.Fatalf("copies %d, budget degraded %d", len(second.datagramCopies), s.stats.DatagramCopyBudgetDropped)
+	if second.datagramCopies.n != 1 || s.stats.DatagramCopyBudgetDropped != 0 {
+		t.Fatalf("copies %d, budget degraded %d", second.datagramCopies.n, s.stats.DatagramCopyBudgetDropped)
 	}
 }
 
@@ -170,7 +162,7 @@ func TestDatagramWrittenRecordOriginalNotHeld(t *testing.T) {
 // queued original dropped is refused at once and drops no queued original.
 func TestDatagramOversizedRefusedWithoutEviction(t *testing.T) {
 	s, p := channelSession(t, &testChannel{max: 1200}, true)
-	s.cfg.DatagramSendBytes = 100
+	s.cfg.DatagramSendBytes = sendCharge(2, 100)
 	if err := s.TrySendDatagram(nil, 0, make([]byte, 40), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -197,10 +189,11 @@ func TestCountSendDropEveryReason(t *testing.T) {
 	var s Session
 	for _, reason := range []DatagramDropReason{DatagramDropNoNativePath, DatagramDropNoEligiblePath,
 		DatagramDropQueueOverflow, DatagramDropLimiter, DatagramDropCoDel, DatagramDropDeadline,
-		DatagramDropSequenceExhausted, DatagramDropFlowClosed} {
+		DatagramDropSequenceExhausted, DatagramDropFlowClosed, DatagramDropTooLarge,
+		DatagramDropMemory, DatagramDropCarrier, DatagramDropNotNegotiated} {
 		s.countSendDrop(reason)
 	}
-	if want := (DatagramDrops{1, 1, 1, 1, 1, 1, 1, 1}); s.stats.DatagramSendDrops != want || s.stats.DatagramsDroppedSend != 8 {
+	if want := (DatagramDrops{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}); s.stats.DatagramSendDrops != want || s.stats.DatagramsDroppedSend != 12 {
 		t.Fatalf("drops %+v of %d", s.stats.DatagramSendDrops, s.stats.DatagramsDroppedSend)
 	}
 }

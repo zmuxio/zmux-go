@@ -189,6 +189,56 @@ func TestBeforeActiveHoldsJoinedPipe(t *testing.T) {
 	})
 }
 
+// A pipe that replaces the lost ones ends the suspension of the end that
+// accepted it once BeforeActive has released it, not before.
+func TestBeforeActiveReleaseResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newActiveRig()
+		ccfg, scfg := mpConfig(), mpConfig()
+		ccfg.Multipath.ResumeTimeout, scfg.Multipath.ResumeTimeout = 10*time.Second, 10*time.Second
+		r.configure(scfg)
+		e := newMemMPEnv(t, ccfg, scfg)
+		p0, _ := e.client.Pipe(0)
+		if err := p0.Abort(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if !e.client.Info().Suspended || !e.server.Info().Suspended {
+			t.Fatal("the loss of the only pipe did not suspend both ends")
+		}
+		nc, err := e.dial(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.client.AddPipe(t.Context(), NetPipe(nc), PipeOptions{ReturnOnReply: true}); err != nil {
+			t.Fatal(err)
+		}
+		<-r.entered
+		synctest.Wait()
+		if !e.server.Info().Suspended {
+			t.Fatal("resumed on a pipe that BeforeActive still holds")
+		}
+		start := time.Now()
+		r.release <- nil
+		synctest.Wait()
+		if c, s := e.client.Info().Suspended, e.server.Info().Suspended; c || s {
+			t.Fatalf("suspended after the release: client %t, server %t", c, s)
+		}
+		for {
+			ev, err := e.server.NextEvent(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ev.Kind == EventSessionResumed {
+				break
+			}
+		}
+		if d := time.Since(start); d != 0 {
+			t.Fatalf("resumed after %v", d)
+		}
+	})
+}
+
 func serverPipe(t *testing.T, c *Conn, id PipeID) *Pipe {
 	t.Helper()
 	for _, p := range c.Pipes() {
@@ -547,7 +597,7 @@ func TestJoinReportAttemptCorrelation(t *testing.T) {
 				<-reports // the manual member that set the scene
 			}
 			ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain,
-				Candidates: []Candidate{{ID: "c", CacheKey: "c", Kind: CarrierRaw, Layout: []AttachmentSpec{{Directions: Both}}, Opener: testMemberOpener(env)}}})
+				Candidates: []Candidate{{ID: "c", CacheKey: "c", Kind: CarrierByteStream, Layout: []AttachmentSpec{{Directions: Both}}, Opener: testMemberOpener(env)}}})
 			if _, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{}); err != nil {
 				t.Fatal(err)
 			}

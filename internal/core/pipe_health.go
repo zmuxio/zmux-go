@@ -80,12 +80,12 @@ type pipeHealth struct {
 }
 
 type directionEvidence struct {
-	stableSince         Time
-	startPosition       uint64
-	probeEnd, probeLane uint64
-	generation          uint64
-	running             bool
-	proof               HealthProof
+	stableSince   Time
+	startPosition uint64
+	probeEnd      uint64
+	generation    uint64
+	running       bool
+	proof         HealthProof
 }
 
 func (d *directionEvidence) update(running bool, now Time, position uint64) {
@@ -203,6 +203,8 @@ func (s *Session) commitPipeHealth(p *Pipe, receiveRecord bool) {
 			out.State, out.Reason = HealthDraining, HealthPlannedDrain
 		case !attached || a.hs:
 			out.State, out.Reason = HealthJoining, HealthAwaitAttachment
+		case isOut && a.awaitingProof:
+			out.State, out.Reason = HealthUnavailable, HealthRevalidate
 		case isOut && a.out == OutSuspect:
 			out.State, out.Reason = HealthUnavailable, h.reason
 			if out.Reason == HealthNone {
@@ -249,6 +251,9 @@ func (s *Session) commitPipeHealth(p *Pipe, receiveRecord bool) {
 	notify(DirOut, old.Send, next.Send)
 	notify(DirIn, old.Receive, next.Receive)
 	h.snapshot = next
+	if len(s.mp.joinW) != 0 && (old.Send.State != next.Send.State || old.Receive.State != next.Receive.State) {
+		s.joinHoldChanged()
+	}
 	if old.Send != next.Send {
 		s.relativeStallChanged()
 		s.wakePrefix()
@@ -266,7 +271,7 @@ func (s *Session) commitPipeHealth(p *Pipe, receiveRecord bool) {
 		if old.Send.State == HealthUnavailable && faultReason(old.Send.Reason) && next.Send.State == HealthEnded {
 			failed = false
 		}
-		s.memberHealthChanged(p.member, failed, false, a.physicalFault)
+		s.memberHealthChanged(p.member, failed, false, a)
 	}
 }
 
@@ -374,8 +379,12 @@ func (s *Session) SetTopologyExclusion(id uint64, out, in bool) {
 		return
 	}
 	outChanged := a.topologyOut != out
+	s.settleStall(p, s.now)
 	a.topologyOut, a.topologyIn = out, in
 	s.mp.control.valid = false
+	if outChanged {
+		s.resetTrialPipe(p)
+	}
 	if outChanged && out {
 		s.dropDatagramCopies(p)
 		s.reinjectPipe(p)
@@ -383,9 +392,10 @@ func (s *Session) SetTopologyExclusion(id uint64, out, in bool) {
 		s.restoreRetained(p)
 	}
 	s.syncPipeHealth(p)
-	s.refreshPathDeadlines(p)
+	s.refreshPathTopology()
 	s.refreshTierPlacement()
 	if outChanged {
+		s.pickChanged()
 		s.noteDatagramPath()
 	}
 	s.wakeAllWriters()

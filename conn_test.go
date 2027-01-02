@@ -78,7 +78,9 @@ func waitDone(t testing.TB, c *Conn) {
 	select {
 	case <-done:
 	case <-time.After(testscale.D(10 * time.Second)):
-		t.Fatal("session did not end")
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+		t.Fatalf("session did not end\n%+v\n%+v\n%s", c.Stats(), allPipes(c), buf)
 	}
 }
 

@@ -142,13 +142,13 @@ func TestLazyQueueAtomicBacking(t *testing.T) {
 
 func TestStreamOverflowCounters(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.DgramRecvSize = 3
+	cfg.DgramRecvSize = recvCharge(1, 3)
 	s := New(cfg, 0)
 	st := s.newStream(true, false)
 	s.queueDatagram(st, receivedDgram{data: []byte{1, 2}})
 	s.queueDatagram(st, receivedDgram{data: []byte{3, 4}})
 	snap := s.SessionStats()
-	if snap.DatagramsDroppedRecv != 1 || snap.DatagramReceiveDrops.QueueOverflow != 1 || s.StreamInfo(st).DatagramsDroppedRecv != 1 || s.dg.recvSize != 2 {
+	if snap.DatagramsDroppedRecv != 1 || snap.DatagramReceiveDrops.QueueOverflow != 1 || s.StreamInfo(st).DatagramsDropped != 1 || s.dg.recvSize != recvCharge(1, 2) {
 		t.Fatal("eviction and counters disagree")
 	}
 	s.queueDatagram(st, receivedDgram{data: []byte{5, 6}})
@@ -168,7 +168,7 @@ func TestAckTimingImplicitTail(t *testing.T) {
 	}
 	check := func(want int64, valid bool) {
 		t.Helper()
-		got := s.queueOnLane(&lane)
+		got := s.queueOnLane(&lane, s.now)
 		if got.valid != valid || got.delay != want*Microsecond {
 			t.Fatalf("at %v: got %+v, want delay %d us, valid %v", s.now, got, want, valid)
 		}
@@ -209,7 +209,7 @@ func TestTimingHistoryFunding(t *testing.T) {
 		s.observeAckTiming(&p, &lane, stamp)
 	}
 	add(10, 10)
-	if lane.timing.timingWindow != nil || s.queueOnLane(&lane).valid {
+	if lane.timing.timingWindow != nil || s.queueOnLane(&lane, s.now).valid {
 		t.Fatal("first timestamp allocated a window or produced an estimate")
 	}
 	add(20, 19)
@@ -218,15 +218,15 @@ func TestTimingHistoryFunding(t *testing.T) {
 		t.Fatal("missing timing grant")
 	}
 	add(40, 37)
-	if b.Used() != 0 || s.queueOnLane(&lane).valid || b.Pressure() || lane.timing.timestamp != 37 {
+	if b.Used() != 0 || s.queueOnLane(&lane, s.now).valid || b.Pressure() || lane.timing.timestamp != 37 {
 		t.Fatal("partial estimate or stalled ACK")
 	}
 	add(50, 46)
-	if s.queueOnLane(&lane).valid {
+	if s.queueOnLane(&lane, s.now).valid {
 		t.Fatal("omitted sample still in window")
 	}
 	s.now = Time(130 * Microsecond)
-	if !s.queueOnLane(&lane).valid || s.timingTimers.Next() != Time(140*Microsecond) {
+	if !s.queueOnLane(&lane, s.now).valid || s.timingTimers.Next() != Time(140*Microsecond) {
 		t.Fatal("suffix did not recover")
 	}
 	s.expireTiming(Time(140 * Microsecond))
@@ -239,7 +239,7 @@ func TestTimingHistoryFunding(t *testing.T) {
 		t.Fatal("expected predecessor")
 	}
 	add(170, 1)
-	if b.Used() != 0 || s.queueOnLane(&lane).valid {
+	if b.Used() != 0 || s.queueOnLane(&lane, s.now).valid {
 		t.Fatal("clock reset leaked")
 	}
 }

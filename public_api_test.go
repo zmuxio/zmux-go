@@ -17,7 +17,20 @@ func TestPublicNamesMirrorTheEngine(t *testing.T) {
 		errors.Is(ErrDatagramEvidence, ErrDatagramStaleSource) {
 		t.Fatal("datagram outcome sentinels")
 	}
-	loads := []LoadEvidence{LoadUnknown, LoadApplicationLimited, LoadCreditLimited, LoadLocallyLimited, LoadBacklogged}
+	limits := []SendLimit{sendLimitOf(core.LoadUnknown), sendLimitOf(core.LoadApplicationLimited),
+		sendLimitOf(core.LoadCreditLimited), sendLimitOf(core.LoadLocallyLimited), sendLimitOf(core.LoadBacklogged)}
+	lanes := map[LaneState]core.LaneState{LaneOpening: core.LaneOpening, LaneOpen: core.LaneOpen, LaneClosing: core.LaneClosing}
+	for public, engine := range lanes {
+		if public != LaneState(engine) {
+			t.Fatalf("lane state %v is %d in the engine", public, engine)
+		}
+	}
+	sources := map[RTTSource]core.RTTSource{RTTFromNone: core.RTTFromNone, RTTFromAcks: core.RTTFromAcks, RTTFromPings: core.RTTFromPings}
+	for public, engine := range sources {
+		if public != RTTSource(engine) {
+			t.Fatalf("round-trip source %v is %d in the engine", public, engine)
+		}
+	}
 	states := []PipeHealthState{PipeHealthAbsent, PipeHealthJoining, PipeHealthUnknown, PipeHealthUsable,
 		PipeHealthUnavailable, PipeHealthDraining, PipeHealthEnded}
 	reasons := []PipeHealthReason{PipeHealthAwaitAttachment, PipeHealthObserveJoin, PipeHealthIdle, PipeHealthProbation,
@@ -29,7 +42,7 @@ func TestPublicNamesMirrorTheEngine(t *testing.T) {
 		EventPipeHold.String() != "PipeHold" {
 		t.Fatal("hold settling names")
 	}
-	distinct(t, "load", loads)
+	distinct(t, "send limit", limits)
 	distinct(t, "health state", states)
 	distinct(t, "health reason", reasons)
 	distinct(t, "health proof", proofs)

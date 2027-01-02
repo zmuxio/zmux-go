@@ -377,6 +377,7 @@ type writeCtx struct {
 	recs               int
 	elicEnd            int    // batch bytes up to the end of the last ack-eliciting record
 	epochAnswer        uint64 // the epoch of a SESSION_EPOCH answer written, 0: none
+	relief             bool   // the PIPE_ACK of the running relief was written
 	framing            Framing
 	delayed            bool // the next record waits for its shaping delay
 	anyElic            bool // the batch has an ack-eliciting byte
@@ -430,7 +431,7 @@ type recWriter struct {
 	pendPins int
 	// Stream data opens no further record once the batch holds this many
 	// bytes (nextRecord); 0: one record.
-	recBound                                             int
+	recBound, streamBound                                int
 	dataSpent                                            uint64 // stream data bytes charged to the room
 	copied                                               uint64 // the part of dataSpent that redundant copies of data on another pipe took
 	baseFrames, padStart, padLen, lengthStart, lengthLen int
@@ -1041,9 +1042,16 @@ func (w *recWriter) spendData(n uint64) {
 	}
 }
 
-// dataFit bounds the data bytes of a STREAM frame, room, by the shaping
-// gate.
+// dataFit bounds the data bytes of a STREAM frame, room, by the limiter's
+// room and the shaping gate.
 func (w *recWriter) dataFit(room int) int {
+	if w.streamBound != 0 {
+		// Reserve the framing overhead as well, including the first record.
+		room = min(room, w.streamBound-w.b.n-w.pendLen(true)-(w.room()-room)-w.sizeCost())
+	}
+	if w.dataRoom >= 0 && int64(room) > w.dataRoom {
+		room = int(w.dataRoom)
+	}
 	if g := w.gateRoom(); g >= 0 && int64(room) > g {
 		return int(g)
 	}

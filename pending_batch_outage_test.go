@@ -88,14 +88,14 @@ func confirmedBatchOutage(t *testing.T, growth bool) {
 		}
 		ctl, err := NewSessionController(ControllerOptions{Domain: "pending-outage", ClockDomain: env.client.clk.domain, Candidates: []Candidate{
 			// base ranks behind c, so recovery redials c whatever evidence scores them.
-			{ID: "base", CacheKey: "base", Layout: testMemberSpec("", Both).Attachments, Kind: CarrierRaw, Tier: 1, Opener: record},
-			{ID: "c", CacheKey: "c", Layout: layout, Kind: CarrierRaw, Opener: record},
+			{ID: "base", CacheKey: "base", Layout: testMemberSpec("", Both).Attachments, Kind: CarrierByteStream, Tier: 1, Opener: record},
+			{ID: "c", CacheKey: "c", Layout: layout, Kind: CarrierByteStream, Opener: record},
 		}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
-		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		base, err := env.client.Membership().MemberOf(0)
 		if err != nil {
 			t.Fatal(err)
@@ -192,8 +192,8 @@ func TestOutageEndsAPendingGrowthWhoseMemberDropped(t *testing.T) {
 		var dials atomic.Int32
 		open := testMemberOpener(env)
 		ctl, err := NewSessionController(ControllerOptions{Domain: "pending-growth", ClockDomain: env.client.clk.domain, Candidates: []Candidate{
-			{ID: "repair", CacheKey: "repair", Layout: testMemberSpec("", Both).Attachments, Kind: CarrierRaw, Opener: open},
-			{ID: "split", CacheKey: "split", Layout: testMemberSpec("", Send, Receive).Attachments, Kind: CarrierRaw,
+			{ID: "repair", CacheKey: "repair", Layout: testMemberSpec("", Both).Attachments, Kind: CarrierByteStream, Opener: open},
+			{ID: "split", CacheKey: "split", Layout: testMemberSpec("", Send, Receive).Attachments, Kind: CarrierByteStream,
 				Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 					dials.Add(1)
 					return open(ctx, req)
@@ -203,7 +203,7 @@ func TestOutageEndsAPendingGrowthWhoseMemberDropped(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
-		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		sc, err := ctl.Manage(env.client, SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "main",
 			Quotas: []MemberQuota{{ID: "member", Count: 2, Directions: Both, Candidates: []TargetCandidate{{ID: "split"}}}},
 		}}}, ManageOptions{Claims: []MemberClaim{{Candidate: "repair", Pipes: []PipeID{0}}}})

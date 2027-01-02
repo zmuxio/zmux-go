@@ -61,53 +61,36 @@ func TestStallDurationBySource(t *testing.T) {
 	}
 }
 
-// TestStallCountsPerSource checks that a source holds at most
-// MaxPendingPerSource - 1 stalled carriers, that a carrier to be stalled
-// beyond it is closed at once (StallOverflow), and that the source keeps
-// a slot for a new attempt.
-func TestStallCountsPerSource(t *testing.T) {
+// Every slot can hold a stalled carrier; the one stalled first makes room
+// for a new carrier, and counts as stalled.
+func TestStallGivesWay(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
-		a := &Admission{Decide: func(context.Context, CarrierInfo, []byte) Decision {
-			return Decision{Verdict: VerdictFallback, Variant: "targetless"}
-		},
-			StallMin: time.Minute, StallMax: time.Minute}
-		lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 3}, Admission: a})
+		lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPending: 2}, Admission: &Admission{
+			Decide: func(context.Context, CarrierInfo, []byte) Decision {
+				return Decision{Verdict: VerdictFallback, Variant: "targetless"}
+			}, StallMin: time.Minute, StallMax: time.Minute}})
 		defer func() { _ = lst.Close() }()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
 		src := &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1}
-		clients := make([]net.Conn, 0, 2)
-		done := make(chan struct{}, 3)
-		for range 2 {
+		var clients []net.Conn
+		for range 3 {
 			c, s := net.Pipe()
 			clients = append(clients, c)
-			go func() { _ = lst.HandlePipe(ctx, NetPipe(addrConn{s, src}), PipeHint{}); done <- struct{}{} }()
+			go func() { _ = lst.HandlePipe(t.Context(), NetPipe(addrConn{s, src}), PipeHint{}) }()
+			synctest.Wait()
 		}
-		synctest.Wait()
-		if n := lst.Stats().Admission.Stalled; n != 2 {
-			t.Fatalf("%d carriers stalled, want 2", n)
-		}
-		// The third: the source has its share of stalled carriers.
-		c, s := net.Pipe()
-		go func() { _ = lst.HandlePipe(ctx, NetPipe(addrConn{s, src}), PipeHint{}); done <- struct{}{} }()
-		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		if _, err := clients[0].Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Fatalf("read %v, want the end", err)
 		}
-		<-done
-		_ = c.Close()
-		if st := lst.Stats().Admission; st.StallOverflow != 1 || st.Stalled != 2 {
+		if st := lst.Stats(); st.Admission != (AdmissionStats{Stalled: 3}) || st.Refused != 0 {
 			t.Fatalf("stats %+v", st)
 		}
 		if got := lst.VariantStats(); len(got) != 1 || got[0] != (VariantStat{Name: "targetless", Stalled: 3}) {
 			t.Fatalf("variants %+v", got)
 		}
-		cancel()
 		for _, c := range clients {
 			_ = c.Close()
 		}
-		<-done
-		<-done
 	})
 }
 
@@ -167,14 +150,14 @@ func (c addrConn) RemoteAddr() net.Addr { return c.remote }
 
 // TestServeConnSource counts a carrier accepted with prefix bytes left
 // over against its own remote host: two silent carriers from each of two hosts
-// fill that source's slots without limiting the other one.
+// hold equal shares of the slots.
 func TestServeConnSource(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		a := &Admission{Peek: 2, Decide: func(context.Context, CarrierInfo, []byte) Decision {
 			return Decision{Verdict: VerdictAccept, Skip: 1}
 		}}
-		lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Limits: ListenerLimits{MaxPendingPerSource: 2, FirstRecordTimeout: 10 * time.Second}, Admission: a})
+		lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Limits: ListenerLimits{MaxPending: 4, FirstRecordTimeout: 10 * time.Second}, Admission: a})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		defer func() { _ = lst.Close() }()
@@ -195,6 +178,11 @@ func TestServeConnSource(t *testing.T) {
 		synctest.Wait()
 		lst.pmu.Lock()
 		pending := lst.pending.Total()
+		for _, host := range hosts {
+			if n := lst.pending.Held(lst.sourceKey(netip.MustParseAddrPort(host + ":1"))); n != 2 {
+				t.Errorf("%s holds %d slots, want 2", host, n)
+			}
+		}
 		lst.pmu.Unlock()
 		if pending != len(hosts) || len(done) != 0 {
 			t.Fatalf("pending carriers = %d, completed = %d", pending, len(done))
@@ -238,7 +226,7 @@ func TestCloseEndsFallbackStall(t *testing.T) {
 
 // TestSourcePrefixes checks the source aggregation of
 // ListenerLimits.SourcePrefixV4 and SourcePrefixV6: sources in one prefix
-// share the per-source slots and the stall duration, sources in different
+// count as one and share the stall duration, sources in different
 // prefixes do not, an IPv4-mapped address counts as IPv4, and a prefix
 // length beyond its range is the configuration error.
 func TestSourcePrefixes(t *testing.T) {
@@ -249,7 +237,7 @@ func TestSourcePrefixes(t *testing.T) {
 	}
 	stall := func(context.Context, CarrierInfo, []byte) Decision { return Decision{Verdict: VerdictStall} }
 	a := &Admission{Decide: stall, StallMin: time.Second, StallMax: 1 << 40}
-	lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 2, SourcePrefixV4: new(24), SourcePrefixV6: new(56)}, Admission: a})
+	lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPending: 2, SourcePrefixV4: new(24), SourcePrefixV6: new(56)}, Admission: a})
 	defer func() { _ = lst.Close() }()
 	ap := netip.MustParseAddrPort
 	for _, g := range [][3]string{
@@ -266,7 +254,7 @@ func TestSourcePrefixes(t *testing.T) {
 			held = append(held, ar)
 		}
 		if _, err := lst.Adapter().Arrive(ap(g[2]), netip.AddrPort{}); err == nil {
-			t.Fatalf("%s: a third source of a full prefix was let in", g[2])
+			t.Fatalf("%s: a third carrier of the one prefix displaced another", g[2])
 		}
 		if x, y := lst.Adapter().StallDuration(ap(g[0])), lst.Adapter().StallDuration(ap(g[2])); x != y {
 			t.Fatalf("stall durations in one prefix: %v %v", x, y)
@@ -286,7 +274,7 @@ func TestSourcePrefixes(t *testing.T) {
 		}
 		ar, err := lst.Adapter().Arrive(ap(p[1]), netip.AddrPort{})
 		if err != nil {
-			t.Fatalf("%s shares the full prefix of %s: %v", p[1], p[0], err)
+			t.Fatalf("%s displaces none of %s: %v", p[1], p[0], err)
 		}
 		held = append(held, ar)
 		if x, y := lst.Adapter().StallDuration(ap(p[0])), lst.Adapter().StallDuration(ap(p[1])); x == y {
@@ -304,7 +292,7 @@ func TestSourcePrefixes(t *testing.T) {
 // aggregates every source of its family into one, an IPv4-mapped source
 // counts as IPv4, and nil reads back as the default.
 func TestSourcePrefixesHot(t *testing.T) {
-	lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 2}})
+	lst := mustNewListener(&ListenerConfig{Limits: ListenerLimits{}})
 	defer func() { _ = lst.Close() }()
 	if g := lst.Limits(); *g.SourcePrefixV4 != 32 || *g.SourcePrefixV6 != 64 {
 		t.Fatalf("defaults %d %d", *g.SourcePrefixV4, *g.SourcePrefixV6)
@@ -321,8 +309,7 @@ func TestSourcePrefixesHot(t *testing.T) {
 	}
 	held := func(p string) int { return lst.pending.Held(netip.MustParsePrefix(p)) }
 
-	// At /32 two carriers of one address fill its share; another address
-	// has its own.
+	// At /32 each address counts on its own.
 	a1, a2 := arrive("192.0.2.1:1"), arrive("[::ffff:192.0.2.1]:2")
 	b1 := arrive("192.0.2.9:1")
 	if held("192.0.2.1/32") != 2 || held("192.0.2.9/32") != 1 {
@@ -343,9 +330,6 @@ func TestSourcePrefixesHot(t *testing.T) {
 		t.Fatalf("IPv6 kept at /64: %v", k)
 	}
 	c1, c2 := arrive("198.51.100.7:1"), arrive("192.0.2.1:3")
-	if _, err := lst.Adapter().Arrive(ap("203.0.113.5:1"), netip.AddrPort{}); err == nil {
-		t.Fatal("a third IPv4 carrier entered the full /0 source")
-	}
 	if held("0.0.0.0/0") != 2 {
 		t.Fatalf("held at /0: %d", held("0.0.0.0/0"))
 	}

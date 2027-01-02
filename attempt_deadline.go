@@ -110,6 +110,28 @@ func (a *Attempt) armDeadlineLocked() {
 	})
 }
 
+// armOverdueLocked has the controller told when the answer is overdue.
+func (a *Attempt) armOverdueLocked(at time.Time) {
+	c := a.tx.c
+	if a.overdueTimer != nil {
+		a.overdueTimer.Stop()
+	}
+	a.overdueAt = at
+	a.overdueTimer = timeshim.AfterFuncAt(c.clk.source(), at, func() {
+		c.locked(func() {
+			if a.done || a.overdue || !a.overdueAt.Equal(at) {
+				return
+			}
+			if c.clk.source().Now().Before(at) {
+				a.armOverdueLocked(at)
+				return
+			}
+			a.overdue = true
+			a.observer.attemptOverdueLocked(a)
+		})
+	})
+}
+
 // An attempt can keep its earlier bound through any subsequent resume.
 func (c *Conn) tightenAttemptDeadlinesLocked(grace core.Time) {
 	if grace == core.Never {
@@ -132,6 +154,9 @@ func (c *Conn) tightenAttemptDeadlinesLocked(grace core.Time) {
 				}
 			}
 			a.armDeadlineLocked()
+			if a.overdueTimer != nil && !a.overdue {
+				a.armOverdueLocked(a.work.key.tighten(deadline))
+			}
 		}
 	}
 }

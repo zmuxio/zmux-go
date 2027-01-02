@@ -15,6 +15,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zmuxio/zmux-go"
@@ -204,10 +205,12 @@ func TestFirstMessageAnonymousScenarios(t *testing.T) {
 					cfg.AcceptedProfiles = nil
 				}
 				carrier := &recordEstablish{Reader: bytes.NewReader(wire)}
+				var err error
 				if c.CapacityAvailable != nil && !*c.CapacityAvailable {
-					holdAnonymousReply(t, &cfg, v.hello(t, proto.Stream))
+					err = waitForPermit(t, &cfg, carrier, f)
+				} else {
+					_, err = cfg.WrapPipe(t.Context(), carrier.Pipe(f), zmux.PipeHint{})
 				}
-				_, err := cfg.WrapPipe(t.Context(), carrier.Pipe(f), zmux.PipeHint{})
 				if err == nil || len(carrier.out) != 0 {
 					t.Fatalf("rejection: %v, emitted %d flights", err, len(carrier.out))
 				}
@@ -285,50 +288,31 @@ func runAnonymousExchange(t *testing.T, v establishVector, f proto.Framing) {
 	}
 }
 
-type blockedSigner struct {
-	seal.Signer
-	started chan struct{}
-	release chan struct{}
-}
-
-func (s *blockedSigner) SignProof(ctx context.Context, m []byte) ([]byte, error) {
-	close(s.started)
-	<-s.release
-	return s.Signer.SignProof(ctx, m)
-}
-
-func holdAnonymousReply(t *testing.T, cfg *seal.ServerConfig, wire []byte) {
+// waitForPermit offers wire while every permit for anonymous Hellos is
+// taken: nothing is written while it waits, nor when the wait ends.
+func waitForPermit(t *testing.T, cfg *seal.ServerConfig, carrier *recordEstablish, f proto.Framing) (err error) {
 	t.Helper()
-	// Use the fixed stream Hello to occupy one permit while the second
-	// admission is attempted on the test's framing.
-	limits, err := seal.NewHandshakeLimits(2, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.HandshakeLimits = limits
-	key, err := seal.GenerateSigningKey(proto.KeyAlgMLDSA44)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &blockedSigner{Signer: seal.KeySigner(key), started: make(chan struct{}), release: make(chan struct{})}
-	cfg.Signer = s
-	carrier := &recordEstablish{Reader: bytes.NewReader(wire)}
-	done := make(chan struct{})
-	t.Cleanup(func() {
-		close(s.release)
-		<-done
+	synctest.Test(t, func(t *testing.T) {
+		limits, limitErr := seal.NewHandshakeLimits(2, 1)
+		if limitErr != nil {
+			t.Fatal(limitErr)
+		}
+		defer limits.HoldPermit(true)()
+		cfg.HandshakeLimits = limits
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, err := cfg.WrapPipe(ctx, carrier.Pipe(f), zmux.PipeHint{})
+			done <- err
+		}()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatalf("the Hello did not wait for a permit: %v", <-done)
+		}
+		cancel()
+		err = <-done
 	})
-	go func() {
-		defer close(done)
-		_, _ = cfg.WrapPipe(t.Context(), carrier.Pipe(proto.Stream), zmux.PipeHint{})
-	}()
-	select {
-	case <-s.started:
-	case <-done:
-		t.Fatal("first anonymous Hello did not reach the signer")
-	case <-time.After(5 * time.Second):
-		t.Fatal("first anonymous Hello did not reach the signer")
-	}
+	return err
 }
 
 func TestFirstMessageEstablishResponses(t *testing.T) {

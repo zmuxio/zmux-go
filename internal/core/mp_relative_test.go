@@ -159,13 +159,16 @@ func newRelativeReplay(t *testing.T, c relativeFixture) *relativeReplay {
 }
 
 // Feed the scripted PTO and placement estimates into the inputs to
-// estimate. Invert owdFrom using twice the smallest one-way delay as
-// the common RTT floor. The 16-byte prefix takes 1 ns to serialize.
+// estimate. The round trips of seconds in the scripts are queues on paths
+// of one length, so the base is the same for all, twice the smallest
+// one-way delay, and the time a path is later shows in its forward delay.
+// The 16-byte prefix takes 1 ns to serialize.
 func (r *relativeReplay) inputs(p *Pipe, e replayEstimate) {
 	s := r.s
 	r.estimate[p] = e
-	p.mp.rtt = rttEst{has: true, smoothed: e.SRTT * Microsecond, rttvar: e.RTTVar * Microsecond}
-	p.out.snd.re.r = 16e9
+	p.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, smoothed: e.SRTT * Microsecond, rttvar: e.RTTVar * Microsecond}
+	s.feat.AckTime = true
+	s.workProbe = &workProbe{uncertainty: 1, service: func(_ *Pipe, now Time) serviceReading { return exactService(now, 16e9, 1) }}
 	least := e.ETA
 	for _, v := range r.estimate {
 		least = min(least, v.ETA)
@@ -173,6 +176,12 @@ func (r *relativeReplay) inputs(p *Pipe, e replayEstimate) {
 	for _, path := range s.pipes {
 		if v, ok := r.estimate[path]; ok && path.mp.rtt.has {
 			path.mp.rtt.min = (v.ETA+least)*Microsecond - 2
+			base := 2*least*Microsecond - 2
+			if v.ETA > least {
+				base++ // the delays count from the first path to deliver
+			}
+			setBase(path, s.now, base)
+			path.mp.fwdHas, path.mp.fwdMin = true, int64(v.ETA-least)
 			s.pathRTTChanged(path, true)
 		}
 	}
@@ -379,7 +388,8 @@ func (r *relativeReplay) open(source *Pipe, prefix replayPrefix) {
 	r.records[prefix.name] = source.out.lanes[0].pos
 	// The source has shown that its bytes take this long.
 	if delay != 0 {
-		source.mp.service.pace = gap{nextAckBytes(source), delay * Microsecond}
+		source.path().showRate(perSecond(nextAckBytes(source), delay*Microsecond))
+		source.mp.ackTerm = stallTerm{}
 	}
 	s.armPathDeadline(source, pathStall)
 }
@@ -480,6 +490,8 @@ func TestRelativeStallAndPrefixChooseDifferentPaths(t *testing.T) {
 	r := stallReplay(t, replayPath{ID: "r", PipeID: 3, replayEstimate: estimate})
 	s, p, q, target := r.s, r.pipe["p"], r.pipe["q"], r.pipe["r"]
 	r.open(p, replayPrefix{name: "s", bytes: 16})
+	// Only what was sent after p's stall began proves an alternative.
+	r.advance(r.base.Add(Microsecond))
 	for _, path := range []*Pipe{q, target} {
 		r.records[r.name(path)] = r.handoffControl(path, 0)
 	}
@@ -490,7 +502,8 @@ func TestRelativeStallAndPrefixChooseDifferentPaths(t *testing.T) {
 	// q has the lower one-way ETA. Its bytes take 100 ms to transmit, so
 	// r has the lower cost.
 	r.handoffControl(q, 0)
-	q.mp.service.pace = gap{nextAckBytes(q), 100 * Millisecond}
+	q.path().showRate(perSecond(nextAckBytes(q), 100*Millisecond))
+	q.mp.ackTerm = stallTerm{}
 	s.armPathDeadline(q, pathStall)
 	r.quiesce()
 	if len(r.events) != 1 || r.events[0].Pipe != "q" || r.events[0].Mode != "opportunistic" {
@@ -738,11 +751,11 @@ func TestRelativeStallRecoveryOrder(t *testing.T) {
 	}
 }
 
-// A write may take as long as its own bytes do at the shown pace.
+// A write may take as long as its own bytes do at the shown rate.
 func TestWriteStallCoversItsBytes(t *testing.T) {
 	r := stallReplay(t)
 	s, p := r.s, r.pipe["p"]
-	p.mp.service.pace = gap{16 << 10, 250 * Millisecond}
+	p.path().showRate(perSecond(16<<10, 250*Millisecond))
 	ol := p.out.lanes[0]
 	ol.writing, ol.stallAt, ol.handed = true, s.now, 32<<10
 	want := s.now.Add(2 * (s.pto(p.mp) + 500*Millisecond))

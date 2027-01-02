@@ -127,6 +127,8 @@ func (s *Session) ReleaseActive(pipe uint64) bool {
 	if a.keepalivePeer {
 		s.emit(Event{Kind: EvPipeHold, Pipe: p.id, Saturated: true, Code: uint64(a.heldBy())})
 	}
+	s.checkTakeover()
+	s.checkResumed()
 	if p.out != nil {
 		s.requestPoll(p.id, 0, p.out.sig)
 	}

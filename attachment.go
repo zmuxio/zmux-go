@@ -3,6 +3,7 @@ package zmux
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,16 +46,41 @@ type attachment struct {
 
 // Only the shared release state follows the carrier into active I/O.
 type attachmentLife struct {
-	handoff  *admissionHandoff // preparation and host dispatch belong to this carrier
-	listener *Listener
-	slot     *core.PendingSlot
-	onEnd    func()
-	done     chan struct{}
-	refs     atomic.Int32
+	displaced context.Context   // ends when another carrier takes the pending slot
+	handoff   *admissionHandoff // preparation and host dispatch belong to this carrier
+	listener  *Listener
+	slot      *core.PendingSlot
+	onEnd     func()
+	done      chan struct{}
+	refs      atomic.Int32
+	settled   atomic.Bool // its one outcome without a session or host is counted
+}
+
+// gaveWay reports whether another carrier took this one's pending slot,
+// and counts that as the carrier's refusal unless an outcome was counted.
+func (a *attachmentLife) gaveWay() bool {
+	if a.displaced.Err() == nil {
+		return false
+	}
+	if !a.settled.Swap(true) {
+		a.listener.st.refused.Add(1)
+	}
+	return true
+}
+
+// settle claims the carrier's one outcome for the caller to count. It is
+// false when the carrier gave way or its outcome is counted already.
+func (a *attachmentLife) settle() bool { return !a.gaveWay() && !a.settled.Swap(true) }
+
+// rejectedBy counts a setup that err ended.
+func (a *attachmentLife) rejectedBy(err error) {
+	if a.settle() {
+		a.listener.rejectedBy(err)
+	}
 }
 
 func newAttachment(l *Listener, observe bool) *attachment {
-	a := &attachment{attachmentLife: &attachmentLife{listener: l}}
+	a := &attachment{attachmentLife: &attachmentLife{listener: l, displaced: context.Background()}}
 	if l != nil {
 		a.lim = l.lim.Load()
 		a.clock.start(l.clk.Now(), a.lim, l.cfg.Admission)
@@ -104,6 +130,9 @@ func (a *attachment) cancellation(ctx context.Context) error {
 	if a.listener != nil && a.listener.stopCtx.Err() != nil {
 		return net.ErrClosed
 	}
+	if a.displaced.Err() != nil {
+		return errDisplaced
+	}
 	if a.ctx != nil {
 		if err := a.ctx.Err(); err != nil {
 			return err
@@ -126,27 +155,41 @@ func (a *attachment) commitFallback(ctx context.Context) error {
 	return nil
 }
 
+// stopContext is ctx, also ended when the listener stops taking carriers or
+// another carrier displaces this one.
+func (a *attachment) stopContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := a.listener.stopContext(ctx)
+	stop := context.AfterFunc(a.displaced, cancel)
+	if a.displaced.Err() != nil {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
+}
+
+// onStop calls f once the listener stops taking carriers or another
+// carrier displaces this one, unless stopped before.
+func (a *attachment) onStop(f func()) (stop func()) {
+	f = sync.OnceFunc(f)
+	stopListener := context.AfterFunc(a.listener.stopCtx, f)
+	stopDisplaced := context.AfterFunc(a.displaced, f)
+	return func() { stopListener(); stopDisplaced() }
+}
+
 // inspect binds even validation and admission to the listener stop scope.
 // A callback which blocks on carrier I/O is interrupted through the same
 // closer as a later classification failure.
 func (a *attachment) inspect(ctx context.Context, f func() error) error {
-	bound, unlink := a.listener.stopContext(ctx)
+	bound, unlink := a.stopContext(ctx)
 	defer unlink()
-	if a.listener.stopCtx.Err() != nil {
-		return net.ErrClosed
-	}
-	if bound.Err() != nil {
-		return bound.Err()
+	if err := a.cancellation(ctx); err != nil {
+		return err
 	}
 	stop := a.watch(bound, a.pipe)
 	defer stop()
 	err := f()
 	if state := a.state.Load(); state != setupFallback && state != setupStalled {
-		if a.listener.stopCtx.Err() != nil {
-			return net.ErrClosed
-		}
-		if bound.Err() != nil {
-			return bound.Err()
+		if err := a.cancellation(ctx); err != nil {
+			return err
 		}
 	}
 	return err
@@ -222,7 +265,7 @@ func (a *attachmentLife) release() {
 		return
 	}
 	if a.handoff != nil {
-		a.handoff.end(a.listener)
+		a.handoff.end(a)
 	}
 	a.leave()
 	if a.onEnd != nil {
@@ -243,10 +286,10 @@ func (a *attachment) attach(pd *pipeDrv) {
 // cancels its context. All carrier access takes place outside quota locks.
 func (a *attachment) stall(ctx context.Context, deadline time.Time, variant *string, async bool, work func(context.Context)) bool {
 	l := a.listener
-	lifetime, unlink := l.stopContext(ctx)
+	lifetime, unlink := a.stopContext(ctx)
 	bounded, cancel := timeshim.WithDeadline(lifetime, l.clk, deadline)
 	l.pmu.Lock()
-	held := l.pending.Stall(a.slot, cancel)
+	held := l.pending.Stall(a.slot)
 	l.pmu.Unlock()
 	if !held || a.commit(ctx, setupStalled) != nil {
 		if held {
@@ -254,19 +297,15 @@ func (a *attachment) stall(ctx context.Context, deadline time.Time, variant *str
 			l.pending.Unstall(a.slot)
 			l.pmu.Unlock()
 		}
-		if variant != nil {
-			if held || ctx.Err() != nil || l.stopCtx.Err() != nil {
-				l.st.adm.count(Decision{Verdict: VerdictClose, Variant: *variant})
-			} else {
-				l.st.adm.stallOverflow.Add(1)
-				l.st.adm.variant(*variant, VerdictStall)
-			}
+		if variant != nil && a.settle() {
+			l.st.adm.count(Decision{Verdict: VerdictClose, Variant: *variant})
 		}
 		cancel()
 		unlink()
 		return false
 	}
 	if variant != nil {
+		a.settled.Store(true)
 		l.st.adm.stalled.Add(1)
 		l.st.adm.variant(*variant, VerdictStall)
 	}

@@ -113,7 +113,7 @@ func testVersionBoundResumption(t *testing.T, from, to quic.Version, tokens, shr
 		clientQUIC.TokenStore = tokenStore
 		clientQUIC.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return retries }
 	}
-	warm, err := dialLoopback(ctx, listener.Addr().String(), clientTLS, clientQUIC, false)
+	warm, err := dialLoopback(ctx, listener.Addr().String(), clientTLS, clientQUIC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func testVersionBoundResumption(t *testing.T, from, to quic.Version, tokens, shr
 	smaller.Store(shrink)
 	clientQUIC = clientQUIC.Clone()
 	clientQUIC.Versions = []quic.Version{to}
-	qc, _, err := dialAddr(ctx, listener.Addr().String(), clientTLS, clientQUIC, true)
+	qc, _, err := dialAddr(ctx, listener.Addr().String(), clientTLS, clientQUIC, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

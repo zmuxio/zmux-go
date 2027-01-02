@@ -80,7 +80,7 @@ func newQualityFixtureSession(t *testing.T, tc peerQualityCase) (*Session, *Pipe
 	p.out.lanes[0].tpSent, p.out.records = true, 1
 	p.out.lanes[0].info.Framing = FramingRecords
 	if tc.Setup.RTT > 0 {
-		p.rtt().update(tc.Setup.RTT*Microsecond, 0, 0, 0, false)
+		p.rtt().update(tc.Setup.RTT*Microsecond, 0, 0, 0, false, 0, testLapse)
 	}
 	return s, p
 }
@@ -101,10 +101,14 @@ func newTestCarrier(source carrierstats.Source) *testCarrier {
 // publish completes a sample of the counters at s's current time.
 func (c *testCarrier) publish(t *testing.T, s *Session, sent, lost uint64) {
 	t.Helper()
+	previous := carrierstats.Cached(c.sampler)
 	c.counts.Sent, c.counts.Lost = sent, lost
 	at := s.cfg.ClockOrigin.Add(time.Duration(s.now))
 	c.sampler.SampleWith(func() time.Time { return at }, func(query func()) { query() })
 	runtime.KeepAlive(c.counts)
+	if previous.Known && sent == previous.Sent && lost < previous.Lost {
+		at = previous.At // a correction does not renew the sample
+	}
 	if got := carrierstats.Cached(c.sampler); !got.At.Equal(at) || got.Sent != sent || got.Lost != lost {
 		t.Fatalf("published sample %+v, want %d sent, %d lost at %v", got, sent, lost, at)
 	}
@@ -205,7 +209,7 @@ func TestPeerReceiveQualityRidesDownloadDataRecords(t *testing.T) {
 	if withData == 0 {
 		t.Fatal("no report rode a data record")
 	}
-	if q := client.ReceiveDirectionQuality(0); !q.HasDelivery || q.Sequence == 0 {
+	if q := snapshotOf(t, client, 0); !q.PeerDeliveryKnown || q.PeerSequence == 0 {
 		t.Fatalf("client projection = %+v", q)
 	}
 }
@@ -279,7 +283,7 @@ func (h *senderQualityFixture) offer(t *testing.T, target string, p *Pipe, paddi
 	if padding >= 0 {
 		w.sh = s.shapeOf(p)
 	}
-	if !s.ack.writeSnapshot(&w, true) {
+	if !s.ack.writeSnapshot(&w, &s.ack.pending, true) {
 		t.Fatal("fixture ACK did not fit")
 	}
 	w.end()

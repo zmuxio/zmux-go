@@ -18,25 +18,35 @@ type Liveness struct {
 	// this long. Zero is 15 s (DefaultKeepAlivePeriod); a negative value
 	// turns keep-alive off; otherwise at least 1 s. The period in effect is
 	// capped at half the effective idle timeout, and each wait is drawn
-	// from [k x (1 - j), k] with j the ProbeJitter. On, an idle session
-	// stays open while the peer answers and closes within the idle timeout
-	// once its carrier dies; off, the idle timeout ends any session without
-	// application activity.
+	// from [k x (1 - j), k] with j the ProbeJitter. A lost keep-alive
+	// can be retried once on another path. With resume and default stall
+	// deadlines, idle expiry without effective outbound coverage starts
+	// suspension. Otherwise idle expiry closes the session.
 	KeepAlivePeriod time.Duration
 	// SuspectFloor is the least time before a pipe without
 	// acknowledgements turns suspect. Zero is 250 ms; otherwise at least
 	// 50 ms.
 	SuspectFloor time.Duration
-	// DeadTimeout is how long a suspect pipe stays suspect before it
-	// fails. Zero is derived from the RTT and the idle timeout; a negative
-	// value turns stall-based failure off: a stalled pipe still turns
-	// suspect, is avoided by the scheduler, has its data reinjected and is
-	// probed, but only its carrier's error or end, its drain deadline or
-	// its removal fail it (and the inbound silence of a receive-only pipe
-	// that is not the last one); otherwise at least 1 s, and any larger
-	// value is safe (deadlines saturate). A pipe whose carrier reports its
-	// own failure (adapter.FailureReporter, such as StreamPipe) has it off unless
-	// its own PipeLiveness.DeadTimeout is set.
+	// DeadTimeout is how long a stalled pipe may receive nothing before it
+	// fails while no other pipe has shown that it still delivers, counted
+	// from the later of the start of the stall and the last input on that
+	// pipe. Zero is derived from the round trip, the service and the idle
+	// timeout, at least half of the latter (15 s if it is off). A positive
+	// value replaces only that default: the time in force is never below
+	// SuspectFloor or twice the longest wait for an acknowledgement that is
+	// normal for the pipe at present. While another pipe works, a suspect
+	// pipe fails sooner, after eight times that wait, at least 2 s, without
+	// input; after an outage it gets extra time to recover, at most
+	// DeadTimeout from the start of the stall. Input keeps it that long too,
+	// and from then on until the peer knows that another pipe delivers.
+	// PipeDiagnostics.FailsAt shows the result. A positive value must be at least 1 s; any larger one is safe.
+	// A negative value turns stall-based failure off: a stalled pipe still
+	// turns suspect, is avoided by the scheduler, has its data reinjected
+	// and is probed, but only its carrier's error or end, its drain deadline
+	// or its removal fail it (and the inbound silence of a receive-only pipe
+	// that is not the last one). A pipe whose carrier reports its own
+	// failure (adapter.FailureReporter, such as StreamPipe) has it off
+	// unless its own PipeLiveness.DeadTimeout is set.
 	DeadTimeout time.Duration
 	// StandbyProbe is the probe interval of standby pipes and of pipes of
 	// a less-preferred tier while the session carries traffic. Zero is
@@ -48,9 +58,11 @@ type Liveness struct {
 	// (SessionInfo.IdleTimeout), 15 s with the default one and without
 	// any, so that a longer idle timeout agreed by both ends also makes
 	// the probes of an idle session rarer; a negative value turns these idle
-	// probes off, which leaves the PIPE_PING of an answer, the standby
+	// probes off, which leaves answer and suspicion probes, the standby
 	// probes and the probes of pipes without an outbound direction at the
-	// peer; otherwise at least 1 s.
+	// peer; otherwise at least 1 s. Without them the peer keeps a pipe on
+	// which only this end still gets through, for as long as this end does
+	// nothing but acknowledge on the others.
 	ProbeInterval time.Duration
 	// ProbeJitter is the probe jitter j, below 1: each probe waits a
 	// uniform draw from [k x (1 - j), k], the first one of pipe 0 from
@@ -110,8 +122,9 @@ func (l *Liveness) coreAt(path string) (core.Liveness, error) {
 
 // Liveness returns the session's liveness settings in effect, resolved:
 // defaults are filled in, a setting that is off is negative (a jitter of
-// 0 and a DeadTimeout that is off included), and a derived DeadTimeout is zero, so that SetLiveness with
-// the result changes nothing.
+// 0 and a DeadTimeout that is off included), and a derived DeadTimeout is
+// zero, so that SetLiveness with the result changes nothing.
+// Conn.Info().KeepAlivePeriod is the keep-alive period after its cap.
 func (view Tuning) Liveness() Liveness {
 	c := view.c
 	if !c.ok() {

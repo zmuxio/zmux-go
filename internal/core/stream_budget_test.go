@@ -13,7 +13,7 @@ func TestStreamSendBudgetIsDgramStreamSize(t *testing.T) {
 	s, _ := channelSession(t, nil, false)
 	s.peer.MaxStreamDataBidiRem = 1 << 20
 	s.loc[0].limit = 10
-	s.cfg.DgramStreamSize = 10
+	s.cfg.DgramStreamSize = uint64(sendCharge(2, 10))
 	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -27,11 +27,11 @@ func TestStreamSendBudgetIsDgramStreamSize(t *testing.T) {
 	if len(f.queue) != 2 || f.bytes != 8 || s.stats.DatagramsDroppedSend != 1 {
 		t.Fatalf("queue %d, bytes %d, dropped %d", len(f.queue), f.bytes, s.stats.DatagramsDroppedSend)
 	}
-	if err := s.TrySendDatagram(st, 0, make([]byte, 30), DatagramOptions{}, s.Now()); err != nil {
+	if err := s.TrySendDatagram(st, 0, make([]byte, 2000), DatagramOptions{}, s.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f = s.dg.flows[st]
-	if len(f.queue) != 1 || f.bytes != 30 || s.stats.DatagramsDroppedSend != 3 {
+	if len(f.queue) != 1 || f.bytes != 2000 || s.stats.DatagramsDroppedSend != 3 {
 		t.Fatalf("oversized alone: queue %d, bytes %d, dropped %d", len(f.queue), f.bytes, s.stats.DatagramsDroppedSend)
 	}
 	// Session datagrams are bound only by the session limits.

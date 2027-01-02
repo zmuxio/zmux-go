@@ -105,25 +105,52 @@ type clientConnTransport struct {
 
 func (c *clientConnTransport) PhysicalCarrier() any { return c.state.qc }
 
-func (c *clientConnTransport) roundTripBody(req *http.Request) (*http.Response, error) {
-	if req.Body == nil || req.Body == http.NoBody {
-		return c.client.RoundTrip(req)
-	}
+var errDraining = errors.New("zmuxh3: HTTP/3 connection draining")
 
-	// ClientConn closes the body from its asynchronous sendec. Also close it on
-	// cancellation or a failure to start the stream, when that sender may be
-	// blocked in Read or may never have started.
-	body := &clientRequestBody{ReadCloser: req.Body}
-	abort := func() { _ = body.closeBody() }
-	body.stopRequest = context.AfterFunc(req.Context(), abort)
-	body.stopConn = context.AfterFunc(c.state.qc.Context(), abort)
-	out := req.WithContext(req.Context())
-	out.Body = body
-	resp, err := c.client.RoundTrip(out)
-	if err != nil {
+// ClientConn checks GOAWAY before stream credit or caller cancellation.
+// A cancelled open on a live connection returns either context.Canceled
+// or the same GOAWAY sentinel that rejected the unsent request.
+func (c *clientConnTransport) refusedOpen(err error) bool {
+	cause := errors.Unwrap(err)
+	if cause == nil || c.state.qc.Context().Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	stream, probe := c.client.OpenRequestStream(ctx)
+	if probe == nil {
+		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+		stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+		return false
+	}
+	return !errors.Is(probe, context.Canceled) && errors.Is(cause, probe) && c.state.qc.Context().Err() == nil
+}
+
+func (c *clientConnTransport) roundTripBody(req *http.Request) (*http.Response, error) {
+	// The sender closes the body asynchronously. Cancellation must also
+	// interrupt a blocked Read, including before the sender starts.
+	var body *clientRequestBody
+	if req.Body != nil && req.Body != http.NoBody {
+		body = &clientRequestBody{ReadCloser: req.Body}
+		abort := func() { _ = body.closeBody() }
+		body.stopRequest = context.AfterFunc(req.Context(), abort)
+		body.stopConn = context.AfterFunc(c.state.qc.Context(), abort)
+		req = req.WithContext(req.Context())
+		req.Body = body
+	}
+	resp, err := c.client.RoundTrip(req)
+	if err == nil {
+		return resp, nil
+	}
+	if req.Context().Err() == nil && c.refusedOpen(err) {
+		if body == nil || body.stopRequest() && body.stopConn() {
+			return nil, errDraining
+		}
+	}
+	if body != nil {
 		_ = body.Close()
 	}
-	return resp, err
+	return nil, err
 }
 
 func (c *clientConnTransport) waitReady(req *http.Request) error {

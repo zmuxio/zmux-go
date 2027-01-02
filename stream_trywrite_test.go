@@ -155,7 +155,7 @@ func testStreamWaitWritableIsRoomNotCredit(t *testing.T) {
 		}
 	}
 	if st.SendCapacity() == 0 {
-		t.Fatalf("credit should be left; written %d", st.Stats().BytesWritten)
+		t.Fatalf("credit should be left; written %d", st.Stats().Send.BytesWritten)
 	}
 	for range 3 {
 		if room, err := waitWritable(); room != 0 || !errors.Is(err, context.Canceled) {

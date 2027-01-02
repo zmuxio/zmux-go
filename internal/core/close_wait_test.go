@@ -30,10 +30,16 @@ type cwMsg struct {
 
 // cwLink is one direction of one lane: a fixed delay, order kept.
 type cwLink struct {
+	delay  Duration // one-way override, zero inherits the simulation delay
 	q      []cwMsg
 	rx     []byte // stream framing: bytes of a record not complete yet
 	dead   bool
 	silent bool
+	// A blocked link leaves the writer's next batch with it.
+	blocked bool
+	held    *Batch
+	pace    Duration // least time between deliveries
+	next    Time
 }
 
 type cwSim struct {
@@ -72,16 +78,39 @@ func (m *cwSim) link(from int, pipe, lane uint64) *cwLink {
 	return l
 }
 
-// flush writes everything side i wants to write now.
+// flush writes everything side i wants to write now. Like a driver it
+// asks a writer again when the session wakes it.
 func (m *cwSim) flush(i int) {
+	for again := true; again; {
+		m.writeAll(i)
+		again = false
+		for _, r := range m.end[i].TakePollRequests() {
+			r.signal.Ready.Store(false)
+			again = again || m.end[i].WantsWrite(r.Pipe, r.Lane)
+		}
+	}
+}
+
+func (m *cwSim) writeAll(i int) {
 	s := m.end[i]
 	for _, p := range s.pipes {
 		if p.out == nil || p.out.failed {
 			continue
 		}
+		if p.out.sig == nil {
+			p.out.sig = new(WriteSignal)
+		}
 		for li := range len(p.out.lanes) {
 			lane := p.out.lanes[li].lane
+			if p.out.lanes[li].sig == nil {
+				p.out.lanes[li].sig = new(WriteSignal)
+			}
 			l := m.link(i, p.id, lane)
+			if l.held != nil && !l.blocked {
+				b := l.held
+				l.held = nil
+				_ = m.write(s, l, b) // the session has it from WriteDone
+			}
 			for n := 0; s.WantsWrite(p.id, lane); n++ {
 				if n > 1000 {
 					m.t.Fatal("writer spins")
@@ -91,25 +120,33 @@ func (m *cwSim) flush(i int) {
 					PutBatch(b)
 					break
 				}
-				var err error
-				switch {
-				case l.dead:
-					err = errCWDead
-				case m.info.Framing == FramingRecords:
-					for _, r := range b.Messages() {
-						l.q = append(l.q, cwMsg{data: append([]byte(nil), r...), at: m.now.Add(m.delay)})
-					}
-				default:
-					l.q = append(l.q, cwMsg{data: b.Flat(), at: m.now.Add(m.delay)})
+				if l.blocked {
+					l.held = b
+					break
 				}
-				s.WriteDone(b, 0, err, m.now)
-				PutBatch(b)
-				if err != nil {
+				if m.write(s, l, b) != nil {
 					break
 				}
 			}
 		}
 	}
+}
+
+// write hands batch b of s to link l.
+func (m *cwSim) write(s *Session, l *cwLink, b *Batch) (err error) {
+	switch {
+	case l.dead:
+		err = errCWDead
+	case m.info.Framing == FramingRecords:
+		for _, r := range b.Messages() {
+			l.q = append(l.q, cwMsg{data: append([]byte(nil), r...), at: m.now.Add(cmp.Or(l.delay, m.delay))})
+		}
+	default:
+		l.q = append(l.q, cwMsg{data: b.Flat(), at: m.now.Add(cmp.Or(l.delay, m.delay))})
+	}
+	s.WriteDone(b, 0, err, m.now)
+	PutBatch(b)
+	return err
 }
 
 // deliver hands side i what reached it by now, pipe after pipe.
@@ -120,8 +157,11 @@ func (m *cwSim) deliver(i int) {
 	})
 	for _, k := range keys {
 		if l := m.links[k]; k.from == i^1 && !l.silent {
-			for len(l.q) > 0 && l.q[0].at <= m.now {
+			for len(l.q) > 0 && l.q[0].at <= m.now && l.next <= m.now {
 				d := l.q[0].data
+				if l.pace != 0 {
+					l.next = m.now.Add(l.pace)
+				}
 				l.q = l.q[1:]
 				if m.info.Framing == FramingRecords {
 					receiveMessageTest(s, k.pipe, k.lane, d, m.now)
@@ -271,10 +311,27 @@ func cwMPConfigs() [2]Config {
 
 // join joins a second pipe from side 0 through the session's join entries.
 func (m *cwSim) join() uint64 {
+	return m.joinDirection(2)
+}
+
+func (m *cwSim) joinDirection(dir uint8) uint64 {
+	m.t.Helper()
+	id, finish := m.startJoin(dir)
+	finish()
+	return id
+}
+
+// startJoin writes the Hello of a join from side 0; finish has the peer take it
+// and attaches both ends.
+func (m *cwSim) startJoin(dir uint8) (id uint64, finish func()) {
 	m.t.Helper()
 	a, b := m.end[0], m.end[1]
-	id, res, err := a.AddPipe(JoinOptions{In: m.info, Out: m.info, Dir: 2})
-	if err != nil || res != AddPipeOK {
+	mode := join.Sealed
+	if m.info.Lanes {
+		mode = join.Trusted
+	}
+	id, res, err := a.AddPipe(JoinOptions{In: m.info, Out: m.info, Dir: dir, Mode: mode})
+	if err != nil || res != AddPipeOK && res != AddPipePending {
 		m.t.Fatalf("AddPipe: %v %v", res, err)
 	}
 	if _, ready, err := a.JoinPrepare(id, NewSignal()); err != nil || !ready {
@@ -285,6 +342,11 @@ func (m *cwSim) join() uint64 {
 	if err != nil {
 		m.t.Fatal(err)
 	}
+	return id, func() { m.finishJoin(a, b, id, dir, hello, plan) }
+}
+
+func (m *cwSim) finishJoin(a, b *Session, id uint64, dir uint8, hello []byte, plan *JoinWrite) {
+	m.t.Helper()
 	h, _, err := join.ParseHelloExact(hello, join.Message)
 	if err != nil {
 		m.t.Fatal(err)
@@ -293,7 +355,7 @@ func (m *cwSim) join() uint64 {
 	if jr != JoinAccepted {
 		m.t.Fatalf("OpenHello: %v", jr)
 	}
-	reply, jr, _ := b.ClaimHello(pj, Carrier{HasIn: true, HasOut: true}, 0, len(hello), plan)
+	reply, jr, _ := b.ClaimHello(pj, Carrier{HasIn: dir != 1, HasOut: dir != 0}, 0, len(hello), plan)
 	if jr != JoinAccepted {
 		m.t.Fatalf("ClaimHello: %v", jr)
 	}
@@ -310,10 +372,9 @@ func (m *cwSim) join() uint64 {
 	if _, _, done, err := pj.ReadConfirm(confirm); err != nil || !done {
 		m.t.Fatalf("ReadConfirm: %v %v", done, err)
 	}
-	if b.ConfirmJoin(pj, Carrier{HasIn: true, HasOut: true, In: m.info, Out: m.info}) != JoinAccepted {
+	if b.ConfirmJoin(pj, Carrier{HasIn: dir != 1, HasOut: dir != 0, In: m.info, Out: m.info}) != JoinAccepted {
 		m.t.Fatal("ConfirmJoin")
 	}
-	return id
 }
 
 // unackedPipe returns a pipe of side i holding unacknowledged records.

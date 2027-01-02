@@ -7,6 +7,9 @@ import "unsafe"
 const (
 	originalCost = int64(unsafe.Sizeof(outDgram{}) + unsafe.Sizeof(Buf{}))
 	capsuleCost  = int64(unsafe.Sizeof(capsuleEntry{}) + unsafe.Sizeof(CapsuleWait{}) + unsafe.Sizeof(Buf{}))
+	// sendEntryCost is the fixed charge of every entry against the send
+	// bounds, the largest of the descriptors that can hold one.
+	sendEntryCost = int(max(originalCost, capsuleCost, int64(unsafe.Sizeof(datagramCopy{}))))
 )
 
 // impossible reports a need that no independent release can meet under the
@@ -67,16 +70,24 @@ func (r *DatagramRequest) EndFunding() {
 	r.prior = nil
 }
 
+// sendFits reports whether entries datagrams of payload bytes in all fit
+// the session bounds and those of st. A lone datagram may exceed the byte
+// bounds of a side that holds nothing. Waiting copies give way to
+// originals and take no room here.
+func (s *Session) sendFits(st *Stream, entries, payload int) bool {
+	d, need := s.dg, payload+entries*sendEntryCost
+	slots, room := s.datagramSendSlots(), s.datagramSendRoom()+d.copyBytes+d.copyCount*sendEntryCost
+	if s.cfg.DgramSendQ > 0 {
+		slots += d.copyCount
+	}
+	if entries > slots || entries > s.streamSendSlots(st) {
+		return false
+	}
+	return (need <= room || entries == 1 && d.sendEntries() == d.copyCount) &&
+		(need <= s.streamSendRoom(st) || entries == 1 && s.streamSendEntries(st) == 0)
+}
+
 // A waiting original cannot buy room by evicting a queued original.
 func (s *Session) datagramRoom(st *Stream, n int) bool {
-	if s.dg == nil {
-		return true
-	}
-	if s.datagramSendSlots() <= 0 || s.streamSendSlots(st) <= 0 {
-		return false
-	}
-	if s.datagramSendRoom() < n && s.datagramSendSlots() != s.cfg.DgramSendQ {
-		return false
-	}
-	return s.streamSendRoom(st) >= n || s.streamSendEntries(st) == 0
+	return s.dg == nil || s.sendFits(st, 1, n)
 }

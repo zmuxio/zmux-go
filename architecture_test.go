@@ -19,20 +19,20 @@ func TestAutomaticCarrierPolicy(t *testing.T) {
 		if p.Limits.LocalCarriers != 0 {
 			t.Fatal("lost automatic intent")
 		}
-		initial := 2 * (p.Limits.SteadyAttachments + *p.Limits.JoinHeadroom)
 		p.Limits.SteadyAttachments = 2
 		p.Limits.JoinHeadroom = new(int)
-		for _, n := range []int{0, initial, 3, 0} {
+		automatic := 2 * p.Limits.SteadyAttachments
+		for _, n := range []int{0, automatic, 3, 0} {
 			p.Revision++
 			p.Limits.LocalCarriers = n
 			if err := m.SetSessionPolicy(p); err != nil {
 				t.Fatal(err)
 			}
 			p = m.SessionPolicy()
-			v, err := m.Capacity()
+			v, err := capacityOf(e.client)
 			want := n
 			if want == 0 {
-				want = initial
+				want = automatic
 			}
 			if err != nil || p.Limits.LocalCarriers != n || v.Limits.LocalCarriers != want {
 				t.Fatal(p, v, err)
@@ -139,12 +139,7 @@ func TestPublicCoreValues(t *testing.T) {
 			t.Fatal(x)
 		}
 	}
-	for x := LoadUnknown; x <= LoadBacklogged; x++ {
-		if x.String() != core.LoadEvidence(x).String() {
-			t.Fatal(x)
-		}
-	}
-	for _, reason := range []DatagramDropReason{DatagramDropDeadline, DatagramDropNoNativePath, DatagramDropNoEligiblePath, DatagramDropLimiter, DatagramDropQueueOverflow, DatagramDropSequenceExhausted, DatagramDropFlowClosed, DatagramDropCoDel} {
+	for _, reason := range []DatagramDropReason{DatagramDropDeadline, DatagramDropNoNativePath, DatagramDropNoEligiblePath, DatagramDropLimiter, DatagramDropQueueOverflow, DatagramDropSequenceExhausted, DatagramDropFlowClosed, DatagramDropCoDel, DatagramDropTooLarge, DatagramDropMemory, DatagramDropCarrier, DatagramDropNotNegotiated} {
 		cause := core.DatagramDroppedError{Reason: core.DatagramDropReason(reason)}
 		err := apiErr(cause)
 		got, ok := errors.AsType[DatagramDroppedError](err)
@@ -152,7 +147,7 @@ func TestPublicCoreValues(t *testing.T) {
 			t.Fatal(reason, err)
 		}
 	}
-	d := DatagramDrops{NoNativePath: 1, NoEligiblePath: 2, QueueOverflow: 3, Limiter: 4, CoDel: 5, Expiry: 6, SequenceExhausted: 7, FlowClosed: 8}
+	d := DatagramDrops{NoNativePath: 1, NoEligiblePath: 2, QueueOverflow: 3, Limiter: 4, CoDel: 5, Expiry: 6, SequenceExhausted: 7, FlowClosed: 8, TooLarge: 9, Memory: 10, Carrier: 11, NotNegotiated: 12}
 	c := CapsuleDrops{QueueOverflow: 1, Deadline: 2, FlowClosed: 3, NoEligiblePath: 4}
 	id := NewCarrierID()
 	coreDrops, coreCapsules, coreID := core.DatagramDrops(d), core.CapsuleDrops(c), carrierstats.CarrierID(id)

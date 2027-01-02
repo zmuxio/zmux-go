@@ -19,7 +19,7 @@ func retentionCache(t *testing.T, opts CarrierCacheOptions) (*CarrierCache, *tim
 
 func TestCacheMaxAgeRemovesThroughEvictionExit(t *testing.T) {
 	cc, clk := retentionCache(t, CarrierCacheOptions{MaxAge: time.Minute})
-	sub := cc.CooldownEvents()
+	sub := cc.CooldownEvents(0)
 	defer sub.Close()
 	report(t, cc, ek("A"), CacheUsable)
 	clk.Advance(61 * time.Second)
@@ -104,8 +104,9 @@ func TestCacheImportAppliesRetention(t *testing.T) {
 	}
 }
 
-func TestCacheRetentionOptionValidation(t *testing.T) {
-	for _, o := range []CarrierCacheOptions{{MaxAge: -1}, {MinWeight: -1}, {MinWeight: math.NaN()}, {MinWeight: math.Inf(1)}} {
+func TestCacheOptionValidation(t *testing.T) {
+	for _, o := range []CarrierCacheOptions{{MaxAge: -1}, {MinWeight: -1}, {MinWeight: math.NaN()}, {MinWeight: math.Inf(1)},
+		{ShortDropWindow: 1}, {ShortDropCount: 1}, {ShortDropCooldown: 1}} {
 		if _, err := NewCarrierCache(o); err == nil {
 			t.Fatalf("%+v accepted", o)
 		}

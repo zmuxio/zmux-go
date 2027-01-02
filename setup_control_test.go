@@ -191,7 +191,7 @@ func toyFinish(t *testing.T, c net.Conn) zmux.PipeIO {
 	if _, err := c.Write([]byte("FIN!")); err != nil {
 		t.Fatal(err)
 	}
-	return zmux.PipeIO{R: c, W: toyHalf{WriteCloser: c}, Carrier: zmux.CarrierRaw}
+	return zmux.PipeIO{R: c, W: toyHalf{WriteCloser: c}, Carrier: zmux.CarrierByteStream}
 }
 
 func serveToy(t *testing.T, ctx context.Context, lc *zmux.ListenerConfig) (*zmux.Listener, string) {
@@ -387,7 +387,7 @@ func TestWrapPipeChangesFraming(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := zmux.PipeIO{R: recordReader{nc}, W: recordWriter{nc}, Framing: zmux.FramingRecords, Carrier: zmux.CarrierRaw}
+	p := zmux.PipeIO{R: recordReader{nc}, W: recordWriter{nc}, Framing: zmux.FramingRecords, Carrier: zmux.CarrierByteStream}
 	c, err := zmux.Start(ctx, p, zmux.RoleClient, nil)
 	if err != nil {
 		t.Fatal(err)

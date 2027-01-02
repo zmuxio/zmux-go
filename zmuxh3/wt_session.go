@@ -11,6 +11,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/labels"
 )
 
@@ -169,7 +170,7 @@ func (s *Session) CloseWithError(code SessionErrorCode, reason string) error {
 	if !s.finish(&SessionError{ErrorCode: code, Message: reason}) {
 		return nil
 	}
-	deadline := time.Now().Add(lingerTimeout(s.conn.qc.ConnectionStats().SmoothedRTT))
+	deadline := time.Now().Add(carrierio.Linger(s.conn.qc.ConnectionStats().SmoothedRTT))
 	_ = s.control.SetWriteDeadline(deadline)
 	_ = s.control.SetReadDeadline(deadline)
 	if _, err := s.control.Write(wtAppendClose(nil, code, reason)); err != nil {

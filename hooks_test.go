@@ -90,9 +90,9 @@ func TestCustomPolicy(t *testing.T) {
 		if err := <-received; err != nil {
 			t.Fatal(err)
 		}
-		if st := pipeStat(t, p2); st.BytesSent <= 200<<10 {
+		if st := pipeStat(t, p2); st.Send.BytesSent <= 200<<10 {
 			t.Fatalf("pipe 2 carried %d bytes; policy called %d times, %d fallbacks",
-				st.BytesSent, pol.calls.Load(), e.client.Stats().SchedulerFallbacks)
+				st.Send.BytesSent, pol.calls.Load(), e.client.Diagnostics().SchedulerFallbacks)
 		}
 	})
 }
@@ -345,13 +345,26 @@ func (r *traceCalls) get() []string {
 	return slices.Clone(r.calls)
 }
 
-// The tracer's backlog is 256 events per session: established takes no
+// A host that wants to follow a burst chooses the backlog.
+func TestTraceBacklogSize(t *testing.T) {
+	const size = traceBacklog + 100
+	h := &hooks{tr: &Tracer{Backlog: size}}
+	h.trace(traceItem{est: true})
+	for range size + 3 {
+		h.trace(traceItem{})
+	}
+	if h.nev != size || h.q[len(h.q)-1].lost != 3 {
+		t.Fatalf("%d events queued, then %+v", h.nev, h.q[len(h.q)-1])
+	}
+}
+
+// The tracer's backlog is 256 events per session by default: established takes no
 // room and is first, the count of lost events stands where they would
 // have stood (before the next event the backlog accepts, or before
 // closed), and closed is last, with nothing after it.
 func TestTraceBacklogOrder(t *testing.T) {
 	h := &hooks{tr: &Tracer{}}
-	ev := func(i int) traceItem { return traceItem{ev: Event{Kind: EventCapacityBelow, DeliveryRate: uint64(i)}} }
+	ev := func(i int) traceItem { return traceItem{ev: Event{Kind: EventCapacityBelow, Capacity: uint64(i)}} }
 	h.trace(ev(0)) // before established: held back
 	if _, ok := h.next(); ok {
 		t.Fatal("an event is delivered before established")
@@ -374,7 +387,7 @@ func TestTraceBacklogOrder(t *testing.T) {
 		case it.lost > 0:
 			got = append(got, fmt.Sprintf("dropped %d", it.lost))
 		default:
-			got = append(got, fmt.Sprintf("ev %d", it.ev.DeliveryRate))
+			got = append(got, fmt.Sprintf("ev %d", it.ev.Capacity))
 		}
 	}
 	take() // est
@@ -415,7 +428,7 @@ func TestTraceBlockedTracerSession(t *testing.T) {
 		Established: func(SessionID) { rec.add("est"); close(started); <-release },
 		Event: func(_ SessionID, ev Event) {
 			if ev.Kind == EventCapacityBelow {
-				rec.add(fmt.Sprintf("ev %d", ev.DeliveryRate))
+				rec.add(fmt.Sprintf("ev %d", ev.Capacity))
 			} else {
 				rec.add("own")
 			}
@@ -440,7 +453,7 @@ func TestTraceBlockedTracerSession(t *testing.T) {
 		own = c.hk.nev
 		c.hk.mu.Unlock()
 		for i := range sent {
-			c.hk.trace(traceItem{ev: Event{Kind: EventCapacityBelow, DeliveryRate: uint64(i)}})
+			c.hk.trace(traceItem{ev: Event{Kind: EventCapacityBelow, Capacity: uint64(i)}})
 		}
 	})
 	c.Abort(1, "end")
@@ -495,7 +508,7 @@ func TestLogLinesDropped(t *testing.T) {
 	defer release()
 	a, b := tcpPair(t)
 	c, _ := pair(t, a, b, &Config{Hooks: Hooks{Logger: slog.New(h)}}, nil)
-	if n := c.Stats().LogLinesDropped; n != 0 {
+	if n := c.Diagnostics().LogLinesDropped; n != 0 {
 		t.Fatalf("%d lines dropped before any", n)
 	}
 	c.locked(func() { c.hk.warn("first") })
@@ -510,12 +523,12 @@ func TestLogLinesDropped(t *testing.T) {
 			c.hk.warn("line")
 		}
 	})
-	if n := c.Stats().LogLinesDropped; n != sent-warnQueueMax {
+	if n := c.Diagnostics().LogLinesDropped; n != sent-warnQueueMax {
 		t.Fatalf("%d lines dropped, want %d", n, sent-warnQueueMax)
 	}
 	release()
 	waitTestSignal(t, h.drained, "the queued log lines")
-	if n := c.Stats().LogLinesDropped; n != sent-warnQueueMax {
+	if n := c.Diagnostics().LogLinesDropped; n != sent-warnQueueMax {
 		t.Fatalf("%d lines dropped after delivery", n)
 	}
 }

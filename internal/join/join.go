@@ -62,6 +62,7 @@ const (
 	tlvFrames   = 6
 	tlvDecision = 7
 	tlvKeyShare = 9
+	tlvReplaces = 10
 )
 
 // ModeByte bits beside the Mode: bit 7 is the key phase, bits 2 to 6 are zero.
@@ -204,6 +205,8 @@ type HelloPayload struct {
 	// KeyShare is the joiner's share; the Joiner writes its own.
 	KeyShare KeyShare
 	Pipe     Pipe
+	// Replaces is the optional target Pipe ID plus one. Zero omits the item.
+	Replaces uint64
 	// Padding is the length of an ignorable padding item; 0 omits it unless
 	// PadEmpty asks for an item with no value.
 	Padding  int
@@ -292,7 +295,16 @@ func AppendHelloPayload(b []byte, p HelloPayload) ([]byte, error) {
 	if len(p.FirstBatch) > 0 {
 		b = appendItem(b, tlvFrames, p.FirstBatch)
 	}
-	return appendKeyShare(b, p.KeyShare), nil
+	b = appendKeyShare(b, p.KeyShare)
+	if p.Replaces != 0 {
+		id := p.Replaces - 1
+		if id > varint.MaxVarint {
+			return nil, fmt.Errorf("%w: replaces", ErrInvalidConfig)
+		}
+		b = AppendItemHeader(b, tlvReplaces, varint.SizeVarint(id))
+		b = varint.AppendVarint(b, id)
+	}
+	return b, nil
 }
 
 // AppendReplyPayload encodes p in the order of its types.
@@ -323,6 +335,15 @@ func parseHelloPayload(b []byte, usable func(uint64) bool) (HelloPayload, error)
 		case tlvPipe:
 			p.Pipe, err = decodePipe(val)
 			seen = true
+		case tlvReplaces:
+			id, n, e := ConsumeMinimal(val)
+			if e != nil {
+				return true, e
+			}
+			if n != len(val) {
+				return true, ErrTLVTruncated
+			}
+			p.Replaces = id + 1
 		case tlvFrames:
 			p.FirstBatch = val
 		case tlvKeyShare:

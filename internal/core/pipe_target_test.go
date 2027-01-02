@@ -11,7 +11,7 @@ func targetSession() *Session {
 	cfg.SessionPolicy.Limits.SteadyAttachments, cfg.SessionPolicy.Limits.JoinHeadroom = 2, 8
 	s := New(cfg, 0)
 	s.exchange, s.state = exchanged, StateActive
-	s.mp = &multiPath{ownCap: 10}
+	s.mp = &multiPath{}
 	s.pipes = append(s.pipes, &Pipe{mp: &attach{joinerLocal: true, out: OutActive, in: InOpen}})
 	return s
 }
@@ -89,6 +89,11 @@ func TestPrimaryControlOrder(t *testing.T) {
 
 func TestJoinReadyUsesMaintenanceTarget(t *testing.T) {
 	s := targetSession()
+	// The bootstrap already covers both directions, so this is
+	// maintenance, even when the physical cap fills with failed pipes.
+	boot := s.pipes[0]
+	boot.in, boot.out = &inDir{}, &outDir{}
+	s.syncPipeHealth(boot)
 	if !s.JoinReady() {
 		t.Fatal("bootstrap leaves one target slot")
 	}
@@ -113,11 +118,11 @@ func TestJoinReadyUsesMaintenanceTarget(t *testing.T) {
 		t.Fatal("refusal backoff must block dialing")
 	}
 	s.mp.backoffUntil = 0
-	for len(s.pipes) < s.mp.ownCap {
+	for len(s.pipes) < s.joinCap(true) {
 		s.pipes = append(s.pipes, &Pipe{mp: &attach{joinerLocal: true, out: OutFailed}})
 	}
-	if s.JoinReady() {
-		t.Fatal("failed bookkeeping still consumes physical headroom")
+	if !s.JoinReady() {
+		t.Fatal("a failed slot is reclaimable at the cap")
 	}
 }
 
@@ -142,20 +147,20 @@ func TestJoinReadyIgnoresPeerJoinsAndEndedReceiveOnly(t *testing.T) {
 	}
 }
 
-func TestJoinReadyAllowsSuspendedCapacityRecoveryWithoutMutating(t *testing.T) {
+func TestJoinReadyAllowsCapacityRecoveryWithoutMutating(t *testing.T) {
 	s := targetSession()
 	s.pipes[0].mp.out, s.pipes[0].mp.in = OutFailed, InEnded
-	for len(s.pipes) < s.mp.ownCap {
+	for len(s.pipes) < s.joinCap(true) {
 		s.pipes = append(s.pipes, &Pipe{mp: &attach{joinerLocal: true, out: OutFailed, in: InEnded}})
 	}
-	if s.JoinReady() {
-		t.Fatal("active session still obeys physical headroom")
+	if !s.JoinReady() {
+		t.Fatal("missing coverage permits recovery before suspension")
 	}
 	s.state = StateSuspended
 	if !s.JoinReady() {
 		t.Fatal("suspended join must reach AddPipe's recovery displacement")
 	}
-	if s.ownAttachments() != s.mp.ownCap {
+	if s.ownAttachments() != s.joinCap(true) {
 		t.Fatal("readiness query mutated attachments")
 	}
 	s.mp.backoffUntil = 1
@@ -167,7 +172,7 @@ func TestJoinReadyAllowsSuspendedCapacityRecoveryWithoutMutating(t *testing.T) {
 // TestRoomCandidateOrder checks the order in which a suspended endpoint's
 // cap displaces attachments: the oldest failed one whose PIPE_ABANDON was
 // acknowledged, then the oldest failed one still pending, and a live one
-// only when none has failed and the join provides a missing direction.
+// only when it is suspect and safe to replace.
 // Joins the cap holds back are never displaced.
 func TestRoomCandidateOrder(t *testing.T) {
 	s := targetSession()
@@ -184,21 +189,21 @@ func TestRoomCandidateOrder(t *testing.T) {
 	add(0, OutJoining, InJoining, false, true) // held: never displaced
 	pending := add(2, OutFailed, InEnded, false, false)
 	acked := add(3, OutFailed, InEnded, true, false)
-	if got := s.roomCandidate(true, false, true); got != nil {
-		t.Fatal("a failed attachment is displaced for a join that provides no missing direction")
+	if got, _ := s.replacementSlots(true, DirectionSend); got != acked {
+		t.Fatal("failed slot should be usable at the cap even with send coverage")
 	}
-	if got := s.roomCandidate(true, true, true); got != acked {
+	if got, _ := s.replacementSlots(true, DirectionBoth); got != acked {
 		t.Fatal("an acknowledged failed attachment is displaced first")
 	}
 	acked.mp.retired = true
-	if got := s.roomCandidate(true, true, true); got != pending {
+	if got, _ := s.replacementSlots(true, DirectionBoth); got != pending {
 		t.Fatal("a failed attachment still pending is displaced before a live one")
 	}
 	pending.mp.retired = true
-	if got := s.roomCandidate(true, false, true); got != nil {
+	if got, _ := s.replacementSlots(true, DirectionSend); got != nil {
 		t.Fatal("a live attachment is displaced for a join that provides no missing direction")
 	}
-	if got := s.roomCandidate(true, true, false); got != nil {
+	if got, _ := s.replacementSlots(true, DirectionReceive); got != nil {
 		t.Fatal("recovery displaced the last usable outbound attachment")
 	}
 	backup := add(4, OutActive, InNone, false, false)
@@ -206,16 +211,15 @@ func TestRoomCandidateOrder(t *testing.T) {
 	backup.out = &outDir{}
 	backup.mp.peer = peerObserved
 	s.syncPipeHealth(backup)
-	if got := s.roomCandidate(true, true, false); got != live {
-		t.Fatal("the oldest redundant outbound path was not reclaimable")
+	if got, _ := s.replacementSlots(true, DirectionReceive); got != nil {
+		t.Fatal("a healthy redundant pipe was reclaimable")
 	}
 }
 
 // TestHeldJoinDisplacesForMissingDirection lets a held join of a
 // suspended endpoint at its cap displace a failed attachment when it
 // provides a direction no live attachment has, though the held join's own
-// direction is set up already, and holds a join that provides only a
-// direction that is live.
+// direction is set up already. Other joins can claim distinct failed slots.
 func TestHeldJoinDisplacesForMissingDirection(t *testing.T) {
 	s := targetSession()
 	s.state = StateSuspended
@@ -224,20 +228,20 @@ func TestHeldJoinDisplacesForMissingDirection(t *testing.T) {
 	send := &Pipe{out: &outDir{lanes: []*outLane{{}}}, mp: &attach{joinerLocal: true, out: OutActive, in: InNone}}
 	s.pipes = append(s.pipes, send)
 	s.syncPipeHealth(send)
-	for len(s.pipes) < s.mp.ownCap {
-		s.pipes = append(s.pipes, &Pipe{mp: &attach{joinerLocal: true, out: OutFailed, in: InEnded}})
+	for len(s.pipes) < s.joinCap(true) {
+		s.pipes = append(s.pipes, &Pipe{id: uint64(len(s.pipes) * 2), mp: &attach{joinerLocal: true, out: OutFailed, in: InEnded}})
 	}
-	sendOnly := &Pipe{out: &outDir{lanes: []*outLane{{}}}, mp: &attach{joinerLocal: true, out: OutJoining, in: InNone, held: true}}
-	recv := &Pipe{in: &inDir{}, mp: &attach{joinerLocal: true, out: OutNone, in: InJoining, held: true}}
+	sendOnly := &Pipe{id: 32, out: &outDir{lanes: []*outLane{{}}}, mp: &attach{joinerLocal: true, out: OutJoining, in: InNone, held: true}}
+	recv := &Pipe{id: 34, in: &inDir{}, mp: &attach{joinerLocal: true, out: OutNone, in: InJoining, held: true}}
 	s.pipes = append(s.pipes, sendOnly, recv)
-	if s.joinAllowedFor(sendOnly) {
-		t.Fatal("a join that provides only a live direction displaced an attachment")
+	if !s.joinAllowedFor(sendOnly) {
+		t.Fatal("failed slots are available to a full joiner")
 	}
 	if !s.joinAllowedFor(recv) {
 		t.Fatal("a join that provides the missing inbound direction stays held")
 	}
-	if s.ownGoing() != s.mp.ownCap {
-		t.Fatalf("%d attachments going, cap %d", s.ownGoing(), s.mp.ownCap)
+	if s.ownGoing() != s.joinCap(true) {
+		t.Fatalf("%d attachments going, cap %d", s.ownGoing(), s.joinCap(true))
 	}
 }
 

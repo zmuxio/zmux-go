@@ -25,7 +25,7 @@ func suspectAfter(t *testing.T, e *relayEnv, id uint64, limit time.Duration) tim
 	for {
 		ev, err := e.client.NextEvent(ctx)
 		if err != nil {
-			t.Fatalf("waiting for pipe %d suspicion: %v; pipes %+v", id, err, e.client.Observation().PipeStats())
+			t.Fatalf("waiting for pipe %d suspicion: %v; pipes %+v", id, err, snapshotOf(e.client).Pipes)
 		}
 		if ev.Kind == zmux.EventPipeSuspect && uint64(ev.PipeID) == id {
 			return time.Since(start)

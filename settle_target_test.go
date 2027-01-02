@@ -147,12 +147,12 @@ func TestSessionPolicyUpdatesStabilityHold(t *testing.T) {
 		}
 		synctest.Wait()
 		advanceClock(clk, 5*time.Second-time.Microsecond)
-		initial, _ := p.Health()
+		initial := p.Stats().Health
 		if initial.Send.Settled {
 			t.Fatal("settled before the default five seconds")
 		}
 		advanceClock(clk, time.Microsecond)
-		first, _ := p.Health()
+		first := p.Stats().Health
 		if !first.Send.Settled {
 			t.Fatal("did not settle at the default five seconds")
 		}
@@ -166,7 +166,7 @@ func TestSessionPolicyUpdatesStabilityHold(t *testing.T) {
 		next := testMember(t, env, "new", Both)
 		p, _ = env.client.Pipe(next.Pipes[0])
 		env.client.locked(func() {
-			if err := env.client.s.RevalidatePipes(uint64(next.Pipes[0]), false, env.client.clk.now()); err != nil {
+			if err := env.client.s.RevalidatePipe(uint64(next.Pipes[0]), env.client.clk.now()); err != nil {
 				t.Error(err)
 			}
 			h, _ := env.client.s.PipeHealth(uint64(next.Pipes[0]))
@@ -175,7 +175,7 @@ func TestSessionPolicyUpdatesStabilityHold(t *testing.T) {
 			}
 		})
 		synctest.Wait()
-		h, _ := p.Health()
+		h := p.Stats().Health
 		if !h.Send.Settled || h.Send.Proof == PipeHealthProofNone {
 			t.Fatalf("new policy did not settle with current proof: %+v", h.Send)
 		}

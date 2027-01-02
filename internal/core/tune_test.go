@@ -6,358 +6,291 @@ import (
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
-// TestTuneOutOfOrder receives a stream's data out of order, as multipath
-// delivers it: a frame ending below the highest offset does not move the
-// tuners back, so the rate samples stay that of the data and the windows
-// stay bounded by it.
-func TestTuneOutOfOrder(t *testing.T) {
-	s := &Session{}
-	s.tn.independent.update(100*Millisecond, 0)
-	st := &Stream{}
-	r := &st.rcv
-	r.window = 1 << 10
-	s.conn.win = 1 << 10
-	recv := func(at Duration, end uint64) {
-		s.now = Time(at)
-		if end > r.highest {
-			s.conn.recv += end - r.highest
-			r.highest = end
-		}
-		s.tuneData(st, 1, true, true)
-	}
-	recv(0, 1<<10)
-	recv(150*Millisecond, 64<<10)
-	recv(300*Millisecond, 32<<10) // below the highest, a rate interval later
-	recv(450*Millisecond, 96<<10)
-	for _, tu := range []*tuner{r.tune, s.conn.tune} {
-		for _, x := range tu.rates {
-			if x < 0 || x > 1<<20 {
-				t.Fatalf("rate sample %g", x)
-			}
-		}
-		if w, _ := s.tuneGrow(tu, 1<<10, 0); w > 1<<20 {
-			t.Fatalf("window %d", w)
-		}
-	}
+// windowSession receives streams with plain reads, as an acceptor whose
+// peer opened them.
+type windowSession struct {
+	*Session
+	t   *testing.T
+	buf []byte
 }
 
-// After a path change the carrier still reports a 0.6 ms minimum. Model a
-// blocked sender delivering one window per RTT at a single clock tick.
-// Only offsets advance, so even multi-GiB BDPs need no payload allocation.
-func TestTuneStaleMinimumRTT(t *testing.T) {
-	checkTuneRecovery(t, 200*Millisecond, 5_000_000)
-	checkTuneRecovery(t, 400*Millisecond, 10_000_000)
-	checkTuneRecovery(t, 600*Millisecond, 75_000_000)    // 1 Gbit/s
-	checkTuneRecovery(t, 5*Second, 62_500_000)           // 100 Mbit/s
-	checkTuneRecovery(t, 5*Second, 6_250_000_000)        // 10 Gbit/s
-	checkTuneRecovery(t, Millisecond, 100_000_000)       // 800 Gbit/s
-	checkTuneRecovery(t, 100*Millisecond, 5_000_000_000) // 400 Gbit/s
-}
-
-func checkTuneRecovery(t *testing.T, rtt Duration, bdp uint64) {
+func newWindowSession(t *testing.T, change func(*Config)) *windowSession {
 	t.Helper()
-	s := &Session{}
-	s.SetCarrierMinRTT(600 * Microsecond)
-	c := &s.conn
-	c.win = 1 << 20
-	c.tune = &tuner{}
-	off := c.win
-	c.adv = off
-	sampleTune(s, c.tune, off, off)
-	// A doubling needs one round trip to fill the window and one to measure it.
-	rounds := 0
-	for ; rounds < 40 && c.win < bdp; rounds++ {
-		s.applyTuned(off)
-		s.now = s.now.Add(rtt)
-		n := c.adv - off
-		// The first packet of the round, then the rest of it.
-		sampleTune(s, c.tune, off+1, 1)
-		sampleTune(s, c.tune, c.adv, n-1)
-		off = c.adv
+	cfg := DefaultConfig()
+	if change != nil {
+		change(&cfg)
 	}
-	t.Logf("RTT %d ms, window %d B, BDP %d B, %d round trips", rtt/Millisecond, c.win, bdp, rounds)
-	if c.win < bdp {
-		t.Fatalf("window %d after %d round trips, below the path BDP %d", c.win, rounds, bdp)
+	s := admitBudgetSession(t, cfg)
+	s.exchange = awaitingLocal
+	s.SetNow(Time(Second))
+	return &windowSession{s, t, make([]byte, 1<<20)}
+}
+
+func (s *windowSession) feed(id, n uint64, fin bool) *Stream {
+	s.t.Helper()
+	off := uint64(0)
+	if st := s.streams[id]; st != nil {
+		off = st.rcv.highest
+	}
+	f := wire.Frame{Kind: wire.KindStream, StreamID: id, Offset: off, Data: s.buf[:n], Fin: fin}
+	if err := onStreamTest(s.Session, &f); err != nil {
+		s.t.Fatal(err)
+	}
+	return s.streams[id]
+}
+
+func (s *windowSession) take(st *Stream, n uint64) {
+	s.t.Helper()
+	if got, _, err := s.Read(st, s.buf[:n]); uint64(got) != n || err != nil {
+		s.t.Fatalf("read %d of %d: %v", got, n, err)
+	}
+	publishReceiveCredit(s.Session)
+}
+
+func (s *windowSession) want(st *Stream, stream, conn uint64) {
+	s.t.Helper()
+	if st.rcv.window != stream || s.conn.win != conn {
+		s.t.Fatalf("windows %d/%d, want %d/%d", st.rcv.window, s.conn.win, stream, conn)
 	}
 }
 
-// applyTuned tunes the session window and advertises it with everything up
-// to off consumed, as an update for a sender out of credit does.
-func (s *Session) applyTuned(off uint64) {
-	c := &s.conn
-	c.rel = off
-	s.tuneConnUpdate()
-	c.tune.sent(c.adv, off+c.win, true)
-	c.adv = off + c.win
+const testWindow, testConnWindow = 256 << 10, 1 << 20 // the defaults
+
+func TestWindowGrowth(t *testing.T) {
+	s := newWindowSession(t, nil)
+	st := s.feed(1, testWindow/4, false)
+	s.take(st, testWindow/4-1)
+	s.want(st, testWindow, testConnWindow)
+	s.take(st, 1)
+	s.want(st, 2*testWindow, testConnWindow)
+	// Each window grows after a quarter of itself.
+	s.feed(1, testWindow/2, false)
+	s.take(st, testWindow/2-1)
+	s.want(st, 2*testWindow, testConnWindow)
+	s.take(st, 1)
+	s.want(st, 4*testWindow, testConnWindow)
+	for range 4 {
+		s.feed(1, testWindow/4, false)
+		s.take(st, testWindow/4)
+	}
+	s.want(st, 8*testWindow, 2*testConnWindow)
 }
 
-// Neither the wait for approval nor the round trip that fills the larger
-// window is part of the trial.
-func TestTuneDelayedGrowthMeasurement(t *testing.T) {
-	const w = 1 << 20
-	s := &Session{}
-	s.conn.win = w
-	u := &tuner{}
-	s.conn.tune = u
-	s.cfg.WindowPredicate = true
-	u.delivery.window, u.delivery.limited = w, 2
-	u.delivery.rates[7] = 10 * w
-	s.growConnWindow(2*w, u)
-	proposal, _, ok := s.WindowProposal()
-	if !ok || proposal != 2*w {
-		t.Fatal("missing growth proposal")
+func TestWindowGrowthBehind(t *testing.T) {
+	s := newWindowSession(t, nil)
+	st := s.feed(1, testWindow/2+1, false)
+	s.take(st, testWindow/2)
+	for range 20 {
+		s.feed(1, testWindow/2, false)
+		s.take(st, testWindow/2)
 	}
-	s.now = Time(500 * Millisecond)
-	s.ApplyWindowProposal(proposal, true)
-	d := &u.delivery
-	if !d.validating || !d.settling {
-		t.Fatal("approved trial not started", d)
-	}
-	d.data(s.now.Add(40*Millisecond), w, w, 2*w)
-	u.sent(w, 3*w, false)
-	d.data(s.now.Add(50*Millisecond), 3*w, 2*w, 2*w)
-	if d.open {
-		t.Fatal("measured data within the first larger limit")
-	}
-	d.data(s.now.Add(100*Millisecond), 3*w+1, 1, 2*w)
-	d.data(s.now.Add(200*Millisecond), 5*w+1, 2*w, 2*w)
-	if d.validating || d.paused || d.last() != 20*w {
-		t.Fatalf("trial measured %.0f, want %d: %+v", d.last(), 20*w, d)
-	}
+	s.want(st, testWindow, testConnWindow)
+	s.take(st, 1)
+	s.want(st, 2*testWindow, 2*testConnWindow)
 }
 
-// A sender that stalls for 30 s while blocked is not a longer path: its
-// rate is far below what the path just delivered.
-func TestTuneStalledSenderKeepsWindow(t *testing.T) {
-	s := &Session{}
-	s.SetCarrierMinRTT(10 * Millisecond)
-	c := &s.conn
-	c.win = 8 << 20
-	c.tune = &tuner{}
-	sampleTune(s, c.tune, 1, 1)
-	s.now = Time(100 * Millisecond)
-	sampleTune(s, c.tune, 10<<20, 10<<20-1)
-	c.tune.outOfCredit(10 << 20)
-	s.now = s.now.Add(30 * Second)
-	sampleTune(s, c.tune, 20<<20, 10<<20)
-	c.tune.outOfCredit(20 << 20)
-	s.now = s.now.Add(30 * Second)
-	sampleTune(s, c.tune, 30<<20, 10<<20)
-	if w, trial := s.tuneGrow(c.tune, c.win, 0); w != c.win || trial {
-		t.Fatalf("window %d, trial %v after two stalls, want %d", w, trial, c.win)
+// A quarter read in more than growthTrips round trips does not grow a
+// window. The round trip is the one known when the period begins.
+func TestWindowGrowthSpan(t *testing.T) {
+	s := newWindowSession(t, nil)
+	var st *Stream
+	eighths := func(n int, step Duration) {
+		for range n {
+			s.SetNow(s.now.Add(step))
+			st = s.feed(1, testWindow/8, false)
+			s.take(st, testWindow/8)
+		}
 	}
+	for _, rtt := range []Duration{Millisecond, 100 * Millisecond, 10 * Millisecond} {
+		s.SetCarrierMinRTT(rtt)
+		// A pause does not count: the first quarter after it is in time.
+		s.SetNow(s.now.Add(60 * Second))
+		w := testWindow
+		if st != nil {
+			w = int(st.rcv.window)
+		}
+		eighths(100, growthTrips*rtt+1)
+		s.want(st, uint64(w), testConnWindow)
+	}
+	s.SetNow(s.now.Add(60 * Second))
+	eighths(2, 10*Millisecond)
+	s.want(st, 2*testWindow, testConnWindow)
 }
 
-// TestTuneCarrierZeroIsSample: a reported carrier minimum of zero is a
-// sample and wins over the session minimum; no report leaves that one.
-func TestTuneCarrierZeroIsSample(t *testing.T) {
-	s := &Session{}
-	s.tn.independent.update(5*Millisecond, 0)
-	if d, ok := s.tuneBaseRTT(&tuner{}); !ok || d != 5*Millisecond {
-		t.Fatalf("without a carrier minimum: %v, %v; want the session minimum", d, ok)
+// The peer's report that it ran out of credit lets a window grow at any
+// pace, once.
+func TestWindowGrowthRanOut(t *testing.T) {
+	s := newWindowSession(t, nil)
+	st := s.feed(1, 1, false)
+	s.take(st, 1)
+	slow := func() {
+		for range 8 {
+			s.SetNow(s.now.Add(Second))
+			s.feed(1, testWindow/8, false)
+			s.take(st, testWindow/8)
+		}
 	}
-	s.SetCarrierMinRTT(0)
-	if d, ok := s.tuneBaseRTT(&tuner{}); !ok || d != 0 {
-		t.Fatalf("carrier minimum 0: %v, %v; want 0, true", d, ok)
-	}
-}
-
-// A sender that uses each quarter of credit as it arrives reports the old
-// limit after the next one was sent. That report still counts.
-func TestTuneBlockedBehindNewerCredit(t *testing.T) {
-	s, p := channelSession(t, nil, false)
-	st, e := s.lookupStream(streamID(0, true, s.role == RoleInitiator), true)
-	if e != nil || st == nil {
-		t.Fatal("the stream did not open", e)
-	}
-	c, r := &s.conn, &st.rcv
-	c.tune, r.tune = new(tuner), new(tuner)
-	c.rel, r.readOff = 1, 1
-	oldConn, oldStream := c.adv, r.adv
-	s.pend.maxData = true
-	s.queueCtl(st, ctlMaxStreamData)
-	publishReceiveCredit(s)
-	if c.adv != oldConn+1 || r.adv != oldStream+1 {
-		t.Fatal("credit did not advance")
-	}
-	for _, f := range []wire.Frame{
-		{Kind: wire.KindDataBlocked, Value: oldConn},
-		{Kind: wire.KindStreamDataBlocked, StreamID: st.id, Value: oldStream},
-	} {
-		if err := s.dispatch(p, &f, Input{}); err != nil {
+	slow()
+	s.want(st, testWindow, testConnWindow)
+	for w := uint64(testWindow); w <= 2*testWindow; w *= 2 {
+		f := wire.Frame{Kind: wire.KindStreamDataBlocked, StreamID: 1, Value: st.rcv.adv}
+		if err := s.dispatch(new(Pipe), &f, Input{}); err != nil {
 			t.Fatal(err)
 		}
+		slow()
+		slow()
+		s.want(st, 2*w, testConnWindow)
 	}
-	for _, tu := range []*tuner{c.tune, r.tune} {
-		if !tu.delivery.blocked {
-			t.Fatal("blocked report lost", tu.delivery)
+}
+
+func TestWindowGrowthLimits(t *testing.T) {
+	s := newWindowSession(t, func(c *Config) {
+		c.StreamWindowCap, c.ConnWindowCap = 3*testWindow, testConnWindow+1
+	})
+	a, b := s.feed(1, 1, false), s.feed(5, 1, false)
+	s.take(a, 1)
+	s.take(b, 1)
+	if err := s.SetReceiveWindow(b, testWindow, 0); err != nil {
+		t.Fatal(err)
+	}
+	for range 40 {
+		for _, st := range []*Stream{a, b} {
+			s.feed(st.id, testWindow/4, false)
+			s.take(st, testWindow/4)
+		}
+	}
+	s.want(a, 3*testWindow, testConnWindow+1)
+	s.want(b, testConnWindow+1, testConnWindow+1) // its own setting has no cap
+	// A stream without more data to come keeps its window.
+	c := s.feed(9, testWindow, true)
+	s.take(c, testWindow)
+	if c.rcv.window != testWindow {
+		t.Fatal("window grew after FIN", c.rcv.window)
+	}
+}
+
+// An unread stream neither stops the others nor the session.
+func TestWindowGrowthUnreadStream(t *testing.T) {
+	s := newWindowSession(t, nil)
+	idle := s.feed(1, testWindow, false)
+	st := s.feed(5, 1, false)
+	s.take(st, 1)
+	for range 64 {
+		s.feed(5, testWindow/4, false)
+		s.take(st, testWindow/4)
+	}
+	if idle.rcv.window != testWindow || st.rcv.window < 32*testWindow || s.conn.win < 8*testConnWindow {
+		t.Fatal("windows", idle.rcv.window, st.rcv.window, s.conn.win)
+	}
+}
+
+// Short streams fit their windows. Together they need a larger session
+// window only once the peer runs out of it.
+func TestWindowGrowthShortStreams(t *testing.T) {
+	s := newWindowSession(t, func(c *Config) { c.Local.MaxStreamsBidi = 1 << 12 })
+	const size = 4 << 10
+	id := uint64(1)
+	run := func() {
+		for range testConnWindow / 4 / size {
+			s.take(s.feed(id, size, true), size)
+			id += 4
+		}
+	}
+	for range 4 {
+		run()
+	}
+	if s.conn.win != testConnWindow {
+		t.Fatal("short streams grew the session window", s.conn.win)
+	}
+	for range 2 {
+		f := wire.Frame{Kind: wire.KindDataBlocked, Value: s.conn.adv}
+		if err := s.dispatch(new(Pipe), &f, Input{}); err != nil {
+			t.Fatal(err)
+		}
+		win := s.conn.win
+		run()
+		run()
+		if s.conn.win != 2*win {
+			t.Fatalf("session window %d after a report at %d", s.conn.win, win)
 		}
 	}
 }
 
-func sampleTune(s *Session, t *tuner, off, n uint64) {
-	w := s.conn.win
-	if w == 0 {
-		w = 64 << 10
+// Multipath delivers out of order. What lies behind a gap cannot be read,
+// so it says nothing about the reader.
+func TestWindowGrowthGap(t *testing.T) {
+	s := newWindowSession(t, func(c *Config) { c.Local.Has |= wire.HasMultipath })
+	s.feat.Multipath = true
+	st := s.feed(1, testWindow/4, false)
+	f := wire.Frame{Kind: wire.KindStream, StreamID: 1, Offset: testWindow / 2, Data: s.buf[:testWindow/4]}
+	if err := onStreamTest(s.Session, &f); err != nil {
+		t.Fatal(err)
 	}
-	s.tuneScopeData(t, off, n, w, true)
+	s.take(st, testWindow/4)
+	s.want(st, 2*testWindow, testConnWindow)
 }
 
-func TestTuneGapAndDuplicate(t *testing.T) {
-	s := &Session{}
-	s.conn.win = 64
-	st := &Stream{}
-	st.rcv.window = 64
-	st.rcv.highest = 40
-	s.conn.recv = 40
-	s.tuneData(st, 16, true, true)
-	tu := st.rcv.tune
-	tu.outOfCredit(40)
-	s.now = Time(3 * Millisecond)
-	s.tuneData(st, 8, false, false)
-	s.tuneData(st, 0, false, false)
-	if tu.idx != 0 || tu.delivery.bytes != 0 {
-		t.Fatalf("gap or duplicate moved the rate: %+v", tu)
+// Growth pauses from the buffer cap until half of it was read.
+func TestWindowGrowthPause(t *testing.T) {
+	s := newWindowSession(t, func(c *Config) {
+		c.Local.MaxStreamsBidi, c.Local.MaxStreamsUni = 8, 0
+		c.StagedUni = false
+		c.ConnWindowCap = 2 << 20
+	})
+	half := s.bufferCap() / 2
+	s.bufAdd(2 * half)
+	if s.mayGrow() {
+		t.Fatal("growth at the cap")
 	}
-	st.rcv.highest++
-	s.conn.recv++
-	s.tuneData(st, 1, true, true)
-	if tu.idx != 1 || tu.delivery.bytes != 1 {
-		t.Fatal("missing new-high sample")
+	s.bufSub(half)
+	if s.mayGrow() {
+		t.Fatal("growth at half the cap")
 	}
+	s.bufSub(1)
+	if !s.mayGrow() {
+		t.Fatal("no growth below half the cap")
+	}
+	s.bufAdd(half)
+	if !s.mayGrow() {
+		t.Fatal("paused below the cap")
+	}
+	s.bufSub(2*half - 1)
 }
 
-// deliverySim feeds windows of data at given rates to deliveryEvidence.
-type deliverySim struct {
-	d   deliveryEvidence
-	at  Time
-	off uint64
-}
-
-// window delivers one full window at r bytes/ns from a sender that ran out
-// of credit if blocked.
-func (x *deliverySim) window(w, r uint64, blocked bool) {
-	if !x.d.open {
-		x.off = max(x.off, x.d.cut) + 1
-		x.d.data(x.at, x.off, 1, w)
+// A listener's sessions keep what they were granted. Sessions that come
+// later still get in.
+func TestWindowGrowthListener(t *testing.T) {
+	const limit = 64 << 20
+	b := NewBudget(limit)
+	shared := func(c *Config) { c.Budget = c.RegisterListener(b, 0) }
+	var all []*windowSession
+	for range 6 {
+		all = append(all, newWindowSession(t, shared))
 	}
-	if blocked {
-		x.d.outOfCredit(x.off)
+	before := b.Used()
+	for _, s := range all {
+		for range 512 {
+			s.take(s.feed(1, testWindow/4, false), testWindow/4)
+		}
 	}
-	n := (w + r - 1) / r * r
-	x.at = x.at.Add(Duration(n / r))
-	x.off += n
-	x.d.data(x.at, x.off, n, w)
-}
-
-func (x *deliverySim) grow(from, w uint64) {
-	x.d.grew(from, w, true)
-	x.d.cut, x.d.settling = x.off, false
-}
-
-func TestTuneTrialOutcome(t *testing.T) {
-	const w = 8 << 20
-	x := &deliverySim{}
-	d := &x.d
-	x.window(w, 4, false)
-	x.window(w, 4, true)
-	if d.ready(Millisecond) {
-		t.Fatal("trial after one blocked window")
+	// Turnover of a record per session may come on top of the windows.
+	if used := b.Used(); used < 2*before || used > limit*3/4+6*receiveCreditCost*wire.MaxRecordSize {
+		t.Fatal("used", before, used)
 	}
-	x.window(w, 4, true)
-	if !d.ready(Millisecond) || d.last() != 4e9 {
-		t.Fatal("no trial for a blocked sender", d)
-	}
-	x.grow(w, 2*w)
-	x.window(2*w, 6, true)
-	if d.paused || d.revert(0, 2*w) != 2*w || !d.ready(Millisecond) {
-		t.Fatal("gain not kept", d)
-	}
-	// No better than the best of the recent windows, so alternating rates
-	// cannot ratchet the window up.
-	x.window(2*w, 5, true)
-	x.grow(2*w, 4*w)
-	x.window(4*w, 6, true)
-	if !d.paused || d.ready(Millisecond) || d.revert(0, 4*w) != 4*w || d.revert(w, 4*w) != 3*w ||
-		d.revert(2*w, 3*w) != 2*w || d.revert(2*w, 4*w) != 4*w {
-		t.Fatal("trial without gain not undone once", d)
-	}
-	start, windows := x.at, 0
-	for d.paused {
-		x.window(2*w, 5, true)
-		windows++
-	}
-	if x.at.Sub(start) < steadyPause || windows < steadyWindows || !d.ready(Millisecond) {
-		t.Fatal("pause", x.at.Sub(start), windows, d)
-	}
-	// The path slowed down. The next trial comes sooner, and
-	// the earlier rates are no bar for it.
-	x.grow(2*w, 4*w)
-	x.window(4*w, 5, true)
-	d.revert(0, 4*w)
-	d.revert(2*w, 4*w)
-	x.at = x.at.Add(changedPause)
-	x.off = max(x.off, d.cut)
-	d.open = false
-	for range changedWindows {
-		x.window(2*w, 1, true)
-	}
-	if !d.ready(Millisecond) || d.ready(Second) {
-		t.Fatal("no trial for a changed path beyond the horizon", d)
-	}
-	x.grow(2*w, 4*w)
-	x.window(4*w, 2, true)
-	if d.paused || d.undo {
-		t.Fatal("an earlier path set the bar", d)
-	}
-	// An interrupted trial does not leave its window behind.
-	x.grow(4*w, 8*w)
-	d.reset()
-	if d.revert(0, 8*w) != 8*w || d.revert(4*w, 8*w) != 4*w || d.last() != 0 {
-		t.Fatal("interrupted trial kept", d)
-	}
-}
-
-// The burst that fills a larger window is not a gain: a reader that takes
-// data at a constant rate gives the trial the same rate as before.
-func TestTuneSlowReaderKeepsWindow(t *testing.T) {
-	const w = 1 << 20
-	d := &deliveryEvidence{}
-	at := Time(0)
-	d.data(at, 1, 1, w)
-	at = at.Add(100 * Millisecond)
-	d.outOfCredit(w)
-	d.data(at, w+1, w, w)
-	at = at.Add(100 * Millisecond)
-	d.outOfCredit(2 * w)
-	d.data(at, 2*w+1, w, w)
-	d.grew(w, 2*w, true)
-	d.cut, d.settling = 4*w, false // the grant that carries the growth
-	d.data(at.Add(Microsecond), 4*w, 2*w-1, 2*w)
-	if d.open {
-		t.Fatal("measured the burst")
-	}
-	d.data(at.Add(100*Millisecond), 4*w+1, 1, 2*w)
-	d.data(at.Add(300*Millisecond), 6*w+1, 2*w, 2*w)
-	if !d.paused || d.revert(0, 2*w) != 2*w || d.revert(w, 2*w) != w {
-		t.Fatal("slow reader grew the window", d)
-	}
+	newWindowSession(t, shared)
 }
 
 func TestTunePredicateReplacement(t *testing.T) {
 	s := &Session{}
 	s.cfg.WindowPredicate = true
 	s.conn.win = 1 << 20
-	s.conn.tune = &tuner{}
-	s.SetCarrierMinRTT(Millisecond)
-	s.growConnWindow(2<<20, nil)
+	s.growConnWindow(2 << 20)
 	w, _, ok := s.WindowProposal()
 	if !ok {
 		t.Fatal("missing proposal")
 	}
-	s.SetCarrierMinRTT(2 * Millisecond)
-	s.refreshEvidence(s.conn.tune)
-	s.growConnWindow(w, nil)
+	s.cancelGrowth()
+	s.growConnWindow(w)
 	s.ApplyWindowProposal(w, true)
 	if s.conn.win != 1<<20 || !s.HasWindowProposal() {
 		t.Fatal("stale approval", s.conn.win)
@@ -374,61 +307,35 @@ func TestTunePredicateReplacement(t *testing.T) {
 	}
 }
 
-func TestTuneClassEvidence(t *testing.T) {
-	s, slow := statsMP()
-	fast := s.pipes[0]
-	standby, other := capacityExtra(s), capacityExtra(s)
-	standby.mp.recvStandby = true
-	other.mp.recvPrio = 9
-	for i, p := range s.pipes {
-		p.in = &inDir{}
-		p.mp.rtt.update([]Duration{10, 60, 200, 500}[i]*Millisecond, 0, 0, s.now, false)
-	}
-	s.rxPipe = fast
-	s.conn.win, s.conn.recv = 64, 32
-	st := &Stream{}
-	st.rcv.window, st.rcv.highest = 64, 32
-	s.tuneData(st, 32, true, true)
-	check := func(want Duration) {
-		t.Helper()
-		for _, tu := range []*tuner{st.rcv.tune, s.conn.tune} {
-			if v, ok := s.tuneBaseRTT(tu); !ok || v != want {
-				t.Fatal(v, ok, want)
-			}
+// After a refusal another quarter of the window asks again.
+func TestWindowGrowthRefusal(t *testing.T) {
+	s := newWindowSession(t, func(c *Config) { c.WindowPredicate = true })
+	for round := range 3 {
+		for range 4 {
+			s.take(s.feed(1, testWindow/4, false), testWindow/4)
 		}
+		w, delta, ok := s.WindowProposal()
+		if !ok || w != 2*testConnWindow || delta != testConnWindow {
+			t.Fatal("proposal", round, w, delta, ok)
+		}
+		s.ApplyWindowProposal(w, round == 2)
 	}
-	check(60 * Millisecond)
-	s.rxPipe = other
-	s.tuneData(st, 0, false, false)
-	check(60 * Millisecond)
-	s.tuneData(st, 1, false, false)
-	check(500 * Millisecond)
-	if st.rcv.tune.delivery.bytes != 0 || s.conn.tune.delivery.bytes != 0 {
-		t.Fatal("gap advanced service")
+	if s.conn.win != 2*testConnWindow || s.HasWindowProposal() {
+		t.Fatal("window", s.conn.win)
 	}
-	s.SetPipeCarrierMinRTT(slow.id, 0)
-	s.SetPipeCarrierMinRTT(fast.id, 0)
-	v := uint64(7)
-	if err := s.SetPipe(slow.id, PipeSettings{RecvPriority: &v}); err != nil {
-		t.Fatal(err)
-	}
-	s.rxPipe = fast
-	s.tuneData(st, 1, false, false)
-	check(0)
-	if r, ok := s.receiveTierRTT(standby); !ok || r != 200*Millisecond {
-		t.Fatal("takeover", r, ok)
-	}
-	other.out = nil
-	if _, ok := s.pipeMinRTT(other); ok {
-		t.Fatal("fate zero supplied a partner")
-	}
-	other.mp.fate, slow.mp.fate = 7, 7
-	slow.mp.joinerLocal = !other.mp.joinerLocal
-	if _, ok := s.pipeMinRTT(other); ok {
-		t.Fatal("cross-joiner partner")
-	}
-	slow.mp.joinerLocal = other.mp.joinerLocal
-	if r, ok := s.pipeMinRTT(other); !ok || r != 0 {
-		t.Fatal("lost zero fate sample", r, ok)
+}
+
+func TestWindowGrowthAllocations(t *testing.T) {
+	var s Session
+	var st Stream
+	st.rcv.window, s.conn.win = testWindow, testConnWindow
+	s.cfg.Local.MaxStreamDataUni = testWindow
+	n := testing.AllocsPerRun(1000, func() {
+		s.now = s.now.Add(Millisecond)
+		st.rcv.readOff += testWindow
+		s.tuneRead(&st, testWindow)
+	})
+	if n != 0 || st.rcv.window == testWindow {
+		t.Fatal("allocations", n, "window", st.rcv.window)
 	}
 }

@@ -65,8 +65,8 @@ func (r *outageRig) disconnect() {
 }
 
 func (r *outageRig) observe(c Candidate, reason AttemptReason, attribution Attribution) {
-	a := AttemptSnapshot{Candidate: c.ID, Cause: AttemptRecovery, Started: time.Unix(1, 0), Result: AttemptResult{Reason: reason, Attribution: attribution}}
-	r.env.client.locked(func() { r.sc.observeAttemptLocked(a, candKey(c.CacheKey, c), 0) })
+	a := AttemptSnapshot{Candidate: c.ID, Cause: AttemptRecovery, Started: r.env.client.clk.source().Now(), Result: AttemptResult{Reason: reason, Attribution: attribution}}
+	r.env.client.locked(func() { r.sc.observeAttemptLocked(a, candKey(c.CacheKey, c), nil, 0) })
 }
 
 func (r *outageRig) fail(c Candidate) { r.observe(c, ReasonDialFailed, AttributionCarrier) }
@@ -86,7 +86,7 @@ func (r *outageRig) admit(c Candidate, cause AttemptCause) error {
 func TestOutageSuccessRetractsProvisionalFailures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newOutageRig(t, 1, 1)
-		events := r.cache.CooldownEvents()
+		events := r.cache.CooldownEvents(0)
 		defer events.Close()
 		r.disconnect()
 		r.fail(r.a)
@@ -149,7 +149,7 @@ func TestOutageRetriesFollowRecoveryCadence(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newOutageRig(t, 1, 1, 1, 1)
 		r.disconnect()
-		for _, nominal := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second} {
+		for _, nominal := range []time.Duration{time.Second, time.Second, time.Second, 1500 * time.Millisecond} {
 			r.fail(r.a)
 			s := r.score(r.a)
 			if s.Recovery.Nominal != nominal || !s.CoolingUntil.IsZero() {
@@ -192,38 +192,34 @@ func TestOutageOnsetDropIsRetracted(t *testing.T) {
 	})
 }
 
-// The shared cadence wait never pushes a suspended session's last recovery
-// start past its grace deadline minus one attempt timeout.
-func TestRecoveryCadenceCappedByGrace(t *testing.T) {
+// A suspended session halves what its grace has left from attempt to attempt;
+// the shared wait stays as drawn.
+func TestRecoveryWaitWithinGrace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		draws := make([]float64, 8)
-		for i := range draws {
-			draws[i] = 1
-		}
-		r := newOutageRig(t, draws...)
+		r := newOutageRig(t, 1, 1)
 		r.disconnect()
 		key := candKey(r.a.CacheKey, r.a)
 		r.cache.setRecoveryDemand(r.env.client, key, true)
-		for range 7 {
-			r.cache.advanceRecovery(key, nil)
+		now := r.env.client.clk.source().Now
+		r.cache.advanceRecovery(key, now(), nil)
+		r.advance(20 * time.Second)
+		r.cache.advanceRecovery(key, now(), nil) // 10 s of wait, 10 s of grace
+		if got := r.score(r.a).Recovery.RetryAt.Sub(now()); got != 10*time.Second {
+			t.Fatalf("shared wait %v", got)
 		}
-		retry := r.score(r.a).Recovery.RetryAt
-		var cutoff time.Time
-		r.env.client.peek(func() { cutoff = r.sc.recoveryCutoffLocked() })
-		if cutoff.IsZero() || !cutoff.Before(retry) {
-			t.Fatalf("cutoff %v, retry %v", cutoff, retry)
+		if got := r.sc.recoveryWake(r.a).Sub(now()); got != 5*time.Second {
+			t.Fatalf("session's wait %v", got)
 		}
-		if got := r.sc.recoveryWake(r.a); !got.Equal(cutoff) {
-			t.Fatalf("wake %v, want cutoff %v", got, cutoff)
-		}
-		r.advance(cutoff.Sub(r.env.client.clk.source().Now()))
-		res, _, err := r.cache.admitChecked(key, AttemptRecovery, r.env.client, cutoff, nil)
+		var grace time.Time
+		r.env.client.peek(func() { grace = r.sc.recoveryGraceLocked() })
+		r.advance(5 * time.Second)
+		res, _, err := r.cache.admitChecked(key, AttemptRecovery, r.env.client, grace, nil)
 		if err != nil {
-			t.Fatalf("admission at cutoff: %v", err)
+			t.Fatalf("admission after the session's wait: %v", err)
 		}
 		res.release()
 		if _, _, err := r.cache.admitChecked(key, AttemptRecovery, r.env.client, time.Time{}, nil); !errors.Is(err, ErrRecoveryWait) {
-			t.Fatalf("uncapped admission: %v", err)
+			t.Fatalf("admission without a grace: %v", err)
 		}
 	})
 }
@@ -299,7 +295,7 @@ func TestOutageRetractionKeepsAnotherSessionsLaterState(t *testing.T) {
 		if err := r.cache.update(key, CacheFailed, CarrierObservation{}); err != nil {
 			t.Fatal(err)
 		}
-		r.cache.advanceRecovery(key, nil)
+		r.cache.advanceRecovery(key, r.env.client.clk.source().Now(), nil)
 		other := r.score(r.b)
 		r.observe(r.a, ReasonConfirmed, AttributionNone)
 		got := r.score(r.b)
@@ -325,22 +321,23 @@ func TestResetCooldownDuringOutage(t *testing.T) {
 	})
 }
 
-// The grace cap applies only to a wait drawn before the cutoff.
-func TestRecoveryGateCutoffAlreadyPassed(t *testing.T) {
-	commit := time.Unix(100, 0)
-	r := RecoveryCadence{RetryAt: commit.Add(time.Minute), Sampled: time.Minute}
-	for _, tc := range []struct {
-		cutoff, want time.Time
-	}{
-		{time.Time{}, r.RetryAt},
-		{commit.Add(10 * time.Second), commit.Add(10 * time.Second)},
-		{commit, r.RetryAt},                      // the failure came at the cutoff
-		{commit.Add(-time.Second), r.RetryAt},    // the cutoff had passed
-		{commit.Add(2 * time.Minute), r.RetryAt}, // later than the drawn wait
+func TestRecoveryGateWithinGrace(t *testing.T) {
+	drawn, s := time.Unix(100, 0), time.Second
+	r := RecoveryCadence{RetryAt: drawn.Add(45 * s), Nominal: 60 * s, Sampled: 45 * s, least: s}
+	for _, tc := range []struct{ left, want time.Duration }{
+		{200 * s, 45 * s},
+		{120 * s, 45 * s},
+		{40 * s, 15 * s},
+		{s, 750 * time.Millisecond}, // the minimum holds
+		{0, 45 * s},
+		{-s, 45 * s},
 	} {
-		if got := r.gate(tc.cutoff); !got.Equal(tc.want) {
-			t.Errorf("cutoff %v: gate %v, want %v", tc.cutoff, got, tc.want)
+		if got := r.gate(drawn.Add(tc.left)).Sub(drawn); got != tc.want {
+			t.Errorf("%v left: wait %v, want %v", tc.left, got, tc.want)
 		}
+	}
+	if got := r.gate(time.Time{}); !got.Equal(r.RetryAt) {
+		t.Errorf("no grace: %v, want %v", got, r.RetryAt)
 	}
 }
 
@@ -432,7 +429,7 @@ func TestOutageRetractionAfterSurvival(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, _ := fakeConfigs(func(*Config) {})
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain})
-		key := CarrierCacheKey{Key: "a", Kind: CarrierRaw}
+		key := CarrierCacheKey{Key: "a", Kind: CarrierByteStream}
 		j := newOutageJournal(cache)
 		report := func(outcome CacheOutcome, journal *outageJournal) {
 			t.Helper()
@@ -453,7 +450,7 @@ func TestOutageRetractionAfterSurvival(t *testing.T) {
 		report(CacheShortDrop, j)
 		j.suspend()
 		j.retract()
-		if s := cache.Score("a", CarrierRaw, ""); s.CooldownLevel != 0 || s.ShortDropWeight != 0 || s.SurvivalWeight != 1 {
+		if s := cache.Score("a", CarrierByteStream, ""); s.CooldownLevel != 0 || s.ShortDropWeight != 0 || s.SurvivalWeight != 1 {
 			t.Fatalf("retraction lost reset: %+v", s)
 		}
 	})

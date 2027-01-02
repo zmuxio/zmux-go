@@ -14,12 +14,12 @@ import (
 // dialAddr keeps the destination's UDP family instead of binding a dual-stack
 // wildcard. In particular, Darwin may assign that wildcard an IPv4 listener's
 // port, causing local handshake replies to return to the listener itself.
-func dialAddr(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, early bool) (*quic.Conn, <-chan struct{}, error) {
+func dialAddr(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, early bool, d *net.Dialer) (*quic.Conn, <-chan struct{}, error) {
 	dial := quic.Dial
 	if early {
 		dial = dialResumed
 	}
-	return dialConnection(ctx, addr, tlsConf, conf, dial)
+	return dialConnection(ctx, addr, tlsConf, conf, d, dial)
 }
 
 // Keep the handshake inside the address attempt. No stream or
@@ -38,7 +38,7 @@ func dialResumed(ctx context.Context, pc net.PacketConn, dst net.Addr, tlsConf *
 
 type packetDial func(context.Context, net.PacketConn, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
 
-func dialConnection(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, dial packetDial) (*quic.Conn, <-chan struct{}, error) {
+func dialConnection(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, d *net.Dialer, dial packetDial) (*quic.Conn, <-chan struct{}, error) {
 	if tlsConf == nil {
 		return nil, nil, errors.New("zmuxquic: TLS config required")
 	}
@@ -50,7 +50,7 @@ func dialConnection(ctx context.Context, addr string, tlsConf *tls.Config, conf 
 		}
 		tlsConf.ServerName = host
 	}
-	return carrierio.DialPacket(ctx, addr, func(attempt context.Context, pc net.PacketConn, dst net.Addr) (*quic.Conn, error) {
+	return carrierio.DialPacket(ctx, addr, d, func(attempt context.Context, pc net.PacketConn, dst net.Addr) (*quic.Conn, error) {
 		return dial(attempt, pc, dst, tlsConf, conf)
 	})
 }

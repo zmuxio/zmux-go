@@ -11,16 +11,6 @@ import (
 
 const tcpNotsentLowat = 25 // TCP_NOTSENT_LOWAT
 
-// setNotsentLowat sets TCP_NOTSENT_LOWAT to n, at most the send buffer:
-// a mark above it would let the buffer, not the mark, bound the unsent
-// bytes.
-func setNotsentLowat(fd uintptr, n int) error {
-	if sb, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF); err == nil && sb > 0 && n > sb {
-		n = sb
-	}
-	return syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpNotsentLowat, n)
-}
-
 // tcpMinRTT reads tcpi_min_rtt (microseconds, offset 148 of struct tcp_info).
 func tcpMinRTT(fd uintptr) (time.Duration, bool) {
 	var buf [232]byte

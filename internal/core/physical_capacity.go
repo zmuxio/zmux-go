@@ -68,7 +68,7 @@ func (s *Session) CarrierCount() int {
 // TryReserveOpener reserves a slot for host execution. A cancelled attempt
 // still occupies its slot until the opener returns.
 func (s *Session) TryReserveOpener() bool {
-	if s.openers >= s.envelope {
+	if s.openers >= s.policy.Limits.AttachmentLimit() {
 		return false
 	}
 	s.openers++

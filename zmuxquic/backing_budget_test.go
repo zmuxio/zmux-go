@@ -160,7 +160,7 @@ func TestQUICDefaultBudgetAdmits64FullWindows(t *testing.T) {
 		if n, err := end.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
 			t.Fatalf("session %d received marker: %d, %v", i, n, err)
 		}
-		if got := s.Stats().RecvBuffered; got != window {
+		if got := s.Stats().Receive.BytesUnread; got != window {
 			t.Fatalf("session %d retained %d bytes, want %d", i, got, window)
 		}
 	}
@@ -170,7 +170,7 @@ func TestQUICDefaultBudgetAdmits64FullWindows(t *testing.T) {
 		t.Fatalf("listener charged %d bytes", used)
 	}
 	t.Logf("%d sessions each retained %d bytes, listener charged %d bytes", sessions, window, used)
-	path, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
+	path, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
 	if err != nil {
 		t.Fatal(err)
 	}

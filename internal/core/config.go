@@ -70,7 +70,6 @@ type Config struct {
 // transcript, and the initial policy (promoted to Session.policy).
 type sessionSettings struct {
 	traceSettings
-	RTTEvidenceValidity, MinRTTEvidenceValidity Duration
 
 	Budget *Budget // session or listener budget
 	// Exporter reads the exporter of pipe 0's innermost end-to-end
@@ -87,27 +86,28 @@ type sessionSettings struct {
 	DatagramOptions   DatagramOptions
 	ReplicaPercent    int
 	DatagramFrameCap  uint64 // configured frame cap, also used by stream-only replica accounting
-	DatagramCopyLimit int
+	DatagramCopyLimit int    // most sends of one datagram, 0 = no limit
 	HandshakeTimeout  Duration
 	JoinTimeout       Duration // the deadline of joins and lane confirmations
 	KeepAlive         Duration // 0 = off; capped at half the effective idle timeout
 	StreamWindowCap   uint64   // 0 = auto (64 MiB floor + budget)
 	ConnWindowCap     uint64   // 0 = auto (96 MiB floor + budget)
-	LatencyBudget     Duration // B of auto-tuning
+	LatencyBudget     Duration // queueing the limiter allows
 	offerHold         uint64   // part of Budget.offers until the carrier is identified
 	receiveHold       uint64   // physical commitment taken before publishing Local.InitialMaxData
 	SendBuffer        uint64
-	DgramWindow       int
-	// DatagramSendBytes bounds the send payload bytes (send_bytes).
+	DgramWindow       int // 0 = automatic
+	// DatagramSendBytes bounds the send side (send_bytes): payload plus
+	// sendEntryCost for every entry. The counts are optional, 0 = none.
 	DatagramSendBytes int
 	DgramSendQ        int
 	DgramRecvQ        int
 	// DgramStreamQ counts a stream's queued datagrams per direction, capsules
-	// included on the send side; negative sets no count.
+	// included on the send side.
 	DgramStreamQ  int
-	DgramRecvSize uint64
-	// DgramStreamSize bounds the payload bytes a stream holds per
-	// direction: its received datagram queue, and its send charge
+	DgramRecvSize uint64 // payload plus receiveEntryCost for every datagram
+	// DgramStreamSize bounds what a stream holds per direction, entry
+	// costs included: its received datagram queue, and its send charge
 	// (streamSendCharge); 0 = unlimited.
 	DgramStreamSize uint64
 	// DgramTarget is the CoDel target of every datagram queue: a datagram
@@ -127,7 +127,7 @@ type sessionSettings struct {
 	EpochPeriod      Duration
 	EpochJoins       int64
 	ClockOrigin      time.Time // host monotonic origin for carrier counter times
-	QueueDelayWindow Duration  // zero uses measurementWindow
+	QueueDelayWindow Duration  // zero uses 30 s
 	// JoinEarlyHello is the size of a Hello's first batch; 0 sends none.
 	JoinEarlyHello  int
 	ReplicaStandby  bool
@@ -173,8 +173,6 @@ func (c *Config) runtimeConfig() RuntimeConfig {
 	return RuntimeConfig{sessionSettings: c.sessionSettings}
 }
 
-const defaultDatagramCopyLimit = 2
-
 // DefaultDatagramStreamBytes is the default DgramStreamSize.
 const DefaultDatagramStreamBytes = 512 << 10
 
@@ -182,11 +180,7 @@ const DefaultDatagramStreamBytes = 512 << 10
 // parameters a zmux endpoint sends.
 func DefaultConfig() Config {
 	c := Config{
-		RTTEvidenceValidity:    measurementWindow,
-		MinRTTEvidenceValidity: 300 * Second,
-
 		ReplicaPercent:    20,
-		DatagramCopyLimit: defaultDatagramCopyLimit,
 		DatagramFrameCap:  wire.MaxRecordSize,
 		Role:              RoleInitiator,
 		TransportRole:     RoleInitiator,
@@ -197,12 +191,8 @@ func DefaultConfig() Config {
 		UniTarget:         256,
 		LatencyBudget:     100 * Microsecond,
 		SendBuffer:        4 << 20,
-		DgramWindow:       1024,
 		DatagramUrgency:   3,
 		DatagramSendBytes: 1 << 20,
-		DgramSendQ:        64,
-		DgramRecvQ:        128,
-		DgramStreamQ:      32,
 		DgramRecvSize:     1 << 20,
 		DgramStreamSize:   DefaultDatagramStreamBytes,
 		DgramTarget:       DefaultDgramTarget,
@@ -228,9 +218,12 @@ func DefaultConfig() Config {
 	p.MaxStreamsBidi = 256
 	p.MaxStreamsUni = 16
 	p.MaxRecordSize = wire.MaxRecordSize
-	p.Preamble = 4096
+	p.Preamble = DefaultPreamble
 	p.MaxLanes = DefaultMaxLanes
 	return c
 }
 
 const defaultStreamWindow = 256 << 10
+
+// DefaultPreamble is the largest preamble accepted unless configured.
+const DefaultPreamble = 4096

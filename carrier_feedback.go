@@ -2,6 +2,7 @@ package zmux
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
@@ -46,6 +47,21 @@ type CarrierRetryError struct {
 func (*CarrierRetryError) Error() string { return "zmux: peer requested a carrier retry delay" }
 
 func (*CarrierRetryError) Unwrap() error { return ErrPeerRetry }
+
+// CarrierWaitError reports that SessionController.Open ended while a
+// candidate still waited. Err is why it waited (ErrCarrierCooling or
+// ErrPeerRetry) and RetryAt when it can be tried next, the earliest of the
+// candidates.
+type CarrierWaitError struct {
+	Err     error
+	RetryAt time.Time
+}
+
+func (e *CarrierWaitError) Error() string {
+	return fmt.Sprintf("%v until %s", e.Err, e.RetryAt.Format(time.RFC3339))
+}
+
+func (e *CarrierWaitError) Unwrap() error { return e.Err }
 
 func peerRetryDelay(err error) time.Duration {
 	if retry, ok := errors.AsType[*CarrierRetryError](err); ok && retry != nil {

@@ -80,7 +80,7 @@ func TestListenerSetLimits(t *testing.T) {
 	if got := l.Limits(); got.MaxSuspended != 3 || got.FirstRecordTimeout != DefaultFirstRecordTimeout {
 		t.Fatalf("initial %+v", got)
 	}
-	if err := l.SetLimits(ListenerLimits{MaxPendingPerSource: -1}); !errors.Is(err, ErrInvalidConfig) {
+	if err := l.SetLimits(ListenerLimits{MaxSuspended: -1}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("invalid: %v", err)
 	}
 	if l.Limits().MaxSuspended != 3 {
@@ -105,10 +105,10 @@ func TestListenerSetLimits(t *testing.T) {
 		t.Fatalf("suspended %d, head %p", n, head)
 	}
 	l.pmu.Lock()
-	total, per := l.pending.MaxTotal, l.pending.MaxPerSource
+	total := l.pending.MaxTotal
 	l.pmu.Unlock()
-	if total != 7 || per != core.DefaultMaxPendingPerSource || l.Limits().FirstRecordTimeout != -1 || l.lim.Load().firstRecord() != setting.NoTimeout {
-		t.Fatalf("pending %d/%d, limits %+v", total, per, l.Limits())
+	if total != 7 || l.Limits().FirstRecordTimeout != -1 || l.lim.Load().firstRecord() != setting.NoTimeout {
+		t.Fatalf("pending %d, limits %+v", total, l.Limits())
 	}
 	if l.budget.Limit() != 1<<30 {
 		t.Fatalf("budget %d", l.budget.Limit())
@@ -130,24 +130,5 @@ func TestListenerSetMemoryBudget(t *testing.T) {
 	l.cfg.MemoryBudget.SetLimit(-1)
 	if l.budget.Pressure() || l.cfg.MemoryBudget.Limit() != -1 {
 		t.Fatalf("pressure %v, limits %+v", l.budget.Pressure(), l.Limits())
-	}
-}
-
-func TestListenerPendingPerSourceMinimum(t *testing.T) {
-	if l, err := NewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 1}}); !errors.Is(err, ErrInvalidConfig) {
-		if l != nil {
-			_ = l.Close()
-		}
-		t.Fatalf("source limit of one: %v", err)
-	}
-	l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPendingPerSource: 2}})
-	defer func() { _ = l.Close() }()
-	lim := l.Limits()
-	if lim.MaxPendingPerSource != 2 {
-		t.Fatalf("minimum limit changed: %+v", lim)
-	}
-	lim.MaxPendingPerSource = 1
-	if err := l.SetLimits(lim); !errors.Is(err, ErrInvalidConfig) || l.Limits().MaxPendingPerSource != 2 {
-		t.Fatalf("lowered limit committed: %+v, %v", l.Limits(), err)
 	}
 }

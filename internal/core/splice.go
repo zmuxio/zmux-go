@@ -1,7 +1,6 @@
 package core
 
 import (
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -56,28 +55,21 @@ func (s *Session) canUseCapsule(st *Stream, cx uint64, size int, strict bool, de
 		s.datagramExhausted() || cx > varint.MaxVarint {
 		return false
 	}
-	limit, known := s.streamDatagramStructuralLimit(st, cx)
-	return known && size > limit
+	return size > s.streamDatagramLimit(st, cx)
 }
 
-// streamDatagramStructuralLimit returns the payload bound a DATAGRAM of st
-// can actually be sent with: MaxDatagramPayload, the negotiated frame limit
-// capped by the record and carrier channel limits. The bool distinguishes an
-// established bound from a hop still negotiating.
-func (s *Session) streamDatagramStructuralLimit(st *Stream, cx uint64) (int, bool) {
+// streamDatagramLimit returns the payload bound a DATAGRAM of st can be sent
+// with now: the negotiated frame limit capped by the records and carrier
+// channels of the paths. Until the session is established it is the most any
+// record holds.
+func (s *Session) streamDatagramLimit(st *Stream, cx uint64) int {
 	if !s.Established() {
-		return 0, false
+		return wire.MaxRecordSize - 1
 	}
 	if !s.feat.Family || s.peerMaxDgram == 0 || !st.bidi {
-		return -1, true
+		return -1
 	}
-	// An unassigned Flow may take more bytes when it opens. Use the
-	// protocol minimum to avoid treating that transient state as oversized.
-	flow := 1
-	if st.idSet {
-		flow = varint.SizeVarint(st.id + 1)
-	}
-	return s.MaxDatagramPayload(flow + varint.SizeVarint(cx)), true
+	return s.datagramPayloadNow(varint.SizeVarint(s.datagramStreamID(st)+1)+varint.SizeVarint(cx), 0)
 }
 
 // SpliceFlushPrefix starts the ordinary-reset fallback and returns the wire
@@ -135,9 +127,11 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	}
 	s.pruneDatagramHeads()
 	d := s.dgState()
-	slots, room := s.datagramSendSlots(), s.datagramSendRoom()
-	slots, room = min(slots, s.streamSendSlots(r.Stream)), min(room, s.streamSendRoom(r.Stream))
-	if len(members) > slots {
+	total := 0
+	for _, member := range members {
+		total += len(member.Payload)
+	}
+	if !s.sendFits(r.Stream, len(members), total) {
 		return DatagramRefused, s.rejectDatagram(DatagramDropQueueOverflow)
 	}
 	type child struct {
@@ -151,16 +145,12 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	}
 	var need int64
 	for i, member := range members {
-		if len(member.Payload) > room {
-			return DatagramRefused, s.rejectDatagram(DatagramDropQueueOverflow)
-		}
-		room -= len(member.Payload)
 		r.Payload, r.Backing = member.Payload, member.Backing
 		children[i].layout = s.originalLayout(r, plan.prefixLen)
 		need += children[i].layout.cost()
 	}
 	if !s.fundWhole(s.datagramMemory, need, int64(len(members))*originalCost, false, r.Funding, r.prior) {
-		return DatagramRefused, ErrMemoryBudget
+		return DatagramRefused, s.refuseForMemory(r, len(members))
 	}
 	var copied uint64
 	late := false
@@ -181,6 +171,7 @@ func (s *Session) AdmitDatagramGroup(r DatagramRequest, members []DatagramGroupM
 	if err := s.pinDatagramStream(r.Stream); err != nil {
 		return DatagramRefused, err
 	}
+	s.evictCopiesFor(len(members), total)
 	first := 0
 	if f := d.flows[r.Stream]; f != nil {
 		first = len(f.queue)
@@ -401,9 +392,24 @@ type SpliceDatagramInput struct {
 	Backing  *Buf
 	Lease    *SpliceLease
 	Context  uint64
+	Order    uint64 // the arrival position SpliceDatagramMark compares with
 	Expires  Time
 	Copied   int
 	TooLarge bool
+}
+
+// SpliceDatagramMark is the arrival position of the newest datagram.
+func (s *Session) SpliceDatagramMark() uint64 {
+	if s.dg == nil {
+		return 0
+	}
+	return s.dg.recvOrder
+}
+
+// SpliceDatagramBefore reports whether a datagram of st that arrived no
+// later than mark is still queued.
+func (s *Session) SpliceDatagramBefore(st *Stream, mark uint64) bool {
+	return st.dg != nil && len(st.dg.q) != 0 && st.dg.q[0].order <= mark
 }
 
 // TakeSpliceDatagram checks the external borrow and destination room before
@@ -415,7 +421,7 @@ func (s *Session) TakeSpliceDatagram(st *Stream, maxPayload int, budget SpliceRe
 		return SpliceDatagramInput{}, false
 	}
 	e := q.q[0]
-	in := SpliceDatagramInput{Data: e.data, Backing: e.buf, Expires: e.expires, Context: e.context}
+	in := SpliceDatagramInput{Data: e.data, Backing: e.buf, Expires: e.expires, Context: e.context, Order: e.order}
 	if len(e.data) > maxPayload {
 		in.TooLarge, in.Backing, in.Data = true, nil, nil
 	} else if b := e.buf; b != nil {
@@ -472,15 +478,14 @@ func (q *streamDgrams) armExpiry() {
 
 func (s *Session) expireFlowItems(st *Stream, now Time) {
 	q := st.dg
-	for i := 0; i < len(q.q); {
-		e := q.q[i]
+	keep, size := 0, uint64(0)
+	for i, e := range q.q {
 		if e.expires == 0 || e.expires > now {
-			i++
+			q.q[keep], q.at[keep] = e, q.at[i]
+			keep++
 			continue
 		}
-		q.q = slices.Delete(q.q, i, i+1)
-		q.at = slices.Delete(q.at, i, i+1)
-		q.shrink(s.dg, len(e.data))
+		size += e.cost()
 		if !q.detached {
 			s.unaccountReceivedDatagram(e)
 		}
@@ -492,6 +497,9 @@ func (s *Session) expireFlowItems(st *Stream, now Time) {
 		st.x().dgDropped++
 		s.dropRecv(1)
 	}
+	clear(q.q[keep:])
+	q.q, q.at = q.q[:keep], q.at[:keep]
+	q.shrink(s.dg, size)
 	if q.deadlines != nil {
 		q.armExpiry()
 	}

@@ -2,7 +2,6 @@ package zmux
 
 import (
 	"encoding/binary"
-	"errors"
 	"syscall"
 	"time"
 	"unsafe"
@@ -10,7 +9,9 @@ import (
 
 // Windows has no TCP_NOTSENT_LOWAT: the carrier queue limiter paces such
 // carriers.
-func setNotsentLowat(uintptr, int) error { return errors.ErrUnsupported }
+const hasLowWater = false
+
+func (*tcpQuery) setMark(uintptr) {}
 
 const sioTCPInfo = 0xD8000027 // SIO_TCP_INFO
 

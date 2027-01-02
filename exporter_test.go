@@ -229,7 +229,7 @@ func TestExporterEarlyJoin(t *testing.T) {
 			t.Fatalf("Bound join: %v", err)
 		}
 		synctest.Wait()
-		if n := len(s.Observation().PipeStats()); n != 2 {
+		if n := len(allPipes(s)); n != 2 {
 			t.Fatalf("server has %d pipes after the join", n)
 		}
 	})

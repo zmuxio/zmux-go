@@ -27,7 +27,11 @@ func (c *clientConnTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	if target != c.authority {
 		return failRequest(req, errors.New("zmuxh3: request authority is outside the connection binding"))
 	}
-	return c.roundTrip(req)
+	resp, err := c.roundTrip(req)
+	if errors.Is(err, errDraining) {
+		return failRequest(req, err)
+	}
+	return resp, err
 }
 
 func (c *clientConnTransport) roundTrip(req *http.Request) (*http.Response, error) {
@@ -39,7 +43,7 @@ func (c *clientConnTransport) roundTrip(req *http.Request) (*http.Response, erro
 	}
 	resp, err := c.roundTripBody(req)
 	if err != nil {
-		return nil, err
+		return nil, c.state.CarrierError(err)
 	}
 	resp.Body = &carrierBody{ReadCloser: resp.Body, quicState: c.state}
 	return resp, nil
@@ -58,7 +62,7 @@ func (b *carrierBody) Read(p []byte) (int, error) {
 	if b.release != nil && errors.Is(err, io.EOF) {
 		b.release()
 	}
-	return n, err
+	return n, b.CarrierError(err)
 }
 
 func (b *carrierBody) Close() error {
@@ -70,14 +74,19 @@ func (b *carrierBody) Close() error {
 
 // ClientTransport owns the QUIC connections opened by HTTPClient.
 type ClientTransport struct {
-	ctx     context.Context
-	tls     *tls.Config
-	quic    *quic.Config
-	h3      *http3.Transport
-	stop    context.CancelFunc
-	conn    map[string]*clientDial
-	dialing sync.WaitGroup
-	mu      sync.Mutex
+	// Dialer must be set before first use. QUIC uses only Resolver,
+	// LocalAddr (*net.UDPAddr), ControlContext or Control before bind,
+	// and Timeout and Deadline across resolution and all handshake attempts.
+	Dialer   *net.Dialer
+	ctx      context.Context
+	tls      *tls.Config
+	quic     *quic.Config
+	h3       *http3.Transport
+	stop     context.CancelFunc
+	conn     map[string]*clientDial
+	draining map[*clientDial]struct{}
+	dialing  sync.WaitGroup
+	mu       sync.Mutex
 }
 
 type clientDial struct {
@@ -106,7 +115,7 @@ func HTTPClient(tlsConf *tls.Config, qconf *quic.Config) (*http.Client, *ClientT
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &ClientTransport{tls: tlsConf, quic: qconf, h3: &http3.Transport{EnableDatagrams: qconf.EnableDatagrams},
-		ctx: ctx, stop: cancel, conn: make(map[string]*clientDial)}
+		ctx: ctx, stop: cancel, conn: make(map[string]*clientDial), draining: make(map[*clientDial]struct{})}
 	return &http.Client{Transport: t}, t
 }
 
@@ -123,25 +132,40 @@ func (t *ClientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return failRequest(req, err)
 	}
-	d, err := t.acquire(req.Context(), target)
-	if err != nil {
-		return failRequest(req, err)
+	for {
+		d, err := t.acquire(req.Context(), target)
+		if err != nil {
+			return failRequest(req, err)
+		}
+		resp, err := d.c.roundTrip(req)
+		if err == nil {
+			resp.Body.(*carrierBody).release = sync.OnceFunc(func() { t.release(target, d, false) })
+			return resp, nil
+		}
+		draining := errors.Is(err, errDraining)
+		t.release(target, d, draining)
+		if !draining {
+			return nil, err
+		}
 	}
-	resp, err := d.c.roundTrip(req)
-	release := sync.OnceFunc(func() {
-		t.mu.Lock()
-		d.users--
-		t.mu.Unlock()
-	})
-	if err != nil {
-		release()
-		return nil, err
+}
+
+// A draining connection still owns its existing streams. HTTP/3 closes
+// it when they finish. Transport shutdown also covers these connections.
+func (t *ClientTransport) release(target string, d *clientDial, draining bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	d.users--
+	if draining && t.conn[target] == d {
+		delete(t.conn, target)
+		t.draining[d] = struct{}{}
 	}
-	resp.Body.(*carrierBody).release = release
-	return resp, nil
 }
 
 func (t *ClientTransport) acquire(ctx context.Context, target string) (*clientDial, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	t.mu.Lock()
 	if t.ctx.Err() != nil {
 		t.mu.Unlock()
@@ -161,6 +185,11 @@ func (t *ClientTransport) acquire(ctx context.Context, target string) (*clientDi
 			t.dial(dial, target, d)
 		})
 	}
+	if d.c != nil {
+		d.users++
+		t.mu.Unlock()
+		return d, nil
+	}
 	d.waiters++
 	t.mu.Unlock()
 	select {
@@ -168,14 +197,24 @@ func (t *ClientTransport) acquire(ctx context.Context, target string) (*clientDi
 	case <-ctx.Done():
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	d.waiters--
 	if err := ctx.Err(); err != nil {
-		if d.waiters == 0 && d.c == nil && t.conn[target] == d {
+		if d.waiters == 0 && d.users == 0 && t.conn[target] == d {
 			delete(t.conn, target)
 			d.cancel()
+			c := d.c
+			t.mu.Unlock()
+			if c != nil {
+				_ = c.state.qc.CloseWithError(0, "")
+			}
+			return nil, err
 		}
+		t.mu.Unlock()
 		return nil, err
+	}
+	defer t.mu.Unlock()
+	if t.ctx.Err() != nil {
+		return nil, net.ErrClosed
 	}
 	if d.err != nil {
 		return nil, d.err
@@ -186,7 +225,7 @@ func (t *ClientTransport) acquire(ctx context.Context, target string) (*clientDi
 
 func (t *ClientTransport) dial(ctx context.Context, target string, d *clientDial) {
 	defer d.cancel()
-	qc, err := dialQUIC(ctx, target, t.tls.Clone(), t.quic)
+	qc, err := dialQUIC(ctx, target, t.tls.Clone(), t.quic, t.Dialer)
 	var c *clientConnTransport
 	if err == nil {
 		c, err = bindClient(t.h3, qc, target, qc.ConnectionState())
@@ -214,6 +253,7 @@ func (t *ClientTransport) dial(ctx context.Context, target string, d *clientDial
 	context.AfterFunc(qc.Context(), func() {
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		delete(t.draining, d)
 		if t.conn[target] == d {
 			delete(t.conn, target)
 		}
@@ -234,6 +274,12 @@ func (t *ClientTransport) Close() error {
 func (t *ClientTransport) closeConnections(all bool) {
 	t.mu.Lock()
 	var conns []*clientConnTransport
+	if all {
+		for d := range t.draining {
+			conns = append(conns, d.c)
+		}
+		clear(t.draining)
+	}
 	for key, d := range t.conn {
 		if !all && (d.waiters != 0 || d.users != 0 || d.c == nil) {
 			continue
@@ -254,11 +300,11 @@ func (t *ClientTransport) closeConnections(all bool) {
 // dialQUIC dials target over a socket that carrierio.DialPacket owns, with
 // the target's host as the TLS server name when tlsCfg names none. tlsCfg
 // must be the caller's own copy.
-func dialQUIC(ctx context.Context, target string, tlsCfg *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+func dialQUIC(ctx context.Context, target string, tlsCfg *tls.Config, conf *quic.Config, d *net.Dialer) (*quic.Conn, error) {
 	if tlsCfg.ServerName == "" {
 		tlsCfg.ServerName, _, _ = net.SplitHostPort(target)
 	}
-	qc, _, err := carrierio.DialPacket(ctx, target, func(attempt context.Context, pc net.PacketConn, addr net.Addr) (*quic.Conn, error) {
+	qc, _, err := carrierio.DialPacket(ctx, target, d, func(attempt context.Context, pc net.PacketConn, addr net.Addr) (*quic.Conn, error) {
 		return quic.Dial(attempt, pc, addr, tlsCfg, conf)
 	})
 	return qc, err

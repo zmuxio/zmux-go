@@ -94,6 +94,27 @@ func TestPeerQualitySharedCarrierLoss(t *testing.T) {
 	wantLoss(t, "third", h.loss(t, "third", b), 3e6, 0, 200, 10)
 }
 
+// A carrier can take back reported losses without sending more. The next
+// report counts from the corrected sample, whose time does not change.
+func TestPeerQualityIdleLossCorrection(t *testing.T) {
+	h := newQualitySenderMP(t)
+	s, p := h.session, h.addOutput(2)
+	c := newTestCarrier(carrierstats.SourceQUICGo)
+	c.publish(t, s, 0, 0)
+	c.carry(p)
+	s.SetNow(Time(3 * Second))
+	c.publish(t, s, 100, 10)
+	wantLoss(t, "first", h.loss(t, "first", p), 1e6, 0, 100, 10)
+	s.SetNow(Time(5 * Second))
+	c.publish(t, s, 100, 6)
+	if e := h.loss(t, "correction", p); e != nil {
+		t.Fatalf("no interval, yet %v", e)
+	}
+	s.SetNow(Time(7 * Second))
+	c.publish(t, s, 200, 11)
+	wantLoss(t, "next", h.loss(t, "next", p), 4e6, 0, 100, 5)
+}
+
 // Bulk data that fills its records leaves room for the report that is due,
 // unless a shaper plans the pipe's records.
 func TestPeerQualityFullRecordLeavesRoom(t *testing.T) {
@@ -251,7 +272,7 @@ func TestPeerQualityWithoutRoomDoesNotAllocate(t *testing.T) {
 	var b Batch
 	var w recWriter
 	w.init(&b, FramingRecords, wire.MaxRecordSize, 25)
-	if !s.ack.writeSnapshot(&w, true) {
+	if !s.ack.writeSnapshot(&w, &s.ack.pending, true) {
 		t.Fatal("the acknowledgement did not fit")
 	}
 	if room := w.qualityRoom(); room < wire.MinPipeQualitySize {
@@ -286,7 +307,7 @@ func TestPeerQualityLossSequence(t *testing.T) {
 	}
 	want := func(seq, sent uint64) {
 		t.Helper()
-		if loss := s.ReceiveCarrierLosses()[lossScope(p)]; loss.Sequence != seq || loss.Sent != sent {
+		if loss := s.peerLoss(p); loss.Sequence != seq || loss.Sent != sent {
 			t.Fatalf("carrier loss = %+v, want %d sent of batch %d", loss, sent, seq)
 		}
 	}
@@ -321,7 +342,7 @@ func TestPeerQualityLossWithoutCarrierIdentity(t *testing.T) {
 	}
 	want := func(pipe *Pipe, seq, sent uint64) {
 		t.Helper()
-		loss := s.ReceiveCarrierLosses()[s.ReceiveDirectionQuality(pipe.id).LossScope]
+		loss := s.peerLoss(pipe)
 		if loss.Sequence != seq || loss.Sent != sent || loss.Pipe != pipe.id || loss.Carrier != (carrierstats.CarrierID{}) {
 			t.Fatalf("loss of pipe %d = %+v, want %d sent of batch %d", pipe.id, loss, sent, seq)
 		}
@@ -337,8 +358,8 @@ func TestPeerQualityLossWithoutCarrierIdentity(t *testing.T) {
 	s.pipes = s.pipes[:1]
 	s.forgetPeerLossSequence(q)
 	want(p, 5, 50)
-	if len(s.peerLossSeq) != 1 || len(s.ReceiveCarrierLosses()) != 1 {
-		t.Fatalf("after retirement: sequences %v, losses %v", s.peerLossSeq, s.ReceiveCarrierLosses())
+	if len(s.peerLossSeq) != 1 || len(s.carrierLosses()) != 1 {
+		t.Fatalf("after retirement: sequences %v, losses %v", s.peerLossSeq, s.carrierLosses())
 	}
 }
 

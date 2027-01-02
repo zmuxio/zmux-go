@@ -132,7 +132,7 @@ func TestHoldFirstFlight(t *testing.T) {
 	if _, err := io.ReadFull(ss, got); err != nil || !bytes.Equal(got, hello) {
 		t.Fatalf("read %q, %v", got, err)
 	}
-	if n := c.Stats().FirstFlightTimeouts; n != 0 {
+	if n := c.Diagnostics().FirstFlightTimeouts; n != 0 {
 		t.Fatalf("FirstFlightTimeouts %d", n)
 	}
 	// A collected handle resets its stream (doc.go, Ownership): st stays
@@ -197,7 +197,7 @@ func TestHoldFirstFlightTimeout(t *testing.T) {
 		}
 		defer func() { _ = c.Close(); _ = s.Close(); waitDone(t, c); waitDone(t, s) }()
 		echoOnce(t, ctx, c, s)
-		if n := c.Stats().FirstFlightTimeouts; n != 1 {
+		if n := c.Diagnostics().FirstFlightTimeouts; n != 1 {
 			t.Fatalf("FirstFlightTimeouts %d", n)
 		}
 	})
@@ -231,7 +231,7 @@ func TestHoldFirstFlightClosed(t *testing.T) {
 		if held {
 			t.Fatal("the first flight timer outlived the session")
 		}
-		if n := c.Stats().FirstFlightTimeouts; n != 0 {
+		if n := c.Diagnostics().FirstFlightTimeouts; n != 0 {
 			t.Fatalf("FirstFlightTimeouts %d", n)
 		}
 	})

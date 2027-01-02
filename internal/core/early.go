@@ -91,12 +91,14 @@ func (s *Session) RestartEarly(info CarrierInfo, sig *WriteSignal, replaced bool
 	}
 	if replaced {
 		p.conn, p.chSig = nil, nil
-		s.replaceDatagramPath(p)
+		s.expireDatagramPath(p)
+		s.unbindDatagramChannel(p)
 	} else if p.out != nil {
 		if lane := p.out.lane(0); lane != nil {
 			old := lane.info.CarrierIdentity
 			if old != nil && info.CarrierIdentity != nil && old != info.CarrierIdentity {
-				s.replaceDatagramPath(p)
+				s.expireDatagramPath(p)
+				s.unbindDatagramChannel(p)
 			}
 		}
 	}
@@ -127,9 +129,9 @@ func (s *Session) RestartEarly(info CarrierInfo, sig *WriteSignal, replaced bool
 		}
 		sp := &st.snd
 		sp.sent = 0
-		s.syncUnsent(st)
 		sp.finSent = false
 		sp.maxData = 0
+		s.syncUnsent(st)
 		if sp.state == sendDataSent {
 			sp.state = sendSend
 		}

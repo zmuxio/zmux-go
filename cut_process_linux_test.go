@@ -100,7 +100,7 @@ func TestCutProcess(t *testing.T) {
 				}
 			}
 			stats := client.Stats()
-			if stats.StreamsActive|stats.SendBuffered|stats.RecvBuffered|stats.Retained != 0 {
+			if stats.Streams.Active|stats.Send.BytesUnsent|stats.Receive.BytesUnread|stats.Send.BytesRetained != 0 {
 				t.Fatal("session still holds streams or bytes")
 			}
 		})

@@ -12,7 +12,6 @@ func TestNextBatchHJoinEpochAuthorization(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			s, _ := probeSession(DefaultConfig())
 			s.role = RoleResponder
-			s.mp.cap = 10
 			suite, _ := join.LookupSuite(join.SuiteAES)
 			group, _ := join.LookupGroup(join.GroupX25519)
 			s.cfg.Local.SessionCrypto.Suites = []uint64{suite.ID}

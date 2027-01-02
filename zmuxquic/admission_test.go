@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"net"
 	"os"
 	"slices"
 	"sync/atomic"
@@ -67,7 +68,7 @@ func TestServeAdmission(t *testing.T) {
 
 	// A pool presents it on the first stream of each connection: a
 	// bootstrap, a join on its connection, a join on a second connection.
-	pool := NewConnPool(addr, cli, nil, auth, carrier.PoolLimits{MaxPipesPerConnection: 2})
+	pool := NewConnPool(addr, cli, nil, zmux.DialOptions{Credential: auth}, carrier.PoolLimits{MaxPipesPerConnection: 2})
 	defer pool.Shutdown()
 	first, err := pool.OpenPipe(ctx)
 	if err != nil {
@@ -93,7 +94,7 @@ func TestServeAdmission(t *testing.T) {
 		}
 	}
 	echo(t, c, s, 1<<16)
-	if n := len(c.Observation().PipeStats()); n != 3 {
+	if n := len(allPipes(c)); n != 3 {
 		t.Fatalf("%d pipes", n)
 	}
 	_ = c.Close()
@@ -112,7 +113,7 @@ func TestServeAdmissionInvalidTokenStalls(t *testing.T) {
 	adm.PeekTimeout, adm.StallMin, adm.StallMax = -1, stall, stall
 	lst, addr, cli, ctx := serveAdmissionFixture(t, conf, adm)
 
-	qc, err := dialLoopback(ctx, addr, cli, QUICConfig(nil), false)
+	qc, err := dialLoopback(ctx, addr, cli, QUICConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,62 +151,115 @@ func TestServeAdmissionInvalidTokenStalls(t *testing.T) {
 	}
 }
 
-// TestServeAdmissionRejectsEarlyData pins that a connection whose first
-// stream arrived as 0-RTT data is never admitted, even on a listener whose
-// quic.Config allows 0-RTT: the server accepts the early data in TLS, and
-// Serve closes the connection without calling Decide.
-func TestServeAdmissionRejectsEarlyData(t *testing.T) {
-	srv, cli := tlsConfigs(t)
-	ln, err := quic.ListenAddr("127.0.0.1:0", srv, QUICConfig(&quic.Config{Allow0RTT: true}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decided atomic.Int32
-	adm := &zmux.Admission{Peek: 4, PeekTimeout: -1,
-		Decide: func(context.Context, zmux.CarrierInfo, []byte) zmux.Decision {
-			decided.Add(1)
-			return zmux.Decision{Verdict: zmux.VerdictAccept}
-		}}
-	lst := mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), Admission: adm})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	go func() { _ = Serve(ctx, lst, ln); close(done) }()
-	defer func() { cancel(); _ = ln.Close(); _ = lst.Close(); <-done }()
+// oneWayConn delivers what a client sends and none of the answers, which is
+// all that someone who replays a recorded first flight can do.
+type oneWayConn struct{ net.PacketConn }
 
-	warm, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitTicket(t, ctx, cli)
-	_ = warm.CloseWithError(0, "")
-
-	early, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = early.CloseWithError(0, "") }()
-	s, err := early.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Write([]byte("zmux")); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-early.Context().Done():
-		err, ok := errors.AsType[*quic.ApplicationError](context.Cause(early.Context()))
-		if !ok || !err.Remote {
-			t.Fatalf("first stream rejected with %v", context.Cause(early.Context()))
+func (c oneWayConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		if n, addr, err := c.PacketConn.ReadFrom(b); err != nil {
+			return n, addr, err
 		}
-	case <-ctx.Done():
-		t.Fatal("the connection was not closed")
 	}
-	if !early.ConnectionState().Used0RTT {
-		t.Fatal("the server did not accept 0-RTT")
-	}
-	if n := decided.Load(); n != 0 {
-		t.Fatalf("Decide called %d times", n)
+}
+
+// A connection that used 0-RTT is admitted once its handshake completes,
+// its first stream included. A replayed flight never completes one: its
+// stream is not read and Decide does not run.
+func TestServeAdmissionEarlyData(t *testing.T) {
+	for _, replayed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "client", true: "replay"}[replayed], func(t *testing.T) {
+			srv, cli := tlsConfigs(t)
+			ln, err := quic.ListenAddrEarly("127.0.0.1:0", srv, QUICConfig(&quic.Config{Allow0RTT: true}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			clk := timeshim.NewFake(time.Now())
+			cfg := mpConfig()
+			cfg.Runtime.ClockDomain = zmux.NewClockDomain(clk)
+			var decided atomic.Int32
+			lst := mustNewListener(&zmux.ListenerConfig{Config: cfg, Admission: &zmux.Admission{Peek: 4, PeekTimeout: -1,
+				Decide: func(_ context.Context, _ zmux.CarrierInfo, prefix []byte) zmux.Decision {
+					decided.Add(1)
+					if string(prefix) != "host" {
+						return zmux.Decision{Verdict: zmux.VerdictClose}
+					}
+					return zmux.Decision{Verdict: zmux.VerdictAccept, Skip: 4}
+				}}})
+			defer func() { _ = lst.Close() }()
+
+			warm, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitTicket(t, ctx, cli)
+			_ = warm.CloseWithError(0, "")
+			if _, err := ln.Accept(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = udp.Close() }()
+			tr := &quic.Transport{Conn: udp}
+			if replayed {
+				tr.Conn = oneWayConn{udp}
+			}
+			early, err := tr.DialEarly(ctx, ln.Addr(), cli, QUICConfig(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = early.CloseWithError(0, "") }()
+			st, err := early.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Write([]byte("host")); err != nil {
+				t.Fatal(err)
+			}
+			qc, err := ln.Accept(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ServeConn(ctx, lst, qc); err != nil {
+				t.Fatal(err)
+			}
+			if !replayed {
+				c, err := zmux.Start(ctx, (&qStream{qc: early, s: st}).pipe(), zmux.RoleClient, mpConfig())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = c.Close() }()
+				s, err := lst.Accept(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = s.Close() }()
+				echo(t, c, s, 1<<12)
+				if !qc.ConnectionState().Used0RTT || decided.Load() != 1 {
+					t.Fatalf("0-RTT used: %v, decisions: %d", qc.ConnectionState().Used0RTT, decided.Load())
+				}
+				return
+			}
+			// The replayed stream arrived, and the listener left it alone.
+			if _, err := qc.AcceptStream(ctx); err != nil {
+				t.Fatal(err)
+			}
+			clk.Advance(10 * time.Second) // the handshake timeout
+			select {
+			case <-qc.Context().Done():
+			case <-ctx.Done():
+				t.Fatal("the connection was not closed at the handshake timeout")
+			}
+			if n := decided.Load(); n != 0 || !qc.ConnectionState().Used0RTT {
+				t.Fatalf("0-RTT used: %v, decisions: %d", qc.ConnectionState().Used0RTT, n)
+			}
+		})
 	}
 }
 
@@ -234,7 +288,7 @@ func TestServeAdmissionMore(t *testing.T) {
 	done := make(chan struct{})
 	go func() { _ = Serve(ctx, lst, ln); close(done) }()
 	defer func() { cancel(); _ = ln.Close(); _ = lst.Close(); <-done }()
-	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
+	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +336,7 @@ func TestQUICFirstStreamPeekDeadline(t *testing.T) {
 				return zmux.Decision{}
 			}}
 			l, addr, cli, ctx := serveAdmissionFixture(t, cfg, adm)
-			qc, err := dialLoopback(ctx, addr, cli, QUICConfig(nil), false)
+			qc, err := dialLoopback(ctx, addr, cli, QUICConfig(nil))
 			if err != nil {
 				t.Fatal(err)
 			}

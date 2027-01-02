@@ -134,9 +134,11 @@ func TestTraces(t *testing.T) {
 					t.Fatalf("step %d (%s): %v\n%s", i+1, st["op"], err, l)
 				}
 				// The gauges are running sums: they match a recount.
-				if g := r.s.Gauges(); g.SendBuffered != r.s.SendBufferedSum() || g.RecvBuffered != r.s.RecvBufferedSum() {
-					t.Fatalf("step %d: gauges send %d recv %d, recounted %d, %d", i+1,
-						g.SendBuffered, g.RecvBuffered, r.s.SendBufferedSum(), r.s.RecvBufferedSum())
+				if err := r.s.CheckWaiting(); err != nil {
+					t.Fatalf("step %d: %v", i+1, err)
+				}
+				if g := r.s.Gauges(); g.BytesUnread != r.s.RecvBufferedSum() || g.BytesUnsent < g.BlockedByStreams+g.BlockedBySession+g.BlockedByLimit {
+					t.Fatalf("step %d: %+v, recounted %d unread", i+1, g, r.s.RecvBufferedSum())
 				}
 			}
 			if e := r.s.Err(); e != nil && !r.closeCovered {
@@ -407,6 +409,9 @@ func newRunner(t *testing.T, h header, profiles map[string]profile) *runner {
 	}
 	r := &runner{t: t, h: h, streams: map[string]*core.Stream{}, pipes: map[uint64]*rpipe{}, evSeen: map[string]int{},
 		carriers: map[string]*rcarrier{}, modes: modes}
+	if v, ok := th["pending_cap"]; ok {
+		r.pending.MaxTotal = int(num(v))
+	}
 	r.initial = cfg
 	r.s = core.New(cfg, 0)
 	r.enc.sent = func(pipe, lane uint64) uint64 {
@@ -755,7 +760,7 @@ func (r *runner) advance(d core.Duration) error {
 			// A timer that does not move would loop; let one flush happen.
 			r.flush()
 			if r.s.NextTimeout() <= r.now {
-				break
+				return fmt.Errorf("deadline did not advance after flush at %v", r.now)
 			}
 		}
 	}
@@ -1393,7 +1398,7 @@ func eventObj(e core.Event) (string, map[string]any) {
 	case core.EvTierSaturation, core.EvPipePriority, core.EvPipeQuality,
 		core.EvCapacityBelow, core.EvCapacityRestored, core.EvJoinKeys, core.EvPipeAttached,
 		core.EvEpochCommitted, core.EvEpochDeleted, core.EvLocatorAdded, core.EvLocatorRemoved, core.EvDatagramPath,
-		core.EvStreamPlaced, core.EvStreamGapStarted, core.EvStreamGapFilled, core.EvPipePathQuality, core.EvPipeHealth, core.EvShaping, core.EvPipeHold, core.EvPipeHoldSettled, core.EvFirstRTT:
+		core.EvStreamPlaced, core.EvStreamGapStarted, core.EvStreamGapFilled, core.EvPipePathQuality, core.EvPipeHealth, core.EvShaping, core.EvPipeHold, core.EvPipeHoldSettled, core.EvPipeEnd:
 		// Not in the trace vocabulary.
 	}
 	return "other", nil

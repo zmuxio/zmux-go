@@ -83,7 +83,7 @@ func TestCacheTimedGateOrder(t *testing.T) {
 		{"refusal alone", cacheEntry{cooling: cacheCooling{reason: CooldownRejected, until: early}}, AttemptGrowth, BlockRefusalBackoff, early},
 		{"recovery wait before peer retry", cacheEntry{recovery: RecoveryCadence{RetryAt: early}, peerRetry: late}, AttemptRecovery, BlockRecoveryWait, late},
 	} {
-		gate, err := tc.entry.admission(now, tc.intent, 0, time.Time{})
+		gate, err := tc.entry.admission(now, tc.intent, nil, time.Time{})
 		if got := controllerReason(err); got != tc.want || !gate.Equal(tc.wantTop) {
 			t.Errorf("%s: %v at %v, want %v at %v", tc.name, got, gate.Sub(now), tc.want, tc.wantTop.Sub(now))
 		}

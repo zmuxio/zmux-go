@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -109,7 +110,7 @@ func TestChannelDatagrams(t *testing.T) {
 		}
 		synctest.Wait()
 		cs, ss := c.Stats(), s.Stats()
-		if cs.DatagramsSentChannel != 50 || cs.DatagramsSent != 50 || ss.DatagramsReceivedChannel != 50 || ss.DatagramsReceived != 50 {
+		if c.Diagnostics().Datagrams.SentNatively != 50 || cs.Datagrams.Sent != 50 || s.Diagnostics().Datagrams.ReceivedNatively != 50 || ss.Datagrams.Received != 50 {
 			t.Fatalf("client %+v\nserver %+v", cs, ss)
 		}
 		if ca.sent.Load() != 50 {
@@ -120,7 +121,7 @@ func TestChannelDatagrams(t *testing.T) {
 			t.Fatalf("server to client: %d", got)
 		}
 		synctest.Wait()
-		if n := s.Stats().DatagramsSentChannel; n != 10 {
+		if n := s.Diagnostics().Datagrams.SentNatively; n != 10 {
 			t.Fatalf("server sent %d native datagrams, want 10", n)
 		}
 		// Above the channel's maximum: in records.
@@ -128,7 +129,7 @@ func TestChannelDatagrams(t *testing.T) {
 			t.Fatalf("%d of 5 large datagrams", got)
 		}
 		synctest.Wait()
-		if cs := c.Stats(); cs.DatagramsSentChannel != 50 || cs.DatagramsSent != 55 {
+		if cs := c.Stats(); c.Diagnostics().Datagrams.SentNatively != 50 || cs.Datagrams.Sent != 55 {
 			t.Fatalf("large datagrams: %+v", cs)
 		}
 		// Stream datagrams use the channel too.
@@ -153,7 +154,7 @@ func TestChannelDatagrams(t *testing.T) {
 			t.Fatalf("stream datagram %d %q %v", cx, p, err)
 		}
 		synctest.Wait()
-		if cs := c.Stats(); cs.DatagramsSentChannel != 51 || cs.DatagramsSent != 56 {
+		if cs := c.Stats(); c.Diagnostics().Datagrams.SentNatively != 51 || cs.Datagrams.Sent != 56 {
 			t.Fatalf("stream datagram not on the channel: %+v", cs)
 		}
 	})
@@ -177,13 +178,59 @@ func TestChannelDatagramsLost(t *testing.T) {
 		if n := ca.sent.Load(); n != 5 {
 			t.Fatalf("carrier took %d datagrams, want 5", n)
 		}
-		if got := s.Stats().DatagramsReceived; got != 0 {
+		if got := s.Stats().Datagrams.Received; got != 0 {
 			t.Fatalf("%d lost datagrams arrived", got)
 		}
 	})
 }
 
 // Without the parameter on one side the channel is not used.
+// Every datagram accepted from concurrent senders is sent or dropped under a
+// reason by the end of the session, while the channel changes its size.
+func TestChannelDatagramConservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x, y := net.Pipe()
+		a, b := newChanPair(x, y)
+		c, _ := bubblePairOn(t, a, b, dgramCfg)
+		var given atomic.Uint64
+		var wg sync.WaitGroup
+		for i := range 4 {
+			wg.Go(func() {
+				for n := 0; ; n++ {
+					o := DatagramSendOptions{Carrier: DatagramPreferNative + DatagramCarrierMode(n%2)}
+					err := c.TrySendDatagram(make([]byte, 200*(n%8)), o)
+					switch _, large := errors.AsType[*DatagramTooLargeError](err); {
+					case err == nil:
+						given.Add(1)
+					case large:
+					default:
+						if _, dropped := errors.AsType[DatagramDroppedError](err); !dropped {
+							return
+						}
+						given.Add(1)
+					}
+					time.Sleep(time.Duration(100+i) * time.Microsecond)
+				}
+			})
+		}
+		for i := range 200 {
+			a.max.Store(int64([]int{1200, 700, 0, 1000}[i%4]))
+			time.Sleep(time.Millisecond)
+		}
+		_ = c.Close()
+		wg.Wait()
+		_ = c.Wait()
+		synctest.Wait()
+		d, sum := c.Diagnostics().Datagrams, uint64(0)
+		for _, f := range reflect.ValueOf(d.SendDrops).Fields() {
+			sum += f.Uint()
+		}
+		if s := c.Stats().Datagrams; s.Sent == 0 || sum == 0 || s.DroppedSending != sum || s.Sent+sum != given.Load() {
+			t.Fatalf("given %d, sent %d, dropped %d by %+v", given.Load(), s.Sent, s.DroppedSending, d.SendDrops)
+		}
+	})
+}
+
 func TestChannelDatagramsNegotiation(t *testing.T) {
 	for _, side := range []string{"client", "server"} {
 		t.Run("plain "+side, func(t *testing.T) {
@@ -201,7 +248,7 @@ func TestChannelDatagramsNegotiation(t *testing.T) {
 			if got := exchangeDatagrams(t, s, c, 10, 100); got != 10 {
 				t.Fatalf("%d of 10 back", got)
 			}
-			if a.sent.Load()+b.sent.Load() != 0 || c.Stats().DatagramsSentChannel != 0 {
+			if a.sent.Load()+b.sent.Load() != 0 || c.Diagnostics().Datagrams.SentNatively != 0 {
 				t.Fatal("channel used without negotiation")
 			}
 		})
@@ -330,6 +377,7 @@ func TestChannelHandOff(t *testing.T) {
 		a.peer = capture
 		cfg := dgramCfg()
 		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Datagram.ReceiveBytes = 16 << 10
 		c, s := pair(t, a, b, cfg, cfg)
 		if err := c.TrySendDatagram([]byte("held up"), DatagramSendOptions{}); err != nil {
 			t.Fatal(err)
@@ -360,25 +408,28 @@ func TestChannelHandOff(t *testing.T) {
 		if err != nil || string(p) != "held up" {
 			t.Fatalf("%q, %v", p, err)
 		}
-		// The hand-off is bounded: beyond it, datagrams are dropped and
-		// counted. A drainer may take the queue (and its drop count) once
-		// before it blocks on the lock, so of 3 x chInMax datagrams at least
-		// chInMax are dropped; the count reaches the session's statistics
-		// once the drainer gets the lock.
-		n := lockedValue(s, func() int {
-			for range 3 * s.chInMax {
-				b.demux.Deliver(bytes.Clone(raw))
-			}
-			s.chIn.mu.Lock()
-			defer s.chIn.mu.Unlock()
-			return len(s.chIn.q)
-		})
-		if n > s.chInMax {
-			t.Fatalf("%d queued, over %d", n, s.chInMax)
-		}
+		// The hand-off is bounded: beyond it, datagrams are dropped, and the
+		// next drainer reports them. The test takes its place, for it could
+		// empty the queue at any point of the burst.
 		synctest.Wait()
-		if got := s.Stats().DatagramsDroppedRecv; got < uint64(s.chInMax) {
-			t.Fatalf("%d dropped, want at least %d", got, s.chInMax)
+		in := s.chIn
+		in.mu.Lock()
+		in.draining = true
+		in.mu.Unlock()
+		fit := int(s.chInBytes / core.DatagramReceiveCost(len(raw)))
+		for range 3 * fit {
+			b.demux.Deliver(bytes.Clone(raw))
+		}
+		in.mu.Lock()
+		queued, dropped := len(in.q), in.dropped
+		in.mu.Unlock()
+		if queued != fit || dropped != uint64(2*fit) {
+			t.Fatalf("%d queued, %d dropped, want %d and %d", queued, dropped, fit, 2*fit)
+		}
+		before := s.Stats().Datagrams.DroppedReceiving
+		s.drainChannel()
+		if got := s.Stats().Datagrams.DroppedReceiving - before; got < dropped {
+			t.Fatalf("%d of %d drops reported", got, dropped)
 		}
 	})
 }
@@ -488,7 +539,7 @@ func testChannelDatagramBeforeOpen(t *testing.T, expire bool) {
 	if sent := a.sent.Load(); sent != 1 {
 		t.Fatalf("%d native sends while the opening record was held", sent)
 	}
-	if got := s.Stats(); got.DatagramsReceived != 0 || got.DatagramsDroppedRecv != 0 {
+	if got := s.Stats(); got.Datagrams.Received != 0 || got.Datagrams.DroppedReceiving != 0 {
 		t.Fatalf("datagram settled before the opening record: %+v", got)
 	}
 	if expire {
@@ -496,7 +547,7 @@ func testChannelDatagramBeforeOpen(t *testing.T, expire bool) {
 		// exceeds the initial 333 ms RTT and any measured RTT.
 		synctest.Sleep(time.Second)
 		synctest.Wait()
-		if got := s.Stats().DatagramsDroppedRecv; got != 1 {
+		if got := s.Stats().Datagrams.DroppedReceiving; got != 1 {
 			t.Fatalf("dropped %d datagrams before the stream opened, want 1", got)
 		}
 	}
@@ -511,12 +562,12 @@ func testChannelDatagramBeforeOpen(t *testing.T, expire bool) {
 	var payload []byte
 	var ok bool
 	s.locked(func() { _, payload, ok = s.s.RecvStreamDatagram(streamref.Get(in).st) })
-	stats := s.Stats()
+	stats, native := s.Stats(), s.Diagnostics().Datagrams.ReceivedNatively
 	if expire {
-		if ok || stats.DatagramsDroppedRecv != 1 || stats.DatagramsReceivedChannel != 0 {
+		if ok || stats.Datagrams.DroppedReceiving != 1 || native != 0 {
 			t.Fatalf("expired datagram received %q, stats %+v", payload, stats)
 		}
-	} else if !ok || string(payload) != "early" || stats.DatagramsDroppedRecv != 0 || stats.DatagramsReceivedChannel != 1 {
+	} else if !ok || string(payload) != "early" || stats.Datagrams.DroppedReceiving != 0 || native != 1 {
 		t.Fatalf("held datagram received %q, stats %+v", payload, stats)
 	}
 }
@@ -596,4 +647,19 @@ func BenchmarkPendingChannelReceive(b *testing.B) {
 			r.receive(frame)
 		}
 	})
+}
+
+func TestChannelUnreportedLimit(t *testing.T) {
+	ch := &chanConn{id: 64, limit: carrierio.UnknownDatagramLimit}
+	pd := &pipeDrv{channel: &pipeChannel{ch: ch}}
+	for _, room := range []int{1200, 900, 0, 1350} {
+		ch.max.Store(int64(room))
+		if u := pd.channelUse(); u.Room != room || u.Limit != carrierio.UnknownDatagramLimit || !u.HasID || u.ID != ch.id {
+			t.Fatalf("room %d: %+v", room, u)
+		}
+	}
+	ch.limit = 1000
+	if u := pd.channelUse(); u.Room != 1000 {
+		t.Fatal(u)
+	}
 }

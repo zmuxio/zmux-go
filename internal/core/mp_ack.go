@@ -4,7 +4,14 @@ import "github.com/zmuxio/zmux-go/internal/wire"
 
 // mpAckEntry processes one PIPE_ACK entry of a multipath session.
 func (s *Session) mpAckEntry(e wire.AckEntry, now Time, received *Pipe) *wire.Error {
+	return s.mpAckLane(e, now, received, nil)
+}
+
+func (s *Session) mpAckLane(e wire.AckEntry, now Time, received *Pipe, group *laneAdvance) *wire.Error {
 	m := s.mp
+	if received != nil {
+		s.heard(received) // before its entries can prove sending
+	}
 	p := s.pipe(e.PipeID)
 	if p == nil {
 		if s.ownParity(e.PipeID) && e.PipeID >= m.nextID {
@@ -34,7 +41,7 @@ func (s *Session) mpAckEntry(e wire.AckEntry, now Time, received *Pipe) *wire.Er
 	}
 	if received == p {
 		d := &a.health.receive
-		if d.running && d.proof == HealthProofNone && d.probeEnd != 0 && e.Lane == d.probeLane && e.Position >= d.probeEnd {
+		if d.running && d.proof == HealthProofNone && d.probeEnd != 0 && e.Lane == 0 && e.Position >= d.probeEnd {
 			s.healthProof(p, DirIn)
 		}
 	}
@@ -42,9 +49,16 @@ func (s *Session) mpAckEntry(e wire.AckEntry, now Time, received *Pipe) *wire.Er
 		return nil
 	}
 	ol.acked = e.Position
+	// Progress on any lane shows the pipe delivers. With a gap on another
+	// lane or a full carrier it can stay suspect all the same.
+	a.heardAt, a.relievedAt = now, 0
+	if a.held1 {
+		a.held1 = false
+		s.armPathDeadline(p, pathRepairHold)
+	}
 	s.sawPeer(p)
 	s.ackLog(ol, e.Position)
-	s.ack.advanced(p, ol, e, now)
+	s.ack.advanceLane(p, ol, e, now, group)
 	return nil
 }
 
@@ -58,15 +72,28 @@ func (s *Session) ackBeyondSent(e wire.AckEntry) *wire.Error {
 	return wire.NewError(code, "PIPE_ACK position beyond the bytes sent", "pipe", e.PipeID, "pos", e.Position)
 }
 
-// mpAdvanced updates the pipe after its acknowledged position advanced.
 // mpAdvanced runs when the pipe's cumulative acknowledgement point moved.
 func (s *Session) mpAdvanced(p *Pipe, ol *outLane, ps *pipeSend, now Time, delivered bool) {
 	a := p.mp
+	if p.mp.generation != p.mp.judged.generation {
+		s.resetTrialPipe(p)
+	}
+	s.scheduleJudgment()
+	s.mp.control.valid = false
 	a.lastAdvance = now
+	s.acknowledged(p)
 	if ps.samples.n == 0 && ps.cum >= ps.elicitEnd {
 		a.unacked = false
 	} else if ps.samples.n != 0 {
 		a.unacked, a.oldestAt = true, ps.samples.at(0).sent
+	}
+	if a.placementWait {
+		// A partial ACK can advance the oldest write without lifting pacing.
+		if a.unacked {
+			s.armPathDeadline(p, pathPlacement)
+		} else {
+			s.wakeAllWriters()
+		}
 	}
 	if delivered && a.health.send.running {
 		a.deliveryAt, a.deliveryGen, a.deliveryCost = now, a.health.send.generation, s.provenCost(p)
@@ -75,8 +102,17 @@ func (s *Session) mpAdvanced(p *Pipe, ol *outLane, ps *pipeSend, now Time, deliv
 		a.recoveryAcked = true
 		s.tryRecoverPipe(p)
 	}
+	if a.awaitingProof && p.availableForService() && !a.topologyOut {
+		// An ACK for a pre-stall write can leave this path idle
+		// without proving service. Probe it as we would an idle sibling.
+		s.refreshPathTopology()
+		if a.awaitingProof {
+			s.probeIdleSibling(p)
+		}
+		s.checkTakeover()
+		s.checkResumed()
+	}
 	s.revalAcked(p)
-	s.pingsAcked(p)
 	s.penaltyAcked(p)
 	s.armPathDeadline(p, pathStall)
 	s.armPathDeadline(p, pathDrain)
@@ -96,22 +132,33 @@ func (s *Session) tryRecoverPipe(p *Pipe) {
 		return
 	}
 	a.out = OutActive
-	a.health.reason = HealthNone
-	s.restoreRetained(p)
+	// Only a pipe that kept receiving proves its ACKs late. Otherwise the
+	// stall was an outage and says nothing about the next one.
+	if !a.stallQuiet && !s.inputPaused(p) {
+		a.ackLags.add(ackLag{s.now.Sub(a.stallStart), s.now})
+	}
+	a.health.reason, a.returnEnd = HealthNone, p.out.snd.so
+	s.askInput(p)
 	s.startProbation(p)
 	s.emitPipeState(p)
+	if !a.returning {
+		s.restoreRetained(p)
+	}
 	s.checkTakeover()
 	s.checkResumed()
 }
 
 // mpLaneAdvanced runs after any lane of the pipe was acknowledged further.
-func (s *Session) mpLaneAdvanced(p *Pipe, _ *outLane) {
+func (s *Session) mpLaneAdvanced(p *Pipe, ol *outLane) {
+	p.path().provenLow(s.now)
+	if ol.lane == 0 {
+		s.pingsAcked(p)
+	}
 	s.wakePrefix()
 	if p.mp.out == OutDraining {
 		s.checkDrain(p)
 	}
 	s.checkKeepaliveSettled(p)
-	s.wakeAllWriters()
 }
 
 // joinConfirmed runs when a local join becomes ACTIVE.
@@ -119,7 +166,11 @@ func (s *Session) joinConfirmed(p *Pipe) {
 	a := p.mp
 	a.liveAt = s.now
 	s.drawProbe(a, p, false)
-	s.mp.backoffExp = 0
+	s.mp.lastJoinRefused = false
+	if a.attachedAt > s.mp.backoffAt {
+		a.endsBackoff = true
+		s.mp.backoffJoins++
+	}
 	s.startProbation(p)
 	if len(a.statusQ) > 1 {
 		// Only the latest request made while JOINING is sent.
@@ -139,6 +190,9 @@ func (s *Session) onPipeFrame(p *Pipe, f *wire.Frame) *wire.Error {
 		s.charge() // every PIPE_PING
 		s.ack.immediate = true
 		if p.mp != nil && s.answersOnPair(p) {
+			if p.mp.replyAck != nil {
+				p.mp.replyAck.again = true
+			}
 			m.pairAcks.add(p)
 		} else {
 			s.ack.pairless = true
@@ -153,7 +207,7 @@ func (s *Session) onPipeFrame(p *Pipe, f *wire.Frame) *wire.Error {
 				}
 				return nil
 			}
-			if m.inWindow(f.PipeID) && !m.idRetired(f.PipeID) {
+			if s.inReplayWindow(f.PipeID) && !m.idRetired(f.PipeID) {
 				s.prepareAdditional().bits[f.PipeID] = true
 				m.pendAbandon[f.PipeID] = pendingAbandon{code: wire.PipeFailed}
 				s.wakeAllWriters()

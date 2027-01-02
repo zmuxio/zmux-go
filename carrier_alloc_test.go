@@ -14,7 +14,7 @@ func TestTCPQueryAllocs(t *testing.T) {
 	for name, f := range map[string]func(){
 		"unsent":      func() { _, _ = ti.unsent() },
 		"minRTT":      func() { _, _ = ti.minRTT() },
-		"setLowWater": func() { _ = ti.setLowWater(singleLowWater) },
+		"setLowWater": func() { _ = ti.setLowWater(128 << 10) },
 	} {
 		if n := testing.AllocsPerRun(100, f); n != 0 {
 			t.Errorf("%s: %v allocations", name, n)

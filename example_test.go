@@ -177,6 +177,6 @@ func ExampleScheduler() {
 		fmt.Println(err)
 		return
 	}
-	fmt.Println(len(client.Observation().PipeStats()))
+	fmt.Println(client.Stats().Pipes.Active)
 	// Output: 1
 }

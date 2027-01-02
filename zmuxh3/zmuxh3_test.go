@@ -163,9 +163,9 @@ func TestWebTransport(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, st := range c.Observation().PipeStats() {
-		if st.Outbound != zmux.OutboundActive {
-			t.Fatalf("pipe %d %v after its dial's context ended", st.PipeID, st.Outbound)
+	for _, st := range allPipes(c) {
+		if st.Send.State != zmux.OutboundActive {
+			t.Fatalf("pipe %d %v after its dial's context ended", st.PipeID, st.Send.State)
 		}
 	}
 	if fates[0] == 0 || fates[0] != fates[1] || fates[2] == fates[0] {
@@ -189,9 +189,9 @@ func TestWebTransport(t *testing.T) {
 	for _, endpoint := range []*zmux.Conn{c, s} {
 		first, _ := endpoint.Pipe(0)
 		other, _ := endpoint.Pipe(joined.ID())
-		a, _ := first.Stats()
-		b, _ := other.Stats()
-		if a.CarrierSample.CarrierID != b.CarrierSample.CarrierID {
+		a := first.Stats().Send.CarrierID
+		b := other.Stats().Send.CarrierID
+		if a != b {
 			t.Fatal("pipes on the same WebTransport session reported different carrier IDs")
 		}
 	}
@@ -204,11 +204,16 @@ func TestWebTransport(t *testing.T) {
 func checkQUICCarrierSamples(t *testing.T, endpoints ...*zmux.Conn) {
 	t.Helper()
 	for _, endpoint := range endpoints {
-		for _, st := range endpoint.Observation().PipeStats() {
-			sample := st.CarrierSample
-			if sample == nil || sample.Source != zmux.CarrierSourceQUICGo || sample.Counts.QUIC == nil ||
-				sample.SampledAt.IsZero() || sample.Generation != 0 {
-				t.Fatalf("pipe %d (out=%v, in=%v, failure=%v): unexpected carrier sample %+v", st.PipeID, st.Outbound, st.Inbound, st.Failure, sample)
+		var now zmux.ConnSnapshot
+		endpoint.Snapshot(&now)
+		if len(now.Pipes) != 0 && len(now.Carriers) == 0 {
+			t.Fatal("no carrier samples")
+		}
+		for _, sample := range now.Carriers {
+			counters, _ := sample.Counters.Get()
+			if sample.Source != zmux.CarrierSourceQUICGo ||
+				counters.Unit != zmux.LossUnitQUICPackets || sample.At.IsZero() || sample.Restarts != 0 {
+				t.Fatalf("unexpected carrier sample %+v", sample)
 			}
 		}
 	}
@@ -219,7 +224,7 @@ func checkQUICCarrierSamples(t *testing.T, endpoints ...*zmux.Conn) {
 func checkKind(t *testing.T, k zmux.CarrierKind, cs ...*zmux.Conn) {
 	t.Helper()
 	for _, c := range cs {
-		st := c.Observation().PipeStats()
+		st := allPipes(c)
 		if len(st) == 0 {
 			t.Fatal("no pipes")
 		}
@@ -369,8 +374,8 @@ func TestBoundOverHTTP3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, ok := pp.Stats(); !ok || st.RecordMode != zmux.RecordBound {
-		t.Fatalf("record mode %v %v", st.RecordMode, ok)
+	if st := pp.Stats(); st.RecordMode != zmux.RecordBound {
+		t.Fatalf("record mode %v", st.RecordMode)
 	}
 	echo(t, c, s)
 }

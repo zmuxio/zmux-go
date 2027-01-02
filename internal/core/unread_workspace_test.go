@@ -202,11 +202,11 @@ func TestSharedBytesLeaveNoWorkspaceTable(t *testing.T) {
 	pq := other.optional().pkt
 	buf := s.packetCapsule(DatagramRequest{Stream: other, Payload: make([]byte, 100)})
 	s.dgState()
-	pq.q = append(pq.q, capsuleEntry{buf: buf, n: 100, deadline: Never})
+	pq.q.push(capsuleEntry{buf: buf, n: 100, deadline: Never})
 	pq.queued = 100
 	s.dispatchCapsules(pq)
-	if len(pq.q) != 0 || len(other.snd.q.arr) <= inlineSegments || s.workspaceUsed() != 0 {
-		t.Fatal("table for a capsule", len(pq.q), s.workspaceUsed())
+	if pq.q.n != 0 || len(other.snd.q.arr) <= inlineSegments || s.workspaceUsed() != 0 {
+		t.Fatal("table for a capsule", pq.q.n, s.workspaceUsed())
 	}
 }
 
@@ -271,7 +271,7 @@ func TestCapsuleKeepsItsCredit(t *testing.T) {
 		t.Fatal("capsule within the credit")
 	}
 	s.dgState()
-	pq.q = append(pq.q, capsuleEntry{buf: buf, n: 100, deadline: Never})
+	pq.q.push(capsuleEntry{buf: buf, n: 100, deadline: Never})
 	s.dg.capsuleCount++
 	s.dg.capsuleBytes += 100
 	mustWrite(t, s, st, 2000, 0)

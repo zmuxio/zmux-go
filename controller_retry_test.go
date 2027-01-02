@@ -20,7 +20,7 @@ func TestRecoverySuppressionCountsDueStartOnce(t *testing.T) {
 		cleanupFakeMPEnv(t, env, fake)
 		const id = "repair"
 		opened := make(chan struct{}, 1)
-		candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw,
+		candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierByteStream,
 			Layout: testMemberSpec(id, Send).Attachments, Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 				opened <- struct{}{}
 				<-ctx.Done()
@@ -50,7 +50,7 @@ func TestRecoverySuppressionCountsDueStartOnce(t *testing.T) {
 			ctl.mu.Unlock()
 			synctest.Wait()
 		}
-		if m := cache.RetryMetrics(id, CarrierRaw, ""); m.Suppressions[BlockDialAfter] != 1 || m.AttemptedStarts != 0 {
+		if m := cache.RetryMetrics(id, CarrierByteStream, ""); m.Suppressions[BlockDialAfter] != 1 || m.AttemptedStarts != 0 {
 			t.Fatalf("suppression charged on rescan: %+v", m)
 		}
 		advanceClock(fake, time.Second)
@@ -59,7 +59,7 @@ func TestRecoverySuppressionCountsDueStartOnce(t *testing.T) {
 		default:
 			t.Fatal("scheduled retry did not start")
 		}
-		if m := cache.RetryMetrics(id, CarrierRaw, ""); m.Suppressions[BlockDialAfter] != 1 || m.AttemptedStarts != 1 {
+		if m := cache.RetryMetrics(id, CarrierByteStream, ""); m.Suppressions[BlockDialAfter] != 1 || m.AttemptedStarts != 1 {
 			t.Fatalf("after cooldown expiry: %+v", m)
 		}
 	})
@@ -72,7 +72,7 @@ func TestBootstrapSuppressionCountsScheduleOnce(t *testing.T) {
 		const id = "bootstrap"
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: domain})
 		opened := make(chan struct{}, 1)
-		candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, CanStart: true,
+		candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierByteStream, CanStart: true,
 			Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 				opened <- struct{}{}
 				<-ctx.Done()
@@ -98,7 +98,7 @@ func TestBootstrapSuppressionCountsScheduleOnce(t *testing.T) {
 			ctl.mu.Unlock()
 			synctest.Wait()
 		}
-		if m := cache.RetryMetrics(id, CarrierRaw, ""); m.Suppressions[BlockDialAfter] != 1 || m.AttemptedStarts != 0 {
+		if m := cache.RetryMetrics(id, CarrierByteStream, ""); m.Suppressions[BlockDialAfter] != 1 || m.AttemptedStarts != 0 {
 			t.Fatalf("suppression charged on wake: %+v", m)
 		}
 		advanceClock(fake, time.Second)
@@ -119,12 +119,12 @@ func TestBootstrapSuppressionCountsScheduleOnce(t *testing.T) {
 func TestSuppressionNeedWideningKeepsOpportunity(t *testing.T) {
 	cache := testCarrierCache(t, CarrierCacheOptions{})
 	const id = "k"
-	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
+	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierByteStream})
 	var starts dueStarts
 	report := func() {
 		cache.suppressStart(key, starts.opportunity(), BlockDialAfter, nil, time.Time{}, time.Time{})
 	}
-	count := func() uint64 { return cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter] }
+	count := func() uint64 { return cache.RetryMetrics(id, CarrierByteStream, "").Suppressions[BlockDialAfter] }
 	starts.prepare(reconcilePlan{revision: 1, need: Send})
 	report()
 	starts.prepare(reconcilePlan{revision: 1, need: Both})
@@ -143,14 +143,14 @@ func TestSuppressionNeedWideningKeepsOpportunity(t *testing.T) {
 func TestSuppressionTakeoverCarriesRecoveryOpportunity(t *testing.T) {
 	cache := testCarrierCache(t, CarrierCacheOptions{})
 	const id = "k"
-	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
+	key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierByteStream})
 	var prev, next dueStarts
 	prev.prepare(reconcilePlan{revision: 1, need: Send})
 	cache.suppressStart(key, prev.opportunity(), BlockDialAfter, nil, time.Time{}, time.Time{})
 	prev.transfer(&next, 2)
 	next.prepare(reconcilePlan{revision: 2, need: Send})
 	cache.suppressStart(key, next.opportunity(), BlockDialAfter, nil, time.Time{}, time.Time{})
-	count := func() uint64 { return cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter] }
+	count := func() uint64 { return cache.RetryMetrics(id, CarrierByteStream, "").Suppressions[BlockDialAfter] }
 	if n := count(); n != 1 {
 		t.Fatalf("takeover counted the recovery start %d times", n)
 	}
@@ -182,7 +182,7 @@ func TestRecoverySuppressionWaitsForRaceStagger(t *testing.T) {
 		}
 		defer func() { _ = ctl.Close(); <-ctl.Done() }()
 		const id = "k"
-		key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierRaw})
+		key := candKey(id, Candidate{ID: id, CacheKey: id, Kind: CarrierByteStream})
 		session := new(Conn)
 		cache.mu.Lock()
 		cache.addDemandLocked(cache.entry(key), session)
@@ -190,7 +190,7 @@ func TestRecoverySuppressionWaitsForRaceStagger(t *testing.T) {
 		demand := controllerDemand{session: session}
 		demand.starts.prepare(reconcilePlan{revision: 1, need: Send})
 		demand.starts.setStagger(fake.Now().Add(controllerStagger))
-		count := func() uint64 { return cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockDialAfter] }
+		count := func() uint64 { return cache.RetryMetrics(id, CarrierByteStream, "").Suppressions[BlockDialAfter] }
 		ctl.suppressStart(&demand, key, time.Time{}, ErrControllerDialAfter)
 		if n := count(); n != 0 {
 			t.Fatalf("start held by its race stagger counted %d suppressions", n)
@@ -209,7 +209,7 @@ func TestBootstrapFenceChecksDeadlineAfterKeyGates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, _ := fakeConfigs(func(*Config) {})
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain, Backoff: Backoff{Min: time.Minute}})
-		key := CarrierCacheKey{Key: "k", Kind: CarrierRaw}
+		key := CarrierCacheKey{Key: "k", Kind: CarrierByteStream}
 		token, _, err := cache.admitChecked(key, AttemptGrowth, nil, time.Time{}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -222,7 +222,7 @@ func TestBootstrapFenceChecksDeadlineAfterKeyGates(t *testing.T) {
 		defer cancel()
 		advanceClock(clk, 2*time.Second)
 		var starts bootstrapStarts
-		if _, err := starts.start(ctx, cfg.Runtime.ClockDomain, token); controllerReason(err) != BlockCooling {
+		if _, _, err := starts.start(ctx, token, func() {}); controllerReason(err) != BlockCooling {
 			t.Fatalf("fence: %v (%v), want cooling", controllerReason(err), err)
 		}
 	})

@@ -382,7 +382,7 @@ func TestSpliceProgressCountsReinjectedOnce(t *testing.T) {
 		}
 		res := <-done
 		log.check(t, res)
-		if r := e.client.Stats().BytesReinjected; r == 0 || res.AtoB.Bytes != uint64(total) {
+		if r := e.client.Diagnostics().BytesReinjected; r == 0 || res.AtoB.Bytes != uint64(total) {
 			t.Fatalf("reinjected %d, spliced %d of %d", r, res.AtoB.Bytes, total)
 		}
 	})

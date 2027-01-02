@@ -68,14 +68,14 @@ func TestSetReceiveWindowLimitBelowInitialIsInvalid(t *testing.T) {
 	if err := as.SetReceiveWindow(48<<10, 96<<10); err != nil {
 		t.Fatal(err)
 	}
-	before := as.Stats().RecvWindow
+	before := as.Stats().Receive.Window
 	for _, c := range [][2]uint64{{128 << 10, 64 << 10}, {1 << 20, 1}} {
 		if err := as.SetReceiveWindow(c[0], c[1]); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("SetReceiveWindow(%d, %d) = %v, want ErrInvalidConfig", c[0], c[1], err)
 		}
 	}
 	wantReceiveWindow(t, "after the rejected calls", as, 48<<10, 96<<10)
-	if w := as.Stats().RecvWindow; w != before {
+	if w := as.Stats().Receive.Window; w != before {
 		t.Fatalf("a rejected call moved the window from %d to %d", before, w)
 	}
 	// Equal values are valid.
@@ -93,14 +93,14 @@ func TestSetReceiveWindowNeverWithdrawsCredit(t *testing.T) {
 	if err := as.SetReceiveWindow(1<<20, 0); err != nil {
 		t.Fatal(err)
 	}
-	if w := as.Stats().RecvWindow; w != 1<<20 {
+	if w := as.Stats().Receive.Window; w != 1<<20 {
 		t.Fatalf("a higher initial left the window at %d", w)
 	}
 	if err := as.SetReceiveWindow(32<<10, 64<<10); err != nil {
 		t.Fatal(err)
 	}
 	wantReceiveWindow(t, "lowered", as, 32<<10, 64<<10)
-	if w := as.Stats().RecvWindow; w != 1<<20 {
+	if w := as.Stats().Receive.Window; w != 1<<20 {
 		t.Fatalf("a lower initial withdrew credit: window %d", w)
 	}
 }

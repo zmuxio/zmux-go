@@ -73,7 +73,7 @@ func TestFakeClockKeepAliveAndProbes(t *testing.T) {
 		e := newMemMPEnv(t, cc, sc)
 		cleanupFakeMPEnv(t, e, clk)
 		pings := func() (n uint64) {
-			for _, st := range e.client.Observation().PipeStats() {
+			for _, st := range allDetails(e.client) {
 				n += st.PingsSent
 			}
 			return n
@@ -112,10 +112,10 @@ func TestFakeClockZeroPingRTT(t *testing.T) {
 		// its own handshake writes, so an ACK RTT sample may or may not be
 		// present. On the frozen clock both an ACK sample and the ping's
 		// are zero, and either one must count as a measured RTT.
-		stats := client.Observation().PipeStats()
-		if len(stats) != 1 || !stats[0].HasRTT || (stats[0].RTTSource != "ping" && stats[0].RTTSource != "ack") ||
-			stats[0].SmoothedRTT != 0 ||
-			stats[0].MinRTT != 0 || stats[0].LatestRTT != 0 {
+		stats := allPipes(client)
+		if len(stats) != 1 || !stats[0].RTT.Latest.has || detailsOf(t, client, 0).RTTSource == RTTFromNone ||
+			stats[0].RTT.Smoothed.value != 0 ||
+			stats[0].RTT.Base.value != 0 || stats[0].RTT.Latest.value != 0 {
 			t.Fatalf("zero ping RTT: %+v", stats)
 		}
 	})

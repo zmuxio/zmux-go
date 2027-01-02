@@ -31,7 +31,8 @@ var historyPool = sync.Pool{New: func() any { return new(historyPage) }}
 // estimator scans walk forward. The finger makes each scan linear.
 type historyLog struct {
 	*historyStore
-	n int
+	n     int
+	trial uint64 // bytes of measurement copies
 }
 type historyStore struct {
 	base, growth        *budgetAllowance
@@ -76,7 +77,7 @@ func (q *historyLog) resendEnd(id, lo, hi uint64, scan bool) uint64 {
 		}
 		d := &q.at(at).d
 		at++
-		if !d.reinjected || d.kind != dStream || d.id != id || d.off > lo || d.off+d.n <= lo {
+		if d.trial || !d.reinjected || d.kind != dStream || d.id != id || d.off > lo || d.off+d.n <= lo {
 			continue
 		}
 		q.chargeAt = at
@@ -147,6 +148,9 @@ func (q *historyLog) commit(v retained) *retained {
 	entry := q.at(q.n)
 	*entry = v
 	q.n++
+	if v.d.trial {
+		q.trial += v.d.n
+	}
 	return entry
 }
 
@@ -340,7 +344,9 @@ func (a *ackSpace[T]) release(s *Session, q *fifo[T]) {
 }
 
 func (s *Session) releaseAckStorage(p *Pipe) {
+	s.releaseDatagramEvidence(p)
 	if a := p.mp; a != nil {
+		a.replyAck = nil
 		releaseObservations(s, &a.pingEnds)
 		a.pingThrough, a.combinedPings = 0, 0
 	}
@@ -348,7 +354,7 @@ func (s *Session) releaseAckStorage(p *Pipe) {
 		return
 	}
 	ps := &p.out.snd
-	releaseObservations(s, &ps.re.samples)
+	releaseObservations(s, &p.path().re.samples)
 	ps.sampleSpace.release(s, &ps.samples)
 	ps.deliverySpace.release(s, &ps.deliveryEnds)
 	for _, l := range p.out.lanes {

@@ -55,21 +55,35 @@ func (s *Session) NextPipeID() uint64 {
 	return s.mp.nextID
 }
 
-// joinAllowedFor reports whether a held local join may go now. Held joins
-// are judged one by one, not in the order they were held: below the cap
-// each goes; at the cap a suspended session displaces an attachment for a
-// join that provides a direction it lacks (makeRoom), and the others keep
-// waiting.
+// joinAllowedFor reserves the target before writing Hello. An ordinary join
+// names one only when no slot is free: here or, for a missing direction, at
+// the peer, which shows by refusing the last join. The controller restores
+// a direction within SteadyAttachments and leaves JoinHeadroom to planned
+// changes, which would otherwise be blocked if the old pipe recovers.
 func (s *Session) joinAllowedFor(p *Pipe) bool {
 	a := p.mp
-	if !a.held {
+	if a.replace != 0 {
 		return true
 	}
-	if s.now < s.mp.backoffUntil {
+	if a.held && s.now < s.mp.backoffUntil {
 		return false
 	}
-	if s.ownGoing()+s.mp.reservedJoins >= s.joinCap(true) &&
-		(s.state != StateSuspended || !s.makeRoom(true, p.in != nil, p.out != nil) || s.ownGoing()+s.mp.reservedJoins >= s.joinCap(true)) {
+	room := s.localJoinRoom()
+	if !a.held {
+		room++
+	}
+	provide := directionsOf(p.in != nil, p.out != nil)
+	covered, _ := s.Coverage(nil)
+	if a.held && s.slotAwaited(p, room, s.RequiredDirections()&^covered) {
+		return false
+	}
+	repair := p.member != nil && p.member.batch != nil && p.member.batch.recovery && s.maintenanceJoinRoom() < 0
+	if !a.keepaliveOnly() && (room <= 0 || (repair || s.mp.lastJoinRefused) && provide&^covered != 0) {
+		if old, n := s.replacementSlots(true, provide); old != nil && room+n > 0 {
+			a.replace = old.id + 1
+		}
+	}
+	if a.held && room <= 0 && a.replace == 0 {
 		return false
 	}
 	a.held = false
@@ -77,16 +91,58 @@ func (s *Session) joinAllowedFor(p *Pipe) bool {
 	return true
 }
 
-// ownGoing counts this endpoint's own unretired attachments, those its cap
-// holds back excluded.
-func (s *Session) ownGoing() int {
+// slotAwaited reports whether the waiting join p leaves the slots there are
+// to others: to waiting joins that bring a missing direction, when p brings
+// none. One that could not start anyway keeps no slot from p.
+func (s *Session) slotAwaited(p *Pipe, room int, missing Directions) bool {
+	if missing == 0 {
+		return false
+	}
+	// A join's slots, and whether it restores a direction. A standby
+	// serves none and replaces nothing.
+	slots := func(q *Pipe) (int, bool) {
+		if q.mp.keepaliveOnly() {
+			return room, false
+		}
+		provide := directionsOf(q.in != nil, q.out != nil)
+		_, n := s.replacementSlots(true, provide)
+		return room + n, provide&missing != 0
+	}
+	own, restores := slots(p)
+	if restores {
+		return false
+	}
+	first := 0
+	for _, q := range s.pipes {
+		if q == p || q.mp == nil || !q.mp.joinerLocal || !q.mp.held || q.mp.retired {
+			continue
+		}
+		if n, restores := slots(q); restores && n > 0 {
+			first++
+		}
+	}
+	return first > 0 && own <= first
+}
+
+// ownGoing counts a target and its provisional replacement once, even
+// when the target retires independently before attachment evidence.
+func (s *Session) ownGoing() int { return s.occupiedSlots(true) }
+
+// peerAttachments counts the peer's unretired slots.
+func (s *Session) peerAttachments() int { return s.occupiedSlots(false) }
+
+func (s *Session) occupiedSlots(local bool) int {
 	n := 0
 	for _, q := range s.pipes {
-		if q.mp != nil && q.mp.joinerLocal && !q.mp.retired && !q.mp.held {
+		if a := q.mp; a != nil && a.joinerLocal == local && !a.retired && !a.held && (a.replace == 0 || s.pipe(a.replace-1) == nil) {
 			n++
 		}
 	}
 	return n
+}
+
+func (s *Session) localJoinRoom() int {
+	return max(0, s.joinCap(true)-s.ownGoing()) - s.mp.reservedJoins
 }
 
 // joinAllowed reports whether a local join may start now.
@@ -152,6 +208,7 @@ func (s *Session) AddPipe(o JoinOptions) (uint64, AddPipeResult, error) {
 	if deadline == 0 {
 		deadline = s.now.Add(s.cfg.JoinTimeout)
 	}
+	deadline = min(deadline, s.now.Add(MaxJoinDeadline))
 	a := &attach{out: OutNone, in: InNone, joinerLocal: true, dir: o.Dir, fate: o.FateGroup, attachedAt: s.now, joinDeadline: deadline, liveAt: s.now,
 		lastAdvance: s.now, lastRecord: s.now, weight: 1, probOpt: -1, hs: true, mode: o.Mode, binding: o.Binding, group: group}
 	if o.Probation != nil {
@@ -247,7 +304,7 @@ func (s *Session) CancelJoinWait(sig *Signal) {
 }
 
 // joinHoldChanged wakes the held local joins: what holds them (the
-// cap's count, the backoff, a suspension that lets one displace another)
+// cap's count, the backoff, missing coverage that permits displacement)
 // changed.
 func (s *Session) joinHoldChanged() {
 	s.NotifyCapacity()
@@ -299,7 +356,7 @@ func (s *Session) JoinHello(id uint64, f Framing, over int, plan *JoinWrite) ([]
 		return nil, 0, err
 	}
 	a.joinEpoch, a.joinEpochKnown = ep.n, true
-	pl := join.HelloPayload{Pipe: join.Pipe{ID: id, Direction: a.dir, FateGroup: a.fate, Priority: a.recvPrio, Status: helloStatus(a)}, KeyShare: j.KeyShare()}
+	pl := join.HelloPayload{Replaces: a.replace, Pipe: join.Pipe{ID: id, Direction: a.dir, FateGroup: a.fate, Priority: a.recvPrio, Status: helloStatus(a)}, KeyShare: j.KeyShare()}
 	if a.dir == 0 {
 		pl.Pipe.Priority, pl.Pipe.Status = 0, join.StatusAvailable
 	}
@@ -352,10 +409,10 @@ func (s *Session) JoinUnplanned() { s.shapeSess().stats.HandshakeUnplanned++ }
 // JoinHookFault counts a handshake shaper that panicked on a Join message.
 func (s *Session) JoinHookFault() { s.shapeSess().stats.Faults++ }
 
-// noUsablePipe reports that no outbound pipe but p is ACTIVE.
+// noUsablePipe reports that no other path provides send coverage.
 func (s *Session) noUsablePipe(p *Pipe) bool {
 	for _, q := range s.pipes {
-		if q != p && q.mp != nil && q.out != nil && !q.mp.hs && q.mp.out == OutActive && !q.mp.retired {
+		if q != p && q.effectiveOut() {
 			return false
 		}
 	}
@@ -404,7 +461,7 @@ func (s *Session) firstBatch(limit int) ([]byte, uint64) {
 		if off < sp.sent {
 			old = min64(sp.sent-off, want)
 		}
-		room := s.capRetained(min(want-old, s.conn.sendMax-min64(s.conn.sendMax, s.conn.sent)))
+		room := s.capRetained(s.pipes[0], min(want-old, s.conn.sendMax-min64(s.conn.sendMax, s.conn.sent)))
 		want = sp.q.untrackedPrefix(off, min64(want, old+room))
 		// One frame over the queue's chunks, as far as they are contiguous.
 		var have uint64
@@ -523,7 +580,7 @@ func (s *Session) VerifyReply(id uint64, b []byte, now Time) JoinStep {
 	}
 	s.mp.joinFailures = 0
 	if step.Status == JoinDeclined {
-		s.joinRefused()
+		s.joinRefused(p)
 		a.out, a.in = OutFailed, InEnded
 		a.abandonSent, a.abandonAcked = true, true
 		a.hs = false
@@ -892,7 +949,7 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 	}
 	id := pj.Pipe.ID
 	s.prepareAdditional().bits[id] = true
-	m.raise(id)
+	s.raiseReplay(id)
 	// The key exchange after the bit: a refused share leaves the ID used.
 	if err := pj.acc.Exchange(nil); err != nil {
 		s.pathStats().JoinAuthFailures++
@@ -903,7 +960,8 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 	s.applyBatch(pj.pl.FirstBatch)
 	needIn, needOut := pj.Pipe.Direction != 1, pj.Pipe.Direction != 0
 	dec := join.DecisionAccept
-	if needIn && !c.HasIn || needOut && !c.HasOut || c.Refuse || !s.capRoom(needIn, needOut) {
+	_, fits := s.peerJoinSlot(pj.pl.Replaces)
+	if needIn && !c.HasIn || needOut && !c.HasOut || c.Refuse || !fits {
 		dec = join.DecisionRefuse
 	}
 	rp := join.ReplyPayload{Decision: dec, KeyShare: pj.acc.KeyShare()}
@@ -947,20 +1005,35 @@ func (s *Session) ClaimHello(pj *PeerJoin, c Carrier, over, received int, plan *
 	return reply, JoinAccepted, s.holdPeerJoin(pj, c.Handoff)
 }
 
+// joinCap bounds the unretired attachments joined by this end or its peer.
 func (s *Session) joinCap(local bool) int {
-	maximum := s.mp.cap
-	if local {
-		maximum = s.mp.ownCap
+	limit := s.policy.Limits.AttachmentLimit()
+	if n := s.cfg.tracePipeCap(); n > 0 && !local {
+		limit = min(limit, n)
 	}
-	return min(maximum, s.policy.Limits.Envelope())
+	return limit
 }
 
-// capRoom predicts the attachment cap check of a confirmed join without changing anything.
-func (s *Session) capRoom(needIn, needOut bool) bool {
-	if s.peerAttachments() < s.joinCap(false) {
-		return true
+// peerJoinSlot checks the current count at Hello and again at Confirmed.
+// No live attachment other than the joiner's explicit target is eligible.
+func (s *Session) peerJoinSlot(replaces uint64) (*Pipe, bool) {
+	full := s.peerAttachments() >= s.joinCap(false)
+	if full {
+		if failed, _ := s.replacementSlots(false, 0); failed != nil {
+			return failed, true
+		}
 	}
-	return s.state == StateSuspended && s.roomCandidate(false, needIn, needOut) != nil
+	if replaces != 0 {
+		for _, q := range s.pipes {
+			if q.mp != nil && q.mp.replace == replaces {
+				return nil, !full
+			}
+		}
+		if p := s.pipe(replaces - 1); p != nil && p.mp != nil && !p.mp.joinerLocal && !p.mp.gated() && !p.mp.held && !p.mp.retired {
+			return p, true
+		}
+	}
+	return nil, !full
 }
 
 // ReadConfirm reads the joiner's confirmation of an Unconfirmed carrier; in Bound
@@ -1010,14 +1083,9 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 		s.wakeAllWriters()
 		return reason
 	}
-	var displace *Pipe
-	if s.peerAttachments() >= s.joinCap(false) {
-		if s.state == StateSuspended {
-			displace = s.roomCandidate(false, needIn, needOut)
-		}
-		if displace == nil {
-			return refuse(JoinRefused)
-		}
+	displace, room := s.peerJoinSlot(pj.pl.Replaces)
+	if !room {
+		return refuse(JoinRefused)
 	}
 	if c.Refuse || needIn && !c.HasIn || needOut && !c.HasOut {
 		return refuse(JoinRefused)
@@ -1035,9 +1103,6 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 	}
 	if c.Payment.Offer != nil {
 		s.settleOffer(out, c.Payment.Offer)
-	}
-	if displace != nil {
-		s.displace(displace)
 	}
 	s.stats.PipesAdded++
 	s.epochJoined()
@@ -1068,6 +1133,10 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 	}
 	s.enableJoinedPathQuality(p)
 	s.pipes = append(s.pipes, p)
+	// Share the slot until we see the peer using the new attachment.
+	if displace != nil {
+		a.replace = displace.id + 1
+	}
 	s.addMemberPipe(nil, p, directionsOf(needIn, needOut))
 	if p.member != nil {
 		p.member.peer, p.member.generation = true, pj.authGeneration
@@ -1094,17 +1163,6 @@ func (s *Session) ConfirmJoin(pj *PeerJoin, c Carrier) JoinResult {
 	return JoinAccepted
 }
 
-// peerAttachments counts the peer's unretired attachments.
-func (s *Session) peerAttachments() int {
-	n := 0
-	for _, p := range s.pipes {
-		if p.mp != nil && !p.mp.joinerLocal && !p.mp.retired {
-			n++
-		}
-	}
-	return n
-}
-
 func (s *Session) emitPipeState(p *Pipe) {
 	s.NotifyCapacity()
 	if p.out != nil && p.mp.out != OutActive {
@@ -1116,7 +1174,6 @@ func (s *Session) emitPipeState(p *Pipe) {
 	s.syncPipeHealth(p)
 	s.mp.stateGen++
 	s.refreshPathTopology()
-	s.pickChanged()
 	s.noteDatagramPath() // the primary pipe may have changed
 	o, i, _ := s.PipeState(p.id)
 	cause := p.mp.failCause
@@ -1139,76 +1196,111 @@ func (s *Session) AttachedPipes(dst []uint64) []uint64 {
 	return dst
 }
 
-// roomCandidate finds a protocol slot for a recovery Join that supplies
-// a missing direction. Failed attachments go first. A live attachment can
-// be reclaimed only if other confirmed paths cover every direction it serves.
-func (s *Session) roomCandidate(local, provideIn, provideOut bool) *Pipe {
-	var sends, receives int
+// replacementSlots returns the first choice and the number of distinct
+// slots a batch can claim. Only a joiner can volunteer a live attachment.
+// The acceptor can reclaim failed attachments of this joiner independently.
+func (s *Session) replacementSlots(local bool, provide Directions) (*Pipe, int) {
+	var receives, replaceableReceives int
+	claimed := make(map[uint64]bool)
 	for _, p := range s.pipes {
-		d, _ := s.directionCoverage(p)
-		if d&DirectionSend != 0 {
-			sends++
-		}
-		if d&DirectionReceive != 0 {
-			receives++
+		if p.mp != nil && p.mp.replace != 0 {
+			claimed[p.mp.replace-1] = true
 		}
 	}
-	if (receives != 0 || !provideIn) && (sends != 0 || !provideOut) {
-		return nil
-	}
-	var acked, pending *Pipe
-	for _, p := range s.pipes {
-		a := p.mp
-		if a == nil || a.retired || a.held || a.joinerLocal != local || a.alive() {
-			continue
-		}
-		if a.abandonAcked {
-			if acked == nil || a.attachedAt < acked.mp.attachedAt {
-				acked = p
+	if local {
+		for _, p := range s.pipes {
+			if d, _ := s.directionCoverage(p); d&DirectionReceive != 0 && !claimed[p.id] {
+				receives++
 			}
-		} else if pending == nil || a.attachedAt < pending.mp.attachedAt {
-			pending = p
 		}
 	}
-	switch {
-	case acked != nil:
-		return acked
-	case pending != nil:
-		return pending
-	}
-	var oldest *Pipe
+	var failed, suspect *Pipe
+	var silent bool
+	var slots int
 	for _, p := range s.pipes {
 		a := p.mp
-		if a == nil || a.retired || a.held || a.joinerLocal != local {
+		if a == nil || a.joinerLocal != local || a.retired || a.held || a.joining() || a.hold == holdActivating || claimed[p.id] || local && a.keepaliveOnly() {
 			continue
 		}
-		d, _ := s.directionCoverage(p)
-		if d&DirectionSend != 0 && sends == 1 || d&DirectionReceive != 0 && receives == 1 {
+		if !a.alive() {
+			slots++
+			if failed == nil || a.abandonAcked && !failed.mp.abandonAcked || a.abandonAcked == failed.mp.abandonAcked && a.attachedAt < failed.mp.attachedAt {
+				failed = p
+			}
 			continue
 		}
-		if oldest == nil || a.progress() < oldest.mp.progress() {
-			oldest = p
+		if !local || s.now < s.replaceableAt(p) {
+			continue
+		}
+		if d, _ := s.directionCoverage(p); d&DirectionReceive != 0 {
+			if receives == 1 && provide&DirectionReceive == 0 {
+				continue
+			}
+			replaceableReceives++
+		}
+		slots++
+		quiet := a.dataAt <= a.stallStart
+		if suspect == nil || quiet && !silent || quiet == silent && a.progress() < suspect.mp.progress() {
+			suspect, silent = p, quiet
 		}
 	}
-	return oldest
+	// A send-only batch cannot promise away every remaining receiver.
+	if provide&DirectionReceive == 0 && receives > 0 && replaceableReceives == receives {
+		slots--
+	}
+	if failed != nil {
+		return failed, slots
+	}
+	return suspect, slots
+}
+
+// replaceableAt is when a join may name p although it has not failed: at
+// once when nothing arrived since its stall began. An ACK can be late behind
+// a download, so a pipe with newer input first has to be quiet for
+// T_suspect or, while nothing covers sending, stalled for T_fail and
+// for twice the lag proven lately.
+func (s *Session) replaceableAt(p *Pipe) Time {
+	a := p.mp
+	if !a.joinerLocal || a.out != OutSuspect || !a.peerAttached(p.id) {
+		return Never
+	}
+	if a.dataAt <= a.stallStart {
+		return a.stallStart
+	}
+	at := a.dataAt.Add(s.tSuspect(p))
+	if at <= s.now {
+		return at
+	}
+	if stalled := a.stallStart.Add(max(s.suspectFail(p), 2*a.ackLags.longest())); stalled < at {
+		if covered, _ := s.Coverage(nil); covered&DirectionSend == 0 {
+			return stalled
+		}
+	}
+	return at
 }
 
 // alive reports an attachment with a direction that has not failed or ended.
 func (a *attach) alive() bool { return a.liveOut() || a.in == InOpen || a.in == InJoining }
 
-// makeRoom displaces the roomCandidate, if any: a failed attachment is
-// retired locally, dropping its state and any PIPE_ABANDON still pending
-// for it (the peer retires it by unilateral retirement); a live one is
-// failed locally without PIPE_ABANDON and retired.
-func (s *Session) makeRoom(local, provideIn, provideOut bool) bool {
-	oldest := s.roomCandidate(local, provideIn, provideOut)
-	if oldest == nil {
-		return false
+// Both endpoints commit on first peer evidence. The target may have retired.
+func (s *Session) commitReplacement(p *Pipe) {
+	if p.mp.replace == 0 {
+		return
 	}
-	s.displace(oldest)
-	return true
+	old := s.pipe(p.mp.replace - 1)
+	p.mp.replace = 0
+	if old != nil {
+		if old.mp.out == OutActive {
+			// Its records arrived after all. Without their lag a saturated
+			// download would move to a new pipe every T_fail.
+			p.mp.ackLags = old.mp.ackLags
+		}
+		old.mp.replacedBy = p.id
+		s.displace(old)
+	}
 }
 
+// displace retires the selected attachment without sending PIPE_ABANDON.
 func (s *Session) displace(oldest *Pipe) {
 	a := oldest.mp
 	if a.alive() {
@@ -1228,7 +1320,7 @@ type JoinReservation struct {
 }
 
 // JoinSlots is the current maintenance room, after commitments and
-// outstanding reservations. A suspended session may also use reclamation
+// outstanding reservations. A recovery join may also use reclamation
 // through JoinReady; migrations only reserve free capacity.
 func (s *Session) JoinSlots() int {
 	m := s.mp
@@ -1297,8 +1389,18 @@ func (s *Session) trimJoinReservations() {
 
 // JoinReady reports whether a pool or recovery can begin a local join.
 func (s *Session) JoinReady() bool {
-	return s.JoinSlots() > 0 || s.state == StateSuspended && s.mp != nil && !s.mp.keysPending &&
-		s.now >= s.mp.backoffUntil && s.maintenanceJoinRoom() > s.mp.reservedJoins && s.roomCandidate(true, true, true) != nil
+	if s.JoinSlots() > 0 {
+		return true
+	}
+	if !s.Established() || s.isClosing() || s.mp == nil || s.mp.keysPending || s.now < s.mp.backoffUntil {
+		return false
+	}
+	room := s.localJoinRoom()
+	if room > 0 {
+		return false
+	}
+	_, slots := s.replacementSlots(true, DirectionBoth)
+	return room+slots > 0
 }
 
 // firstPipeMode is the record mode of pipe 0. An Unmanaged pipe has raw records.

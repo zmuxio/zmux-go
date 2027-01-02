@@ -11,7 +11,7 @@ func replacementSession(steady, headroom int) *Session {
 	cfg.SessionPolicy.Limits.SteadyAttachments, cfg.SessionPolicy.Limits.JoinHeadroom = steady, headroom
 	s := New(cfg, 0)
 	s.exchange, s.state = exchanged, StateActive
-	s.mp = &multiPath{ownCap: 16}
+	s.mp = &multiPath{}
 	return s
 }
 

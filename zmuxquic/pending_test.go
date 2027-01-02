@@ -64,7 +64,7 @@ func TestServePendingOwnership(t *testing.T) {
 		t.Run(end, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			client, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
+			client, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -134,7 +134,7 @@ func TestBorrowedConnListenerStop(t *testing.T) {
 		t.Run(map[bool]string{false: "handshake", true: "first stream"}[first], func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			client, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
+			client, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil))
 			if err != nil {
 				t.Fatal(err)
 			}

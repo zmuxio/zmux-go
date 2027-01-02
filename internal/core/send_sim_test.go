@@ -21,7 +21,6 @@ func TestSendAccounting(t *testing.T) {
 		fixed      bool
 	}{
 		{"S-5", 125e6, 5 * Millisecond, 55 * Millisecond, true},
-		{"S-5-auto-carrier", 125e6, 5 * Millisecond, 55 * Millisecond, false},
 		{"S-5-auto", 125e6, 5 * Millisecond, 55 * Millisecond, false},
 		{"RTT-70-110", 80e6, 35 * Millisecond, 55 * Millisecond, false},
 		{"H-3-64KiB", 125e6, 50 * Millisecond, 100 * Millisecond, false},
@@ -46,8 +45,7 @@ func TestSendAccounting(t *testing.T) {
 			m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords, LowWater: true}, row.fast)
 			m.seed([2]uint64{1, 2})
 			m.established()
-			cold := strings.HasPrefix(row.name, "S-5-auto")
-			carrier := row.name == "S-5-auto-carrier"
+			cold := row.name == "S-5-auto"
 			ids := []uint64{0}
 			if !cold {
 				ids = append(ids, m.join())
@@ -80,9 +78,6 @@ func TestSendAccounting(t *testing.T) {
 			}
 			data := make([]byte, size)
 			left := size
-			if carrier {
-				b.SetPipeCarrierMinRTT(0, 2*row.fast)
-			}
 			read := make([]byte, 64<<10)
 			var got, base, unsent, retained uint64
 			batch := GetBatch()
@@ -99,9 +94,6 @@ func TestSendAccounting(t *testing.T) {
 				m.now = m.now.Add(tick)
 				if cold && elapsed == 500*Millisecond {
 					ids = append(ids, m.join())
-					if carrier {
-						b.SetPipeCarrierMinRTT(ids[1], 2*row.slow)
-					}
 				}
 				if elapsed == warm {
 					for j := range baseline {
@@ -162,25 +154,13 @@ func TestSendAccounting(t *testing.T) {
 							before := st.snd.sent
 							q := uint64(l.queued(m.now))
 							s.SetCarrierUnsent(id, 0, q, m.now)
-							if q >= s.NotsentLowat(id, 32<<10) || !s.WantsWrite(id, 0) || !s.PollTransmit(id, 0, batch, DefaultBatch, m.now) {
+							if q >= s.NotsentLowat(id) || !s.WantsWrite(id, 0) || !s.PollTransmit(id, 0, batch, DefaultBatch, m.now) {
 								break
 							}
 							if cold && i == 0 && j == 1 && st.snd.sent != before && !firstSlow {
 								firstSlow = true
-								if dst == nil || dst.rcv.tune == nil || b.conn.tune == nil {
-									t.Fatal("no tuning history")
-								}
-								sr, sh := b.tuneBaseRTT(dst.rcv.tune)
-								cr, ch := b.tuneBaseRTT(b.conn.tune)
-								minimum, ok := b.pipeMinRTT(b.pipe(id))
 								p := a.workProbe
-								t.Logf("first slow at %d us, peer min %d us stream/session base %d/%d us windows %d/%d funded %d ECF %.6f/%.6f BLEST %.0f/%d", elapsed/Microsecond, minimum/Microsecond, sr/Microsecond, cr/Microsecond, dst.rcv.window, b.conn.win, b.conn.funded, p.etaSlow, p.etaFast, p.bleNeed, p.bleRoom)
-								if carrier && minimum != 2*row.slow {
-									t.Errorf("unexpected carrier minimum %d", minimum)
-								}
-								if !sh || !ch || !ok || sr < minimum || cr < minimum || minimum <= 2*row.fast {
-									t.Error("fast arrivals did not activate slow RTT")
-								}
+								t.Logf("first slow at %d us windows %d/%d funded %d ECF %.6f/%.6f BLEST %.0f/%d", elapsed/Microsecond, dst.rcv.window, b.conn.win, b.conn.funded, p.etaSlow, p.etaFast, p.bleNeed, p.bleRoom)
 							}
 							for _, msg := range batch.Messages() {
 								l.send(m.now, bytes.Clone(msg))

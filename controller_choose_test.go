@@ -17,7 +17,7 @@ import (
 // the key owner's counter counts the opportunity once.
 func TestControllerChooseHasNoSideEffect(t *testing.T) {
 	const id = "send-only"
-	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, Layout: testMemberSpec(id, Send).Attachments,
+	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierByteStream, Layout: testMemberSpec(id, Send).Attachments,
 		Opener: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, errors.New("not opened") }}
 	cache := testCarrierCache(t, CarrierCacheOptions{})
 	ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), Cache: cache, Candidates: []Candidate{candidate}})
@@ -28,7 +28,7 @@ func TestControllerChooseHasNoSideEffect(t *testing.T) {
 	sc := &SessionControl{ctl: ctl}
 	p := reconcilePlan{need: Receive} // the only candidate cannot cover it
 	suppressed := func() uint64 {
-		return cache.RetryMetrics(id, CarrierRaw, "").Suppressions[BlockNoEligibleCandidate]
+		return cache.RetryMetrics(id, CarrierByteStream, "").Suppressions[BlockNoEligibleCandidate]
 	}
 	for range 3 {
 		_, _, blocked, err := sc.choose(p, nil, nil)
@@ -53,7 +53,7 @@ func TestControllerChooseHasNoSideEffect(t *testing.T) {
 // granted twice.
 func TestControllerReserveChecksAgainAfterChoose(t *testing.T) {
 	const id = "shared"
-	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, Layout: testMemberSpec(id, Send).Attachments,
+	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierByteStream, Layout: testMemberSpec(id, Send).Attachments,
 		Opener: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, errors.New("not opened") }}
 	ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), Cache: testCarrierCache(t, CarrierCacheOptions{}),
 		Candidates: []Candidate{candidate}})
@@ -91,9 +91,9 @@ func TestAffinityWaitingStartsCountOncePerOpportunity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ctl.Close(); <-ctl.Done() }()
-	key := CarrierCacheKey{Key: "x", Kind: CarrierRaw}
+	key := CarrierCacheKey{Key: "x", Kind: CarrierByteStream}
 	var demand controllerDemand
-	inFlight := func() uint64 { return cache.RetryMetrics("x", CarrierRaw, "").Suppressions[BlockInFlight] }
+	inFlight := func() uint64 { return cache.RetryMetrics("x", CarrierByteStream, "").Suppressions[BlockInFlight] }
 	ctl.suppressWaitingStarts(&demand, key, 2, ErrCarrierInFlight)
 	ctl.suppressWaitingStarts(&demand, key, 2, ErrCarrierInFlight)
 	if n := inFlight(); n != 2 {
@@ -117,11 +117,11 @@ func TestControllerGateOrderAndLatestRetry(t *testing.T) {
 		sc := installTestController(t, "gates", env, nil)
 		synctest.Wait()
 		now := env.client.clk.source().Now()
-		key := CarrierCacheKey{Key: "repair", Kind: CarrierRaw}
+		key := CarrierCacheKey{Key: "repair", Kind: CarrierByteStream}
 		if err := sc.ctl.cache.applyFeedback(key, CacheFailed, CarrierObservation{}, cacheFeedback{retry: 2 * time.Hour}); err != nil {
 			t.Fatal(err)
 		}
-		retryAt := sc.ctl.cache.Score("repair", CarrierRaw, "").retryAt()
+		retryAt := sc.ctl.cache.Score("repair", CarrierByteStream, "").retryAt()
 		if retryAt.IsZero() {
 			t.Fatal("no retry gate")
 		}
@@ -147,7 +147,7 @@ func TestControllerGateOrderAndLatestRetry(t *testing.T) {
 // still counting toward the pending owners, and moves to the tail.
 func TestControllerSelfBlockedDemandMovesToTail(t *testing.T) {
 	const id = "cooling"
-	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierRaw, Layout: testMemberSpec(id, Send).Attachments,
+	candidate := Candidate{ID: id, CacheKey: id, Kind: CarrierByteStream, Layout: testMemberSpec(id, Send).Attachments,
 		Opener: func(context.Context, OpenRequest) ([]PipeIO, error) { return nil, errors.New("not opened") }}
 	cache := testCarrierCache(t, CarrierCacheOptions{})
 	ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), Cache: cache, Candidates: []Candidate{candidate}})
@@ -189,7 +189,7 @@ func TestControllerSelfBlockedSessionsSettle(t *testing.T) {
 		domain := NewClockDomain(timeshim.Real)
 		release := make(chan struct{})
 		candidate := func(id CandidateID) Candidate {
-			return Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, Layout: testMemberSpec(id, Both).Attachments,
+			return Candidate{ID: id, CacheKey: string(id), Kind: CarrierByteStream, Layout: testMemberSpec(id, Both).Attachments,
 				Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 					select {
 					case <-release:

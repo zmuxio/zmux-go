@@ -19,7 +19,7 @@ import (
 // zero value selects the defaults.
 type PoolLimits struct {
 	// Policy, when set, is asked when a pipe is taken or released, when a
-	// connection joins, after the decision's Recheck and every 100 ms. It
+	// connection joins, and after the decision's Recheck. It
 	// is asked on a goroutine of the pool, one look at a time, started
 	// when a look is due and ended when none is pending; Get and Release
 	// never wait for it: they use the latest decision, which a look
@@ -66,7 +66,8 @@ type PoolLimits struct {
 // use.
 type ConnPool[C comparable] struct {
 	lastDial time.Time
-	// Dial opens an underlying connection.
+	// Dial opens an underlying connection. If C has a Context() context.Context
+	// method, its context bounds the connection lifetime.
 	Dial func(ctx context.Context) (C, error)
 	// Close closes a connection the pool retired once no pipe uses it.
 	Close func(C)
@@ -77,8 +78,7 @@ type ConnPool[C comparable] struct {
 	ended    sync.Cond   // signalled under mu when the decide goroutine ends; L is mu, set by the first wait
 	observed []C
 	conns    []*pooledConn[C]
-	rejected []error     // errors of rejected decisions, reported after unlocking
-	dials    []*poolDial // dials of Get under way, oldest first; the growth dials count as connections against the decision
+	dials    []*poolDial[C] // dials of Get under way, oldest first; the growth dials count as connections against the decision
 	// PoolLimits bound the use of each connection; set them before the
 	// first Get.
 	PoolLimits
@@ -96,11 +96,19 @@ type ConnPool[C comparable] struct {
 // PoolView.Dialing and toward the size a decision's Count is compared
 // with, and a decision that shrinks the pool cancels it; a dial on demand
 // (demand: no connection had room) does neither.
-type poolDial struct {
-	ctx       context.Context
+type poolDial[C comparable] struct {
+	done      chan struct{}
+	waiters   map[*reservation[C]]struct{}
+	err       error
 	cancel    context.CancelFunc
 	cancelled bool // under mu: by a decision
 	demand    bool
+}
+
+type reservation[C comparable] struct {
+	done  <-chan struct{}
+	dial  *poolDial[C]
+	lease *Lease[C]
 }
 
 // takeMode is what take does when the policy and the connections disagree.
@@ -116,6 +124,7 @@ const (
 )
 
 type pooledConn[C comparable] struct {
+	ended   <-chan struct{}
 	born    time.Time
 	idle    time.Time // when its last pipe ended; zero until one did
 	c       C
@@ -158,116 +167,126 @@ var errPoolClosed = errors.New("zmux: carrier pool closed")
 // when the error is nil.
 //
 // A dial Get makes because no connection has room is on demand: the pool
-// never counts it in PoolView.Dialing or in the size a decision's Count is
-// compared with, and never cancels it. A dial made because the policy
-// wants more connections than there are, while one has room, is a growth
-// dial: a decision that shrinks the pool cancels it, and Get then takes a
-// connection with room, or dials on demand.
+// reserves its room for concurrent callers and cancels it when the last
+// caller leaves. Only policy growth dials count toward the decision's
+// Count and Dialing, and only those dials can be cancelled by shrinking.
 func (p *ConnPool[C]) Get(ctx context.Context) (*Lease[C], error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	mode := takeByPolicy
 	for {
-		l, pd, err := p.take(ctx, mode)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		l, r, err := p.take(ctx, mode)
 		if err != nil || l != nil {
 			return l, err
 		}
-		l, shrunk, err := p.dialFor(ctx, pd)
-		if !shrunk {
+		l, err = p.await(ctx, r)
+		if err != nil && ctx.Err() == nil && !errors.Is(err, errPoolClosed) {
+			// Room may have become available during the failed dial.
+			if fallback, _, _ := p.take(ctx, takeRoomOnly); fallback != nil {
+				return fallback, nil
+			}
+		}
+		if err != nil || l != nil {
 			return l, err
 		}
-		mode = takeOrDemand
+		mode = takeOrDemand // growth cancelled by a smaller count
 	}
 }
 
-// dialFor dials for the caller of Get under pd, which take counted with
-// its time (lastDial): calls that find the pool short meanwhile do not dial
-// past the decision. shrunk reports a growth dial that a decision
-// cancelled, with no lease and no error.
-func (p *ConnPool[C]) dialFor(ctx context.Context, pd *poolDial) (l *Lease[C], shrunk bool, err error) {
-	defer pd.cancel()
-	dialed := false
-	defer func() {
-		if !dialed {
-			p.mu.Lock()
+// await withdraws just this reservation on cancellation. The last caller
+// owns cleanup until the outstanding dial returns.
+func (p *ConnPool[C]) await(ctx context.Context, r *reservation[C]) (*Lease[C], error) {
+	pd := r.dial
+	select {
+	case <-pd.done:
+	case <-ctx.Done():
+		p.mu.Lock()
+		delete(pd.waiters, r)
+		last := len(pd.waiters) == 0
+		if last {
 			p.dropDial(pd)
-			p.unlockReport() // the dial ended without a connection: look again
+			pd.cancel()
 		}
-	}()
-	// An expired-connection Close callback may have stopped this pool or context.
+		l := r.lease
+		p.mu.Unlock()
+		if l != nil {
+			l.Release()
+		}
+		if last {
+			<-pd.done
+		}
+		return nil, ctx.Err()
+	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		if r.lease != nil {
+			r.lease.Release()
+		}
+		return nil, err
+	}
+	return r.lease, pd.err
+}
+
+// dial commits all surviving reservations together before the policy
+// can shrink the pool or another caller can use their room.
+func (p *ConnPool[C]) dial(ctx context.Context, pd *poolDial[C]) {
+	defer close(pd.done)
+	var c C
+	err := ctx.Err()
+	if err == nil {
+		c, err = p.Dial(ctx)
+	}
+	var pc *pooledConn[C]
+	var lifetime context.Context
+	if err == nil {
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		pc = &pooledConn[C]{c: c, fate: binary.BigEndian.Uint64(b[:])&varint.MaxVarint | 1, born: time.Now()}
+		if conn, ok := any(c).(interface{ Context() context.Context }); ok {
+			lifetime = conn.Context()
+			if lifetime != nil {
+				pc.ended = lifetime.Done()
+				err = context.Cause(lifetime)
+			}
+		}
 	}
 	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
-		return nil, false, errPoolClosed
-	}
-	c, err := p.Dial(pd.ctx)
-	p.mu.Lock()
-	shrunk = pd.cancelled
+	p.dropDial(pd)
 	switch {
-	case shrunk:
+	case p.closed:
+		pd.err = errPoolClosed
+	case pd.cancelled || len(pd.waiters) == 0:
 	case err != nil:
 		p.failures++
+		pd.err = err
 	default:
-		p.failures = 0
+		for r := range pd.waiters {
+			select {
+			case <-r.done:
+			default:
+				r.lease = p.leaseLocked(pc)
+				pc.active++
+			}
+		}
+		if pc.active != 0 {
+			pc.total = pc.active
+			p.failures = 0
+			p.retireLocked(pc)
+			p.conns = append(p.conns, pc)
+			p.unlockChanged()
+			if pc.ended != nil {
+				context.AfterFunc(lifetime, func() { p.retire(pc) })
+			}
+			return
+		}
 	}
-	p.mu.Unlock()
-	if shrunk {
-		// A decision gave this dial up: the caller takes a connection with
-		// room or dials again, and one dialled all the same is closed.
-		if err == nil && p.Close != nil {
-			p.Close(c)
-		}
-		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
-		}
-		return nil, true, nil
+	p.unlockChanged()
+	if pc != nil && p.Close != nil {
+		p.Close(c)
 	}
-	if err != nil {
-		// A connection with room still serves (a growth dial was the
-		// policy's wish for another): the failure costs the caller nothing
-		// then, unless the caller gave up, as when the dial succeeds.
-		if ctx.Err() != nil {
-			return nil, false, err
-		}
-		if l, _, terr := p.take(ctx, takeRoomOnly); terr == nil && l != nil {
-			return l, false, nil
-		}
-		return nil, false, err
-	}
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	pc := &pooledConn[C]{c: c, fate: binary.BigEndian.Uint64(b[:])&varint.MaxVarint | 1, born: time.Now(), active: 1, total: 1}
-	cancelled := ctx.Err()
-	p.mu.Lock()
-	if p.closed || cancelled != nil || pd.cancelled {
-		stale := pd.cancelled && !p.closed && cancelled == nil
-		if p.closed {
-			cancelled = errPoolClosed
-		}
-		p.mu.Unlock()
-		if p.Close != nil {
-			p.Close(c)
-		}
-		return nil, stale, cancelled
-	}
-	p.conns = append(p.conns, pc)
-	p.dropDial(pd)
-	dialed = true
-	p.mu.Unlock()
-	p.lockConsulted()
-	p.retireLocked(pc)
-	lease := p.leaseLocked(pc)
-	p.unlockReport() // a member joined: ask the policy
-	return lease, false, nil
 }
 
-// dropDial forgets a dial that ended; under mu.
-func (p *ConnPool[C]) dropDial(pd *poolDial) {
+func (p *ConnPool[C]) dropDial(pd *poolDial[C]) {
 	if i := slices.Index(p.dials, pd); i >= 0 {
 		p.dials = slices.Delete(p.dials, i, i+1)
 	}
@@ -281,55 +300,100 @@ func (p *ConnPool[C]) maxActive() int {
 }
 
 // take leases the open connection with the most room, if any, unless the
-// policy asks for a new connection first (takeByPolicy); a nil lease with
-// a dial counts the dial its caller makes (dials, lastDial), under a
-// context of ctx that a decision shrinking the pool cancels when the dial
-// is a growth dial.
-func (p *ConnPool[C]) take(ctx context.Context, mode takeMode) (*Lease[C], *poolDial, error) {
-	dial := p.lockConsulted()
-	if p.closed {
+// policy asks for a new connection first.
+func (p *ConnPool[C]) take(ctx context.Context, mode takeMode) (*Lease[C], *reservation[C], error) {
+	done := ctx.Done()
+	for {
+		p.mu.Lock()
+		open := 0
+		if p.closed {
+			p.mu.Unlock()
+			return nil, nil, errPoolClosed
+		}
+		var best *pooledConn[C]
+		var idle []C
+		live := p.conns[:0]
+		for _, pc := range p.conns {
+			p.retireLocked(pc)
+			if pc.retired && pc.active == 0 {
+				idle = append(idle, pc.c)
+				continue
+			}
+			live = append(live, pc)
+			if pc.retired {
+				continue
+			}
+			open++
+			if p.room(pc) <= 0 {
+				continue
+			}
+			if best == nil || p.room(pc) > p.room(best) {
+				best = pc
+			}
+		}
+		clear(p.conns[len(live):])
+		p.conns = live
+		// Closing expired members can reenter Get. Publish no reservation
+		// until the dial can start, and recheck room after callbacks.
+		if len(idle) == 0 || p.Close == nil {
+			l, r := p.takeLocked(ctx, done, best, open, mode)
+			return l, r, nil
+		}
 		p.mu.Unlock()
-		return nil, nil, errPoolClosed
-	}
-	var best *pooledConn[C]
-	var idle []C
-	live := p.conns[:0]
-	for _, pc := range p.conns {
-		p.retireLocked(pc)
-		if pc.retired && pc.active == 0 {
-			idle = append(idle, pc.c)
-			continue
+		for _, c := range idle {
+			p.Close(c)
 		}
-		live = append(live, pc)
-		if pc.retired || pc.active >= p.maxActive() {
-			continue
-		}
-		if best == nil || p.room(pc) > p.room(best) {
-			best = pc
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
 		}
 	}
-	clear(p.conns[len(live):])
-	p.conns = live
+}
+
+func (p *ConnPool[C]) takeLocked(ctx context.Context, done <-chan struct{}, best *pooledConn[C], open int, mode takeMode) (*Lease[C], *reservation[C]) {
 	var lease *Lease[C]
-	var pd *poolDial
-	if best != nil && (!dial || mode != takeByPolicy) {
+	var r *reservation[C]
+	var start func()
+	// Pending demand counts only for spreading reservations. Policy
+	// accounting and shrink decisions still exclude it.
+	spread := mode == takeByPolicy && p.Policy != nil && p.dueLocked(time.Now(), open+len(p.dials))
+	if best != nil && !spread {
 		best.active++
 		best.total++
 		p.retireLocked(best)
 		lease = p.leaseLocked(best)
 	} else if mode != takeRoomOnly {
-		pd = &poolDial{demand: best == nil}
-		pd.ctx, pd.cancel = context.WithCancel(ctx)
-		p.dials = append(p.dials, pd)
-		p.lastDial = time.Now()
-	}
-	p.unlockReport()
-	if p.Close != nil {
-		for _, c := range idle {
-			p.Close(c)
+		var pd *poolDial[C]
+		if best == nil && !spread {
+			capacity := p.room(&pooledConn[C]{})
+			for _, pending := range p.dials {
+				if pending.demand && len(pending.waiters) < capacity {
+					pd = pending
+					capacity = len(pd.waiters)
+				}
+			}
 		}
+		if pd == nil {
+			if best == nil {
+				// Each reservation withdraws independently, including the first.
+				ctx = context.WithoutCancel(ctx)
+			}
+			dialCtx, cancel := context.WithCancel(ctx)
+			pd = &poolDial[C]{
+				cancel: cancel, demand: best == nil,
+				done: make(chan struct{}), waiters: make(map[*reservation[C]]struct{}),
+			}
+			p.dials = append(p.dials, pd)
+			p.lastDial = time.Now()
+			start = func() { defer cancel(); p.dial(dialCtx, pd) }
+		}
+		r = &reservation[C]{done: done, dial: pd}
+		pd.waiters[r] = struct{}{}
 	}
-	return lease, pd, nil
+	p.unlockChanged()
+	if start != nil {
+		go start()
+	}
+	return lease, r
 }
 
 func (p *ConnPool[C]) room(pc *pooledConn[C]) int {
@@ -340,8 +404,13 @@ func (p *ConnPool[C]) room(pc *pooledConn[C]) int {
 	return r
 }
 
-// retireLocked retires a connection that reached a lifetime limit.
+// retireLocked also observes an end whose callback has not run yet.
 func (p *ConnPool[C]) retireLocked(pc *pooledConn[C]) {
+	select {
+	case <-pc.ended:
+		pc.retired = true
+	default:
+	}
 	if m := p.MaxPipesPerConnectionLifetime; m > 0 && pc.total >= m {
 		pc.retired = true
 	}
@@ -351,7 +420,7 @@ func (p *ConnPool[C]) retireLocked(pc *pooledConn[C]) {
 }
 
 func (p *ConnPool[C]) release(pc *pooledConn[C]) {
-	p.lockConsulted()
+	p.mu.Lock()
 	pc.active--
 	if pc.active == 0 {
 		pc.idle = time.Now()
@@ -363,7 +432,7 @@ func (p *ConnPool[C]) release(pc *pooledConn[C]) {
 			idle = append(idle, x.c)
 		}
 	}
-	p.unlockReport()
+	p.unlockChanged()
 	if p.Close != nil {
 		for _, c := range idle {
 			p.Close(c)
@@ -389,6 +458,9 @@ func (p *ConnPool[C]) RetireConn(c C) {
 
 func (p *ConnPool[C]) retire(pc *pooledConn[C]) {
 	p.mu.Lock()
+	if !pc.retired {
+		p.askSoonLocked()
+	}
 	pc.retired = true
 	done := pc.active == 0
 	if done {
@@ -423,6 +495,9 @@ func (p *ConnPool[C]) drop(pc *pooledConn[C]) bool {
 func (p *ConnPool[C]) Shutdown() {
 	p.mu.Lock()
 	p.closed = true
+	for _, pd := range p.dials {
+		pd.cancel()
+	}
 	if p.recheck != nil {
 		p.recheck.Stop()
 	}
@@ -457,24 +532,16 @@ func keepActive[C comparable](cs []*pooledConn[C]) []*pooledConn[C] {
 // recheckNow asks the policy again when nothing else did within the last
 // decision's Recheck; the decide goroutine applies the answer.
 func (p *ConnPool[C]) recheckNow() {
-	p.lockConsulted()
-	p.unlockReport()
-}
-
-// lockConsulted locks the pool and reports whether the latest decision
-// asks for a new connection now. It never asks the policy: the callers ask
-// by unlocking with unlockReport, after their change to the pool, and the
-// decide goroutine answers meanwhile, so a slow policy delays no Get or
-// Release and a decision reaches the calls after it.
-func (p *ConnPool[C]) lockConsulted() bool {
 	p.mu.Lock()
-	return !p.closed && p.Policy != nil && p.dueLocked(time.Now(), p.openLocked())
+	p.unlockChanged()
 }
 
 // awaitIdleLocked waits until the decide goroutine has ended; under mu,
 // which the wait releases meanwhile.
 func (p *ConnPool[C]) awaitIdleLocked() {
-	p.ended.L = &p.mu
+	if p.ended.L == nil {
+		p.ended.L = &p.mu
+	}
 	for p.asking {
 		p.ended.Wait()
 	}
@@ -508,7 +575,7 @@ func (p *ConnPool[C]) decideLoop() {
 			p.mu.Unlock()
 			return
 		}
-		p.askLocked()
+		err := p.askLocked()
 		var idle []C
 		for _, x := range slices.Backward(p.conns) {
 			p.retireLocked(x)
@@ -516,12 +583,9 @@ func (p *ConnPool[C]) decideLoop() {
 				idle = append(idle, x.c)
 			}
 		}
-		errs := p.rejected
-		p.rejected = nil
-		f, l := p.DecisionRejected, p.Logger
 		p.mu.Unlock()
-		for _, err := range errs {
-			poolhost.ReportRejected(l, f, err)
+		if err != nil {
+			poolhost.ReportRejected(p.Logger, p.DecisionRejected, err)
 		}
 		if p.Close != nil {
 			for _, c := range idle {
@@ -533,12 +597,9 @@ func (p *ConnPool[C]) decideLoop() {
 
 // askLocked asks the policy, outside mu, and applies its decision; on the
 // decide goroutine, under mu.
-func (p *ConnPool[C]) askLocked() time.Time {
+func (p *ConnPool[C]) askLocked() error {
 	p.pending = false
 	now := time.Now()
-	if p.closed {
-		return now
-	}
 	v := &p.view
 	v.Failures, v.Members, v.Dialing = p.failures, v.Members[:0], p.growthDialsLocked()
 	v.SinceLastDial = -1
@@ -549,7 +610,7 @@ func (p *ConnPool[C]) askLocked() time.Time {
 		// A retired connection is reported, not usable, until it closes.
 		p.retireLocked(pc)
 		m := ConnectionMember{FateGroup: pc.fate, Age: now.Sub(pc.born), Pipes: pc.active,
-			Usable: !pc.retired && pc.active < p.maxActive() && p.room(pc) > 0}
+			Usable: !pc.retired && p.room(pc) > 0}
 		m.Idle = p.idleLocked(pc, now)
 		v.Members = append(v.Members, m)
 		if p.Traffic != nil {
@@ -568,9 +629,6 @@ func (p *ConnPool[C]) askLocked() time.Time {
 	p.mu.Lock()
 	if err != nil {
 		p.next = ConnectionDecision{RetireConnections: p.next.RetireConnections[:0]}
-		if p.DecisionRejected != nil || p.Logger != nil {
-			p.rejected = append(p.rejected, err)
-		}
 	}
 	p.dec, p.next = p.next, p.dec
 	if r := p.dec.recheckAfter(); !p.closed {
@@ -588,7 +646,7 @@ func (p *ConnPool[C]) askLocked() time.Time {
 		}
 	}
 	p.trimLocked(now)
-	return now
+	return err
 }
 
 // trimLocked shrinks the pool to the decision's Count, the connections
@@ -605,6 +663,7 @@ func (p *ConnPool[C]) trimLocked(now time.Time) {
 	var live []*pooledConn[C]
 	var ms []poolhost.Member
 	for _, pc := range p.conns {
+		p.retireLocked(pc)
 		if !pc.retired {
 			live = append(live, pc)
 			ms = append(ms, poolhost.Member{Key: pc.fate, Idle: p.idleLocked(pc, now), Pipes: pc.active, Age: now.Sub(pc.born)})
@@ -647,33 +706,13 @@ func (p *ConnPool[C]) growthDialsLocked() int {
 	return n
 }
 
-// openLocked counts the connections not retired, and the growth dials
-// under way; a dial on demand is not counted.
-func (p *ConnPool[C]) openLocked() int {
-	open := p.growthDialsLocked()
-	for _, pc := range p.conns {
-		if !pc.retired {
-			open++
-		}
-	}
-	return open
-}
-
 // dueLocked reports whether the decision asks for another connection now.
 func (p *ConnPool[C]) dueLocked(now time.Time, open int) bool {
 	return open < p.dec.Count && (p.lastDial.IsZero() || now.Sub(p.lastDial) >= p.dec.DialAfter)
 }
 
-// unlockReport asks the policy for a decision on the change just made,
-// unlocks the pool and reports the decisions rejected under the lock to
-// DecisionRejected, else to Logger.
-func (p *ConnPool[C]) unlockReport() {
+// unlockChanged schedules a policy look for the change just made.
+func (p *ConnPool[C]) unlockChanged() {
 	p.askSoonLocked()
-	errs := p.rejected
-	p.rejected = nil
-	f, l := p.DecisionRejected, p.Logger
 	p.mu.Unlock()
-	for _, err := range errs {
-		poolhost.ReportRejected(l, f, err)
-	}
 }

@@ -55,7 +55,7 @@ func TestQUICPoolCredentialFailure(t *testing.T) {
 	defer cancel()
 	cred := &gatedCred{entered: make(chan struct{}), gate: make(chan struct{})}
 	pol := make(fatePolicy, 64)
-	p := NewConnPool(e.ln.Addr().String(), e.cli, nil, cred, carrier.PoolLimits{Policy: pol})
+	p := NewConnPool(e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{Credential: cred}, carrier.PoolLimits{Policy: pol})
 	defer p.Shutdown()
 	first := make(chan error, 1)
 	go func() {

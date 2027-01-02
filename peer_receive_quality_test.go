@@ -9,7 +9,7 @@ import (
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
-func (h firstRTTHost) writeBootstrapPing(t *testing.T) {
+func (h scriptedHost) writeBootstrapPing(t *testing.T) {
 	t.Helper()
 	_, err := lockedResult(h.conn, func() (uint64, error) { return h.conn.s.Ping(nil) })
 	if err != nil {
@@ -31,7 +31,7 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 			c.Scheduling.Liveness.ProbeInterval, c.Scheduling.Liveness.KeepAlivePeriod = -1, -1
 		})
 		base := clk.Now()
-		h := newFirstRTTHost(t, cfg, server)
+		h := newScriptedHost(t, cfg, server)
 		c := h.conn
 		defer c.locked(func() { c.s.EndInternal("fixture complete") })
 		p := h.join(t)
@@ -42,32 +42,23 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 		}
 		bootstrap, _ := c.Pipe(0)
 		h.writeBootstrapPing(t)
-		p0, _ := bootstrap.Stats()
+		p0 := bootstrap.Stats()
 		advance(100 * time.Millisecond)
-		h.receive(t, 0, ack(0, 50_000, p0.BytesSent))
+		h.receive(t, 0, ack(0, 50_000, p0.Send.BytesSent))
 		h.poll(t, p.ID())
-		ps, _ := p.Stats()
-		h.receive(t, p.ID(), ack(p.ID(), 55_000, ps.BytesSent))
+		ps := p.Stats()
+		h.receive(t, p.ID(), ack(p.ID(), 55_000, ps.Send.BytesSent))
 		advance(time.Second)
 		h.receive(t, 0, ack(0, 950_000, 0))
 
-		view := func(id PipeID) AttachmentQuality {
-			t.Helper()
-			v, err := c.Membership().Capacity()
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, m := range v.Members {
-				for _, v := range m.Paths {
-					if v.Pipe == id {
-						return v
-					}
-				}
-			}
-			t.Fatalf("missing path %v", id)
-			return AttachmentQuality{}
+		// Readings are evidence only under a controller. This one decides
+		// nothing, so the session must not run it.
+		sc := &SessionControl{c: c, ctl: &SessionController{cache: testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain})}}
+		controlled := func() func() {
+			c.peek(func() { c.control = sc })
+			return func() { c.peek(func() { c.control = nil }) }
 		}
-
+		view := func(id PipeID) PipeStats { t.Helper(); defer controlled()(); return pipeStatsOf(t, c, id) }
 		write := func(on PipeID, seq, stamp, delivered uint64, loss bool) {
 			entry := wire.AppendQualityEntry(nil, wire.QualityEntry{PipeID: uint64(p.ID()), Interval: 250_000,
 				Delay: 50_000, Delivered: delivered, Load: 4})
@@ -81,46 +72,51 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 		}
 		advance(2 * time.Second)
 		write(0, 2, 1_950_000, 30_000, true)
-		got := view(p.ID()).Receive
-		shared := view(q.ID()).Receive
-		if d := got.Delivery; d == nil || d.Source != QualityPeer || got.DeliveredBytes != 30_000 ||
-			d.Value != 120_000 || d.Interval != 250*time.Millisecond || !d.At.Equal(base.Add(1900*time.Millisecond)) {
-			t.Fatalf("receive delivery = %+v", got)
+		delivery := func(id PipeID) Reading[uint64] {
+			t.Helper()
+			defer controlled()()
+			return pipeStatsOf(t, c, id).Receive.PeerThroughput
 		}
-		if got.LoadMeasurement == nil || got.LoadMeasurement.Source != QualityPeer || got.Load != LoadBacklogged {
-			t.Fatalf("receive load = %+v", got)
+		got, shared := view(p.ID()).Receive, view(q.ID()).Receive
+		rate := delivery(p.ID())
+		if v, ok := rate.Get(); !ok || v != 120_000 ||
+			rate.Interval() != 250*time.Millisecond || !rate.At().Equal(base.Add(1900*time.Millisecond)) {
+			t.Fatalf("peer delivery = %+v", rate)
 		}
-		if got.PhysicalLoss == nil || shared.PhysicalLoss == nil || got.PhysicalLoss.EvidenceSource != QualityPeer ||
-			got.PhysicalLoss.CarrierID != shared.PhysicalLoss.CarrierID {
-			t.Fatalf("physical loss scope = %+v, %+v", got.PhysicalLoss, shared.PhysicalLoss)
+		if limit, ok := got.PeerLimit.Get(); !ok || limit != SendLimitNone {
+			t.Fatalf("peer limit = %+v", got.PeerLimit)
 		}
-		if rtt := view(0).Receive.RTT; rtt == nil || rtt.Source != QualityLocal || rtt.Value != 100*time.Millisecond {
-			t.Fatalf("receive RTT = %+v", rtt)
+		if !got.Loss.has || got.Loss.value.CarrierID != shared.Loss.value.CarrierID {
+			t.Fatalf("physical loss scope = %+v, %+v", got.Loss, shared.Loss)
 		}
-		timing := view(0).Receive.QueueDelay
-		if timing == nil || timing.Source != QualityLocal || timing.Value != 0 {
+		timing := view(0).Receive.ExtraDelay
+		if d, ok := timing.Get(); !ok || d != 0 {
 			t.Fatalf("receive queue delay = %+v", timing)
 		}
-		sc := &SessionControl{c: c}
+		timed, ok := timing.Reference()
+		reported, found := rate.Reference()
+		if !ok || !found {
+			t.Fatal("readings without references")
+		}
 		replace := func(ref QualityReference, accept bool) error {
 			return lockedError(c, func() error {
 				return sc.checkQualityLocked(SessionTarget{Replace: []ReplaceIntent{{
-					Members: []MemberID{ref.member}, Observations: []QualityReference{ref},
+					Members: []MemberID{ref.binding.member}, Observations: []QualityReference{ref},
 				}}}, accept)
 			})
 		}
 		advance(3 * time.Second)
 		h.receive(t, q.ID(), ack(0, 2_900_000, 0))
 		write(q.ID(), 1, 2_950_000, 1, false)
-		if d := view(p.ID()).Receive; d.DeliveredBytes != 30_000 {
+		if d := delivery(p.ID()); d.value != 120_000 {
 			t.Fatalf("stale report changed delivery: %+v", d)
 		}
 		advance(4 * time.Second)
 		write(0, 3, 1_000_000, 29_000, false) // ACK Time jumps backward on the carrier.
-		if err := replace(timing.Reference, true); !errors.Is(err, ErrStaleDecision) {
+		if err := replace(timed, true); !errors.Is(err, ErrStaleDecision) {
 			t.Fatalf("timing reference survived reset: %v", err)
 		}
-		if err := replace(got.Delivery.Reference, true); err != nil {
+		if err := replace(reported, true); err != nil {
 			t.Fatalf("new report invalidated earlier delivery reference: %v", err)
 		}
 		if err := p.Abort(); err != nil {
@@ -128,8 +124,8 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 		}
 		h.receive(t, 0, wire.AppendPipeAbandon(nil, uint64(p.ID()), wire.PipeFailed))
 		h.poll(t, 0)
-		p0, _ = bootstrap.Stats()
-		h.receive(t, 0, ack(0, 1_000_001, p0.BytesSent))
+		p0 = bootstrap.Stats()
+		h.receive(t, 0, ack(0, 1_000_001, p0.Send.BytesSent))
 		if _, ok := c.Pipe(p.ID()); ok {
 			t.Fatal("old attachment still indexed")
 		}
@@ -137,13 +133,13 @@ func TestPeerReceiveQualityProjectionsAndReplaceReferences(t *testing.T) {
 		// A new target may not cite the retired attachment; an installed
 		// intent whose member is gone is settled (abandoned) and its
 		// evidence no longer checked.
-		if err := replace(got.Delivery.Reference, true); !errors.Is(err, ErrStaleDecision) {
+		if err := replace(reported, true); !errors.Is(err, ErrStaleDecision) {
 			t.Fatalf("retired attachment reference accepted for a new target: %v", err)
 		}
-		if err := replace(got.Delivery.Reference, false); err != nil {
+		if err := replace(reported, false); err != nil {
 			t.Fatalf("a settled intent's evidence was checked: %v", err)
 		}
-		if d := view(newPipe.ID()).Receive.Delivery; d != nil {
+		if d := delivery(newPipe.ID()); d.has {
 			t.Fatalf("replacement inherited delivery: %+v", d)
 		}
 	})
@@ -160,38 +156,26 @@ func TestPeerReceiveQualityWithoutACKIsProjected(t *testing.T) {
 			c.Scheduling.Liveness.ProbeInterval, c.Scheduling.Liveness.KeepAlivePeriod = -1, -1
 		})
 		base := clk.Now()
-		h := newFirstRTTHost(t, cfg, server)
+		h := newScriptedHost(t, cfg, server)
 		c := h.conn
 		defer c.locked(func() { c.s.EndInternal("fixture complete") })
 		p := h.join(t)
 		bootstrap, _ := c.Pipe(0)
 		h.writeBootstrapPing(t)
-		p0, _ := bootstrap.Stats()
+		p0 := bootstrap.Stats()
 		clk.AdvanceTo(base.Add(100 * time.Millisecond))
 		h.receive(t, 0, wire.AppendAckEntry(wire.AppendPipeAckHeader(nil, true, 50_000, 1),
-			wire.AckEntry{Position: p0.BytesSent}))
+			wire.AckEntry{Position: p0.Send.BytesSent}))
 		clk.AdvanceTo(base.Add(2 * time.Second))
 		msg := wire.AppendPipeQuality(nil, 1, 1, wire.AppendQualityEntry(nil, wire.QualityEntry{PipeID: uint64(p.ID()),
 			Interval: 250_000, Delay: 50_000, Delivered: 30_000, Load: 4}), 0, nil)
 		msg = wire.AppendMaxData(msg, 1<<40)
 		h.receive(t, 0, msg)
-		v, err := c.Membership().Capacity()
-		if err != nil {
-			t.Fatal(err)
+		if got := pipeStatsOf(t, c, p.ID()).Receive.PeerThroughput; got.value != 120_000 {
+			t.Fatalf("peer delivery = %+v", got)
 		}
-		for _, m := range v.Members {
-			for _, path := range m.Paths {
-				if path.Pipe != p.ID() {
-					continue
-				}
-				got := path.Receive
-				if d := got.Delivery; d == nil || d.Source != QualityPeer || got.DeliveredBytes != 30_000 ||
-					d.Value != 120_000 || got.Load != LoadBacklogged {
-					t.Fatalf("receive quality = %+v", got)
-				}
-				return
-			}
+		if limit, _ := pipeStatsOf(t, c, p.ID()).Receive.PeerLimit.Get(); limit != SendLimitNone {
+			t.Fatalf("peer limit = %v", limit)
 		}
-		t.Fatal("missing path")
 	})
 }

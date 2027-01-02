@@ -74,7 +74,7 @@ func (m *MemoryBudget) OnPressure(fn func(PressureEvent)) {
 // Registration can fail with ErrMemoryBudget before installing the observer.
 func (l *Listener) SubscribePressure(fn func(PressureEvent)) (func(), error) {
 	if fn == nil {
-		return nil, ErrInvalidConfig
+		return nil, configError("SubscribePressure needs a function")
 	}
 	if !l.ok() {
 		return nil, net.ErrClosed

@@ -8,8 +8,8 @@ import (
 )
 
 // TestRecoveryCadenceCapAndIsolation locks the recovery cadence nps relies
-// on: full-jitter doubling from 1 s capped at 60 s, independent of score
-// cooling, and never carried by Export/Import (audit item 2).
+// on: waits of half the time since the first failure between 1 s and 60 s,
+// independent of score cooling, and never carried by Export/Import (audit item 2).
 func TestRecoveryCadenceCapAndIsolation(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1800000000, 0))
 	samples := make(chan float64, 16)
@@ -17,15 +17,23 @@ func TestRecoveryCadenceCapAndIsolation(t *testing.T) {
 		samples <- 1
 	}
 	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clk), RecoverySamples: samples})
-	key := CarrierCacheKey{Key: "key", Kind: CarrierRaw}
+	key := CarrierCacheKey{Key: "key", Kind: CarrierByteStream}
 	if err := cache.update(key, CacheUsable, CarrierObservation{}); err != nil {
 		t.Fatal(err)
 	}
 	demand := &Conn{}
 	cache.setRecoveryDemand(demand, key, true)
-	s := time.Second
-	want := []time.Duration{s, 2 * s, 4 * s, 8 * s, 16 * s, 32 * s, 60 * s, 60 * s}
-	for i, w := range want {
+	s, first := time.Second, clk.Now()
+	for i, tc := range []struct{ at, took, want time.Duration }{
+		{at: 0, want: s}, // the minimum
+		{at: 2 * s, want: s},
+		{at: 8 * s, want: 4 * s},
+		{at: 14 * s, took: 2 * s, want: 5 * s}, // the attempt is part of the distance
+		{at: 30 * s, took: 15 * s, want: s},
+		{at: 100 * s, want: 50 * s},
+		{at: 600 * s, want: 60 * s}, // the maximum
+	} {
+		clk.AdvanceTo(first.Add(tc.at))
 		if i == 3 {
 			before := cache.Score(key.Key, key.Kind, "").Recovery
 			for range 3 {
@@ -40,10 +48,10 @@ func TestRecoveryCadenceCapAndIsolation(t *testing.T) {
 				t.Fatalf("score cooling moved the recovery cadence: %+v, was %+v", got.Recovery, before)
 			}
 		}
-		cache.advanceRecovery(key, nil)
+		cache.advanceRecovery(key, clk.Now().Add(-tc.took), nil)
 		r := cache.Score(key.Key, key.Kind, "").Recovery
-		if r.Nominal != w || r.Sampled != w || !r.RetryAt.Equal(clk.Now().Add(r.Sampled)) || r.Advances != uint64(i+1) {
-			t.Fatalf("failure %d: %+v, want nominal %v", i+1, r, w)
+		if r.Nominal != tc.want || r.Sampled != tc.want || !r.RetryAt.Equal(clk.Now().Add(r.Sampled)) || r.Advances != uint64(i+1) {
+			t.Fatalf("failure %d: %+v, want nominal %v", i+1, r, tc.want)
 		}
 	}
 	data, err := cache.Export()

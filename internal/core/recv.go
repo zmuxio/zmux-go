@@ -223,8 +223,6 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 	if s.feat.Multipath {
 		s.countDuplicate(r, off, end)
 	}
-	raised := end > r.highest
-	var fresh uint64
 	effect := end > r.highest || f.Fin && !r.finKnown
 	r.highest = max64(r.highest, end)
 	if f.Fin && !r.finKnown {
@@ -246,6 +244,7 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 		}
 		if pre.HasPriority && st.hasS && st.bidi {
 			st.urgency, st.incr = pre.Urgency, pre.Incr
+			s.datagramPriority(st)
 		}
 		if e := s.checkPreambleReset(st); e != nil {
 			return false, e
@@ -258,7 +257,6 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 		newPre := uint64(pre.Size) - r.arrived.covered(0, uint64(pre.Size))
 		r.arrived.add(0, uint64(pre.Size), &s.conn.rx)
 		s.releaseUnbuffered(newPre)
-		fresh += newPre
 		r.readOff = max64(r.readOff, r.preSize)
 		payload = payload.Slice(pre.Size, payload.Len())
 		off = uint64(pre.Size)
@@ -277,7 +275,6 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 		}
 		if lo < hi {
 			nb := r.arrived.add(lo, hi, &s.conn.rx)
-			fresh += nb
 			if nb > 0 {
 				effect = true
 			}
@@ -307,7 +304,6 @@ func (s *Session) onStream(f *wire.Frame, payload Input) (bool, *wire.Error) {
 	if s.conn.rx.refused {
 		return false, wire.NewError(wire.ExcessiveLoad, "receive backing budget exhausted")
 	}
-	s.tuneData(st, fresh, raised, end > top)
 	if f.Fin && !r.preDone && s.feat.Preamble && !st.local && end == 0 && !r.stopped {
 		return false, wire.NewError(wire.ProtocolViolation, "opener's sending part has final size 0", "stream", st.id)
 	}
@@ -494,8 +490,8 @@ func (s *Session) consume(st *Stream, dst []byte, limit int, loan bool, splice *
 		s.stats.AppBytesRead += uint64(n)
 		st.cnt.appRead += uint64(n)
 		s.bufSub(uint64(n))
+		s.tuneRead(st, uint64(n))
 		s.streamCreditChanged(st)
-		s.tuneConsume()
 		if r.drainWait {
 			s.drainRead(st, true)
 		}
@@ -661,8 +657,8 @@ func (s *Session) maybeDiscard(st *Stream) {
 	if st.ctl&ctlStop != 0 && st.ext.stopCode == wire.CodePacketError {
 		return
 	}
+	s.clearStreamTrial(st)
 	st.discarded = true
-	s.dropTuner(&st.rcv)
 	st.releaseIndex()
 	st.cnt.received = st.receivedBytes()
 	st.rcv.arrived.freeIndex()
@@ -753,18 +749,17 @@ func (s *Session) failAllStreams() {
 
 // releaseAll drops every buffer of the session (CLOSED).
 func (s *Session) releaseAll() {
-	s.conn.tune = nil
 	s.closePacketQueues()
 	s.closeDatagramSends()
 	s.closeDatagramReceives()
 	// Each stream leaves the scheduler and the control list through their
 	// own exits, so its links never claim a membership the lists dropped.
 	drop := func(st *Stream) {
+		s.clearStreamTrial(st)
 		st.discarded = true
 		st.rcv.drainWait = false
 		st.notifyDirections(false, false)
 		s.endStreamDgrams(st)
-		s.dropTuner(&st.rcv)
 		if st.hasR {
 			st.cnt.received = st.receivedBytes()
 			st.rcv.arrived.freeIndex()
@@ -772,6 +767,9 @@ func (s *Session) releaseAll() {
 		}
 		if st.hasS {
 			st.snd.wwait, st.snd.pending = false, 0
+			if m := st.snd.mps; m != nil && m.firstCopy != nil {
+				s.refreshCopies(m, 0, st.snd.q.end, true)
+			}
 			st.snd.q.drop()
 		}
 		st.releaseIndex()
@@ -791,7 +789,11 @@ func (s *Session) releaseAll() {
 		drop(st)
 	}
 	s.conn.buffered = 0
+	if s.ack != nil {
+		s.ack.pending, s.ack.spare = nil, nil
+	}
 	if s.mp != nil {
+		s.mp.backupAck = nil
 		s.mp.gaps = gapCharges{}
 		s.mp.retained, s.mp.gap, s.mp.preFlight = 0, 0, 0
 	}

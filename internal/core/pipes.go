@@ -70,7 +70,7 @@ type CarrierInfo struct {
 // calls the host's channel, and decides where a DATAGRAM frame goes from
 // the last reading.
 type ChannelUse struct {
-	Limit int    // structural limit including the Pipe Stream ID; 0: absent, negative: pending
+	Limit int    // structural limit including the Pipe Stream ID; 0: absent, -1: pending, -2: unknown
 	Room  int    // the largest channel datagram, Pipe Stream ID included; 0: none now
 	ID    uint64 // the Pipe Stream ID that starts the pipe's channel datagrams
 	HasID bool   // false where the channel names the pipe itself
@@ -91,11 +91,14 @@ type Pipe struct {
 	handshakeOut       uint64 // proved handshake bytes before the first shaping instance
 	member             *Member
 	datagramFeedback   *datagramFeedback
-	datagramCopies     []datagramCopy
+	datagramCopies     fifo[datagramCopy]
+	datagramCopyCoDel  codel
 	datagramCopyExpiry *Deadline[datagramExpiry]
-	datagramRecords    int     // flow heads registered on this record writer
-	creditHeld         int     // bound streams awaiting credit (holdCredit)
-	conn               any     // carrier connection of lane 0 (lanes)
+	datagramRecords    int               // flow heads registered on this record writer
+	datagramReady      [2]*datagramReady // and all heads by consumer: records, channel
+	creditHeld         int               // bound streams awaiting credit (holdCredit)
+	conn               any               // carrier connection of lane 0 (lanes)
+	single             *pathState
 	mp                 *attach // multipath side storage; nil outside multipath
 	in                 *inDir
 	out                *outDir
@@ -103,14 +106,25 @@ type Pipe struct {
 	// chSig wakes the sender of the carrier's datagram channel.
 	chSig     *Signal
 	chUse     ChannelUse // the channel's last reading (PollChannel)
+	chRoom    int        // its last room above zero
 	chBinding datagramChannelBinding
 	id        uint64
-	// lastTraffic is when a record with a traffic frame
-	// was last produced or completely received on the pipe.
-	lastTraffic Time
+	// When a record with a traffic frame was last produced and last completely
+	// received on the pipe.
+	trafficOut, trafficIn Time
 	// carrier is the carrier's kind, opaque to the core: what the shaper
 	// factory, pipe events and statistics report (SetPipeKind).
 	carrier uint8
+	// changes counts the changes of the network path under the pipe
+	// (pathChanged); changedAt is the last one.
+	changes   uint64
+	changedAt Time
+	least     leastRTT
+	lossKnown bool // the host measured the carrier's loss
+	noted     bool // in sessQuality.measured
+	cleared   bool // measurements reported to the host were dropped
+	// Datagram payload dispatched and received on the pipe, copies included.
+	datagramBytesSent, datagramBytesReceived uint64
 }
 
 func (p *Pipe) shapeCounters() *pipeShapeCounters {
@@ -120,31 +134,12 @@ func (p *Pipe) shapeCounters() *pipeShapeCounters {
 	return p.pipeShapeCounters
 }
 
-// sinceTraffic is the time since a record with a traffic frame was sent
-// or completely received on p, or since p became live.
-func (s *Session) sinceTraffic(p *Pipe) Duration {
-	t := maxT(p.lastTraffic, s.start)
-	if p.mp != nil {
-		t = maxT(t, p.mp.liveAt)
-	}
-	return s.now.Sub(t)
-}
+func (p *Pipe) lastTraffic() Time { return maxT(p.trafficOut, p.trafficIn) }
 
 // ID returns the pipe ID.
 func (p *Pipe) ID() uint64 { return p.id }
 
-// The multipath distinctions of a pipe's estimates and states, in one
-// place: outside multipath (p.mp == nil) the outbound direction owns the
-// RTT estimate and every pipe is live and never retired.
-
-// rtt is p's RTT estimator: the attachment's under multipath (seeded with
-// the initial RTT), otherwise the outbound direction's (p.out set).
-func (p *Pipe) rtt() *rttEst {
-	if p.mp != nil {
-		return &p.mp.rtt
-	}
-	return &p.out.snd.rtt
-}
+func (p *Pipe) rtt() *rttEst { return &p.path().rtt }
 
 // srtt is p's smoothed RTT and whether it is known: always under
 // multipath (seeded), after a sample otherwise.
@@ -154,8 +149,11 @@ func (p *Pipe) srtt() (Duration, bool) {
 }
 
 // sampleOK reports whether the acknowledgement of bytes sent at t gives
-// estimate samples.
-func (p *Pipe) sampleOK(t Time) bool { return p.mp == nil || p.mp.sampleOK(t) }
+// estimate samples. Bytes sent before a path change measure the old path:
+// pathChanged marks those of the same moment.
+func (p *Pipe) sampleOK(t Time) bool {
+	return (p.changes == 0 || t >= p.changedAt) && (p.mp == nil || p.mp.sampleOK(t))
+}
 
 // liveOut reports whether p's outbound state lets it carry frames.
 func (p *Pipe) liveOut() bool { return p.mp == nil || p.mp.liveOut() }
@@ -164,17 +162,17 @@ func (p *Pipe) liveOut() bool { return p.mp == nil || p.mp.liveOut() }
 func (p *Pipe) retired() bool { return p.mp != nil && p.mp.retired }
 
 type inDir struct {
-	carrierMin Duration
-	lanes      []*inLane
+	lanes []*inLane
 	// The last PIPE_ACK sent (acked: one was), for the
 	// immediate acknowledgement of an ack-eliciting record after
 	// zmux_max_ack_delay without one.
-	quality       *peerQualityReceive
-	elicit        uint64 // ack-eliciting record bytes since the last snapshot
-	ackedAt       Time
-	hasCarrierMin bool
-	acked         bool
-	ended         bool
+	quality *peerQualityReceive
+	q       *pipeQuality // of a pipe without an outbound direction (Pipe.notice)
+	arrival arrivalWindow
+	elicit  uint64 // ack-eliciting record bytes since the last snapshot
+	ackedAt Time
+	acked   bool
+	ended   bool
 	// ccRead: the peer's CONNECTION_CLOSE was read on lane 0 (the peer sends
 	// nothing after it); closed: the pipe's carrier was closed on that
 	// account.
@@ -194,10 +192,11 @@ func (c CarrierInfo) inbound() inboundInfo {
 }
 
 type inLane struct {
-	info inboundInfo
-	lane uint64
-	pos  uint64
-	recs uint64
+	partial int // retained byte-framed suffix already seen on this lane
+	info    inboundInfo
+	lane    uint64
+	pos     uint64
+	recs    uint64
 	// Acknowledgement generation.
 	timing     *ackTiming
 	reported   uint64 // position last reported
@@ -216,13 +215,23 @@ type outDir struct {
 	tierWaiters []*outLane
 	tookAt      Time // when a lane's carrier last took bytes
 	q           *pipeQuality
-	snd         pipeSend
-	records     uint64 // records written
-	failed      bool
-	backlog     bool // the carrier reports its unsent bytes (SetCarrierUnsent)
+	// delivered is the last closed delivery window, current until
+	// deliveredUntil; ackedAt is when the
+	// acknowledged position last grew, without multipath.
+	delivered               MeasuredDelivery
+	deliveredUntil, ackedAt Time
+	ratedAt, ratedUntil     Time // of the last rate given to the candidate cache
+	carriedAt               Time // when stream data was last acknowledged
+	snd                     pipeSend
+	records                 uint64 // records written
+	failed                  bool
+	backlog                 bool // unsent counts cover all sending lanes
 }
 
 type outLane struct {
+	// Offset of this lane relative to the common propagation clock.
+	offset           Duration
+	offsetV          validity
 	frozen           *frozenWrites
 	lane             uint64
 	pos              uint64 // bytes produced for the carrier (sender's position)
@@ -231,7 +240,7 @@ type outLane struct {
 	info             CarrierInfo
 	handed           uint64 // bytes of the batch being written: produced, not yet taken by the carrier
 	unsent           uint64 // the carrier's own unsent count, as the adapter last reported it
-	stallAt          Time
+	stallAt          Time   // write or continuous refusal with work, Never while idle
 	tierWaitOwner    *Pipe
 	tierWaitOn       *Pipe
 	tierWaitIndex    int
@@ -241,6 +250,7 @@ type outLane struct {
 	shut             bool
 	streamWrite      bool          // current carrier batch contains STREAM data or FIN
 	writing          bool          // a write call is in progress (since stallAt)
+	gate             laneGate      // what the shaping gate does to the lane's data
 	placementWaiting bool          // a different writer placed work here while this batch was in flight
 	log              historyLog    // multipath retention
 	segs             fifo[sendSeg] // unacknowledged bytes in send order
@@ -251,13 +261,11 @@ type outLane struct {
 	boundSt          []laneBind     // stream directions bound to the lane, with their ends
 	sig              *WriteSignal   // wakes the lane's writer (lanes above 0; lane 0 uses the pipe's)
 	unsentKnown      bool           // the adapter reports an unsent count for the lane
-	notWritable      bool           // SetWritable reported the carrier accepts no bytes (since stallAt)
-	waiting          bool           // was refused data for its turn
+	notWritable      bool           // SetWritable reported the carrier accepts no bytes
 	laneFirst        bool           // the PIPE_LANE record is still to be written
 	confirmed        bool
 	refused          bool
-	served           bool // took a data batch this round
-	prefixCount      int  // retained originals eligible for prefix repair
+	prefixCount      int // retained originals eligible for prefix repair
 }
 
 // AttachBootstrap attaches pipe 0 (both directions) and returns it. The
@@ -268,7 +276,8 @@ func (s *Session) AttachBootstrap(in, out CarrierInfo, writer *WriteSignal) *Pip
 }
 
 func (s *Session) attachBootstrap(in, out CarrierInfo, writer *WriteSignal) *Pipe {
-	p := &Pipe{id: 0}
+	p := &Pipe{id: 0, single: s.tn.before}
+	s.tn.before = nil
 	s.stats.PipesAdded++
 	p.in = &inDir{lanes: []*inLane{{info: in.inbound(), expectTP: true}}}
 	p.out = s.newOut(p, nil, out, writer)
@@ -380,9 +389,12 @@ func (s *Session) SetWritable(pipe, lane uint64, writable bool, now Time) {
 		return
 	}
 	ol.notWritable = !writable
+	if p.mp != nil {
+		s.pickChanged()
+	}
 	if ps := p.sh; ps != nil {
 		if writable {
-			ps.resumeRecordWait(ol)
+			ps.laneReady(ol)
 		} else {
 			ps.laneBlocked(ol)
 		}
@@ -401,12 +413,14 @@ func (s *Session) SetWritable(pipe, lane uint64, writable bool, now Time) {
 	}
 	s.wakePrefix()
 	if writable {
-		p.out.tookAt = now
+		if ol.inSendOrder() {
+			p.out.tookAt = now
+		}
 	} else if !ol.writing {
-		ol.stallAt = now
+		ol.stallAt = Never
 	}
 	if s.ack != nil {
-		e := &p.out.snd.re
+		e := &p.path().re
 		e.blockedNow = !writable
 		if !writable && s.dataPendingOn(p, ol) {
 			e.blocked()
@@ -421,7 +435,7 @@ func (s *Session) SetWritable(pipe, lane uint64, writable bool, now Time) {
 	if s.mp != nil && s.sched.mask != 0 {
 		// Writability of this path changes which other tiers can send.
 		s.wakeAllWriters()
-	} else if writable {
+	} else if writable || p.out.lo != nil && s.sched.mask != 0 {
 		s.wakePipe(p)
 	}
 	s.routeDatagrams()

@@ -35,7 +35,7 @@ func TestGrowthFullBudget(t *testing.T) {
 			t.Fatal("last quote", s.connAllowance())
 		}
 		if grow {
-			s.growConnWindow(window, nil)
+			s.growConnWindow(window)
 			publishReceiveCredit(s)
 		}
 		if s.conn.adv != window || b.room() != receiveCreditCost*m+1 {
@@ -46,7 +46,7 @@ func TestGrowthFullBudget(t *testing.T) {
 		for i := range rounds {
 			s.SetNow(Time(Duration(i+1) * 100 * Millisecond))
 			if grow {
-				s.growConnWindow(window+1, nil)
+				s.growConnWindow(window + 1)
 				if s.conn.win != window || s.connAllowance() != window {
 					t.Fatal("extra position", i)
 				}
@@ -201,7 +201,7 @@ func TestGrowthRevalidatePredicate(t *testing.T) {
 	cfg.Budget = b
 	s := admitBudgetSession(t, cfg)
 	before := s.conn.win
-	s.growConnWindow(before+1, nil)
+	s.growConnWindow(before + 1)
 	w, _, ok := s.WindowProposal()
 	b.SetLimit(b.Used() + receiveCreditCost*cfg.Local.MaxRecordSize + 2)
 	if !ok {

@@ -2,7 +2,6 @@ package zmux
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -15,11 +14,18 @@ import (
 type CapacityLimits struct {
 	// JoinHeadroom defaults to eight. An explicit zero disables headroom.
 	JoinHeadroom *int
-	// SteadyAttachments defaults to one. Multipath is offered above one.
+	// SteadyAttachments defaults to one. Multipath is offered above one,
+	// so start with at least two to add pipes later. Raising it makes room
+	// for more pipes; the application dials and adds them.
 	SteadyAttachments int
-	// LocalCarriers defaults to twice the initial attachment envelope.
+	// LocalCarriers defaults to twice the attachment limit, or twice
+	// the unretired attachments of both ends while they exceed it. A value
+	// set here stays as it is when SteadyAttachments changes.
 	LocalCarriers int
-	// PendingPeerJoins defaults to four.
+	// PendingPeerJoins bounds the peer's Joins that wait for confirmation,
+	// and the AuthorizeJoin calls in progress; a further Join waits for a
+	// call to end within its join timeout. It defaults to
+	// SteadyAttachments + JoinHeadroom, at least four.
 	PendingPeerJoins int
 }
 
@@ -42,10 +48,10 @@ func (l CapacityLimits) resolve() (core.CapacityLimits, error) {
 
 func (l CapacityLimits) invalidLimit(r core.CapacityLimits) error {
 	switch {
-	case l.SteadyAttachments < 0 || l.SteadyAttachments > core.MaxAttachmentEnvelope:
-		return configRange("SteadyAttachments", l.SteadyAttachments, 0, core.MaxAttachmentEnvelope)
-	case r.JoinHeadroom < 0 || r.JoinHeadroom > core.MaxAttachmentEnvelope-r.SteadyAttachments:
-		return configRange("JoinHeadroom", r.JoinHeadroom, 0, core.MaxAttachmentEnvelope-r.SteadyAttachments)
+	case l.SteadyAttachments < 0 || l.SteadyAttachments > core.MaxAttachmentLimit:
+		return configRange("SteadyAttachments", l.SteadyAttachments, core.MaxAttachmentLimit)
+	case r.JoinHeadroom < 0 || r.JoinHeadroom > core.MaxAttachmentLimit-r.SteadyAttachments:
+		return configRange("JoinHeadroom", r.JoinHeadroom, core.MaxAttachmentLimit-r.SteadyAttachments)
 	case l.LocalCarriers < 0:
 		return configNonnegative("LocalCarriers", l.LocalCarriers)
 	default:
@@ -119,10 +125,6 @@ func (view Membership) SetSessionPolicy(policy SessionPolicy) error {
 		}
 		c.s.SetNow(c.clk.now())
 		if err := c.s.SetSessionPolicy(next, policy.RevokeJoinAuthorization); err != nil {
-			if errors.Is(err, core.ErrInvalid) {
-				_, _, _, envelope := c.s.ProtocolCapacity()
-				return configRange("SessionPolicy.Limits.SteadyAttachments + SessionPolicy.Limits.JoinHeadroom", next.Limits.Envelope(), 1, envelope)
-			}
 			return apiErr(err)
 		}
 		c.authorizeJoin = policy.AuthorizeJoin

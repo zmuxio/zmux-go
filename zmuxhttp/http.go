@@ -74,23 +74,18 @@ type Streaming struct {
 // is consulted for every hop); a redirect it refuses fails the pipe with
 // a *RedirectError. The request is repeated whole at the new URL,
 // with a fresh credential and every uplink byte written so far: until the
-// first response that is not a redirect, the uplink is kept (and, past
-// 64 KiB, held back), so that no byte is lost or sent twice.
+// first response that is not a redirect, the uplink is retained up to
+// 64 KiB. Later redirects are refused.
 //
 // Credential, when set, is presented for the server's admission: its Prefix
 // starts the request body, and a GET, which has none, carries its Header
 // form. The connection under Client is not known when the request is
 // built, so a credential bound to TLS (admit.PrefixAuth.BindTLS) is an error.
 func (s Streaming) Dial(ctx context.Context, dir zmux.Direction) (zmux.PipeIO, error) {
-	return dialStreaming(ctx, s.Client, s.URL, nil, s.Header, dir, s.Credential)
+	return dialStreaming(ctx, s.Client, s.URL, s.Header, dir, s.Credential)
 }
 
-// dialStreaming is Streaming.Dial; with t, the carrier starts at t's URL and records
-// in t the URL redirects led it to.
-func dialStreaming(ctx context.Context, client *http.Client, rawURL string, t *Target, h http.Header, dir zmux.Direction, cred zmux.CarrierCredential) (zmux.PipeIO, error) {
-	if t != nil {
-		rawURL = t.URL()
-	}
+func dialStreaming(ctx context.Context, client *http.Client, rawURL string, h http.Header, dir zmux.Direction, cred zmux.CarrierCredential) (zmux.PipeIO, error) {
 	nc := noRedirectClient(client)
 	// ctx bounds the setting up of the carrier only: once the request is
 	// under way (the transport reads its body, or its response arrived)
@@ -195,7 +190,7 @@ func dialStreaming(ctx context.Context, client *http.Client, rawURL string, t *T
 		return zmux.PipeIO{}, err
 	}
 	labels.Go(ctx, "http-pipe", func() {
-		resp, final, err := doHTTP(ctx, client, nc, rawURL, func(u *url.URL) (*http.Request, error) {
+		resp, _, err := doHTTP(ctx, client, nc, rawURL, func(u *url.URL) (*http.Request, error) {
 			if first != nil {
 				r := first
 				first = nil
@@ -206,9 +201,6 @@ func dialStreaming(ctx context.Context, client *http.Client, rawURL string, t *T
 		if call.err = httpCarrierErr(resp, err); call.err == nil {
 			call.up()
 			call.resp = resp
-			if t != nil {
-				t.Redirected(final.String())
-			}
 		}
 		stop() // settled either way: ctx holds nothing of the carrier now
 		if s != nil {
@@ -586,15 +578,11 @@ func (s Split) Dial(ctx context.Context) (zmux.PipeIO, error) {
 	if err := s.Validate(); err != nil {
 		return zmux.PipeIO{}, err
 	}
-	return dialSplit(ctx, s.Client, s.URL, nil, s.Header, s.Credential, s.pairField())
+	return dialSplit(ctx, s.Client, s.URL, s.Header, s.Credential, s.pairField())
 }
 
 // dialSplit is Split.Dial; pair is the canonical pairing field.
-func dialSplit(ctx context.Context, client *http.Client, url string, t *Target, h http.Header, cred zmux.CarrierCredential, pair string) (zmux.PipeIO, error) {
-	if t != nil {
-		// Both requests start where the last carrier ended up.
-		url = t.URL()
-	}
+func dialSplit(ctx context.Context, client *http.Client, url string, h http.Header, cred zmux.CarrierCredential, pair string) (zmux.PipeIO, error) {
 	var tok [16]byte
 	if _, err := rand.Read(tok[:]); err != nil {
 		return zmux.PipeIO{}, err
@@ -604,11 +592,11 @@ func dialSplit(ctx context.Context, client *http.Client, url string, t *Target, 
 		hh = http.Header{}
 	}
 	hh.Set(pair, base64.RawURLEncoding.EncodeToString(tok[:]))
-	up, err := dialStreaming(ctx, client, url, t, hh, zmux.DirectionSendOnly, cred)
+	up, err := dialStreaming(ctx, client, url, hh, zmux.DirectionSendOnly, cred)
 	if err != nil {
 		return zmux.PipeIO{}, err
 	}
-	down, err := dialStreaming(ctx, client, url, t, hh, zmux.DirectionReceiveOnly, cred)
+	down, err := dialStreaming(ctx, client, url, hh, zmux.DirectionReceiveOnly, cred)
 	if err != nil {
 		up.W.(*httpReqWriter).Abort(err) // cancel the uplink's request: the server must not hold its half
 		return zmux.PipeIO{}, err
@@ -618,9 +606,23 @@ func dialSplit(ctx context.Context, client *http.Client, url string, t *Target, 
 	uw, dr := up.W.(*httpReqWriter), down.R.(*httpRespReader)
 	dr.peer = uw.call
 	labels.Go(ctx, "http-split", func() {
-		<-uw.call.done
-		if uw.call.err != nil {
-			dr.cancel()
+		post, get := uw.call.done, dr.call.done
+		for post != nil || get != nil {
+			select {
+			case <-post:
+				if uw.call.err != nil {
+					dr.cancel()
+					return
+				}
+				post = nil
+			case <-get:
+				if dr.call.err != nil {
+					uw.p.closeRead(dr.call.err)
+					uw.cancel()
+					return
+				}
+				get = nil
+			}
 		}
 	})
 	return zmux.PipeIO{R: down.R, W: up.W, Carrier: zmux.CarrierSplit}, nil
@@ -911,7 +913,7 @@ func (r *httpRespReader) Read(p []byte) (int, error) {
 	if err != nil && r.peer != nil {
 		select {
 		case <-r.peer.done:
-			if r.peer.err != nil {
+			if r.peer.err != nil && !errors.Is(r.peer.err, context.Canceled) {
 				err = r.peer.err
 			}
 		default:
@@ -1229,6 +1231,15 @@ func (h *httpRespWriter) started() bool {
 	return h.written
 }
 
+func (h *httpRespWriter) carrierError(err error) error {
+	if err != nil && h != nil {
+		if q, ok := h.conn.(interface{ CarrierError(error) error }); ok {
+			return q.CarrierError(err)
+		}
+	}
+	return err
+}
+
 func (h *httpRespWriter) Write(p []byte) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1240,7 +1251,7 @@ func (h *httpRespWriter) Write(p []byte) (int, error) {
 	if err == nil {
 		err = h.rc.Flush()
 	}
-	return n, err
+	return n, h.carrierError(err)
 }
 
 // WriteBuffers writes a batch through the response's buffer and flushes
@@ -1257,10 +1268,10 @@ func (h *httpRespWriter) WriteBuffers(bufs [][]byte) (int, error) {
 		m, err := h.write(b)
 		n += m
 		if err != nil {
-			return n, err
+			return n, h.carrierError(err)
 		}
 	}
-	return n, h.rc.Flush()
+	return n, h.carrierError(h.rc.Flush())
 }
 
 func (h *httpRespWriter) write(p []byte) (int, error) {
@@ -1377,7 +1388,7 @@ func (r *httpReqBody) Read(p []byte) (int, error) {
 			r.read = append(r.read, p[:n]...)
 		}
 	}
-	return n, err
+	return n, r.provider.carrierError(err)
 }
 
 // CarrierSecure declares the Bound contract on a request whose TLS this process terminates.

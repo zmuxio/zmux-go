@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/zmuxio/zmux-go/carrier"
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 )
 
 type datagramFixture struct {
@@ -43,8 +45,8 @@ func TestDatagramMTUSeparatesCapacityAndRoom(t *testing.T) {
 	var mtu DatagramMTU
 	current := int64(1200)
 	send := func([]byte) error { return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: current} }
-	if limit, room := mtu.Capacity(send, 0, nil); limit != 1200 || room != 1200 {
-		t.Fatalf("limit=%d room=%d", limit, room)
+	if limit, room := mtu.Capacity(send, 0, nil); limit != -2 || room != 1200 {
+		t.Errorf("limit=%d room=%d", limit, room)
 	}
 	changed := mtu.Changed()
 	current = 900
@@ -54,12 +56,12 @@ func TestDatagramMTUSeparatesCapacityAndRoom(t *testing.T) {
 	default:
 		t.Fatal("room change did not notify")
 	}
-	if limit, room := mtu.Capacity(send, 0, nil); limit != 1200 || room != 900 {
-		t.Fatalf("after shrink, limit=%d room=%d", limit, room)
+	if limit, room := mtu.Capacity(send, 0, nil); limit != -2 || room != 900 {
+		t.Errorf("after shrink, limit=%d room=%d", limit, room)
 	}
 	current = 1350
 	_ = mtu.Send(send, 0, nil)
-	if limit, room := mtu.Capacity(send, 0, nil); limit != 1200 || room != 1200 {
+	if limit, room := mtu.Capacity(send, 0, nil); limit != -2 || room != 1350 {
 		t.Fatalf("after growth, limit=%d room=%d", limit, room)
 	}
 }
@@ -70,7 +72,7 @@ func TestNextBatchTransportSharedDatagramRegistry(t *testing.T) {
 	f := &datagramFixture{ctx: ctx, input: make(chan []byte, 2), reading: make(chan struct{}, 3)}
 	registry := NewDatagramRegistry(1, "test-datagram", func(*datagramFixture) bool { return true })
 	c := registry.Channel(f)
-	if limit, room := c.Capacity(); registry.Channel(f) != c || limit != 1199 || room != limit {
+	if limit, room := c.Capacity(); registry.Channel(f) != c || limit != -2 || room != 1199 {
 		t.Fatal("a single endpoint must share its receiver and payload limit")
 	}
 	delivered := make(chan []byte, 1)
@@ -94,4 +96,35 @@ func TestNextBatchTransportSharedDatagramRegistry(t *testing.T) {
 	if _, ok := errors.AsType[*quic.DatagramTooLargeError](err); !ok {
 		t.Fatalf("refused send: %v", err)
 	}
+}
+
+type framedEndpoint struct{ *datagramFixture }
+
+func (framedEndpoint) QUICDatagramOverhead() int { return 2 }
+
+func TestDatagramMTUFraming(t *testing.T) {
+	ep := framedEndpoint{new(datagramFixture)}
+	ch := DatagramChannel{endpoint: ep}
+	limit, room := ch.Capacity()
+	if limit != 1452-1-20-16-2 || room != 1200 {
+		t.Fatalf("framed capacity %d room %d", limit, room)
+	}
+}
+
+func TestDatagramMTURefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mtu DatagramMTU
+		current := int64(1200)
+		send := func([]byte) error { return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: current} }
+		for _, want := range []int{1200, 900, 0, 1350, 1600} {
+			current = int64(want)
+			time.Sleep(carrierio.DatagramSizeRefresh)
+			if limit, room := mtu.Capacity(send, 0, nil); limit != -2 || room != want {
+				t.Fatalf("room %d: %d %d", want, limit, room)
+			}
+		}
+		if allocs := testing.AllocsPerRun(100, func() { mtu.Capacity(send, 0, nil) }); allocs != 0 {
+			t.Fatalf("cached capacity allocated %v", allocs)
+		}
+	})
 }

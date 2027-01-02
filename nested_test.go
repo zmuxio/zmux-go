@@ -308,3 +308,77 @@ func TestNestEdgeStaleDropAfterForget(t *testing.T) {
 		t.Fatal("edges remain after the last drop")
 	}
 }
+
+func TestNestedLaneGrowth(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := mpConfig()
+		cfg.MaxIncomingStreams = 1
+		e := newMemMPEnv(t, mpConfig(), cfg)
+		e.addPipe(t, PipeOptions{})
+		c := e.client
+		if _, ok := c.openNestedLane(); ok {
+			t.Fatal("took the sole application slot")
+		}
+		if err := e.server.Tuning().RaiseIncomingStreams(16, 0); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		start := make(chan struct{})
+		results := make(chan io.WriteCloser, 16)
+		for range 2 {
+			w := &stPipeW{read: &stPipeR{outer: c}}
+			go func() {
+				<-start
+				for range 8 {
+					lane, _ := w.OpenLane(t.Context())
+					results <- lane
+				}
+			}()
+		}
+		close(start)
+		var lanes []io.WriteCloser
+		for range 16 {
+			if lane := <-results; lane != nil {
+				lanes = append(lanes, lane)
+			}
+		}
+		if len(lanes) != 8 {
+			t.Fatalf("opened %d lanes, want 8", len(lanes))
+		}
+		var app []*Stream
+		for range 8 {
+			s, err := c.TryOpenBi()
+			if err != nil {
+				t.Fatal(err)
+			}
+			app = append(app, s)
+		}
+		for _, lane := range lanes {
+			_ = lane.Close()
+			_ = lane.Close()
+		}
+		c.peek(func() {
+			if c.nestedLanes != 0 {
+				t.Errorf("lanes after close = %d", c.nestedLanes)
+			}
+		})
+		runtime.KeepAlive(app)
+	})
+}
+
+func TestNestedLaneCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newMemMPEnv(t, mpConfig(), mpConfig())
+		e.addPipe(t, PipeOptions{})
+		w := &stPipeW{read: &stPipeR{outer: e.client}}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		lane, err := w.OpenLane(ctx)
+		if lane != nil {
+			_ = lane.Close()
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled open = %v", err)
+		}
+	})
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -106,6 +107,83 @@ func TestBacklogBoundKeepsWriting(t *testing.T) {
 			if d > 8*rtt {
 				t.Errorf("%+v: 4 MiB took %v, over 8 round trips", tc, d)
 			}
+		})
+	}
+}
+
+type recheckReporter struct {
+	net.Conn
+	queries, writes   atomic.Int64
+	high, unavailable atomic.Bool
+}
+
+func (w *recheckReporter) Write(b []byte) (int, error) {
+	w.writes.Add(1)
+	return w.Conn.Write(b)
+}
+
+func (w *recheckReporter) Unsent() (uint64, bool) {
+	w.queries.Add(1)
+	if w.high.Load() {
+		return 1 << 30, true
+	}
+	return 0, !w.unavailable.Load()
+}
+
+func TestBacklogReporterRecheck(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		rechecks    int
+		unavailable bool
+	}{{"unavailable", 0, true}, {"drained", 50, false}, {"withdrawn", 50, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b := net.Pipe()
+				w := &recheckReporter{Conn: a}
+				cfg := &Config{}
+				cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+				c, s := pair(t, w, b, cfg, cfg)
+				synctest.Sleep(time.Second)
+				synctest.Wait()
+				w.high.Store(true)
+				start := w.queries.Load()
+				st, err := c.TryOpenBi()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = st.Write([]byte("x")); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if w.queries.Load() == start {
+					t.Fatal("missing initial backlog query")
+				}
+				first := w.queries.Load()
+				sent := w.writes.Load()
+				for i := range tc.rechecks {
+					before := w.queries.Load()
+					synctest.Sleep(20 * time.Millisecond)
+					synctest.Wait()
+					if w.queries.Load() == before || w.writes.Load() != sent {
+						t.Fatalf("recheck %d: queries %d to %d, writes %d to %d", i+1, before, w.queries.Load(), sent, w.writes.Load())
+					}
+				}
+				reads := w.queries.Load() - first
+				w.unavailable.Store(tc.unavailable)
+				w.high.Store(false)
+				ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+				defer cancel()
+				in, err := s.AcceptBi(ctx)
+				synctest.Wait()
+				t.Logf("blocked rechecks %d, reads %d, total queries %d", tc.rechecks, reads, w.queries.Load()-start)
+				if w.queries.Load() <= first+reads || err != nil {
+					t.Fatalf("write failed to resume: %v", err)
+				}
+				var data [1]byte
+				if _, err := io.ReadFull(in, data[:]); err != nil || data[0] != 'x' {
+					t.Fatalf("read: %q %v", data, err)
+				}
+			})
 		})
 	}
 }

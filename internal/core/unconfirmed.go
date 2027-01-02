@@ -6,8 +6,8 @@ import (
 	"github.com/zmuxio/zmux-go/internal/join"
 )
 
-// DefaultMaxUnconfirmed is the default per-session bound on Unconfirmed
-// carriers.
+// DefaultMaxUnconfirmed is the least automatic per-session bound on
+// Unconfirmed carriers.
 const DefaultMaxUnconfirmed = 4
 
 // holdPeerJoin records the claimed Hello and identifies evictions for the
@@ -18,7 +18,7 @@ func (s *Session) holdPeerJoin(pj *PeerJoin, handoff any) (evicted []any) {
 		return nil
 	}
 	pj.handoff = handoff
-	for len(s.pendingPeers) >= s.policy.Limits.PendingPeerJoins {
+	for len(s.pendingPeers) >= s.PeerJoinLimit() {
 		old := s.pendingPeers[0]
 		evicted = append(evicted, old.handoff)
 		s.DropPeerJoin(old)

@@ -31,7 +31,7 @@ func TestBackingBudgetKeepsJoinAndWriteSpace(t *testing.T) {
 	if credit := s.nextReceiveCredit(); credit != window+16 {
 		t.Fatalf("MAX_DATA after consumption = %d", credit)
 	}
-	s.growConnWindow(window*2, nil)
+	s.growConnWindow(window * 2)
 	if s.conn.win != window {
 		t.Fatal("receive growth consumed a competing reservation")
 	}

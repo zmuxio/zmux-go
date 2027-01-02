@@ -90,7 +90,7 @@ func TestWaitAttached(t *testing.T) {
 		defer cancel()
 		for _, c := range []*Conn{e.client, e.server} {
 			p0, _ := c.Pipe(0)
-			if st, _ := p0.Stats(); !st.PeerAttached {
+			if st := p0.Stats(); !st.PeerAttached {
 				t.Fatalf("pipe 0 not attached: %+v", st)
 			}
 			if err := p0.WaitAttached(ctx); err != nil {
@@ -107,7 +107,7 @@ func TestWaitAttached(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if st, _ := p.Stats(); st.PeerAttached {
+			if st := p.Stats(); st.PeerAttached {
 				t.Fatalf("%v: attached before the Confirm went: %+v", dir, st)
 			}
 			short, scancel := context.WithCancel(ctx)
@@ -120,14 +120,14 @@ func TestWaitAttached(t *testing.T) {
 			if err := p.WaitAttached(ctx); err != nil {
 				t.Fatalf("%v: %v", dir, err)
 			}
-			if st, _ := p.Stats(); !st.PeerAttached {
+			if st := p.Stats(); !st.PeerAttached {
 				t.Fatalf("%v: not attached after the wait: %+v", dir, st)
 			}
 			sp, ok := e.server.Pipe(p.ID())
 			if !ok {
 				t.Fatalf("%v: the server has no pipe %d", dir, p.ID())
 			}
-			if st, _ := sp.Stats(); !st.PeerAttached {
+			if st := sp.Stats(); !st.PeerAttached {
 				t.Fatalf("%v: an accepted pipe not attached: %+v", dir, st)
 			}
 			if err := p.Abort(); err != nil {
@@ -198,8 +198,8 @@ func TestAddPipeWaitsAttached(t *testing.T) {
 			if got.err != nil {
 				t.Fatal(got.err)
 			}
-			if h, ok := got.pipe.Health(); !ok || !h.PeerAttached {
-				t.Fatalf("AddPipe returned before attachment: %+v", h)
+			if st := got.pipe.Stats(); !st.PeerAttached {
+				t.Fatalf("AddPipe returned before attachment: %+v", st)
 			}
 		})
 	}

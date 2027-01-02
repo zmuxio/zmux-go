@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -252,7 +253,7 @@ func TestTLS(t *testing.T) {
 				t.Fatalf("subprotocol %q, TLS %v", st.ApplicationProtocol, st.TLS)
 			}
 		}
-		if n := len(c.Observation().PipeStats()); n != 2 {
+		if n := len(allPipes(c)); n != 2 {
 			t.Fatalf("%d pipes", n)
 		}
 		closeBoth(c, s)
@@ -564,7 +565,7 @@ func TestCarrier(t *testing.T) {
 func checkKind(t *testing.T, k zmux.CarrierKind, cs ...*zmux.Conn) {
 	t.Helper()
 	for _, c := range cs {
-		st := c.Observation().PipeStats()
+		st := allPipes(c)
 		if len(st) == 0 {
 			t.Fatal("no pipes")
 		}
@@ -699,5 +700,48 @@ func TestCredentialPriority(t *testing.T) {
 				t.Fatalf("own=%d default=%d err=%v", own.calls, other.calls, err)
 			}
 		})
+	}
+}
+
+func TestCandidateStartsAtConfiguredURL(t *testing.T) {
+	var entries atomic.Int32
+	accepted := make(chan zmux.PipeIO, 1)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/base" {
+			entries.Add(1)
+			http.Redirect(w, r, "/next", http.StatusTemporaryRedirect)
+			return
+		}
+		up := &upgradeWriter{ResponseWriter: w}
+		conn, err := wshttp.Upgrade(up, r, &wsconn.ServerOptions{Subprotocols: []string{zmux.DefaultALPN}})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		accepted <- pipe(conn, nil, up.input)
+	}))
+	defer s.Close()
+	c := Candidate(s.URL+"/base", nil)
+	for range 2 {
+		ps, err := c.Opener(t.Context(), zmux.OpenRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps[0].R.(*carrier).Abort(nil)
+		(<-accepted).R.(*carrier).Abort(nil)
+	}
+	if n := entries.Load(); n != 2 {
+		t.Errorf("configured entries = %d, want 2", n)
+	}
+}
+
+func TestDialerSetupFailure(t *testing.T) {
+	denied := errors.New("socket setup denied")
+	opts := &DialOptions{Dialer: &net.Dialer{Control: func(_, _ string, _ syscall.RawConn) error { return denied }}}
+	for _, scheme := range []string{"ws", "wss"} {
+		c := Candidate(scheme+"://127.0.0.1:9/", opts)
+		if _, err := c.Opener(t.Context(), zmux.OpenRequest{}); !errors.Is(err, denied) {
+			t.Errorf("%s: %v", scheme, err)
+		}
 	}
 }

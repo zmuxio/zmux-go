@@ -159,7 +159,7 @@ func TestHTTPMux(t *testing.T) {
 			want := map[string]zmux.CarrierKind{"streaming": zmux.CarrierStream, "split": zmux.CarrierSplit,
 				"exchange": zmux.CarrierExchange}[name]
 			for _, x := range []*zmux.Conn{c, s} {
-				if st := x.Observation().PipeStats(); len(st) == 0 || st[0].Carrier != want {
+				if st := allPipes(x); len(st) == 0 || st[0].Carrier != want {
 					t.Fatalf("carrier kind %+v, want %v", st, want)
 				}
 			}
@@ -385,7 +385,7 @@ func TestHTTPPairField(t *testing.T) {
 		t.Fatal(err)
 	}
 	echoOnce(t, ctx, c, s)
-	if st := s.Observation().PipeStats(); len(st) == 0 || st[0].Carrier != zmux.CarrierSplit {
+	if st := allPipes(s); len(st) == 0 || st[0].Carrier != zmux.CarrierSplit {
 		t.Fatalf("carrier %+v, want split", st)
 	}
 	_ = c.Close()

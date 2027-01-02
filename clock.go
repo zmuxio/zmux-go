@@ -77,6 +77,22 @@ func (c clock) until(t core.Time) time.Duration {
 // wall converts a core time to wall-clock time.
 func (c clock) wall(t core.Time) time.Time { return c.base.Add(time.Duration(t)) }
 
+// since is wall for a past moment, the zero Time for one that never was.
+func (c clock) since(t core.Time) time.Time {
+	if t == 0 {
+		return time.Time{}
+	}
+	return c.wall(t)
+}
+
+// before is wall for a deadline, the zero Time for none.
+func (c clock) before(t core.Time) time.Time {
+	if t == core.Never {
+		return time.Time{}
+	}
+	return c.wall(t)
+}
+
 // source is the clock as a timeshim.Clock, for wall-clock timers.
 func (c clock) source() timeshim.Clock { return timeshim.Or(c.ext) }
 

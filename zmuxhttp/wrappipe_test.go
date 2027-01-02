@@ -53,7 +53,7 @@ func TestWrapPipeSplit(t *testing.T) {
 	if len(halves) != 1 || halves[0].Pair != "" {
 		t.Fatalf("WrapPipe runs once, on the pair: %+v", halves)
 	}
-	if st, _ := s.Pipes()[0].Stats(); st.Carrier != zmux.CarrierSplit {
+	if st := s.Pipes()[0].Stats(); st.Carrier != zmux.CarrierSplit {
 		t.Fatalf("carrier kind %v", st.Carrier)
 	}
 }

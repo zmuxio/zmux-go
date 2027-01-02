@@ -157,7 +157,7 @@ func TestUnclaimReturnsMemberToHost(t *testing.T) {
 		if after.ID != before.ID || !after.JoinedAt.Equal(before.JoinedAt) || after.Candidate != "" || after.Kept || after.Draining {
 			t.Fatalf("unclaimed member %+v, was %+v", after, before)
 		}
-		if faults := sc.ctl.cache.RetryMetrics("x", CarrierRaw, "").Faults; faults != 0 {
+		if faults := sc.ctl.cache.RetryMetrics("x", CarrierByteStream, "").Faults; faults != 0 {
 			t.Fatalf("unclaiming counted %d faults", faults)
 		}
 		e.wantOpens(1)
@@ -238,7 +238,7 @@ func TestWithholdMemberBeingReplaced(t *testing.T) {
 			e.settle()
 			sc := e.manage(e.controller("", e.candidate("x", Both)), claimTarget(1, 2, "x"), claimOf("x", 0), claimOf("x", pipe))
 			e.settle()
-			v, err := e.client.Membership().Capacity()
+			v, err := capacityOf(e.client)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -304,7 +304,7 @@ func TestKeepSurvivesBindings(t *testing.T) {
 // Nothing is started for a candidate without an opener; its quota falls back
 // to the others, and waits quietly without any.
 func TestClaimOnlyCandidate(t *testing.T) {
-	started := Candidate{ID: "given", CacheKey: "given", Kind: CarrierRaw, CanStart: true}
+	started := Candidate{ID: "given", CacheKey: "given", Kind: CarrierByteStream, CanStart: true}
 	_, err := NewSessionController(ControllerOptions{Domain: t.Name(), Candidates: []Candidate{started}})
 	if !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("a claim-only candidate that can start: %v", err)
@@ -313,7 +313,7 @@ func TestClaimOnlyCandidate(t *testing.T) {
 		e := newClaimEnv(t)
 		pipe := e.add(PipeOptions{})
 		e.settle()
-		given := Candidate{ID: "given", CacheKey: "given", Kind: CarrierRaw}
+		given := Candidate{ID: "given", CacheKey: "given", Kind: CarrierByteStream}
 		sc := e.manage(e.controller("", given, e.candidate("x", Both)), claimTarget(1, 2, "given", "x"), claimOf("given", 0), claimOf("given", pipe))
 		e.settle()
 		e.wantOpens(0)
@@ -349,7 +349,7 @@ func TestHostChangePausesTheControllersDrains(t *testing.T) {
 				e.settle()
 				sc := e.manage(e.controller("", e.candidate("x", Both)), claimTarget(1, 2, "x"), claimOf("x", 0), claimOf("x", pipe))
 				e.settle()
-				v, err := e.client.Membership().Capacity()
+				v, err := capacityOf(e.client)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -441,7 +441,7 @@ func TestMemberSuspectAtTheBindingIsObserved(t *testing.T) {
 				}
 				conn := &pausedConn{Conn: nc}
 				p := NetPipe(conn)
-				p.Carrier = CarrierRaw
+				p.Carrier = CarrierByteStream
 				pipe, err := e.client.AddPipe(t.Context(), p, PipeOptions{})
 				if err != nil {
 					t.Fatal(err)
@@ -462,7 +462,7 @@ func TestMemberSuspectAtTheBindingIsObserved(t *testing.T) {
 					t.Fatal("the member is not suspect")
 				}
 				e.manage(ctl, SessionTarget{Revision: 1})
-				faults := func() uint64 { return ctl.cache.RetryMetrics("x", CarrierRaw, "").Faults }
+				faults := func() uint64 { return ctl.cache.RetryMetrics("x", CarrierByteStream, "").Faults }
 				want := uint64(0)
 				if recovers {
 					conn.resume()

@@ -102,8 +102,8 @@ func (r *runner) listenerUp(st map[string]any) error {
 		c.up = maps.Clone(st)
 		r.carriers[name] = c
 		if src, ok := st["source"].(string); ok {
-			slot, _, res := r.pending.Enter(traceSource(src))
-			if res != core.EnterOK {
+			slot := r.takeSlot(src, c)
+			if slot == nil {
 				c.rejected, c.up = true, nil
 				return nil
 			}
@@ -145,14 +145,23 @@ func (r *runner) listenerUp(st map[string]any) error {
 	}
 	r.carriers[name] = c
 	if src, ok := st["source"].(string); ok {
-		slot, _, res := r.pending.Enter(traceSource(src))
-		if res != core.EnterOK {
+		slot := r.takeSlot(src, c)
+		if slot == nil {
 			c.rejected = true
 			return nil
 		}
 		c.slot, c.deadline = slot, r.now.Add(core.DefaultFirstRecordTimeout)
 	}
 	return nil
+}
+
+// takeSlot takes a pending slot for c, closing the carrier it displaces.
+func (r *runner) takeSlot(src string, c *rcarrier) *core.PendingSlot {
+	slot, evicted := r.pending.Enter(traceSource(src), func() { r.closeCarrier(c, "reject") })
+	if evicted != nil {
+		evicted()
+	}
+	return slot
 }
 
 func (r *runner) carrierInfo(c *rcarrier) core.CarrierInfo {
@@ -363,6 +372,9 @@ func (r *runner) peerJoin(st map[string]any) error {
 	}
 	pl := join.HelloPayload{Pipe: join.Pipe{ID: num(st["pipe"]), Direction: dirByName[st["direction"].(string)],
 		FateGroup: getU(st, "fate_group"), Priority: getU(st, "priority"), Status: helloStatus(st)}}
+	if v, ok := st["replaces"]; ok {
+		pl.Replaces = num(v) + 1
+	}
 	if fs, ok := st["batch"]; ok {
 		pl.FirstBatch = r.enc.encodeBody(fs)
 	}

@@ -54,6 +54,12 @@ const (
 
 // DirectionHealth reports service ability and stability of one direction.
 // StableSince is the start of continuous service in the current episode, when known.
+//
+// CanCarry means that the direction is known to work now and can take on more.
+// It is false while zmux has doubts about the pipe and while the pipe closes,
+// when PipeSend.Live can still be true: what the pipe already holds may yet get
+// through. Use CanCarry to decide whether a pipe is good enough, and Live to
+// decide whether to wait for it.
 type DirectionHealth struct {
 	Since, StableSince time.Time
 	Generation         uint64
@@ -63,15 +69,12 @@ type DirectionHealth struct {
 	Proof              PipeHealthProof
 }
 
-// PipeHealth is a value snapshot of both directions. Seq is the last
-// transition number for this pipe, in the session's sequence space.
+// PipeHealth is what zmux concludes about both directions of a pipe. The facts
+// are the other fields of PipeStats. Seq is the last transition number for this pipe, in the
+// session's sequence space.
 type PipeHealth struct {
-	JoinedAt, AttachedAt time.Time
-	Failure              error
-	Send, Receive        DirectionHealth
-	Seq                  uint64
-	SinceJoin            time.Duration
-	PeerAttached         bool
+	Send, Receive DirectionHealth
+	Seq           uint64
 }
 
 // PipeHealthChange reports a committed direction transition.
@@ -93,33 +96,8 @@ type StabilityPolicy struct {
 	HoldFor Change[time.Duration]
 }
 
-// Health returns the current health of both directions on p.
-func (p *Pipe) Health() (PipeHealth, bool) {
-	if !p.ok() {
-		return PipeHealth{}, false
-	}
-	c := p.c
-	var out PipeHealth
-	var ok bool
-	c.peek(func() {
-		var h core.PipeHealth
-		if h, ok = c.s.PipeHealth(p.id); ok {
-			out = c.pipeHealth(h)
-		}
-	})
-	return out, ok
-}
-
 func (c *Conn) pipeHealth(h core.PipeHealth) PipeHealth {
-	out := PipeHealth{
-		Seq: h.Seq, Send: c.clk.directionHealth(h.Send), Receive: c.clk.directionHealth(h.Receive),
-		PeerAttached: h.PeerAttached, JoinedAt: c.clk.wall(h.JoinedAt),
-		SinceJoin: time.Duration(c.clk.now().Sub(h.JoinedAt)), Failure: h.Failure,
-	}
-	if h.PeerAttached {
-		out.AttachedAt = c.clk.wall(h.AttachedAt)
-	}
-	return out
+	return PipeHealth{Seq: h.Seq, Send: c.clk.directionHealth(h.Send), Receive: c.clk.directionHealth(h.Receive)}
 }
 
 func (c clock) directionHealth(h core.DirectionHealth) DirectionHealth {

@@ -52,7 +52,7 @@ func TestDatagramEvidenceGenerationsByRepresentation(t *testing.T) {
 
 	reportDatagramLoss(t, s, p, false, 5, 6)
 	reportDatagramLoss(t, s, p, true, 1, 2)
-	if native.source.generation != 1 || len(native.entries) != 0 || !record.loss.fresh(s.now) {
+	if native.source.generation != 1 || native.entries.n != 0 || !record.loss.fresh(s.now) {
 		t.Fatal("first native observation missed its generation or reset record evidence")
 	}
 
@@ -261,7 +261,7 @@ func TestDatagramAdaptiveBudgetAndUrgentLeaveLatchesUntouched(t *testing.T) {
 		s.ChannelDone(out, s.now)
 	}
 	send(false)
-	if len(b.datagramCopies) != 1 || len(c.datagramCopies) != 0 {
+	if b.datagramCopies.n != 1 || c.datagramCopies.n != 0 {
 		t.Fatal("queued replica did not use the first qualifying alternative")
 	}
 	key := datagramPairKey{b, true, true}
@@ -273,12 +273,12 @@ func TestDatagramAdaptiveBudgetAndUrgentLeaveLatchesUntouched(t *testing.T) {
 	s.SetNow(Time(adaptiveHold))
 	reportDatagramLoss(t, s, a, true, 1, 0) // comparing now would release the latch
 	s.replicaBytes(s.replicaRoom(), true)
-	if out, _ := s.PollChannel(b.id, b.chUse, nil, s.now); len(out) != 0 || len(b.datagramCopies) != 0 {
+	if out, _ := s.PollChannel(b.id, b.chUse, nil, s.now); len(out) != 0 || b.datagramCopies.n != 0 {
 		t.Fatal("replica dispatched without budget")
 	}
 	send(false)
 	if a.datagramFeedback.pairs[key] != prior || len(a.datagramFeedback.pairs) != 1 ||
-		len(b.datagramCopies) != 0 || s.SessionStats().DatagramCopyBudgetDropped != 1 {
+		b.datagramCopies.n != 0 || s.SessionStats().DatagramCopyBudgetDropped != 1 {
 		// The one budget drop is the queued copy above; a nonurgent
 		// Adaptive packet without budget requested no copy.
 		t.Fatal("a budget refusal evaluated an existing latch or counted an unrequested copy")
@@ -290,17 +290,6 @@ func TestDatagramAdaptiveBudgetAndUrgentLeaveLatchesUntouched(t *testing.T) {
 		t.Fatal("Urgent dispatch failed to bypass comparison while preserving its latch")
 	}
 	s.ChannelDone(out, s.now)
-}
-
-func TestSessionRejectsUnresolvedDatagramCopyLimit(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.DatagramCopyLimit = 0
-	defer func() {
-		if recover() == nil {
-			t.Fatal("core accepted a zero resolved copy limit")
-		}
-	}()
-	New(cfg, 0)
 }
 
 // The dispatch check of a planned Adaptive copy only reads: dropping a
@@ -318,14 +307,14 @@ func TestDatagramAdaptiveDispatchKeepsLatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, _ := s.PollChannel(a.id, a.chUse, nil, s.now)
-	if len(out) != 1 || len(b.datagramCopies) != 1 {
+	if len(out) != 1 || b.datagramCopies.n != 1 {
 		t.Fatal("preferred copy was not queued")
 	}
 	s.ChannelDone(out, s.now)
 	b.out.lanes[0].info.FateDomain = ""
 	before := maps.Clone(a.datagramFeedback.pairs)
 	out, _ = s.PollChannel(b.id, b.chUse, nil, s.now)
-	if len(out) != 0 || len(b.datagramCopies) != 0 {
+	if len(out) != 0 || b.datagramCopies.n != 0 {
 		t.Fatal("ineligible alternative dispatched")
 	}
 	if !maps.Equal(before, a.datagramFeedback.pairs) {
@@ -345,7 +334,7 @@ func TestDatagramAdaptiveDispatchEntersNoLatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, _ := s.PollChannel(a.id, a.chUse, nil, s.now)
-	if len(out) != 1 || len(b.datagramCopies) != 1 {
+	if len(out) != 1 || b.datagramCopies.n != 1 {
 		t.Fatal("copy was not planned")
 	}
 	s.ChannelDone(out, s.now)
@@ -370,7 +359,7 @@ func TestDatagramAdaptiveSampleKeepsQueuedCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, _ := s.PollChannel(a.id, a.chUse, nil, s.now)
-	if len(out) != 1 || len(b.datagramCopies) != 1 {
+	if len(out) != 1 || b.datagramCopies.n != 1 {
 		t.Fatal("copy was not planned")
 	}
 	s.ChannelDone(out, s.now)
@@ -391,5 +380,95 @@ func TestDatagramRetireRestartsRevision(t *testing.T) {
 	s.retireDatagramPath(a)
 	if a.datagramRevision(false) == before[0] || a.datagramRevision(true) == before[1] {
 		t.Fatal("retirement kept the evidence revisions")
+	}
+}
+
+func TestDatagramAdaptiveSparseRecovery(t *testing.T) {
+	s, a, b, _ := adaptiveDatagramPaths(t)
+	s.gates.DatagramAck = true
+	var seq uint64
+	observe := func(rtt Duration) bool {
+		seq++
+		s.SetNow(s.now.Add(3 * Second))
+		for _, p := range []*Pipe{a, b} {
+			d := rtt
+			if p == b {
+				d = 10 * Millisecond
+			}
+			s.datagramDispatchAt(p, true, seq, s.now.Add(-d))
+			s.onDatagramAck(&wire.DatagramAck{PipeID: p.id, Channel: 1, Largest: seq})
+		}
+		return s.adaptiveDatagramPair(a, b, true, true)
+	}
+	for i := range 3 {
+		if observe(500*Millisecond) != (i == 2) {
+			t.Fatalf("timing entry at sample %d", i+1)
+		}
+	}
+	n := 1
+	for observe(10*Millisecond) && n < 100 {
+		n++
+	}
+	t.Logf("recovery in %d samples (%d s)", n, n*3)
+	if n > 3 {
+		t.Fatalf("old delay dominated %d recovery samples", n-1)
+	}
+	if !observe(500 * Millisecond) {
+		t.Fatal("missed new impairment")
+	}
+}
+
+func TestDatagramLateCompletionKeepsNewerTiming(t *testing.T) {
+	s, p := channelSession(t, &testChannel{max: 1200}, true)
+	s.gates.DatagramAck = true
+	s.datagramDispatchPending(p, 1)
+	s.SetNow(Time(500 * Millisecond))
+	s.onDatagramAck(&wire.DatagramAck{PipeID: p.id, Channel: 1, Largest: 1})
+	for i := uint64(2); i <= 4; i++ {
+		s.datagramDispatch(p, true, i)
+		s.SetNow(s.now.Add(10 * Millisecond))
+		s.onDatagramAck(&wire.DatagramAck{PipeID: p.id, Channel: 1, Largest: i})
+	}
+	s.datagramDispatchDone(p, 1, false)
+	q, _ := s.DatagramQuality(p.id, true)
+	if q.Arrived != 4 || q.Samples != 3 || q.RoundTrip != 10*Millisecond {
+		t.Fatalf("late completion changed timing: %+v", q)
+	}
+}
+
+func TestDatagramTimingPathGeneration(t *testing.T) {
+	s, a, b, _ := adaptiveDatagramPaths(t)
+	s.gates.DatagramAck = true
+	observe := func(seq uint64) {
+		for _, p := range []*Pipe{a, b} {
+			s.datagramDispatch(p, true, seq)
+		}
+		s.SetNow(s.now.Add(10 * Millisecond))
+		s.onDatagramAck(&wire.DatagramAck{PipeID: a.id, Channel: 1, Largest: seq})
+		s.onDatagramAck(&wire.DatagramAck{PipeID: b.id, Channel: 1, Largest: seq, Delay: 8000})
+	}
+	for seq := uint64(1); seq <= 3; seq++ {
+		observe(seq)
+	}
+	if !s.adaptiveDatagramPair(a, b, true, true) {
+		t.Fatal("missing timing latch")
+	}
+	s.datagramDispatchPending(a, 4)
+	s.SetNow(s.now.Add(Millisecond))
+	s.onDatagramAck(&wire.DatagramAck{PipeID: a.id, Channel: 1, Largest: 4})
+	a.path().generation++
+	if _, ok := s.datagramPairNow(a, b, true, true, false); ok {
+		t.Fatal("old timing latch survived generation change")
+	}
+	s.datagramDispatchDone(a, 4, false)
+	q, ok := s.DatagramQuality(a.id, true)
+	if !ok || q.Samples != 0 || q.Arrived != 4 {
+		t.Fatalf("old flight %+v", q)
+	}
+	for seq := uint64(5); seq <= 7; seq++ {
+		observe(seq)
+		if s.adaptiveDatagramPair(a, b, true, true) != (seq == 7) {
+			t.Fatalf("new timing at %d", seq)
+		}
 	}
 }

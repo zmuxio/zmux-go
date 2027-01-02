@@ -120,7 +120,7 @@ func TestStreamDatagramsFollowUnackedOpening(t *testing.T) {
 		var w recWriter
 		w.init(b, FramingBytes, 65535, DefaultBatch)
 		for {
-			if sent, _ := s.writeDatagram(&w, p, 7); !sent {
+			if sent, _ := s.writeDatagram(&w, p, 7, 7); !sent {
 				break
 			}
 		}

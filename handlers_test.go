@@ -3,6 +3,7 @@ package zmux
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"reflect"
@@ -38,6 +39,7 @@ func TestHandlerRegistration(t *testing.T) {
 			}
 		}
 		synctest.Wait()
+		c.locked(c.s.EnablePathAdvice) // its first reports are not part of this
 		c.locked(func() { drainEvents(&c.events) })
 		waits := [3]chan error{}
 		for i := range waits {
@@ -266,6 +268,7 @@ func TestHandleEventQueueModel(t *testing.T) {
 		_, c := bubblePair(t, panicLoggerConfig)
 		synctest.Wait()
 		first := Event{Kind: EventPipeClosed, PipeID: 12, Direction: DirectionSendOnly}
+		c.locked(c.s.EnablePathAdvice) // its first reports are not part of this
 		c.locked(func() { drainEvents(&c.events); c.events.push(first) })
 		got := make(chan Event, 16)
 		err := c.HandleEvents(func(ev Event) {
@@ -342,6 +345,7 @@ func TestHandleEventsRestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, c := bubblePair(t, handlerConfig)
 		synctest.Wait()
+		c.locked(c.s.EnablePathAdvice) // its first reports are not part of this
 		c.locked(func() { drainEvents(&c.events) })
 		got := make(chan uint64)
 		resume := make(chan struct{})
@@ -381,6 +385,7 @@ func TestHandleEventsGoexit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, c := bubblePair(t, handlerConfig)
 		first, second := Event{Kind: EventCapacityBelow}, Event{Kind: EventSessionSuspended}
+		c.locked(c.s.EnablePathAdvice) // its first reports are not part of this
 		c.locked(func() { drainEvents(&c.events); c.events.push(first); c.events.push(second) })
 		c.Abort(0, "")
 		_ = c.Wait()
@@ -489,7 +494,7 @@ func TestPathAdviceEventSubscriptions(t *testing.T) {
 		cfg, scfg := mpConfig(), mpConfig()
 		cfg.Runtime.ClockDomain, scfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real), NewClockDomain(timeshim.Real)
 		ln := netx.NewChanListener(nil, 0)
-		shape := link{d: time.Millisecond, rate: 20e6, cap: 64 << 10}
+		shape := link{d: time.Millisecond, rate: 1e6, cap: 64 << 10}
 		env := startMPEnv(t, cfg, &ListenerConfig{Config: scfg}, &linkListener{Listener: ln, links: []link{shape}},
 			func(ctx context.Context) (net.Conn, error) {
 				nc, err := ln.Dial(ctx, nil)
@@ -504,16 +509,37 @@ func TestPathAdviceEventSubscriptions(t *testing.T) {
 		}
 		refresh := func() {
 			t.Helper()
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 			defer cancel()
 			if _, err := c.Observation().Ping(ctx); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(100 * time.Millisecond)
+			// Queue advice needs actual service evidence.
+			st, err := c.OpenUni(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				peer, err := env.server.AcceptUni(ctx)
+				if err == nil {
+					_, err = io.Copy(io.Discard, peer)
+				}
+				done <- err
+			}()
+			if _, err = st.Write(make([]byte, 3<<20)); err != nil {
+				t.Fatal(err)
+			}
+			if err = st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err = <-done; err != nil {
+				t.Fatal(err)
+			}
 		}
 		events := make(chan Event, 1)
 		readAdvice := func() {
-			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			for {
 				ev, err := c.NextEvent(ctx)
@@ -529,19 +555,23 @@ func TestPathAdviceEventSubscriptions(t *testing.T) {
 		}
 		wantAdvice := func() {
 			t.Helper()
-			select {
-			case ev := <-events:
-				if ev.PathQuality != PipePathQualityLocalStall {
-					t.Fatalf("unexpected advice %+v", ev)
+			// A carrier reports what it keeps as long as it keeps it.
+			for range 60 {
+				setQueue(2 << 20)
+				select {
+				case ev := <-events:
+					if ev.PathQuality != PipePathQualityLocalStall {
+						t.Fatalf("unexpected advice %+v", ev)
+					}
+					return
+				case <-time.After(500 * time.Millisecond):
 				}
-			case <-time.After(8 * time.Second):
-				t.Fatal("no path advice")
 			}
+			t.Fatal("no path advice")
 		}
 		go readAdvice()
 		synctest.Wait()
 		refresh()
-		setQueue(2 << 20)
 		wantAdvice()
 		if err := c.StopEvents(); err != nil {
 			t.Fatal(err)
@@ -561,7 +591,6 @@ func TestPathAdviceEventSubscriptions(t *testing.T) {
 			t.Fatal(err)
 		}
 		refresh()
-		setQueue(2 << 20)
 		wantAdvice()
 		if err := c.StopEvents(); err != nil {
 			t.Fatal(err)

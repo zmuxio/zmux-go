@@ -16,7 +16,8 @@ import (
 // pipes, each on its own rate-limited link. Under the affinity scheduler
 // each stream is bound to one pipe: both pipes prove their backlog and the
 // session's member feeds the link rate to the carrier cache. Streams the
-// scheduler spreads over both pipes prove nothing and feed no capacity.
+// scheduler spreads over both pipes show no backlog. They feed the capacity
+// that the path measured by itself, or nothing.
 func TestDeliveryEvidenceAffinityBacklog(t *testing.T) {
 	t.Run("bound", func(t *testing.T) { testDeliveryEvidenceAffinity(t, false) })
 	t.Run("unbound", func(t *testing.T) { testDeliveryEvidenceAffinity(t, true) })
@@ -102,7 +103,9 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 			}
 			if unbound {
 				// The scheduler spreads the stream over the pipes.
-				st.SetScheduler(SchedulerSpreadRoundRobin())
+				if err := st.SetScheduler(SchedulerSpreadRoundRobin()); err != nil {
+					t.Fatal(err)
+				}
 			}
 			go func() {
 				_, err := st.Write(bulk)
@@ -117,9 +120,15 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 				t.Fatal(err)
 			}
 		}
-		for range streams {
+		// The cache keeps a rate about as long as the next window takes to
+		// confirm it, so read it while the longer stream still arrives.
+		var score CarrierScore
+		for i := range streams {
 			if err := <-received; err != nil {
 				t.Fatal(err)
+			}
+			if i == 0 {
+				score = cache.Score("repair", CarrierByteStream, "")
 			}
 		}
 		dst := make([]DirectionObservation, 4096)
@@ -130,18 +139,17 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 		backlogged := map[PipeID]int{}
 		windows := map[PipeID]int{}
 		for _, o := range dst[:read.Count] {
-			if o.Source != QualityLocal || o.Delivery == nil {
+			if o.Direction != Send || !o.Throughput.has {
 				continue
 			}
 			windows[o.PipeID]++
-			if testing.Verbose() && o.Load != nil {
-				t.Logf("pipe %d at %v interval %v bytes %d load %v", o.PipeID, o.Delivery.At, o.Delivery.Interval, o.DeliveredBytes, o.Load.Value)
+			if testing.Verbose() && o.Limit.has {
+				t.Logf("pipe %d at %v interval %v bytes %d limit %v", o.PipeID, o.Throughput.At(), o.Throughput.Interval(), o.DeliveredBytes, o.Limit)
 			}
-			if o.Load != nil && o.Load.Value == LoadBacklogged {
+			if o.Limit.value == SendLimitNone {
 				backlogged[o.PipeID]++
 			}
 		}
-		score := cache.Score("repair", CarrierRaw, "")
 		t.Logf("windows %v, backlogged %v, cached rate %.0f", windows, backlogged, score.Rate.Value)
 		if len(windows) != 2 {
 			t.Fatalf("delivery windows on %d pipes, want 2", len(windows))
@@ -154,7 +162,7 @@ func testDeliveryEvidenceAffinity(t *testing.T, unbound bool) {
 				t.Errorf("pipe %d: %d of %d windows backlogged with spread streams", p, backlogged[p], w)
 			}
 		}
-		if v := score.Rate.Value / rate; !unbound && (v < 0.85 || v > 1.15) || unbound && v != 0 {
+		if v := score.Rate.Value / rate; (v < 0.85 || v > 1.15) && (!unbound || v != 0) {
 			t.Errorf("cached rate %.0f, link %d, unbound %v", score.Rate.Value, rate, unbound)
 		}
 	})

@@ -198,12 +198,13 @@ func TestMultipathAtRecordFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []*Conn{cli, srv} {
-		for i, ps := range c.Observation().PipeStats() {
-			if ps.RecordsSent == 0 || ps.BytesSent > ps.RecordsSent*uint64(sealedFloorCap+2) {
-				t.Fatalf("pipe %d: %d bytes in %d records", i, ps.BytesSent, ps.RecordsSent)
+		for i, ps := range allPipes(c) {
+			records := detailsOf(t, c, ps.PipeID).RecordsSent
+			if records == 0 || ps.Send.BytesSent > records*uint64(sealedFloorCap+2) {
+				t.Fatalf("pipe %d: %d bytes in %d records", i, ps.Send.BytesSent, records)
 			}
 		}
-		if c.Stats().DatagramsDroppedSend != 0 {
+		if c.Stats().Datagrams.DroppedSending != 0 {
 			t.Fatalf("datagrams dropped: %+v", c.Stats())
 		}
 	}

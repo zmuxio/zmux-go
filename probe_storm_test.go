@@ -17,12 +17,12 @@ import (
 // client's smoothed RTT.
 func probeTraffic(e *mpEnv) (pings uint64, srtt time.Duration) {
 	for _, c := range []*Conn{e.client, e.server} {
-		for _, st := range c.Observation().PipeStats() {
-			pings += st.PingsSent
-			if c == e.client {
-				srtt = st.SmoothedRTT
-			}
+		for _, d := range allDetails(c) {
+			pings += d.PingsSent
 		}
+	}
+	for _, st := range allPipes(e.client) {
+		srtt = st.RTT.Smoothed.value
 	}
 	return pings, srtt
 }
@@ -66,9 +66,9 @@ func TestShapingDelayKeepsAcknowledgementsInTime(t *testing.T) {
 			t.Fatalf("%d PIPE_PING in a minute of idle probing", n)
 		}
 		for _, c := range []*Conn{e.client, e.server} {
-			for _, st := range c.Observation().PipeStats() {
-				if st.Outbound != OutboundActive {
-					t.Fatalf("pipe %d %v under a 2 s shaping delay", st.PipeID, st.Outbound)
+			for _, st := range allPipes(c) {
+				if st.Send.State != OutboundActive {
+					t.Fatalf("pipe %d %v under a 2 s shaping delay", st.PipeID, st.Send.State)
 				}
 			}
 		}

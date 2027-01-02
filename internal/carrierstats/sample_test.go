@@ -1,6 +1,7 @@
 package carrierstats
 
 import (
+	"net/netip"
 	"runtime"
 	"testing"
 	"testing/synctest"
@@ -32,7 +33,7 @@ func TestSharedObservation(t *testing.T) {
 	now = now.Add(1)
 	s.SampleWith(clock, runQuery) // the refresh itself still returns first
 	next := s.SampleWith(clock, runQuery)
-	if next.ID != first.ID || next.Generation != 0 || next.Lost != first.Lost || !next.At.Equal(first.At) || a.reads != 2 {
+	if next.ID != first.ID || next.Generation != 0 || next.Lost != a.readout.Lost || !next.At.Equal(first.At) || a.reads != 2 {
 		t.Fatalf("QUIC correction refreshed an interval without sends: %+v, reads = %d", next, a.reads)
 	}
 	now = now.Add(time.Second)
@@ -281,5 +282,113 @@ func TestProviderUpgradeDuringRead(t *testing.T) {
 	Prime(s)
 	if got := Cached(s); got.Readout != conn.readout || conn.reads != 1 {
 		t.Fatalf("first native sample: %+v, reads %d", got, conn.reads)
+	}
+}
+
+func TestNativeGapAndRecovery(t *testing.T) {
+	for _, source := range []Source{SourceLinuxTCPInfo, SourceDarwinTCPConnectionInfo, SourceQUICGo} {
+		t.Run(string(source), func(t *testing.T) {
+			s := &Sampler{last: Observation{Source: source}}
+			read := func(sec int64, p Readout) Observation {
+				s.query(func() time.Time { return time.Unix(sec, 0) }, func() Readout { return p }, source)
+				return Cached(s)
+			}
+			read(1, Readout{Sent: 100, Lost: 0, Known: true})
+			old := read(2, Readout{Sent: 110, Lost: 5, Known: true})
+			if old.DeltaSent != 10 || old.DeltaLost != 5 {
+				t.Fatal(old)
+			}
+			for sec := int64(3); sec <= 4; sec++ {
+				got := read(sec, Readout{})
+				if got.Known || got.Interval != 0 || got.LossVersion == old.LossVersion {
+					t.Errorf("gap %d: %+v", sec, got)
+				}
+			}
+			base := read(5, Readout{Sent: 120, Lost: 6, Known: true})
+			if !base.Known || base.Interval != 0 || base.Generation == old.Generation {
+				t.Errorf("recovery: %+v", base)
+			}
+			got := read(6, Readout{Sent: 130, Lost: 6, Known: true})
+			if got.Interval != time.Second || got.DeltaSent != 10 || got.DeltaLost != 0 {
+				t.Error(got)
+			}
+			if idle := read(7, got.Readout); idle != got {
+				t.Errorf("idle: %+v", idle)
+			}
+		})
+	}
+}
+
+func TestIdleLossCorrection(t *testing.T) {
+	s := &Sampler{last: Observation{Source: SourceQUICGo}}
+	var samples []Observation
+	for i, p := range []Readout{{Sent: 10, Lost: 1, Known: true}, {Sent: 20, Lost: 3, Known: true}, {Sent: 20, Lost: 2, Known: true}, {Sent: 30, Lost: 2, Known: true}} {
+		s.query(func() time.Time { return time.Unix(int64(i+1), 0) }, func() Readout { return p }, SourceQUICGo)
+		samples = append(samples, Cached(s))
+	}
+	prior, correction, next := samples[1], samples[2], samples[3]
+	if !correction.At.Equal(prior.At) || correction.Lost != 2 || correction.Generation != prior.Generation || correction.LossVersion == prior.LossVersion || correction.Interval != 0 {
+		t.Errorf("correction: %+v", correction)
+	}
+	if next.Interval != 2*time.Second || next.DeltaSent != 10 || next.DeltaLost != 0 {
+		t.Errorf("next: %+v", next)
+	}
+}
+
+func TestNativeReadTimestamp(t *testing.T) {
+	now := time.Unix(100, 0)
+	s := &Sampler{last: Observation{Source: SourceQUICGo}, read: func() Readout {
+		now = now.Add(5 * time.Second)
+		return Readout{Sent: 10, Lost: 1, Known: true}
+	}}
+	s.prime(func() time.Time { return now })
+	if got := Cached(s).At; !got.Equal(time.Unix(100, 0)) {
+		t.Fatalf("sample time = %v", got)
+	}
+}
+
+func TestRefreshDoesNotHoldLockWhileReadingClock(t *testing.T) {
+	s := &Sampler{read: func() Readout { return Readout{Known: true} }}
+	Prime(s)
+	s.RefreshWith(func() time.Time {
+		if !s.mu.TryLock() {
+			t.Error("clock called under cache lock")
+		} else {
+			s.mu.Unlock()
+		}
+		return time.Now()
+	}, runQuery)
+}
+
+// A path is another remote host or another local address or port. What a wildcard
+// socket or a NAT changes on the same path is none.
+func TestMovedFrom(t *testing.T) {
+	at := func(local, remote string) (r Route) {
+		if local != "" {
+			r.Local = netip.MustParseAddrPort(local)
+		}
+		if remote != "" {
+			r.Remote = netip.MustParseAddrPort(remote)
+		}
+		return r
+	}
+	base := at("192.0.2.1:10", "192.0.2.9:443")
+	for _, tc := range []struct {
+		name string
+		to   Route
+		want bool
+	}{
+		{"same", base, false},
+		{"mapped form", at("[::ffff:192.0.2.1]:10", "[::ffff:192.0.2.9]:443"), false},
+		{"peer port", at("192.0.2.1:10", "192.0.2.9:444"), false},
+		{"peer host", at("192.0.2.1:10", "192.0.2.8:443"), true},
+		{"local host", at("192.0.2.2:10", "192.0.2.9:443"), true},
+		{"local port", at("192.0.2.1:11", "192.0.2.9:443"), true},
+		{"wildcard", at("0.0.0.0:10", "192.0.2.9:443"), false},
+		{"unknown", at("", ""), false},
+	} {
+		if got := tc.to.movedFrom(base); got != tc.want {
+			t.Errorf("%s: moved %t", tc.name, got)
+		}
 	}
 }

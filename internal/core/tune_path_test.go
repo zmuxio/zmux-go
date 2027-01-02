@@ -5,25 +5,19 @@ import (
 	"testing"
 )
 
-// tunePath is one bulk stream over a path that changes at change. The
-// receiver's carrier reports the first path's minimum RTT throughout, as a
-// kernel does for minutes after a path became longer.
+// tunePath is one bulk stream over a path that changes at change.
 type tunePath struct {
 	window       uint64 // initial stream window
 	first, later Duration
 	change, run  Duration
 	rate         float64
-	slower       float64 // the rate in every other 500 ms, if set
-	read, write  uint64  // bytes per millisecond the applications move, if set
-	deep         bool    // the carrier takes everything: the path holds the queue
+	read, write  uint64   // bytes per millisecond the applications move, if set
+	every        Duration // the reader only comes this often, if set
 }
 
 type tunePathResult struct {
-	mbps       float64 // over the last two seconds
-	window     uint64
-	peak       uint64
-	trials     int
-	trialShare float64 // of the time, spent in trials
+	mbps         float64 // over the last two seconds
+	peak, unread uint64  // largest window and unread data
 }
 
 func (c *tunePath) simulate(t *testing.T) (r tunePathResult) {
@@ -54,18 +48,11 @@ func (c *tunePath) simulate(t *testing.T) (r tunePathResult) {
 	batch := GetBatch()
 	defer PutBatch(batch)
 	const tick = 50 * Microsecond
-	var got, before, sent, inTrial uint64
-	trying := false
+	var got, before, sent uint64
 	for el := Duration(0); el < c.run; el += tick {
 		m.now = m.now.Add(tick)
 		if el == c.change {
 			links[0].delay, links[1].delay = c.later/2, c.later/2
-		}
-		if c.slower != 0 {
-			links[0].rate = c.rate
-			if el/(500*Millisecond)%2 != 0 {
-				links[0].rate = c.slower
-			}
 		}
 		if el == c.run-2*Second {
 			before = got
@@ -96,7 +83,9 @@ func (c *tunePath) simulate(t *testing.T) (r tunePathResult) {
 				if dst == nil {
 					dst, _ = s.TryAccept(true)
 				}
-				for left := budget(c.read); dst != nil && got < left; {
+				r.unread = max(r.unread, s.conn.buffered)
+				due := c.every == 0 || el%c.every == 0
+				for left := budget(c.read); dst != nil && due && got < left; {
 					n, _, err := s.Read(dst, read[:min(left-got, uint64(len(read)))])
 					if err != nil {
 						t.Fatal(err)
@@ -108,12 +97,9 @@ func (c *tunePath) simulate(t *testing.T) (r tunePathResult) {
 				}
 			}
 			for {
-				q := uint64(0)
-				if !c.deep {
-					q = uint64(out.queued(m.now))
-				}
+				q := uint64(out.queued(m.now))
 				s.SetCarrierUnsent(0, 0, q, m.now)
-				if q >= s.NotsentLowat(0, 32<<10) || !s.WantsWrite(0, 0) || !s.PollTransmit(0, 0, batch, DefaultBatch, m.now) {
+				if q >= s.NotsentLowat(0) || !s.WantsWrite(0, 0) || !s.PollTransmit(0, 0, batch, DefaultBatch, m.now) {
 					break
 				}
 				for _, msg := range batch.Messages() {
@@ -122,25 +108,14 @@ func (c *tunePath) simulate(t *testing.T) (r tunePathResult) {
 				s.WriteDone(batch, batch.Len(), nil, m.now)
 			}
 		}
-		if dst == nil {
-			continue
+		if dst != nil {
+			r.peak = max(r.peak, dst.rcv.window)
 		}
-		r.peak = max(r.peak, dst.rcv.window)
-		now := dst.rcv.tune != nil && dst.rcv.tune.delivery.validating
-		if now {
-			inTrial++
-			if !trying {
-				r.trials++
-			}
-		}
-		trying = now
 	}
 	if dst == nil {
 		t.Fatal("the stream never arrived")
 	}
 	r.mbps = float64(got-before) * 8 / 2e6
-	r.window = dst.rcv.window
-	r.trialShare = float64(inTrial) / float64(c.run/tick)
 	return r
 }
 
@@ -162,12 +137,13 @@ func TestTuneLongerPath(t *testing.T) {
 		{"both-scopes", tunePath{window: 1 << 20, first: 100 * us, later: 100 * ms, change: 2 * Second, rate: 12.5e6}, 99},
 		{"10x", tunePath{window: 32 << 10, first: 10 * ms, later: 100 * ms, change: 2 * Second, rate: 12.5e6}, 99},
 		{"fast", tunePath{window: 1 << 20, first: 100 * us, later: 100 * ms, change: 2 * Second, rate: 125e6}, 990},
+		{"5s", tunePath{window: 256 << 10, first: 5 * Second, later: 5 * Second, run: 90 * Second, rate: 12.5e6}, 99},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			c.run = 10 * Second
+			c.run = max(c.run, 10*Second)
 			r := c.simulate(t)
-			t.Logf("%.1f Mbit/s, window %d KiB, peak %d KiB, %d trials", r.mbps, r.window>>10, r.peak>>10, r.trials)
+			t.Logf("%.1f Mbit/s, window %d KiB", r.mbps, r.peak>>10)
 			if r.mbps < c.want {
 				t.Errorf("%.1f Mbit/s, want %.0f", r.mbps, c.want)
 			}
@@ -175,27 +151,30 @@ func TestTuneLongerPath(t *testing.T) {
 	}
 }
 
-// A sender blocked for any other reason than the path does not move the
-// window over a minute, and trials take little of the time.
-func TestTuneWindowStays(t *testing.T) {
+// Large windows cost no memory with a reader that keeps up. One that is
+// slower than the path keeps the window it has.
+func TestTuneUnread(t *testing.T) {
 	t.Parallel()
 	const ms = Millisecond
+	const rate = 12.5e6
 	for _, c := range []struct {
 		name string
 		tunePath
+		mbps   float64
+		unread uint64
 	}{
-		{"slow-reader", tunePath{rate: 12.5e6, read: 1600}},
-		{"slow-writer", tunePath{rate: 12.5e6, write: 4000}},
-		{"queued-path", tunePath{rate: 12.5e6, deep: true}},
-		{"varying-path", tunePath{rate: 12.5e6, slower: 4e6, deep: true}},
+		{"fast-reader", tunePath{}, 99, 128 << 10},
+		{"slow-reader", tunePath{read: 1600}, 12.7, 256 << 10},
+		{"slow-writer", tunePath{write: 4000}, 31.9, 128 << 10},
+		{"bursts", tunePath{every: 200 * ms}, 99, rate * 22 / 100},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			c.window, c.first, c.later, c.run = 1<<20, 10*ms, 10*ms, 60*Second
+			c.window, c.first, c.later, c.run, c.rate = 256<<10, 10*ms, 10*ms, 20*Second, rate
 			r := c.simulate(t)
-			t.Logf("%.1f Mbit/s, window %d KiB, peak %d KiB, %d trials, %.1f%% of the time", r.mbps, r.window>>10, r.peak>>10, r.trials, 100*r.trialShare)
-			if r.peak > 2*c.window || r.trialShare > 0.1 {
-				t.Errorf("window %d KiB, peak %d KiB, trials for %.1f%% of the time", r.window>>10, r.peak>>10, 100*r.trialShare)
+			t.Logf("%.1f Mbit/s, window %d KiB, unread %d KiB", r.mbps, r.peak>>10, r.unread>>10)
+			if r.mbps < c.mbps || r.unread > c.unread {
+				t.Errorf("%.1f Mbit/s, want %.1f, unread %d, want %d", r.mbps, c.mbps, r.unread, c.unread)
 			}
 		})
 	}

@@ -135,27 +135,28 @@ func TestSpliceReceiveStateWithOnlyDatagramSendState(t *testing.T) {
 	}
 }
 
-func TestOrdinaryDatagramReadSkipsDisarmedExpiry(t *testing.T) {
+// A departure leaves the timer of its deadline alone, which spares every
+// read a scan. The timer then finds nothing to drop and takes the next
+// deadline of the queue, or none.
+func TestDatagramExpiryAfterDeparture(t *testing.T) {
 	s := New(DefaultConfig(), 0)
 	s.state = StateActive
 	st := s.newStream(true, false)
-	for _, e := range []receivedDgram{{context: 1, expires: 100}, {context: 2}, {context: 3}} {
+	for _, e := range []receivedDgram{{context: 1, expires: 100}, {context: 2}, {context: 3, expires: 200}, {context: 4}} {
 		if !s.queueDatagram(st, e) {
 			t.Fatal("failed to queue source datagram")
 		}
 	}
-	if cx, _, ok := s.RecvStreamDatagram(st); !ok || cx != 1 || st.dg.expiry.index != 0 {
-		t.Fatal("reading the only expiring datagram did not disarm the deadline")
+	if cx, _, ok := s.RecvStreamDatagram(st); !ok || cx != 1 {
+		t.Fatal("wrong head")
 	}
-	// An unregistered sentinel makes an otherwise redundant queue scan visible.
-	st.dg.q[1].expires = 100
-	s.SetNow(100)
-	if cx, _, ok := s.RecvStreamDatagram(st); !ok || cx != 2 || len(st.dg.q) != 1 || st.dg.expired != 0 || st.dg.expiry.index != 0 {
-		t.Fatal("ordinary read scanned a disarmed queue")
+	s.HandleTimeout(100)
+	if len(st.dg.q) != 3 || st.dg.expiry.at != 200 {
+		t.Fatalf("%d queued, next expiry %v", len(st.dg.q), st.dg.expiry.at)
 	}
-	st.dg.q[0].expires = 0
-	if cx, _, ok := s.RecvStreamDatagram(st); !ok || cx != 3 || st.dg.expiry.index != 0 {
-		t.Fatal("reading a non-expiring item rearmed its deadline")
+	s.HandleTimeout(200)
+	if len(st.dg.q) != 2 || st.dg.expired != 1 || st.dg.expiry.index != 0 {
+		t.Fatalf("%d queued, %d expired", len(st.dg.q), st.dg.expired)
 	}
 }
 
@@ -169,13 +170,13 @@ func TestSpliceGroupCopiesCountOnlyAtCommit(t *testing.T) {
 	copied := uint64(initial)
 	req := DatagramRequest{Stream: st, At: s.now, PayloadCopied: &copied}
 	items := []DatagramGroupMember{{Payload: []byte("abc"), Queued: true}, {Payload: []byte("defg"), Queued: true}}
-	s.cfg.DatagramSendBytes = 6 // the group's 7 payload bytes do not fit
+	s.cfg.DatagramSendBytes = sendCharge(2, 6) // the group's 7 payload bytes do not fit
 	class, err := s.AdmitDatagramGroup(req, items)
 	if !errors.Is(err, DatagramDroppedError{Reason: DatagramDropQueueOverflow}) || class != DatagramRefused ||
 		copied != initial || s.dg.sendCount != 0 || items[0].Queued || items[1].Queued {
 		t.Fatalf("refusal class=%v err=%v copied=%d queue=%d items=%+v", class, err, copied, s.dg.sendCount, items)
 	}
-	s.cfg.DatagramSendBytes = 100
+	s.cfg.DatagramSendBytes = sendCharge(2, 7)
 	class, err = s.AdmitDatagramGroup(req, items)
 	if err != nil || class != DatagramQueued || copied != initial+7 || !items[0].Queued || !items[1].Queued {
 		t.Fatalf("commit class=%v err=%v copied=%d items=%+v", class, err, copied, items)
@@ -208,16 +209,16 @@ func TestSpliceGroupUsesSharedReplicaBudgetAtDispatch(t *testing.T) {
 	s.feat.Family = true
 	s.peerMaxDgram, s.gates.MaxDatagram = 65535, 65535
 	s.cfg.ReplicaPercent = 100
-	s.cfg.DatagramCopyLimit = 2
 	lane := replica.out.lanes[0]
 	lane.writing = true
-	req := DatagramRequest{At: s.now, Options: DatagramOptions{Copy: DatagramDuplicate, Copies: 2}}
+	primary.out.lanes[0].info.FateDomain, lane.info.FateDomain = "a", "b"
+	req := DatagramRequest{At: s.now, Options: DatagramOptions{Copy: DatagramAdaptive, Urgent: true, HasUrgent: true}}
 	items := []DatagramGroupMember{{Payload: []byte("a")}, {Payload: []byte("bc")}}
 	if class, err := s.AdmitDatagramGroup(req, items); class != DatagramQueued || err != nil {
 		t.Fatalf("admission class=%v err=%v", class, err)
 	}
-	if frames := drainRequested(t, s, primary); !slices.Contains(frames, wire.KindDatagram) || len(replica.datagramCopies) != len(items) {
-		t.Fatalf("origins %v and copies %d", frames, len(replica.datagramCopies))
+	if frames := drainRequested(t, s, primary); !slices.Contains(frames, wire.KindDatagram) || replica.datagramCopies.n != len(items) {
+		t.Fatalf("origins %v and copies %d", frames, replica.datagramCopies.n)
 	}
 	// Revoke the shared permission after originals commit, before the copy writer runs.
 	s.cfg.ReplicaPercent = 0
@@ -278,10 +279,10 @@ func TestSpliceCapsuleDecisionUsesCarrierLimit(t *testing.T) {
 			s, p := channelSession(t, nil, false)
 			p.out.lanes[0].info.TLS = tc.tls
 			st := s.newStream(true, false)
-			limit, known := s.streamDatagramStructuralLimit(st, 0)
+			limit := s.streamDatagramLimit(st, 0)
 			s.refreshDatagramCeiling()
-			if want := s.DatagramCeiling(st, 0); !known || limit <= 0 || limit > want+7 {
-				t.Fatalf("limit %d known=%v, stream max %d", limit, known, want)
+			if want := s.DatagramCeiling(st, 0); limit <= 0 || limit > want+7 {
+				t.Fatalf("limit %d, stream max %d", limit, want)
 			}
 			if tc.tls && limit >= wire.DefaultMaxRecordSize {
 				t.Fatalf("TLS limit %d not below the record bound", limit)
@@ -294,6 +295,41 @@ func TestSpliceCapsuleDecisionUsesCarrierLimit(t *testing.T) {
 				t.Fatal("a datagram at the limit was converted")
 			}
 		})
+	}
+}
+
+// Under DatagramOrCapsule no size is refused: what no datagram can carry
+// goes as a capsule, also before the stream has its identifier and before
+// the session knows the peer's limits.
+func TestOversizedPacketBecomesCapsule(t *testing.T) {
+	for _, established := range []bool{true, false} {
+		s, p := channelSession(t, nil, false)
+		p.out.lanes[0].info.TLS = true
+		s.loc[0].next, s.loc[1].next = 1<<20, 1<<20 // a wide flow identifier
+		if !established {
+			s.state, s.exchange = StateEstablishing, 0
+		}
+		st := s.newStream(true, false)
+		capsules := 0
+		for size := wire.MaxRecordSize - 64; size < wire.MaxRecordSize+64; size++ {
+			r := DatagramRequest{Stream: st, Representation: DatagramOrCapsule}
+			_, result, err := s.planDatagram(r, size)
+			if err != nil {
+				t.Fatalf("established %v, %d bytes: %v", established, size, err)
+			}
+			if result == DatagramCapsule {
+				capsules++
+			} else if capsules != 0 {
+				t.Fatalf("established %v: %d bytes go as a datagram, fewer as a capsule", established, size)
+			}
+			r.Representation = DatagramOnly
+			if _, _, err = s.planDatagram(r, size); (err != nil) != (result == DatagramCapsule) {
+				t.Fatalf("established %v, %d bytes: datagram only %v, preferred %v", established, size, err, result)
+			}
+		}
+		if capsules == 0 {
+			t.Fatalf("established %v: no capsule", established)
+		}
 	}
 }
 
@@ -383,6 +419,14 @@ func TestDatagramGroupSingleOffer(t *testing.T) {
 	if class, err := s.AdmitDatagramGroup(r, items); class != DatagramRefused || !errors.Is(err, ErrMemoryBudget) || wait == nil || st.idSet || b.Used() != held || s.dg.sendCount != 0 {
 		t.Fatal(class, err, b.Snapshot())
 	}
+	if n := s.SessionStats().PacketResourceRefusals; n != 0 {
+		t.Fatalf("%d waiting datagrams counted as refused", n)
+	}
+	r.Funding = nil
+	if _, err := s.AdmitDatagramGroup(r, items); !errors.Is(err, ErrMemoryBudget) || s.SessionStats().PacketResourceRefusals != 2 {
+		t.Fatal(err, s.SessionStats().PacketResourceRefusals)
+	}
+	r.Funding = &wait
 	need := wait.need
 	b.Release(need - 1)
 	if wait.Ready() {

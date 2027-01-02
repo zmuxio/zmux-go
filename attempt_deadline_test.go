@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -107,10 +108,14 @@ func TestBootstrapOpenerAndHandshakeShareAttemptDeadline(t *testing.T) {
 		origin := clock.Now()
 		entered := make(chan time.Time, 1)
 		release := make(chan struct{})
+		var dialed atomic.Bool
 		left, right := net.Pipe() // the peer deliberately never handshakes
 		defer func() { _ = left.Close(); _ = right.Close() }()
-		candidate := Candidate{ID: "bootstrap", CacheKey: "bootstrap", Kind: CarrierRaw, CanStart: true,
+		candidate := Candidate{ID: "bootstrap", CacheKey: "bootstrap", Kind: CarrierByteStream, CanStart: true,
 			Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+				if dialed.Swap(true) { // a later dial beside the silent one
+					return nil, errors.New("connection refused")
+				}
 				deadline, _ := ctx.Deadline()
 				entered <- deadline
 				select {
@@ -248,7 +253,7 @@ func TestRecoveryAttemptDeadlineIsMinOfThree(t *testing.T) {
 				now := clk.Now()
 				ctx, cancel := context.WithDeadline(t.Context(), now.Add(tc.caller))
 				defer cancel()
-				v, err := env.client.Membership().Capacity()
+				v, err := capacityOf(env.client)
 				if err != nil {
 					t.Fatal(err)
 				}

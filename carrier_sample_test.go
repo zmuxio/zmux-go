@@ -1,35 +1,38 @@
 package zmux
 
 import (
+	"runtime"
 	"testing"
-	"testing/synctest"
-	"time"
 
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 )
 
 func TestCarrierSampleMapping(t *testing.T) {
 	for _, tc := range []struct {
-		probe  func(CarrierCounts) bool
 		source CarrierSource
+		unit   LossUnit
 		known  bool
 	}{
-		{source: CarrierSourceLinuxTCPInfo, known: true, probe: func(c CarrierCounts) bool { return c.TCPSegments != nil && *c.TCPSegments == (TCPSegmentCounters{}) }},
-		{source: CarrierSourceDarwinTCPConnectionInfo, known: true, probe: func(c CarrierCounts) bool { return c.TCPPackets != nil && *c.TCPPackets == (TCPPacketCounters{}) }},
-		{source: CarrierSourceQUICGo, known: true, probe: func(c CarrierCounts) bool { return c.QUIC != nil && *c.QUIC == (QUICCounters{}) }},
-		{source: CarrierSourceWindowsSIOTCPInfo, known: false, probe: func(c CarrierCounts) bool { return c == (CarrierCounts{}) }},
-		{source: CarrierSourceUnknown, known: false, probe: func(c CarrierCounts) bool { return c == (CarrierCounts{}) }},
+		{source: CarrierSourceLinuxTCPInfo, known: true, unit: LossUnitTCPSegments},
+		{source: CarrierSourceDarwinTCPConnectionInfo, known: true, unit: LossUnitTCPPackets},
+		{source: CarrierSourceQUICGo, known: true, unit: LossUnitQUICPackets},
+		{source: CarrierSourceWindowsSIOTCPInfo},
+		{source: CarrierSourceUnknown},
 	} {
 		t.Run(string(tc.source), func(t *testing.T) {
 			w := &carrierTestWriter{source: tc.source, known: tc.known}
-			primeCarrierSample(w)
-			first, second := outboundCarrierSample(w, true), outboundCarrierSample(w, true)
-			if first.Source != tc.source || first.Direction != CarrierOutbound || !tc.probe(first.Counts) ||
-				first.CarrierID == (CarrierID{}) || first.CarrierID != second.CarrierID || !first.SampledAt.Equal(second.SampledAt) {
-				t.Fatalf("samples = %+v and %+v", first, second)
+			defer runtime.KeepAlive(w)
+			id := NewCarrierID()
+			if got, ok := carrierSampleOf(id, carrierstats.Cached(w.CarrierSampler())); ok {
+				t.Fatalf("before the first look: %+v", got)
 			}
-			if first == second || tc.known && first.Counts == second.Counts {
-				t.Fatal("samples share mutable storage")
+			primeCarrierSample(w)
+			got, ok := carrierSampleOf(id, carrierstats.Cached(w.CarrierSampler()))
+			if !ok || got.Source != tc.source || got.CarrierID != id || got.At.IsZero() {
+				t.Fatalf("sample = %+v", got)
+			}
+			if counters, known := got.Counters.Get(); known != tc.known || counters != (CarrierCounters{Unit: tc.unit}) {
+				t.Fatalf("counters = %+v", got.Counters)
 			}
 		})
 	}
@@ -48,34 +51,13 @@ func (w *carrierTestWriter) CarrierSampler() *carrierstats.Sampler {
 	})
 }
 
-func BenchmarkCarrierSampleCached(b *testing.B) {
-	w := &carrierTestWriter{source: CarrierSourceQUICGo, known: true}
-	primeCarrierSample(w)
-	b.ReportAllocs()
-	for b.Loop() {
-		_ = outboundCarrierSample(w, true)
-	}
-}
-
-func TestPipeStatsTCPCarrier(t *testing.T) {
+func TestPipeDiagnosticsTCPCarrier(t *testing.T) {
 	a, b := tcpPair(t)
 	client, server := pair(t, a, b, nil, nil)
 	for _, c := range []*Conn{client, server} {
-		p, ok := c.Pipe(0)
-		if !ok {
-			t.Fatal("bootstrap pipe absent")
-		}
-		st, ok := p.Stats()
-		if !ok || st.CarrierSample == nil {
-			t.Fatal("bootstrap carrier sample absent")
-		}
-		got := st.CarrierSample
-		if got.Source != CarrierSource(carrierstats.TCPSource) || got.Generation != 0 || got.Direction != CarrierOutbound {
+		got := carrierOf(c, 0)
+		if got == nil || got.Source != CarrierSource(carrierstats.TCPSource) || got.Restarts != 0 {
 			t.Fatalf("bootstrap sample = %+v", got)
-		}
-		all := c.Observation().PipeStats()
-		if len(all) != 1 || all[0].CarrierSample == nil || all[0].CarrierSample.CarrierID != got.CarrierID {
-			t.Fatalf("bulk sample = %+v", all)
 		}
 	}
 }
@@ -88,21 +70,4 @@ func BenchmarkTCPPairQuery(b *testing.B) {
 	for b.Loop() {
 		_ = carrierstats.ReadTCPPair(tcp)
 	}
-}
-
-func TestDetachedOutboundReturnsCachedCarrierSample(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		w := &carrierTestWriter{source: CarrierSourceQUICGo, known: true}
-		primeCarrierSample(w)
-		first := outboundCarrierSample(w, OutboundActive.carrierRefresh())
-		time.Sleep(2 * time.Second)
-		last := outboundCarrierSample(w, OutboundClosed.carrierRefresh())
-		synctest.Wait()
-		if last == nil || !last.SampledAt.Equal(first.SampledAt) || last.CarrierID != first.CarrierID {
-			t.Fatalf("detached sample = %+v, previous = %+v", last, first)
-		}
-		if cached := carrierstats.Cached(w.CarrierSampler()); !cached.At.Equal(first.SampledAt) {
-			t.Fatalf("detached read refreshed the cache: %+v", cached)
-		}
-	})
 }

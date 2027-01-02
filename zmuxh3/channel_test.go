@@ -40,7 +40,7 @@ func roundTrip(t *testing.T, ctx context.Context, c, s *zmux.Conn, tag string) {
 		name     string
 	}{{c, s, "up"}, {s, c, "down"}} {
 		waitNativeDatagrams(t, ctx, direction.from)
-		before := direction.to.Stats()
+		before := direction.to.Diagnostics().Datagrams.ReceivedNatively
 		const n = 20
 		for i := range n {
 			want := fmt.Sprintf("%s %s %d", tag, direction.name, i)
@@ -51,7 +51,7 @@ func roundTrip(t *testing.T, ctx context.Context, c, s *zmux.Conn, tag string) {
 				t.Fatalf("receive %q: got %q, %v", want, got, err)
 			}
 		}
-		if got := direction.to.Stats().DatagramsReceivedChannel - before.DatagramsReceivedChannel; got != n {
+		if got := direction.to.Diagnostics().Datagrams.ReceivedNatively - before; got != n {
 			t.Fatalf("%s %s: received %d native datagrams, want %d", tag, direction.name, got, n)
 		}
 	}
@@ -160,12 +160,11 @@ func TestNextBatchTransportHTTP3PostUsesRecords(t *testing.T) {
 		if drop, ok := errors.AsType[zmux.DatagramDroppedError](err); !ok || drop.Reason != zmux.DatagramDropNoNativePath {
 			t.Fatalf("native-only POST datagram returned %v", err)
 		}
-		sent, received := pair[0].Stats(), pair[1].Stats()
-		if sent.DatagramSendDrops.NoNativePath != 1 {
-			t.Fatalf("native-only POST datagrams dropped: %d, want 1", sent.DatagramSendDrops.NoNativePath)
+		if n := pair[0].Diagnostics().Datagrams.SendDrops.NoNativePath; n != 1 {
+			t.Fatalf("native-only POST datagrams dropped: %d, want 1", n)
 		}
-		if received.DatagramsReceived != 1 || received.DatagramsReceivedChannel != 0 {
-			t.Fatalf("ordinary POST received %+v", received)
+		if total, native := pair[1].Stats().Datagrams.Received, pair[1].Diagnostics().Datagrams.ReceivedNatively; total != 1 || native != 0 {
+			t.Fatalf("ordinary POST received %d datagrams, %d natively", total, native)
 		}
 	}
 	_ = c.Close()
@@ -201,8 +200,8 @@ func TestNextBatchTransportHTTP3ChannelFallback(t *testing.T) {
 			t.Fatalf("%v %v", p, err)
 		}
 	}
-	if st := c.Stats(); st.DatagramsReceivedChannel != 0 || st.DatagramsReceived != 5 {
-		t.Fatalf("%+v", st)
+	if total, native := c.Stats().Datagrams.Received, c.Diagnostics().Datagrams.ReceivedNatively; total != 5 || native != 0 {
+		t.Fatalf("received %d datagrams, %d natively", total, native)
 	}
 	_ = c.Close()
 	_ = s.Close()

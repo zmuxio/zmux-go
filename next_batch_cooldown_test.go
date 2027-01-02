@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/netx/memnet"
 	"github.com/djylb/timeshim"
 	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/core"
@@ -19,6 +20,7 @@ type faultingCarrier struct {
 	net.Conn
 	fault *CarrierFaultError
 	fail  chan struct{}
+	hold  chan struct{} // the error arrives once it is closed
 }
 
 func (c *faultingCarrier) Read(p []byte) (int, error) {
@@ -26,6 +28,7 @@ func (c *faultingCarrier) Read(p []byte) (int, error) {
 	if err != nil {
 		select {
 		case <-c.fail:
+			<-c.hold
 			err = fmt.Errorf("read: %w", c.fault)
 		default:
 		}
@@ -34,13 +37,38 @@ func (c *faultingCarrier) Read(p []byte) (int, error) {
 }
 
 func TestPhysicalFaultOneCooldownForTwoMembers(t *testing.T) {
+	testSharedPhysicalFault(t, 1, 2, 30*time.Second, false)
+}
+
+// The peer can tell that the pipes failed before their carriers do.
+func TestPhysicalFaultAfterPeerNotice(t *testing.T) {
+	testSharedPhysicalFault(t, 1, 2, 30*time.Second, true)
+}
+
+func TestPhysicalFaultAcrossSessions(t *testing.T) {
+	testSharedPhysicalFault(t, 2, 4, time.Second, false)
+}
+
+// A connection with a long round trip takes longer to tell its error.
+func TestPhysicalFaultWaitsForTheRoundTrip(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clk, cc, sc := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
-		e := newMemMPEnv(t, cc, sc)
-		cleanupFakeMPEnv(t, e, clk)
-		carrier := NewCarrierID()
+		n := memnet.New()
+		ln, err := n.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const delay = 200 * time.Millisecond
+		n.SetLink(ln.Addr().String(), memnet.LinkPair{To: memnet.Link{Delay: delay}, From: memnet.Link{Delay: delay}})
+		cfg := mpConfig()
+		cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
+		cfg.Multipath.SteadyAttachments = 5
+		e := startMPEnv(t, cfg, listenerFor(cfg), ln, func(ctx context.Context) (net.Conn, error) {
+			return n.Dial(ctx, "tcp", ln.Addr().String())
+		})
 		const id = CandidateID("shared")
-		var halves []*faultingCarrier
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain, Backoff: Backoff{Min: time.Hour, Max: time.Hour, Jitter: Set(0.0)}})
+		fault := &CarrierFaultError{CarrierID: NewCarrierID(), Generation: 1, Cause: errors.New("connection failed")}
+		fail, hold := make(chan struct{}), make(chan struct{})
 		for range 2 {
 			batch := testChange(t, e.client, []MemberSpec{testMemberSpec(id, Receive)})
 			startTestMember(t, batch, func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
@@ -48,21 +76,14 @@ func TestPhysicalFaultOneCooldownForTwoMembers(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				half := &faultingCarrier{Conn: raw, fail: make(chan struct{}),
-					fault: &CarrierFaultError{CarrierID: carrier, Generation: 1, Cause: errors.New("connection failed")}}
-				halves = append(halves, half)
-				return []PipeIO{NetPipe(half)}, nil
+				return []PipeIO{NetPipe(&faultingCarrier{Conn: raw, fail: fail, hold: hold, fault: fault})}, nil
 			})
 			if _, err := batch.Commit(); err != nil {
 				t.Fatal(err)
 			}
 		}
-		choice := Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, Opener: testMemberOpener(e)}
-		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, Backoff: Backoff{Min: 30 * time.Second, Max: time.Hour, Jitter: Set(0.0)}})
-		subscription := cache.CooldownEvents()
-		defer subscription.Close()
-		events := subscription.Events()
-		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{choice}})
+		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Cache: cache,
+			Candidates: []Candidate{{ID: id, CacheKey: string(id), Kind: CarrierByteStream, Opener: testMemberOpener(e)}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -70,28 +91,104 @@ func TestPhysicalFaultOneCooldownForTwoMembers(t *testing.T) {
 		if _, err := ctl.Manage(e.client, SessionTarget{}, ManageOptions{}); err != nil {
 			t.Fatal(err)
 		}
+		time.Sleep(time.Second)
+		close(fail)
+		for _, p := range e.server.Pipes()[1:] {
+			if err := p.Abort(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The notice takes one delay, the error a round trip more.
+		time.Sleep(delay + 2*delay)
+		close(hold)
+		synctest.Wait()
+		if m := cache.RetryMetrics(string(id), CarrierByteStream, ""); m.Faults != 1 {
+			t.Fatalf("%d faults, want 1", m.Faults)
+		}
+	})
+}
+
+func testSharedPhysicalFault(t *testing.T, sessions, members int, first time.Duration, notice bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		clk, cc, sc := fakeConfigs(func(c *Config) {
+			c.Timeouts.MaxIdleTimeout = -1
+			c.Multipath.SteadyAttachments = 5
+		})
+		carrier := NewCarrierID()
+		const id = CandidateID("shared")
+		var halves []*faultingCarrier
+		var servers []*Conn
+		hold, key := make(chan struct{}), ek(string(id))
+		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, Backoff: Backoff{Min: first, Max: time.Hour, Jitter: Set(0.0)}})
+		subscription := cache.CooldownEvents(0)
+		defer subscription.Close()
+		events := subscription.Events()
+		for session := range sessions {
+			e := newMemMPEnv(t, cc, sc)
+			cleanupFakeMPEnv(t, e, clk)
+			servers = append(servers, e.server)
+			for range members {
+				batch := testChange(t, e.client, []MemberSpec{testMemberSpec(id, Receive)})
+				startTestMember(t, batch, func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+					raw, err := e.dial(ctx)
+					if err != nil {
+						return nil, err
+					}
+					half := &faultingCarrier{Conn: raw, fail: make(chan struct{}), hold: hold,
+						fault: &CarrierFaultError{CarrierID: carrier, Generation: 1, Cause: errors.New("connection failed")}}
+					halves = append(halves, half)
+					return []PipeIO{NetPipe(half)}, nil
+				})
+				if _, err := batch.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			choice := Candidate{ID: id, CacheKey: string(id), Kind: CarrierByteStream, Opener: testMemberOpener(e)}
+			ctl, err := NewSessionController(ControllerOptions{Domain: fmt.Sprintf("%s-%d", t.Name(), session), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{choice}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
+			if _, err := ctl.Manage(e.client, SessionTarget{}, ManageOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for _, half := range halves {
 			close(half.fail)
-			// Deliver the adapter's read error while the peer's carrier is
-			// still open. Closing net.Pipe here can let the peer's untagged
-			// PIPE_ABANDON win before the read reports the physical fault.
+			if notice {
+				continue
+			}
 			if err := half.SetReadDeadline(time.Now()); err != nil {
 				t.Fatal(err)
 			}
-			synctest.Wait()
 		}
-		key := candKey(choice.CacheKey, choice)
+		if notice {
+			for _, server := range servers {
+				for _, p := range server.Pipes()[1:] {
+					if err := p.Abort(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			synctest.Wait()
+			if _, err := cache.admissible(key, AttemptRecovery, nil, time.Time{}); !errors.Is(err, ErrCarrierInFlight) {
+				t.Fatalf("a start before the fault is known: %v", err)
+			}
+		}
+		close(hold)
+		synctest.Wait()
 		cache.mu.Lock()
 		entry := cache.entry(key)
 		drops, nominal, deadline, level := entry.history.ShortDrop, entry.cooling.nominal, entry.cooling.until, entry.cooling.Level
 		cache.mu.Unlock()
-		if drops != 2 || nominal != 30*time.Second || !deadline.Equal(clk.Now().Add(30*time.Second)) || level != 1 {
+		if drops != float64(sessions*members) || nominal != first || !deadline.Equal(clk.Now().Add(first)) || level != 1 {
 			t.Fatalf("drops=%g nominal=%d deadline=%v level=%d", drops, nominal, deadline, level)
 		}
 		select {
 		case event := <-events:
 			want := CooldownStarted{Key: key, Episode: 1, Level: 1, Reason: CooldownShortDrop,
-				StartedAt: clk.Now(), RetryAt: deadline, NominalWait: 30 * time.Second, SampledWait: 30 * time.Second}
+				StartedAt: clk.Now(), RetryAt: deadline, NominalWait: first, SampledWait: first}
 			if event != want {
 				t.Fatalf("commit %+v, want %+v", event, want)
 			}
@@ -115,11 +212,11 @@ func TestCooldownLevelSurvivesRestartAndClearsOnHealthReset(t *testing.T) {
 		if len(observations) != 0 {
 			sample = observations[0]
 		}
-		if err := cache.update(CarrierCacheKey{Key: "candidate", Kind: CarrierRaw}, outcome, sample); err != nil {
+		if err := cache.update(CarrierCacheKey{Key: "candidate", Kind: CarrierByteStream}, outcome, sample); err != nil {
 			t.Fatal(err)
 		}
 	}
-	score := func() CarrierScore { return cache.Score("candidate", CarrierRaw, "") }
+	score := func() CarrierScore { return cache.Score("candidate", CarrierByteStream, "") }
 	for range 3 {
 		report(CacheFailed)
 		clk.Advance(backoff.Max)
@@ -158,7 +255,7 @@ func TestPhysicalFaultGenerationsCanArriveOutOfOrder(t *testing.T) {
 	clk, cc, _ := fakeConfigs(func(*Config) {})
 	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain, Backoff: Backoff{Min: time.Second, Max: time.Minute, Jitter: Set(0.0)}})
 	a, b := NewCarrierID(), NewCarrierID()
-	key := CarrierCacheKey{Key: "shared", Kind: CarrierRaw}
+	key := CarrierCacheKey{Key: "shared", Kind: CarrierByteStream}
 	for _, fault := range []core.PhysicalFault{{CarrierID: carrierstats.CarrierID(a), Generation: 3}, {CarrierID: carrierstats.CarrierID(a), Generation: 2},
 		{CarrierID: carrierstats.CarrierID(a), Generation: 3}, {CarrierID: carrierstats.CarrierID(b), Generation: 3}} {
 		if err := cache.applyFeedback(key, CacheLateDrop, CarrierObservation{}, cacheFeedback{fault: &fault}); err != nil {
@@ -179,7 +276,7 @@ func TestControllerHonorsAuthenticatedPeerRetry(t *testing.T) {
 		start := clk.Now()
 		starts := make(chan time.Time, 4)
 		first := true // the reservation serializes openers on this key
-		candidate := Candidate{ID: "candidate", CacheKey: "key", Kind: CarrierRaw, Layout: []AttachmentSpec{{Directions: Both}},
+		candidate := Candidate{ID: "candidate", CacheKey: "key", Kind: CarrierByteStream, Layout: []AttachmentSpec{{Directions: Both}},
 			Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 				starts <- clk.Now()
 				if first {
@@ -240,8 +337,8 @@ func TestCooldownMetricsAndResetFromAlreadyHealthyMember(t *testing.T) {
 		const reset = time.Minute
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clock),
 			Backoff: Backoff{Min: 10 * time.Second, Max: 20 * time.Second, Jitter: Set(0.0)}, HealthReset: reset})
-		key := CarrierCacheKey{Key: "candidate", Kind: CarrierRaw, Variant: "v"}
-		subscription := cache.CooldownEvents()
+		key := CarrierCacheKey{Key: "candidate", Kind: CarrierByteStream, Variant: "v"}
+		subscription := cache.CooldownEvents(0)
 		defer subscription.Close()
 		events := subscription.Events()
 		metrics := func() RetryMetrics { return cache.RetryMetrics(key.Key, key.Kind, key.Variant) }
@@ -273,7 +370,7 @@ func TestCooldownMetricsAndResetFromAlreadyHealthyMember(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.start(false); err != nil {
+		if _, err := r.start(clock.Now().Add(time.Second), func() {}); err != nil {
 			t.Fatal(err)
 		}
 		r.release()
@@ -302,11 +399,11 @@ func TestCooldownMetricsAndResetFromAlreadyHealthyMember(t *testing.T) {
 
 func TestCooldownDropsAreLocalToSubscription(t *testing.T) {
 	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(timeshim.NewFake(time.Unix(0, 0)))})
-	slow, fast := cache.CooldownEvents(), cache.CooldownEvents()
+	slow, fast := cache.CooldownEvents(3), cache.CooldownEvents(0)
 	defer slow.Close()
 	defer fast.Close()
-	key := CarrierCacheKey{Key: "candidate", Kind: CarrierRaw}
-	for range cap(slow.Events()) + 2 {
+	key := CarrierCacheKey{Key: "candidate", Kind: CarrierByteStream}
+	for range 3 + 2 {
 		if err := cache.update(key, CacheFailed, CarrierObservation{}); err != nil {
 			t.Fatal(err)
 		}

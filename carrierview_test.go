@@ -297,14 +297,11 @@ func TestCarrierViewStatsForWriterOnly(t *testing.T) {
 	if err := c.waitEstablished(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	if stats := c.Observation().PipeStats(); len(stats) != 1 || stats[0].CarrierSample != nil {
-		t.Fatalf("write-only view stats = %+v", stats)
-	}
 	pipe, ok := c.Pipe(0)
 	if !ok {
 		t.Fatal("bootstrap pipe absent")
 	}
-	if stats, ok := pipe.Stats(); !ok || stats.CarrierSample != nil {
-		t.Fatalf("pipe with no carrier identity: ok = %t, sample = %+v", ok, stats.CarrierSample)
+	if sample := carrierOf(c, pipe.ID()); sample != nil {
+		t.Fatalf("pipe with no carrier identity: sample = %+v", sample)
 	}
 }

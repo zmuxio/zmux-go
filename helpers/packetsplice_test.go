@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -158,6 +159,74 @@ func testSplicePacketsConverts(t *testing.T, hop2 string) {
 	if ab.End.Kind != SpliceFinished || res.BtoA.End.Kind != SpliceFinished || ab.DatagramsAsCapsules != enc ||
 		ab.DatagramBytes != sent || ab.Bytes != 3 || spliceTestDropCount(ab.Drops) != dropped {
 		t.Fatalf("result %+v", res)
+	}
+}
+
+// TestSpliceForwardsDatagramsBeforeFin: datagrams that reached the relay
+// ahead of the source's FIN reach the receiver ahead of its end, as
+// datagrams or as capsules, also when a limiter grants each one.
+func TestSpliceForwardsDatagramsBeforeFin(t *testing.T) {
+	for _, hop2 := range []string{"off", "tcp"} {
+		for _, limited := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s limited=%v", hop2, limited), func(t *testing.T) {
+				leakcheck.Check(t)
+				synctest.Test(t, func(t *testing.T) { testSpliceDatagramsBeforeFin(t, hop2, limited) })
+			})
+		}
+	}
+}
+
+func testSpliceDatagramsBeforeFin(t *testing.T, hop2 string, limited bool) {
+	t.Helper()
+	client, rin, rout, server := packetRelayOn(t, hop2, net.Pipe)
+	ctx := t.Context()
+	opts := &SpliceOptions{}
+	if limited {
+		opts.AtoB = dropLimiter{size: 1 << 20}
+	}
+	arrived := make(chan struct{})
+	cs, ss, done := relayStreams(t, ctx, client, rin, rout, server,
+		func(ctx context.Context, a, b *zmux.Stream) (SpliceResult, error) {
+			<-arrived
+			return SplicePackets(ctx, a, b, opts)
+		})
+	w, r := mustPackets(t, cs, nil), mustPackets(t, ss, nil)
+	want := []string{"one", "two", "three"}
+	for _, p := range want {
+		if err := w.SendPacket(ctx, 0, []byte(p), zmux.DatagramSendOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait() // The relay's input holds the datagrams and the FIN.
+	close(arrived)
+	var got []string
+	for range want {
+		pk, err := r.ReceivePacket(ctx, nil)
+		if err != nil {
+			t.Fatalf("after %q: %v", got, err)
+		}
+		if pk.Datagram != (hop2 == "tcp") {
+			t.Fatalf("after %q: datagram=%v", got, pk.Datagram)
+		}
+		got = append(got, string(pk.Data))
+	}
+	// Grants may complete in any order.
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"one", "three", "two"}) {
+		t.Fatalf("packets %q", got)
+	}
+	if _, err := r.ReceivePacket(ctx, nil); !errors.Is(err, io.EOF) {
+		t.Fatalf("after the last packet: %v", err)
+	}
+	_ = ss.Close()
+	if _, err := io.ReadAll(cs); err != nil {
+		t.Fatal(err)
+	}
+	if ab := (<-done).AtoB; ab.End.Kind != SpliceFinished || ab.DatagramBytes != 11 || spliceTestDropCount(ab.Drops) != 0 {
+		t.Fatalf("result %+v", ab)
 	}
 }
 

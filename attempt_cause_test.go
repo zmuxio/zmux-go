@@ -58,11 +58,11 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 	controller := func(t *testing.T, env *mpEnv, cache *CarrierCache, open CarrierOpener) *SessionController {
 		t.Helper()
 		return newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: env.client.clk.domain, Cache: cache,
-			Candidates: []Candidate{{ID: "c", CacheKey: "c", Kind: CarrierRaw, CanStart: true, Layout: []AttachmentSpec{{Directions: Both}}, Opener: open}}})
+			Candidates: []Candidate{{ID: "c", CacheKey: "c", Kind: CarrierByteStream, CanStart: true, Layout: []AttachmentSpec{{Directions: Both}}, Opener: open}}})
 	}
 	manage := func(t *testing.T, ctl *SessionController, env *mpEnv, target SessionTarget) *SessionControl {
 		t.Helper()
-		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		sc, err := ctl.Manage(env.client, target, ManageOptions{Claims: []MemberClaim{{Candidate: "c", Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
@@ -93,7 +93,7 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 			ctl := controller(t, env, cache, causeOpener(env, seen, errors.New("refused")))
 			manage(t, ctl, env, grow)
 			wantCause(t, seen, AttemptGrowth, OpenJoin, cred)
-			if adv := cache.Score("c", CarrierRaw, "").Recovery.Advances; adv != 0 {
+			if adv := cache.Score("c", CarrierByteStream, "").Recovery.Advances; adv != 0 {
 				t.Fatalf("a growth failure advanced recovery %d times", adv)
 			}
 		})
@@ -135,7 +135,7 @@ func TestOpenRequestCausePerPath(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			env := setup(t, nil)
 			seen := make(chan causeRecord, 4)
-			v, err := env.client.Membership().Capacity()
+			v, err := capacityOf(env.client)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -169,7 +169,7 @@ func TestConcurrentPinID(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		before := e.client.Stats().StreamsOpenedLocal
+		before := e.client.Stats().Streams.OpenedLocally
 		if _, ok := st.ID(); ok {
 			t.Fatal("ID pinned by query")
 		}
@@ -184,7 +184,7 @@ func TestConcurrentPinID(t *testing.T) {
 			}()
 		}
 		a, b := <-ids, <-ids
-		if id, ok := st.ID(); !ok || id != a || a != b || e.client.Stats().StreamsOpenedLocal != before+1 {
+		if id, ok := st.ID(); !ok || id != a || a != b || e.client.Stats().Streams.OpenedLocally != before+1 {
 			t.Fatalf("pin IDs %v %v query %v %v", a, b, id, ok)
 		}
 		if err := st.Flush(); err != nil {

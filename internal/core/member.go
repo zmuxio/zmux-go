@@ -74,6 +74,9 @@ func (s *Session) addMemberPipe(m *Member, p *Pipe, expected Directions) {
 }
 
 func (s *Session) forgetMemberPipe(p *Pipe) {
+	if p.mp != nil && p.mp.retired && s.retireObserver != nil {
+		s.retireObserver(p.id)
+	}
 	if m := p.member; m != nil {
 		i := slices.Index(m.pipes, p)
 		m.pipes = slices.Delete(m.pipes, i, i+1)
@@ -189,11 +192,15 @@ func (s *Session) MemberPipes(id MemberID, dst []uint64) ([]uint64, bool) {
 
 func (s *Session) Members(dst []MemberSnapshot) []MemberSnapshot {
 	for _, m := range s.members {
+		var pipes []uint64
+		if n := len(dst); n < cap(dst) {
+			pipes = dst[:n+1][n].Pipes[:0]
+		}
 		if len(m.pipes) == 0 {
 			continue
 		}
 		v := MemberSnapshot{Keep: m.keep, Rotate: m.rotation != nil && m.rotation.due(), ID: m.ID, Candidate: m.Candidate, Expected: m.Expected, JoinedAt: m.JoinedAt, Peer: m.peer,
-			Pipes: make([]uint64, 0, len(m.pipes)), Attachments: m.Attachments,
+			Pipes: slices.Grow(pipes, len(m.pipes)), Attachments: m.Attachments,
 			Complete: len(m.pipes) == m.Attachments, Attached: len(m.pipes) == m.Attachments}
 		for _, p := range m.pipes {
 			v.Pipes = append(v.Pipes, p.id)
@@ -304,7 +311,10 @@ func (s *Session) PipeDirections(id uint64) Directions {
 
 // MemberHealthChange is a control-path edge emitted only for managed sessions.
 type MemberHealthChange struct {
-	PhysicalFault   *PhysicalFault
+	PhysicalFault *PhysicalFault
+	// Notified is the ID plus one of a pipe that failed because the peer said
+	// so. Its carrier can still tell why.
+	Notified        uint64
 	ID              MemberID
 	At              Time
 	Covered, Stable Directions
@@ -351,7 +361,7 @@ func (s *Session) memberCoverage(m *Member) (covered, stable Directions) {
 	return covered, stable
 }
 
-func (s *Session) memberHealthChanged(m *Member, failed, retired bool, fault *PhysicalFault) {
+func (s *Session) memberHealthChanged(m *Member, failed, retired bool, a *attach) {
 	if m == nil || s.feedbackQueues == nil {
 		return
 	}
@@ -360,6 +370,12 @@ func (s *Session) memberHealthChanged(m *Member, failed, retired bool, fault *Ph
 		return
 	}
 	m.covered, m.stable = covered, stable
-	s.memberChanges = append(s.memberChanges, MemberHealthChange{ID: m.ID, At: s.now,
-		Covered: covered, Stable: stable, Failed: failed, Retired: retired, PhysicalFault: fault})
+	e := MemberHealthChange{ID: m.ID, At: s.now, Covered: covered, Stable: stable, Failed: failed, Retired: retired}
+	if a != nil {
+		e.PhysicalFault = a.physicalFault
+		if failed {
+			e.Notified = a.notified
+		}
+	}
+	s.memberChanges = append(s.memberChanges, e)
 }

@@ -20,44 +20,37 @@ type DirectionCursor struct {
 	pos uint64
 }
 
-// DirectionObservation is one publication of directional evidence. Delivery
-// and Load describe the same delivery window: for Send, the bytes the peer
-// acknowledged between two acknowledgements that enclose a whole round trip
-// or lie at least 1 s apart, never closer than the peer's maximum ACK delay,
-// timed by the peer's receipt (the ACK Delay removed); for a peer report, the windows the peer
-// merged since its previous report. Timing and physical loss
-// are independent publications. Source is relative to this connection, and
-// Direction is always the local data direction. CarrierID identifies the
-// attachment's carrier, or the measured lane's carrier for QueueDelay.
-// It is zero when the physical identity is unavailable. Lane is the inbound
-// lane number for QueueDelay, where zero is the attachment's primary lane.
-// Peer publications use admitted
-// reports after negotiation and exclude carrier early data.
-//
-// PeerSequence identifies a peer report within the session. Send and locally
-// measured Receive observations leave it zero. Peer reports can skip sequence
-// numbers for a pipe. PhysicalLoss covers one physical sender, potentially
-// shared by several pipes, and must not be added to a snapshot of the same
-// counters or treated as loss attributable to the publishing pipe. Its
-// SampledAt and Interval are its own, independent of any delivery window. For
-// local loss they are the carrier sampler's: a send ACK publication may
-// discover a new cached native delta, whose CarrierLoss identifies its counter
-// source and generation. For a peer report they span the peer's samples since
-// its previous loss report for the carrier.
+// DirectionObservation is one entry of the log of measurements. An entry has
+// the readings of one publication; the others are empty.
 type DirectionObservation struct {
-	RTT, MinimumRTT, QueueDelay *QualityMeasurement[time.Duration]
-	Delivery                    *QualityMeasurement[float64]
-	Load                        *QualityMeasurement[LoadEvidence]
-	PhysicalLoss                *CarrierLoss
-	LossReference               QualityReference
-	CarrierID                   CarrierID
-	MemberID                    MemberID
-	PipeID                      PipeID
-	Lane                        uint64
-	PeerSequence                uint64
-	DeliveredBytes              uint64
-	Direction                   Directions
-	Source                      QualitySource
+	// PipeRTT.Smoothed, PipeRTT.Base and PipeReceive.ExtraDelay.
+	RTT, BaseRTT, ExtraDelay Reading[time.Duration]
+	// PipeSend.Throughput, or for Receive what the peer measured
+	// (PipeReceive.PeerThroughput).
+	Throughput Reading[uint64]
+	// The exact count behind Throughput.
+	DeliveredBytes uint64
+	// PipeSend.Limit or PipeReceive.PeerLimit, of the time of Throughput.
+	Limit Reading[SendLimit]
+	// PipeSend.Loss or PipeReceive.Loss. Pipes that share a connection log
+	// its loss once.
+	Loss Reading[Loss]
+	// The connection, for ExtraDelay that of the lane. The zero value if it is
+	// not known.
+	CarrierID CarrierID
+	// The member the pipe belongs to. 0 if it belongs to none.
+	MemberID MemberID
+	// The pipe.
+	PipeID PipeID
+	// PipeStats.Generation at the time of the entry.
+	Generation uint64
+	// The lane ExtraDelay was measured on.
+	Lane uint64
+	// The number of the peer's report, 0 for a local entry. Numbers can be
+	// missing.
+	PeerSequence uint64
+	// The direction of the data, seen from this endpoint.
+	Direction Directions
 }
 
 // DirectionObservationRead describes a read into the supplied destination.
@@ -103,7 +96,7 @@ func (l *directionObservationLog) read(cursor DirectionCursor, dst []DirectionOb
 	first := max(cursor.pos, l.next-l.length)
 	n := min(uint64(len(dst)), l.next-first)
 	for i := range n {
-		dst[i] = l.ring[(first+i)%uint64(len(l.ring))].copy()
+		dst[i] = l.ring[(first+i)%uint64(len(l.ring))]
 	}
 	result := DirectionObservationRead{Count: int(n), Skipped: first - cursor.pos, Cursor: DirectionCursor{l.id, first + n}}
 	if first+n < l.next || closed || l.next == math.MaxUint64 {
@@ -117,23 +110,6 @@ func (l *directionObservationLog) read(cursor DirectionCursor, dst []DirectionOb
 	return result
 }
 
-func (o DirectionObservation) copy() DirectionObservation {
-	o.RTT = copyMeasurement(o.RTT)
-	o.MinimumRTT = copyMeasurement(o.MinimumRTT)
-	o.QueueDelay = copyMeasurement(o.QueueDelay)
-	o.Delivery = copyMeasurement(o.Delivery)
-	o.Load = copyMeasurement(o.Load)
-	o.PhysicalLoss = copyMeasurement(o.PhysicalLoss)
-	return o
-}
-
-func copyMeasurement[T any](p *T) *T {
-	if p == nil {
-		return nil
-	}
-	return new(*p)
-}
-
 // EnableDirectionObservations starts retaining at most capacity publications.
 // It returns a cursor at the tail and a watch, with no replay of pre-enable
 // evidence. Repeated calls with the same capacity return another tail cursor.
@@ -145,7 +121,7 @@ func (view Observation) EnableDirectionObservations(capacity int) (out Direction
 		return out, net.ErrClosed
 	}
 	if capacity <= 0 {
-		return out, ErrInvalidConfig
+		return out, configError("capacity=%d: use at least 1", capacity)
 	}
 	fault := c.drive(func() bool {
 		if c.directionLog == nil {
@@ -193,82 +169,62 @@ func (view Observation) ReadDirectionObservations(cursor DirectionCursor, dst []
 	return out, err
 }
 
-func (c *Conn) recordDirectionObservationLocked(id uint64, dir core.Directions, field core.MeasurementField, lane uint64, measured *core.MeasuredQuality) {
-	direction := Directions(dir)
-	h, ok := c.s.PipeHealth(id)
-	if !ok {
+func (c *Conn) recordDirectionObservationLocked(id uint64, dir core.Directions, field core.MeasurementField, lane uint64) {
+	v := pipeView{c: c, now: c.clk.now(), window: c.qualityWindowLocked()}
+	x := &v.x
+	if !c.s.PipeReadings(id, v.now, x) {
 		return
 	}
 	pd := c.pipes.get(id)
-	member, pipe := c.s.MemberOf(id), PipeID(id)
-	ref := c.qualityReferenceLocked(MemberID(member), pipe)
-	ref.direction = direction
-	now, window := c.s.Now(), c.qualityWindowLocked()
-	var d DirectionQuality
-	o := DirectionObservation{Direction: direction, MemberID: MemberID(member), PipeID: pipe, Source: QualityLocal}
-	switch direction {
-	case Send:
-		if h.Send.State == core.HealthAbsent {
-			return
-		}
+	e := c.pipeEvidenceLocked(pd, x)
+	o := DirectionObservation{Direction: Directions(dir), MemberID: MemberID(x.Member), PipeID: PipeID(id), Generation: x.Changes}
+	switch {
+	case o.Direction == Send && x.HasOut:
 		if pd != nil {
-			o.CarrierID = pd.sendCarrier
+			o.CarrierID = pd.sendCarrierLocked()
 		}
-		m := c.s.DirectionQuality(id)
-		if measured != nil {
-			m = *measured
+		switch field {
+		case core.CurrentRTTEvidence:
+			o.RTT = v.rtt(e).Smoothed
+		case core.MinimumRTTEvidence:
+			if x.BaseRTT.At >= c.directionLog.opened {
+				o.BaseRTT = v.rtt(e).Base
+			}
+		case core.DeliveryEvidence:
+			o.Throughput, o.Limit, o.DeliveredBytes = v.sendThroughput(e), v.sendLimit(e), x.DeliveredBytes
+		case core.DirectionEvidence, core.LoadEvidenceField, core.PhysicalLossEvidence, core.QueueDelayEvidence:
 		}
-		if field == core.MinimumRTTEvidence && m.MinimumAt < c.directionLog.opened {
-			return
-		}
-		ref.generation, ref.health = m.Generation, h.Send.Generation
-		c.projectSendQuality(&d, ref, m, now, window, field)
-	case Receive:
-		if h.Receive.State == core.HealthAbsent {
-			return
-		}
-		ref.health = h.Receive.Generation
+	case o.Direction == Receive && x.HasIn:
 		if pd != nil {
 			o.CarrierID = pd.recvCarrier
 		}
 		switch field {
-		case core.QueueDelayEvidence:
-			q := c.s.ReceiveQueueQuality(id, lane)
-			o.Lane, o.CarrierID = lane, CarrierID(q.Carrier)
-			c.projectReceiveQuality(&d, ref, q, now, window, field)
+		case core.DeliveryEvidence:
+			o.Throughput, o.Limit = v.peerThroughput(e), v.peerLimit(e)
+			o.DeliveredBytes, o.PeerSequence = x.PeerDelivery.Bytes, x.PeerSequence
 		case core.PhysicalLossEvidence:
-			loss := c.s.ReportedCarrierLoss(id)
-			if loss.Sequence != 0 && now < loss.End.Add(core.Duration(window)) {
-				o.Source, o.PeerSequence, o.CarrierID = QualityPeer, loss.Sequence, CarrierID(loss.Carrier)
-				d.PhysicalLoss = c.peerCarrierLoss(loss, window)
-				d.LossReference = peerLossReference(ref, loss, d.PhysicalLoss)
+			o.Loss = v.peerLoss(e)
+			o.PeerSequence, o.CarrierID = x.PeerLoss.Sequence, CarrierID(x.PeerLoss.Carrier)
+		case core.QueueDelayEvidence:
+			o.Lane, o.ExtraDelay = lane, v.arrivalQueue(c.s.LaneQueue(id, lane, v.now), e)
+			if carrier := CarrierID(c.s.LaneCarrier(id, lane)); carrier != (CarrierID{}) {
+				o.CarrierID = carrier
 			}
-		default:
-			q := c.s.ReceiveDirectionQuality(id)
-			if CarrierID(q.Carrier) != (CarrierID{}) {
-				o.CarrierID = CarrierID(q.Carrier)
-			}
-			if field == core.DeliveryEvidence {
-				o.Source, o.PeerSequence = QualityPeer, q.Sequence
-			}
-			c.projectReceiveQuality(&d, ref, q, now, window, field)
+		case core.DirectionEvidence, core.CurrentRTTEvidence, core.MinimumRTTEvidence, core.LoadEvidenceField:
 		}
 	default:
 		return
 	}
-	if d.RTT != nil || d.MinimumRTT != nil || d.QueueDelay != nil || d.Delivery != nil || d.PhysicalLoss != nil {
-		o.RTT, o.MinimumRTT, o.QueueDelay = d.RTT, d.MinimumRTT, d.QueueDelay
-		o.Delivery, o.DeliveredBytes, o.Load = d.Delivery, d.DeliveredBytes, d.LoadMeasurement
-		o.PhysicalLoss, o.LossReference = d.PhysicalLoss, d.LossReference
+	if o.RTT.current || o.BaseRTT.current || o.ExtraDelay.current || o.Throughput.current || o.Loss.current {
 		c.directionLog.append(o)
 	}
-	if direction == Send && field == core.DeliveryEvidence && pd != nil && pd.lossCursor != nil {
-		c.recordCachedCarrierLossLocked(pd, ref, o.CarrierID, now, window)
+	if o.Direction == Send && field == core.DeliveryEvidence && pd != nil && pd.lossCursor != nil {
+		c.recordCachedCarrierLossLocked(&v, pd, e)
 	}
 }
 
-// Initialize a live carrier's cursor at the current cached publication. An
-// attachment sharing the sampler inherits the cursor across sibling pipes.
+// Siblings share a cursor on native time. A session clock can stand still
+// across distinct samples.
 func (c *Conn) seedCarrierLossLocked(pd *pipeDrv) {
 	if pd.sampler == nil || pd.lossCursor != nil {
 		return
@@ -279,25 +235,20 @@ func (c *Conn) seedCarrierLossLocked(pd *pipeDrv) {
 			return
 		}
 	}
-	pd.lossCursor = new(carrierstats.Cached(pd.sampler).At)
+	pd.lossCursor = new(carrierstats.Cached(pd.sampler.Native()).At)
 }
 
-// Native counters are snapshots sampled by the existing carrier statistics
-// path. An ACK publication can discover a newer snapshot, but the delta
-// documents the sampler's interval, independently of the delivery window.
-func (c *Conn) recordCachedCarrierLossLocked(pd *pipeDrv, ref QualityReference, carrier CarrierID, now core.Time, window time.Duration) {
-	sample := carrierstats.Cached(pd.sampler)
+// The sampler reads the native counters in its own time. The loss documents the
+// sampler's interval, independently of the delivery window.
+func (c *Conn) recordCachedCarrierLossLocked(v *pipeView, pd *pipeDrv, e pipeEvidence) {
+	sample := carrierstats.Cached(pd.sampler.Native())
 	if !sample.At.After(*pd.lossCursor) {
 		return
 	}
 	*pd.lossCursor = sample.At
-	if loss := physicalLoss(sample, window, c.clk.wall(now)); loss != nil {
-		if carrier == (CarrierID{}) {
-			carrier = loss.CarrierID
-		}
-		c.directionLog.append(DirectionObservation{
-			Direction: Send, Source: QualityLocal, MemberID: ref.member, PipeID: ref.pipe, CarrierID: carrier,
-			PhysicalLoss: loss, LossReference: localLossReference(ref, loss),
-		})
+	carrier := pd.sendCarrierLocked()
+	if loss := v.carrierLoss(carrier, pd.sampler.Project(sample), e); loss.current {
+		c.directionLog.append(DirectionObservation{Direction: Send, MemberID: MemberID(v.x.Member), PipeID: PipeID(v.x.ID), Generation: v.x.Changes,
+			CarrierID: carrier, Loss: loss})
 	}
 }

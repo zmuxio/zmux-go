@@ -134,7 +134,7 @@ func TestStreamDatagramsSurviveAutoRelease(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		for server.Stats().StreamsActive != 0 {
+		for server.Stats().Streams.Active != 0 {
 			time.Sleep(time.Millisecond)
 			synctest.Wait()
 		}
@@ -147,7 +147,7 @@ func TestStreamDatagramsSurviveAutoRelease(t *testing.T) {
 		if _, _, err := rst.ReceiveDatagram(ctx); !errors.Is(err, io.EOF) {
 			t.Fatalf("after the queue: %v", err)
 		}
-		if n := server.Stats().DatagramsDroppedRecv; n != 0 {
+		if n := server.Stats().Datagrams.DroppedReceiving; n != 0 {
 			t.Fatalf("%d datagrams dropped", n)
 		}
 	})

@@ -81,14 +81,10 @@ func bulkAndClose(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.P
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		t.Fatalf("%v; pipes %+v; session %v", err, c.Observation().PipeStats(), context.Cause(c.Context()))
+		t.Fatalf("%v; pipes %+v; session %v", err, allPipes(c), context.Cause(c.Context()))
 	}
-	var lanes uint64
-	for _, ps := range c.Observation().PipeStats() {
-		lanes += ps.LanesOut
-	}
-	if lanes < 1 {
-		t.Errorf("no lanes: %+v", c.Observation().PipeStats())
+	if sendLanes(c) < 1 {
+		t.Errorf("no lanes: %+v", allPipes(c))
 	}
 	if r := command(t, ctx, c, "close:7:done", nil); r != "closing" {
 		t.Fatalf("close: %q", r)

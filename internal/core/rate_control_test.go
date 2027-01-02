@@ -20,7 +20,7 @@ func TestRateIgnoresControlSentWhileHeld(t *testing.T) {
 		s := capacitySession()
 		a, p := newAckState(s), s.pipes[0]
 		s.ack = a
-		ol, e := p.out.lanes[0], &p.out.snd.re
+		ol, e := p.out.lanes[0], &p.path().re
 		measuredRate(p, peak)
 		send := func(n uint64, data bool, at Time) {
 			rec := recMark{size: int(n), eliciting: true}
@@ -31,15 +31,14 @@ func TestRateIgnoresControlSentWhileHeld(t *testing.T) {
 			ol.pos += n
 			w := recWriter{b: &Batch{recs: []recMark{rec}}, anyElic: true, framing: FramingRecords}
 			a.onSent(p, ol, start, &w, at, 0)
-			e.blocked() // more data waits for the limiter
 		}
 		ack := func(at Time) {
 			ol.acked = ol.pos
 			a.advanced(p, ol, wire.AckEntry{Position: ol.pos}, at)
 		}
 		// Chunks acknowledged within one clock tick give no sample, but end
-		// round trips: the peak leaves the window.
-		for range rateRounds + 2 {
+		// round trips without replacing the slope.
+		for range RateRounds + 2 {
 			send(chunk, true, 0)
 			ack(0)
 		}
@@ -53,17 +52,16 @@ func TestRateIgnoresControlSentWhileHeld(t *testing.T) {
 	send(23, false, 0)
 	send(20, false, 0) // behind control only
 	ack(Time(delay))
-	if got := p.out.snd.re.value(); got != peak {
+	if got := p.path().re.value(); got != peak {
 		t.Errorf("R_p %v after control alone, want %v", got, peak)
 	}
 
-	// Control behind stream data in flight still measures the path.
+	// Control behind a single data write still supplies no slope.
 	p, send, ack = setup()
 	send(chunk, true, 0)
 	send(23, false, 0)
 	ack(Time(delay))
-	want := float64(chunk+23) * 1e9 / float64(delay)
-	if got := p.out.snd.re.value(); got != want {
-		t.Errorf("R_p %v after a held chunk, want %v", got, want)
+	if got := p.path().re.value(); got != peak {
+		t.Errorf("R_p %v after a held chunk, want %v", got, peak)
 	}
 }

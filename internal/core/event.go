@@ -56,10 +56,11 @@ const (
 	// EvPipeHold reports that the hold of an attachment changed: Saturated
 	// is the effective value, Code the HoldSource bits.
 	EvPipeHold
-	EvFirstRTT
 	// EvPipeHoldSettled reports that the local hold of an attachment
 	// settled (Session.HoldSettled); Code is the HoldSource bits.
 	EvPipeHoldSettled
+	// EvPipeEnd fixes the carrier result independently of protocol retirement.
+	EvPipeEnd
 )
 
 func pipeEndCause(err error) error {
@@ -71,7 +72,7 @@ func pipeEndCause(err error) error {
 
 // Event is one core event.
 type Event struct {
-	Cause                     error // retirement: why the attachment failed, nil when it did not
+	Cause                     error // attachment failure cause, if known
 	Shape                     *shaping.Event
 	Err                       *SessionError
 	Source                    string // EvPipePriority: SourceLocal, SourcePeer or SourceDefault
@@ -99,6 +100,7 @@ type Event struct {
 	Role                      Role
 	Native                    bool // EvDatagramPath includes zero-payload paths
 	Saturated                 bool
+	Measurement               bool // EvStreamPlaced for a measurement copy
 	Failed                    bool // retirement (EvPipeState of OutRetired): the attachment failed
 }
 
@@ -130,7 +132,9 @@ func (s *Session) PollEvent() (Event, bool) {
 			s.events = s.events[:0]
 			s.evHead = 0
 		}
-		return Event{}, false
+		if !s.noticeMeasurements() {
+			return Event{}, false
+		}
 	}
 	e := s.events[s.evHead]
 	s.events[s.evHead] = Event{}

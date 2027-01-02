@@ -294,13 +294,12 @@ type DialOptions struct {
 // a pipe input: for zmux.Start, Conn.AddPipe, or a carrier pool. The
 // upgrade request carries o.Credential.
 func Dial(ctx context.Context, rawURL string, o *DialOptions) (zmux.PipeIO, error) {
-	p, _, err := dialWebSocket(ctx, rawURL, o, nil)
-	return p, err
+	return dialWebSocket(ctx, rawURL, o, nil)
 }
 
 // dialWebSocket follows the redirects zmuxhttp.CheckRedirect allows, each over a new connection with the
-// credential presented anew; it returns the final URL.
-func dialWebSocket(ctx context.Context, rawURL string, o *DialOptions, cred zmux.CarrierCredential) (zmux.PipeIO, string, error) {
+// credential presented anew.
+func dialWebSocket(ctx context.Context, rawURL string, o *DialOptions, cred zmux.CarrierCredential) (zmux.PipeIO, error) {
 	if o == nil {
 		o = &DialOptions{}
 	}
@@ -318,16 +317,16 @@ func dialWebSocket(ctx context.Context, rawURL string, o *DialOptions, cred zmux
 		p, err := dialOnce(ctx, rawURL, o, cred)
 		var he *wsconn.HandshakeError
 		if !errors.As(err, &he) || he.Response == nil || !zmuxhttp.IsRedirect(he.Status) {
-			return p, rawURL, err
+			return p, err
 		}
 		from, perr := url.Parse(rawURL)
 		if perr != nil {
-			return p, rawURL, err
+			return p, err
 		}
 		loc := he.Response.Header.Get("Location")
 		next, rerr := zmuxhttp.FollowRedirect(from, http.MethodGet, he.Status, loc, hops, o.MaxRedirects)
 		if rerr != nil {
-			return zmux.PipeIO{}, rawURL, rerr
+			return zmux.PipeIO{}, rerr
 		}
 		rawURL = next.String()
 	}
@@ -563,14 +562,8 @@ func Candidate(rawURL string, o *DialOptions) zmux.Candidate {
 	if o != nil {
 		opts = *o
 	}
-	t := zmuxhttp.NewTarget(rawURL)
 	return zmux.Candidate{Kind: zmux.CarrierWebSocket, CanStart: true, Layout: []zmux.AttachmentSpec{{Directions: zmux.Both}}, Opener: func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
-		p, final, err := dialWebSocket(ctx, t.URL(), &opts, req.Credential)
-		if err == nil {
-			t.Redirected(final)
-		} else {
-			t.Reset()
-		}
+		p, err := dialWebSocket(ctx, rawURL, &opts, req.Credential)
 		var he *wsconn.HandshakeError
 		if errors.As(err, &he) && he.Status != 0 {
 			return []zmux.PipeIO{p}, fmt.Errorf("%w: %w", &zmuxhttp.StatusError{StatusCode: he.Status,

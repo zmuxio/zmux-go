@@ -43,7 +43,7 @@ func (s *Session) queueWindow() Duration {
 	if s.cfg.QueueDelayWindow > 0 {
 		return s.cfg.QueueDelayWindow
 	}
-	return measurementWindow
+	return 30 * Second
 }
 
 func (s *Session) observeAckTiming(p *Pipe, il *inLane, timestamp uint64) {
@@ -56,7 +56,11 @@ func (s *Session) observeAckTiming(p *Pipe, il *inLane, timestamp uint64) {
 	}
 	q := il.timing
 	if q == nil {
-		il.timing = &ackTiming{last: x, timestamp: timestamp}
+		q = new(ackTiming)
+		il.timing = q
+	}
+	if q.last.at == 0 {
+		q.last, q.timestamp = x, timestamp
 		return
 	}
 	if timestamp == q.timestamp {
@@ -80,6 +84,7 @@ func (s *Session) observeAckTiming(p *Pipe, il *inLane, timestamp uint64) {
 	} else {
 		q.previous, q.compared = q.last.at, true
 		s.pushMinimum(q, x)
+		s.measured(p)
 	}
 	q.last, q.timestamp = x, timestamp
 	s.publishDirection(p, DirectionReceive, QueueDelayEvidence, il.lane)
@@ -169,6 +174,16 @@ func (s *Session) clearTiming(q *ackTiming) {
 	}
 }
 
+// restartTiming drops the observations of a path that is no longer used.
+func (s *Session) restartTiming(q *ackTiming) {
+	if q.timingWindow != nil {
+		s.clearTiming(q)
+		q.missingUntil = 0
+	}
+	q.last, q.compared = ackTimingPoint{}, false
+	q.generation++
+}
+
 func (s *Session) releaseTiming(p *Pipe) {
 	if p.in != nil {
 		for _, l := range p.in.lanes {
@@ -228,22 +243,24 @@ func (s *Session) pushMinimum(q *ackTiming, x ackTimingPoint) {
 	s.scheduleTiming(q)
 }
 
-func (s *Session) queueOnLane(il *inLane) queueEstimate {
+// queueOnLane only reads: minima past the window stay for expireTiming.
+func (s *Session) queueOnLane(il *inLane, now Time) queueEstimate {
 	q := il.timing
-	if q == nil || !q.compared || s.now < q.missingUntil {
+	if q == nil || !q.compared || now < q.missingUntil {
 		return queueEstimate{}
 	}
 	window := s.queueWindow()
-	cutoff := s.now.Add(-window)
+	cutoff := now.Add(-window)
 	if q.previous <= cutoff {
 		return queueEstimate{}
 	}
 	// Expiring a minimum changes the estimate even with no new ACKs.
-	s.expireMinima(q, cutoff)
-	s.scheduleTiming(q)
 	minimum := &q.last
-	if q.first != nil {
-		minimum = &q.first.ackTimingPoint
+	for n := q.first; n != nil; n = n.next {
+		if n.at > cutoff {
+			minimum = &n.ackTimingPoint
+			break
+		}
 	}
 	delay := MulD(q.last.x-minimum.x, Microsecond)
 	expiry := min(q.previous, minimum.at).Add(window)

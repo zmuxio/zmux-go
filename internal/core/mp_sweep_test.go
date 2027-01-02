@@ -108,7 +108,7 @@ func (x *slowSim) play(limit Duration, changes []pipeChange, flows ...flow) []fl
 		for _, z := range streams {
 			f := flows[z.flow]
 			for z.left != 0 && due(z.next) {
-				n, each := z.left, 1
+				n, each := min(z.left, len(zero)), 1
 				if f.every != 0 {
 					n, each = f.size, f.size
 				}
@@ -128,7 +128,7 @@ func (x *slowSim) play(limit Duration, changes []pipeChange, flows ...flow) []fl
 	}
 	x.placed = func() {
 		for e, ok := s.PollEvent(); ok; e, ok = s.PollEvent() {
-			for b := (e.Offset + kib - 1) / kib; e.Kind == EvStreamPlaced && b*kib < e.Offset+e.Count; b++ {
+			for b := (e.Offset + kib - 1) / kib; e.Kind == EvStreamPlaced && !e.Measurement && b*kib < e.Offset+e.Count; b++ {
 				key := [2]uint64{e.Stream, b}
 				if p, again := placed[key]; again && p == e.Pipe {
 					x.t.Fatalf("stream %d offset %d sent twice on pipe %d", e.Stream, b*kib, p)
@@ -277,8 +277,10 @@ func TestBindingScenarios(t *testing.T) {
 		// A pause is no reason to measure the base RTT again, which holds
 		// the pipe to a fraction of its rate and looks like a drop.
 		{"burst after a pause", 10 * ms, []func(Duration) float64{steadyRate(48 * mib), steadyRate(4 * mib)}, nil, []flow{{n: 4, size: 8 * mib}, {at: 1500 * ms, after: 1, n: 1, size: 16 * mib}}, 600 * ms},
-		// The preferred tier cannot send this within the overflow delay.
-		{"slow first tier", 10 * ms, []func(Duration) float64{steadyRate(16 * mib), steadyRate(256 * kib)}, []pipeChange{{prio: 3}}, []flow{{n: 1, size: 8 * mib}, {at: 300 * ms, after: 1, n: 1, size: 24 * mib}}, 3 * Second},
+		// The preferred tier cannot send this within the overflow delay. The
+		// pause may end the reading of its rate, which then takes the longest
+		// wait for a tier of 1 s before the 24 MiB need 1.5 s on the other.
+		{"slow first tier", 10 * ms, []func(Duration) float64{steadyRate(16 * mib), steadyRate(256 * kib)}, []pipeChange{{prio: 3}}, []flow{{n: 1, size: 8 * mib}, {at: 300 * ms, after: 1, n: 1, size: 24 * mib}}, 3500 * ms},
 		// What a short slow phase made of the faster pipe does not keep the
 		// streams off it for good.
 		{"past slow phase", 5 * ms, []func(Duration) float64{func(at Duration) float64 {
@@ -300,11 +302,49 @@ func TestBindingScenarios(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			x := newSlowSim(t, c.delay, PolicyAffinity, c.rates...)
+			x.measureService()
 			took := x.play(120*Second, c.changes, c.flows...)
 			end := took[len(took)-1].end
 			t.Logf("%d ms, %d suspicions, %d KiB sent twice", end/ms, x.suspicions(), x.end[0].SessionStats().BytesReinjected/kib)
 			if end < 0 || end > c.most {
 				t.Errorf("ended after %d ms, want at most %d", end/ms, c.most/ms)
+			}
+		})
+	}
+}
+
+// A long transfer goes back to the preferred tier once that has room again,
+// also when its own pipe moves to a lower tier. It leaves a pipe that becomes
+// standby at once.
+func TestReturnToFirstTier(t *testing.T) {
+	const mib, ms = 1 << 20, Millisecond
+	slowPhase := func(at Duration) float64 {
+		if at >= Second && at < 4*Second {
+			return 1.2 * mib
+		}
+		return 24 * mib
+	}
+	for _, c := range []struct {
+		name    string
+		rates   [2]func(Duration) float64
+		changes []pipeChange
+		pipe    int       // that carries little
+		most    [2]uint64 // bytes on it: of 1 stream, and of 8, whose backlog overflows more
+	}{
+		{"slow phase", [2]func(Duration) float64{slowPhase, steadyRate(12 * mib)}, []pipeChange{{pipe: 1, prio: 3}}, 1, [2]uint64{72 * mib, 140 * mib}},
+		{"lower priority", [2]func(Duration) float64{steadyRate(12 * mib), steadyRate(24 * mib)}, []pipeChange{{pipe: 1, prio: 3}, {at: Second, prio: 5}}, 0, [2]uint64{30 * mib, 120 * mib}},
+		{"standby", [2]func(Duration) float64{steadyRate(12 * mib), steadyRate(12 * mib)}, []pipeChange{{pipe: 1, prio: 3}, {at: Second, standby: true}}, 0, [2]uint64{14 * mib, 14 * mib}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for i, n := range []int{1, 8} {
+				x := newSlowSim(t, 10*ms, PolicyAffinity, c.rates[0], c.rates[1])
+				x.far = []Duration{10 * ms, 30 * ms}
+				took := x.play(60*Second, c.changes, flow{n: n, size: 256 * mib / n})
+				sent := x.pipes[c.pipe].out.snd.so
+				t.Logf("%d streams: %d ms, %d MiB", n, took[0].end/ms, sent/mib)
+				if took[0].end < 0 || sent > c.most[i] {
+					t.Errorf("%d streams: pipe %d carried %d MiB, want at most %d", n, c.pipe, sent/mib, c.most[i]/mib)
+				}
 			}
 		})
 	}
@@ -320,6 +360,7 @@ func TestSpreadLeavesSlowPipe(t *testing.T) {
 				// What the credit leaves over differs with the start.
 				for i := range 40 {
 					x := newSlowSim(t, delay, policy, dropRate(100*ms, 1.6*mib, to), steadyRate(47*mib))
+					x.measureService()
 					took := x.play(60*Second, nil, flow{at: 300*ms + Duration(i)*1700*Microsecond, n: 1, size: 4*mib + i*1237})
 					if end := took[0].end; end < 0 || end > 600*ms {
 						t.Errorf("policy %v, %.0f KiB/s, %d ms, start %d: ended after %d ms", policy, to/kib, delay/ms, i, end/ms)
@@ -345,7 +386,7 @@ func TestDeadPipeAfterOutage(t *testing.T) {
 			x.until(3*Second, func() bool { return false })
 			x.pending = cwPayload(200*kib, 5)
 			x.until(8*Millisecond, func() bool { return false })
-			if suspect, failed := x.kill(60 * Second); suspect > 300*Millisecond || failed > 16*Second {
+			if suspect, failed := x.kill(); suspect > 300*Millisecond || failed > 16*Second {
 				t.Errorf("outage of %d ms, %d bytes: suspect after %d ms, failed after %d ms", stall/Millisecond, n, suspect/Millisecond, failed/Millisecond)
 			}
 		}
@@ -387,6 +428,13 @@ func TestRemovedPipeAfterStall(t *testing.T) {
 			x.pending = cwPayload(64<<10, 3)
 			if !x.until(10*Second, func() bool { return p.mp.suspects != 0 && p.mp.out == c.when }) {
 				t.Fatal("the pipe does not stall and get there")
+			}
+			// A planned drain must wait for the idle sibling's probe ACK.
+			if !x.until(100*ms, func() bool {
+				covered, _ := s.Coverage([]uint64{p.id})
+				return covered == DirectionBoth && p.mp.out == c.when
+			}) {
+				t.Fatal("no proven alternative for drain")
 			}
 			if err := s.RemovePipe(p.id, true); err != nil {
 				t.Fatal(err)

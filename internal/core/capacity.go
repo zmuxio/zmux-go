@@ -5,8 +5,9 @@ import (
 	"slices"
 )
 
-// CapacityLimits preserves zero for automatic LocalCarriers. Protocol parameters
-// retain the initial attachment envelope across policy updates.
+// CapacityLimits preserves zero for automatic LocalCarriers and
+// PendingPeerJoins. Every check reads the limits in force, so an update
+// applies at once.
 type CapacityLimits struct {
 	SteadyAttachments int
 	JoinHeadroom      int
@@ -16,9 +17,9 @@ type CapacityLimits struct {
 
 const (
 	DefaultJoinHeadroom = 8
-	// MaxAttachmentEnvelope allows a replay window twice its size. Comparisons add
+	// MaxAttachmentLimit allows a replay window twice its size. Comparisons add
 	// twice the window to a protocol PipeID.
-	MaxAttachmentEnvelope = min(math.MaxInt/2, (1<<62-1)/4)
+	MaxAttachmentLimit = min(math.MaxInt/2, (1<<62-1)/4)
 )
 
 func DefaultCapacityLimits() CapacityLimits {
@@ -30,22 +31,20 @@ func (l CapacityLimits) Resolve() (CapacityLimits, bool) {
 	if l.SteadyAttachments == 0 {
 		l.SteadyAttachments = 1
 	}
-	if l.PendingPeerJoins == 0 {
-		l.PendingPeerJoins = DefaultMaxUnconfirmed
-	}
 	return l, l.Valid()
 }
 
-func (l CapacityLimits) validEnvelope() bool {
-	return l.SteadyAttachments > 0 && l.SteadyAttachments <= MaxAttachmentEnvelope &&
-		l.JoinHeadroom >= 0 && l.JoinHeadroom <= MaxAttachmentEnvelope-l.SteadyAttachments
+func (l CapacityLimits) validAttachments() bool {
+	return l.SteadyAttachments > 0 && l.SteadyAttachments <= MaxAttachmentLimit &&
+		l.JoinHeadroom >= 0 && l.JoinHeadroom <= MaxAttachmentLimit-l.SteadyAttachments
 }
 
 func (l CapacityLimits) Valid() bool {
-	return l.validEnvelope() && l.LocalCarriers >= 0 && l.PendingPeerJoins > 0
+	return l.validAttachments() && l.LocalCarriers >= 0 && l.PendingPeerJoins >= 0
 }
 
-func (l CapacityLimits) Envelope() int { return l.SteadyAttachments + l.JoinHeadroom }
+// AttachmentLimit bounds the unretired attachments each end has joined.
+func (l CapacityLimits) AttachmentLimit() int { return l.SteadyAttachments + l.JoinHeadroom }
 
 // SessionPolicy describes policy state needed by the core. Host callbacks
 // associated with it are installed by the driver under the same lock.
@@ -58,12 +57,28 @@ type SessionPolicy struct {
 
 func (s *Session) SessionPolicy() SessionPolicy { return s.policy }
 
-// CarrierLimit resolves automatic capacity against the immutable opening envelope.
+// CarrierLimit resolves automatic capacity. Attachments kept after the limit
+// was lowered count too, or their repairs could get no carrier.
 func (s *Session) CarrierLimit() int {
 	if n := s.policy.Limits.LocalCarriers; n != 0 {
 		return n
 	}
-	return 2 * s.envelope
+	n := 0
+	for _, p := range s.pipes {
+		if p.mp == nil || !p.mp.retired {
+			n++
+		}
+	}
+	return 2 * max(s.policy.Limits.AttachmentLimit(), n)
+}
+
+// PeerJoinLimit resolves the automatic bound on unfinished peer Joins: every
+// attachment the policy allows can be joining at once.
+func (s *Session) PeerJoinLimit() int {
+	if n := s.policy.Limits.PendingPeerJoins; n != 0 {
+		return n
+	}
+	return max(DefaultMaxUnconfirmed, s.policy.Limits.AttachmentLimit())
 }
 
 func (s *Session) AuthGeneration() uint64 { return s.authGeneration }
@@ -72,7 +87,7 @@ func (s *Session) SetSessionPolicy(next SessionPolicy, revokeJoinAuthorization b
 	if s.isClosing() {
 		return s.err
 	}
-	if !next.Limits.Valid() || next.Limits.Envelope() > s.envelope {
+	if !next.Limits.Valid() {
 		return ErrInvalid
 	}
 	if next.Revision <= s.policy.Revision {
@@ -85,7 +100,7 @@ func (s *Session) SetSessionPolicy(next SessionPolicy, revokeJoinAuthorization b
 	}
 	if s.multipathActive() {
 		if next.Limits.SteadyAttachments < current.Limits.SteadyAttachments ||
-			next.Limits.Envelope() < current.Limits.Envelope() {
+			next.Limits.AttachmentLimit() < current.Limits.AttachmentLimit() {
 			s.trimJoinReservations()
 		}
 		s.joinHoldChanged()
@@ -103,10 +118,11 @@ func (s *Session) SetSessionPolicy(next SessionPolicy, revokeJoinAuthorization b
 	return nil
 }
 
-// BeginPeerAuthorization bounds host authorization work before Claim.
+// BeginPeerAuthorization bounds host authorization work before Claim. False
+// means no slot is free: EndPeerAuthorization signals WatchCapacity.
 // A slot is held until the callback exits, including after cancellation.
 func (s *Session) BeginPeerAuthorization(pj *PeerJoin) bool {
-	if pj.owner != s || pj.authorizing || s.isClosing() || s.authorizingPeers >= s.policy.Limits.PendingPeerJoins {
+	if pj.owner != s || pj.authorizing || s.isClosing() || s.authorizingPeers >= s.PeerJoinLimit() {
 		return false
 	}
 	pj.authorizing = true
@@ -137,21 +153,25 @@ func (s *Session) NotifyCapacity() {
 	}
 }
 
-func (s *Session) WatchCapacity() (uint64, <-chan struct{}) {
+// CapacitySeq counts the changes WatchCapacity announces.
+func (s *Session) CapacitySeq() uint64 { return s.capacitySeq }
+
+// WatchCapacity returns the channel that closes on the next NotifyCapacity.
+func (s *Session) WatchCapacity() <-chan struct{} {
 	if s.capacityWatch == nil {
 		s.capacityWatch = make(chan struct{})
 	}
-	return s.capacitySeq, s.capacityWatch
+	return s.capacityWatch
 }
 
-func (s *Session) ProtocolCapacity() (own, peer, reserved, envelope int) {
+func (s *Session) ProtocolCapacity() (own, peer, reserved int) {
 	if !s.multipathActive() {
 		if s.role == RoleResponder {
-			return 0, len(s.pipes), 0, s.envelope
+			return 0, len(s.pipes), 0
 		}
-		return len(s.pipes), 0, 0, s.envelope
+		return len(s.pipes), 0, 0
 	}
-	return s.ownGoing(), s.peerAttachments(), s.mp.reservedJoins, s.envelope
+	return s.ownGoing(), s.peerAttachments(), s.mp.reservedJoins
 }
 
 // Directions is the set of local directions required or provided.
@@ -174,7 +194,9 @@ func (s *Session) directionCoverage(p *Pipe) (covered, stable Directions) {
 	return s.healthCoverage(p)
 }
 
-// healthCoverage is what p's health covers, whether or not it is held.
+// healthCoverage is what p's health covers, whether or not it is held. When
+// only ACKs on other pipes proved p's sending again, such as those a
+// replacement brings, its receive side has to prove itself by new input.
 func (s *Session) healthCoverage(p *Pipe) (covered, stable Directions) {
 	h := s.pipeHealth(p)
 	if !h.PeerAttached {
@@ -192,16 +214,30 @@ func (s *Session) healthCoverage(p *Pipe) (covered, stable Directions) {
 			stable |= DirectionReceive
 		}
 	}
+	if covered == DirectionBoth && p.mp != nil && p.mp.unheard {
+		return DirectionSend, stable & DirectionSend
+	}
 	return covered, stable
 }
 
 func (s *Session) Coverage(except []uint64) (covered, stable Directions) {
+	return s.coverage(func(p *Pipe) bool { return slices.Contains(except, p.id) })
+}
+
+func (s *Session) coverage(skip func(*Pipe) bool) (covered, stable Directions) {
+	var heard bool
 	for _, p := range s.pipes {
-		if !slices.Contains(except, p.id) {
-			directions, settled := s.directionCoverage(p)
-			covered |= directions
-			stable |= settled
+		if skip(p) {
+			continue
 		}
+		directions, settled := s.directionCoverage(p)
+		covered |= directions
+		stable |= settled
+		heard = heard || directions&DirectionReceive != 0 && (p.mp == nil || !p.mp.unheard)
+	}
+	// Service returns in both directions only with a pipe known to receive.
+	if covered == DirectionBoth && !heard {
+		return DirectionSend, stable & DirectionSend
 	}
 	return covered, stable
 }

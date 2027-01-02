@@ -330,7 +330,7 @@ func TestAdmissionVariantsRemainDistinct(t *testing.T) {
 	c.count(Decision{Verdict: VerdictClose})
 	c.count(Decision{Variant: "v001", Verdict: VerdictFallback})
 	c.count(Decision{Variant: "v003", Verdict: VerdictTakeover})
-	c.stallOverflow.Add(1)
+	c.stalled.Add(1)
 	c.variant("v999", VerdictStall)
 	vs := c.variantStats()
 	if len(vs) != 67 {
@@ -356,7 +356,7 @@ func TestAdmissionVariantsRemainDistinct(t *testing.T) {
 	}
 	st := c.snapshot()
 	if st.Accepted != sum.Accepted || st.Closed != sum.Closed+1 || st.Fallback != sum.Fallback ||
-		st.Takeover != sum.Takeover || st.Stalled+st.StallOverflow != sum.Stalled {
+		st.Takeover != sum.Takeover || st.Stalled != sum.Stalled {
 		t.Fatalf("totals %+v, labeled outcomes %+v", st, sum)
 	}
 	if (*Listener)(nil).VariantStats() != nil {

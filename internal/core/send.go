@@ -19,17 +19,7 @@ func (s *Session) SendCapacity(st *Stream) uint64 {
 	unsent := st.unsent()
 	credit := sp.maxData - min64(sp.maxData, sp.sent)
 	if !st.idSet {
-		// Not opened yet: the peer's initial window, less the preamble
-		// the opening frame will carry.
-		w := s.peer.MaxStreamDataBidiRem
-		if !st.bidi {
-			w = s.peer.MaxStreamDataUni
-		}
-		pre := uint64(0)
-		if s.feat.Preamble {
-			pre = uint64(st.preSize())
-		}
-		credit = w - min64(w, pre)
+		credit = s.openingCredit(st)
 	}
 	conn := s.conn.sendMax - min64(s.conn.sendMax, s.conn.sent)
 	c := min64(credit, conn)
@@ -37,6 +27,20 @@ func (s *Session) SendCapacity(st *Stream) uint64 {
 		return 0
 	}
 	return c - unsent
+}
+
+// openingCredit is the payload the peer accepts on a stream not opened yet:
+// its initial window, less the preamble the opening frame will carry.
+func (s *Session) openingCredit(st *Stream) uint64 {
+	w := s.peer.MaxStreamDataBidiRem
+	if !st.bidi {
+		w = s.peer.MaxStreamDataUni
+	}
+	pre := uint64(0)
+	if s.feat.Preamble {
+		pre = uint64(st.preSize())
+	}
+	return w - min64(w, pre)
 }
 
 // unsent is what the part holds and has not sent yet.
@@ -432,6 +436,7 @@ func (s *Session) holdCredit(st *Stream) {
 // every change of the stream's credit and, through syncUnsent, of its
 // unsent bytes.
 func (s *Session) syncCredit(st *Stream) {
+	s.syncWaiting(st)
 	if st.snd.creditHold != nil && !s.awaitsCredit(st) {
 		st.dropCreditHold()
 	}
@@ -710,8 +715,8 @@ func (s *Session) Finish(st *Stream) error {
 	}
 	if pq := st.optional().pkt; pq != nil && pq.suffix != nil {
 		pq.fin = true
-		for len(pq.q) > 0 {
-			s.dropCapsule(pq, len(pq.q)-1, DatagramDropFlowClosed, s.writeErr(st))
+		for pq.q.n > 0 {
+			s.dropCapsule(pq, pq.q.n-1, DatagramDropFlowClosed, s.writeErr(st))
 		}
 	} else {
 		st.snd.finWr = true
@@ -776,6 +781,7 @@ func (s *Session) startReset(st *Stream, code uint64, stopReply bool) {
 		}
 		return
 	}
+	s.clearStreamTrial(st)
 	sp.reset = true
 	if sp.mps != nil {
 		s.cancelPrefixTail(sp.mps)
@@ -796,6 +802,9 @@ func (s *Session) startReset(st *Stream, code uint64, stopReply bool) {
 		sp.resetAt, sp.resetRel = false, 0
 	}
 	sp.resetRel = min64(sp.resetRel, sp.q.end)
+	if m := sp.mps; m != nil && m.firstCopy != nil {
+		s.refreshCopies(m, sp.resetRel, sp.q.end, true)
+	}
 	// Before our first frame, a reset ends the stream's first-frame intents.
 	s.endStreamCover(st.id)
 	if sp.resetRel == 0 {
@@ -831,6 +840,11 @@ func (s *Session) cancelUnopened(st *Stream) {
 	st.releaseIndex()
 	s.syncUnsent(st)
 	s.sched.remove(st)
+	if s.dg != nil {
+		if f := s.dg.flows[st]; f != nil {
+			s.dg.checkHead(f)
+		}
+	}
 	s.wakeOpeners()
 	s.maybeDiscard(st)
 }

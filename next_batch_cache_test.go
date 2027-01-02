@@ -32,11 +32,11 @@ func TestNextBatchHCarrierCache(t *testing.T) {
 		if len(samples) != 0 {
 			sample = samples[0]
 		}
-		if err := cache.update(CarrierCacheKey{Key: "key", Kind: CarrierRaw, Variant: "variant"}, outcome, sample); err != nil {
+		if err := cache.update(CarrierCacheKey{Key: "key", Kind: CarrierByteStream, Variant: "variant"}, outcome, sample); err != nil {
 			t.Fatal(err)
 		}
 	}
-	score := func() CarrierScore { return cache.Score("key", CarrierRaw, "variant") }
+	score := func() CarrierScore { return cache.Score("key", CarrierByteStream, "variant") }
 	closeTo := func(got, want float64) {
 		t.Helper()
 		if math.Abs(got-want) > 1e-10 {
@@ -61,7 +61,7 @@ func TestNextBatchHCarrierCache(t *testing.T) {
 	if until.IsZero() {
 		t.Fatal("short drops did not cool the candidate")
 	}
-	if cache.Score("key", CarrierRaw, "").Attempts != 0 {
+	if cache.Score("key", CarrierByteStream, "").Attempts != 0 {
 		t.Fatal("variants share evidence")
 	}
 	snapshot, err := cache.Export()
@@ -73,14 +73,14 @@ func TestNextBatchHCarrierCache(t *testing.T) {
 	if err := restarted.Import(snapshot); err != nil {
 		t.Fatal(err)
 	}
-	got := restarted.Score("key", CarrierRaw, "variant")
+	got := restarted.Score("key", CarrierByteStream, "variant")
 	if got.Attempts != 1 || got.CoolingUntil.Sub(until).Abs() >= time.Millisecond {
 		t.Fatalf("restored %+v, want deadline %v", got, until)
 	}
 	if err := restarted.Import(snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if actual := restarted.Score("key", CarrierRaw, "variant"); actual != got {
+	if actual := restarted.Score("key", CarrierByteStream, "variant"); actual != got {
 		t.Fatalf("replay changed score from %+v to %+v", got, actual)
 	}
 	before, _ := restarted.Export()
@@ -102,7 +102,7 @@ func TestNextBatchHCachePerformanceAgeAcrossClockRollback(t *testing.T) {
 	start := time.Unix(1800000000, 0)
 	clock := timeshim.NewFake(start)
 	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clock)})
-	if err := cache.update(CarrierCacheKey{Key: "test", Kind: CarrierRaw}, CachePerformance, CarrierObservation{At: start, HasRTT: true, RTT: time.Millisecond}); err != nil {
+	if err := cache.update(CarrierCacheKey{Key: "test", Kind: CarrierByteStream}, CachePerformance, CarrierObservation{At: start, HasRTT: true, RTT: time.Millisecond}); err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(39 * time.Second)
@@ -116,7 +116,7 @@ func TestNextBatchHCachePerformanceAgeAcrossClockRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.Advance(20 * time.Second)
-	score := func() float64 { return restart.Score("test", CarrierRaw, "").Score }
+	score := func() float64 { return restart.Score("test", CarrierByteStream, "").Score }
 	if score() <= .125 {
 		t.Fatal("fresh evidence discarded on restart")
 	}
@@ -130,7 +130,7 @@ func TestNextBatchHProtocolEstimatorWindowSurvivesExport(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1800000000, 0))
 	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clock)})
 	observation := CarrierObservation{At: clock.Now(), Rate: 2_500_000, ValidFor: 10 * time.Second}
-	if err := cache.update(CarrierCacheKey{Key: "network", Kind: CarrierRaw}, CachePerformance, observation); err != nil {
+	if err := cache.update(CarrierCacheKey{Key: "network", Kind: CarrierByteStream}, CachePerformance, observation); err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(9 * time.Second)
@@ -142,11 +142,11 @@ func TestNextBatchHProtocolEstimatorWindowSurvivesExport(t *testing.T) {
 	if err := restart.Import(snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if score := restart.Score("network", CarrierRaw, "").Score; score <= .125 {
+	if score := restart.Score("network", CarrierByteStream, "").Score; score <= .125 {
 		t.Fatalf("fresh rate score %g", score)
 	}
 	clock.Advance(time.Second)
-	if score := restart.Score("network", CarrierRaw, "").Score; score != .125 {
+	if score := restart.Score("network", CarrierByteStream, "").Score; score != .125 {
 		t.Fatalf("expired rate score %g", score)
 	}
 }
@@ -174,7 +174,7 @@ func TestCarrierScoreOrderBuckets(t *testing.T) {
 func TestCarrierReportSourceAppliesEachSequenceOnce(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1800000000, 0))
 	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clock)})
-	source, err := cache.RegisterReportSource("key", CarrierRaw, "variant")
+	source, err := cache.RegisterReportSource("key", CarrierByteStream, "variant")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestCarrierReportSourceAppliesEachSequenceOnce(t *testing.T) {
 	if applied, err := copyOfSource.Report(5, CacheFailed, CarrierObservation{}); applied || err != nil {
 		t.Fatalf("replayed report = %v, %v", applied, err)
 	}
-	if got := cache.Score("key", CarrierRaw, "variant"); got.Attempts != 1 || got.CooldownLevel != 1 {
+	if got := cache.Score("key", CarrierByteStream, "variant"); got.Attempts != 1 || got.CooldownLevel != 1 {
 		t.Fatalf("score after replay: %+v", got)
 	}
 }
@@ -242,7 +242,7 @@ func TestCarrierCacheDefaultParams(t *testing.T) {
 func TestCarrierCacheZeroRTT(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(1800000000, 0))
 	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clk)})
-	key := CarrierCacheKey{Key: "zero", Kind: CarrierRaw}
+	key := CarrierCacheKey{Key: "zero", Kind: CarrierByteStream}
 	if err := cache.update(key, CachePerformance, CarrierObservation{HasRTT: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -260,14 +260,14 @@ func TestCarrierCacheQuantizesScoreRTT(t *testing.T) {
 	bucket := func(d time.Duration) time.Duration { return d.Round(10 * time.Millisecond) }
 	score := func(q func(time.Duration) time.Duration, rtt time.Duration) CarrierScore {
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clock), QuantizeRTT: q})
-		source, err := cache.RegisterReportSource("key", CarrierRaw, "")
+		source, err := cache.RegisterReportSource("key", CarrierByteStream, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if ok, err := source.Report(1, CachePerformance, CarrierObservation{HasRTT: true, RTT: rtt, ValidFor: time.Minute}); !ok || err != nil {
 			t.Fatalf("report = %v, %v", ok, err)
 		}
-		return cache.Score("key", CarrierRaw, "")
+		return cache.Score("key", CarrierByteStream, "")
 	}
 	if a, b := score(bucket, 61*time.Millisecond), score(bucket, 59*time.Millisecond); a.Score != b.Score {
 		t.Fatalf("quantized scores differ: %g vs %g", a.Score, b.Score)

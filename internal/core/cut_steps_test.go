@@ -370,10 +370,10 @@ func (r *cutReplay) settle() {
 		}
 		m := s.Memory()
 		g := s.Gauges()
-		if g.SendBuffered|g.RecvBuffered|g.Retained != 0 {
+		if g.BytesUnsent|g.BytesUnread|g.BytesRetained != 0 {
 			r.t.Fatalf("gauges %+v", g)
 		}
-		if s.Gauges().StreamsActive != 0 || m.SendBuffered|m.RecvBuffered|m.Retained|s.cfg.Budget.Used() != 0 {
+		if s.Gauges().StreamsActive != 0 || m.BytesUnsent|m.BytesUnread|m.BytesRetained|s.cfg.Budget.Used() != 0 {
 			r.t.Fatalf("streams %d budget %d memory %+v", len(s.streams), s.cfg.Budget.Used(), m)
 		}
 	}
@@ -559,6 +559,12 @@ func (r *cutReplay) runScript(script string) {
 		if err != nil {
 			r.t.Fatal(err)
 		}
+		// Exercise interruption within full chunks on both measured pipes.
+		if script == "multi" {
+			a.workProbe = &workProbe{service: func(_ *Pipe, now Time) serviceReading {
+				return exactService(now, 2e6, Millisecond)
+			}}
+		}
 		r.original = cwPayload(16384, 33)
 		r.transferring = true
 		r.unfinished = st
@@ -655,7 +661,7 @@ func TestEveryCarrierStep(t *testing.T) {
 			if script == "multi" {
 				for _, id := range []uint64{0, clean.second} {
 					if !slices.ContainsFunc(clean.trace, func(s cutStep) bool {
-						return s.transferring && s.write && s.from == 0 && s.pipe == id && s.size >= 8192
+						return s.transferring && s.write && s.from == 0 && s.pipe == id && s.size >= packetBytes
 					}) {
 						t.Fatalf("pipe %d carried no chunk: %v", id, clean.trace)
 					}

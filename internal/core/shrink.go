@@ -157,6 +157,50 @@ func (q *fifo[T]) pop() T {
 	return v
 }
 
+// remove takes out entry i and closes the gap from the nearer end.
+func (q *fifo[T]) remove(i int) T {
+	v := *q.at(i)
+	if i < q.n/2 {
+		for ; i > 0; i-- {
+			*q.at(i) = *q.at(i - 1)
+		}
+		q.drop(1)
+		return v
+	}
+	for ; i < q.n-1; i++ {
+		*q.at(i) = *q.at(i + 1)
+	}
+	var zero T
+	*q.at(q.n - 1) = zero
+	q.n--
+	q.trim()
+	return v
+}
+
+// filter keeps in order the entries keep returns true for and reports how
+// many it took out.
+func (q *fifo[T]) filter(keep func(i int, v *T) bool) int {
+	n, kept := q.n, 0
+	for i := range n {
+		v := q.at(i)
+		if !keep(i, v) {
+			continue
+		}
+		if kept != i {
+			*q.at(kept) = *v
+		}
+		kept++
+	}
+	for i := kept; i < n; i++ {
+		var zero T
+		*q.at(i) = zero
+	}
+	if q.n = kept; kept != n {
+		q.trim()
+	}
+	return n - kept
+}
+
 // Go maps don't shrink on delete. Track the high water mark including
 // reserved growth space after a rebuild, so a single delete cannot cause
 // another rebuild after a small fluctuation.
@@ -252,6 +296,7 @@ func (s *Session) trimPeak() {
 	pagePools.Clear()
 	s.trimStreams(true)
 	s.conn.rx.trimSpare()
+	s.trimDatagramState()
 	if s.streamQueues != nil {
 		for i := range s.acceptQ {
 			s.acceptQ[i].reclaim()

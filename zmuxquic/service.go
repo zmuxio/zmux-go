@@ -3,6 +3,7 @@ package zmuxquic
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -100,7 +101,7 @@ func (p *pendingConn) close() {
 
 func adoptConn(admitCtx context.Context, l *zmux.Listener, qc *quic.Conn, accepted bool) (_ *ConnService, err error) {
 	if qc == nil {
-		return nil, zmux.ErrInvalidConfig
+		return nil, fmt.Errorf("%w: nil QUIC connection", zmux.ErrInvalidConfig)
 	}
 	pending := &pendingConn{qc: qc, owned: accepted}
 	defer func() {
@@ -109,7 +110,7 @@ func adoptConn(admitCtx context.Context, l *zmux.Listener, qc *quic.Conn, accept
 		}
 	}()
 	if l == nil {
-		return nil, zmux.ErrInvalidConfig
+		return nil, fmt.Errorf("%w: nil Listener", zmux.ErrInvalidConfig)
 	}
 	if err := admitCtx.Err(); err != nil {
 		return nil, err
@@ -154,15 +155,9 @@ func serveArrival(setup, lanes context.Context, stopAdmission, stopLanes context
 	qc := pending.qc
 	needsAdmission := !a.Admitted()
 	if needsAdmission {
-		err := a.PrepareCarrier(setup, func(ctx context.Context) error {
-			if err := handshakeReady(ctx, qc); err != nil {
-				return err
-			}
-			if qc.ConnectionState().Used0RTT {
-				return errors.New("zmuxquic: admission requires a completed handshake")
-			}
-			return nil
-		})
+		// The streams wait for the handshake too, those of 0-RTT included: a
+		// replayed first flight cannot answer it.
+		err := a.PrepareCarrier(setup, func(ctx context.Context) error { return handshakeReady(ctx, qc) })
 		if err != nil {
 			if !a.SetupStopped(setup) {
 				a.HandshakeFailed()

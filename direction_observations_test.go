@@ -5,6 +5,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/wire"
 )
 
@@ -15,7 +16,7 @@ func TestDirectionObservationsPeerPublications(t *testing.T) {
 			c.Timeouts.MaxIdleTimeout = -1
 			c.Scheduling.Liveness = Liveness{ProbeInterval: -1, KeepAlivePeriod: -1}
 		})
-		h := newFirstRTTHost(t, cfg, server)
+		h := newScriptedHost(t, cfg, server)
 		c := h.conn
 		defer c.locked(func() { c.s.EndInternal("fixture complete") })
 		p, sibling := h.join(t), h.join(t)
@@ -24,17 +25,17 @@ func TestDirectionObservationsPeerPublications(t *testing.T) {
 
 		h.writeBootstrapPing(t)
 		boot, _ := c.Pipe(0)
-		stats, _ := boot.Stats()
+		stats := boot.Stats()
 		clk.Advance(100 * time.Millisecond)
 		h.receive(t, 0, wire.AppendAckEntry(wire.AppendPipeAckHeader(nil, true, 50_000, 1),
-			wire.AckEntry{Position: stats.BytesSent}))
+			wire.AckEntry{Position: stats.Send.BytesSent}))
 		report := func(seq uint64, ids ...PipeID) {
 			t.Helper()
 			clk.Advance(time.Second)
 			var entries, losses []byte
 			for _, id := range ids {
 				entries = wire.AppendQualityEntry(entries, wire.QualityEntry{PipeID: uint64(id),
-					Interval: 250_000, Delay: 50_000, Delivered: seq, Load: uint64(LoadBacklogged)})
+					Interval: 250_000, Delay: 50_000, Delivered: seq, Load: uint64(core.LoadBacklogged)})
 				losses = wire.AppendQualityLoss(losses, wire.QualityLoss{PipeID: uint64(id),
 					Interval: 2_000_000, Delay: 300_000, Sent: 100, Lost: 2})
 			}
@@ -64,44 +65,28 @@ func TestDirectionObservationsPeerPublications(t *testing.T) {
 			t.Fatalf("read = %+v, %v (%+v)", read, err, dst)
 		}
 		published := dst[:read.Count]
-		if published[0].PipeID != p.ID() || published[0].Delivery == nil ||
-			published[1].PipeID != sibling.ID() || published[1].PhysicalLoss != nil ||
-			published[2].PhysicalLoss == nil || published[2].PhysicalLoss.Lost != 2 ||
-			published[2].PhysicalLoss.Interval != 2*time.Second ||
-			published[0].Delivery.At.Sub(published[2].PhysicalLoss.SampledAt) != 250*time.Millisecond ||
+		if published[0].PipeID != p.ID() || !published[0].Throughput.has ||
+			published[1].PipeID != sibling.ID() || published[1].Loss.has ||
+			!published[2].Loss.has || published[2].Loss.value.Lost != 2 ||
+			published[2].Loss.Interval() != 2*time.Second ||
+			published[0].Throughput.At().Sub(published[2].Loss.At()) != 250*time.Millisecond ||
 			published[3].PipeID != unidentified.ID() || published[3].CarrierID != (CarrierID{}) ||
-			published[4].PipeID != unidentified.ID() || published[4].CarrierID != (CarrierID{}) || published[4].PhysicalLoss == nil {
+			published[4].PipeID != unidentified.ID() || published[4].CarrierID != (CarrierID{}) || !published[4].Loss.has {
 			t.Fatalf("peer observations = %+v", published)
 		}
-		snapshot, err := c.Membership().Capacity()
-		if err != nil {
-			t.Fatal(err)
-		}
-		matched := false
-		for _, m := range snapshot.Members {
-			for _, a := range m.Paths {
-				if a.Pipe != unidentified.ID() {
-					continue
-				}
-				matched = true
-				if got := a.Receive.PhysicalLoss; got == nil || *got != *published[4].PhysicalLoss || got.CarrierID != (CarrierID{}) {
-					t.Fatalf("snapshot loss = %+v, published %+v", got, published[4].PhysicalLoss)
-				}
-			}
-		}
-		if !matched {
-			t.Fatal("snapshot misses the unidentified pipe")
+		if got := pipeStatsOf(t, c, unidentified.ID()).Receive.Loss; got.value != published[4].Loss.value || !got.At().Equal(published[4].Loss.At()) {
+			t.Fatalf("snapshot loss = %+v, published %+v", got, published[4].Loss)
 		}
 		for _, i := range []int{0, 1, 3} {
 			o := published[i]
-			if o.Source != QualityPeer || o.Direction != Receive || o.Load == nil || o.Load.Value != LoadBacklogged ||
-				o.Delivery == nil || o.DeliveredBytes != o.PeerSequence || o.Delivery.Interval != 250*time.Millisecond {
+			if limit, ok := o.Limit.Get(); o.Direction != Receive || !ok || limit != SendLimitNone ||
+				o.DeliveredBytes != o.PeerSequence || o.Throughput.Interval() != 250*time.Millisecond {
 				t.Fatalf("delivery/load = %+v", o)
 			}
 		}
-		published[0].Delivery.Value = 0
+		published[0].Throughput = Reading[uint64]{}
 		again, err := c.Observation().ReadDirectionObservations(start.Cursor, dst[:1])
-		if err != nil || again.Count != 1 || dst[0].Delivery.Value != 12 {
+		if err != nil || again.Count != 1 || dst[0].Throughput.value != 12 {
 			t.Fatalf("independent reader = %+v, %v (%+v)", again, err, dst[0])
 		}
 
@@ -111,9 +96,9 @@ func TestDirectionObservationsPeerPublications(t *testing.T) {
 		}
 		h.receive(t, 0, wire.AppendPipeAbandon(nil, uint64(p.ID()), wire.PipeFailed))
 		h.poll(t, 0)
-		stats, _ = boot.Stats()
+		stats = boot.Stats()
 		h.receive(t, 0, wire.AppendAckEntry(wire.AppendPipeAckHeader(nil, true, 50_001, 1),
-			wire.AckEntry{Position: stats.BytesSent}))
+			wire.AckEntry{Position: stats.Send.BytesSent}))
 		if _, ok := c.Pipe(p.ID()); ok {
 			t.Fatal("original publishing pipe did not retire")
 		}
@@ -123,7 +108,7 @@ func TestDirectionObservationsPeerPublications(t *testing.T) {
 		}
 		report(10, sibling.ID()) // valid per-pipe delivery, already published carrier counters
 		after, err := c.Observation().ReadDirectionObservations(tail.Cursor, dst[:])
-		if err != nil || after.Count != 1 || dst[0].Delivery == nil || dst[0].PhysicalLoss != nil {
+		if err != nil || after.Count != 1 || !dst[0].Throughput.has || dst[0].Loss.has {
 			t.Fatalf("read after retirement = %+v, %v (%+v)", after, err, dst[0])
 		}
 	})

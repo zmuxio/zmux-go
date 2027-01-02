@@ -12,8 +12,13 @@ func (s *Session) failPipe(p *Pipe, code uint64, cause error) {
 
 func (s *Session) failPipeWithEvidence(p *Pipe, code uint64, cause error, fault *PhysicalFault) {
 	a := p.mp
-	if a == nil || a.retired {
+	if a == nil || a.carrierEnded {
 		return
+	}
+	// A reset during inbound linger does not undo a completed drain.
+	if a.out != OutClosed {
+		a.failures = 1
+		s.pathStats().PipeFailures++
 	}
 	if a.joinerLocal && a.joining() {
 		s.mp.joinFailures++ // feeds the join retry backoff
@@ -25,14 +30,13 @@ func (s *Session) failPipeWithEvidence(p *Pipe, code uint64, cause error, fault 
 		a.health.reason = HealthPlannedDrain
 	}
 	if p.out != nil && a.out != OutFailed && a.out != OutClosed {
+		s.settleStall(p, s.now)
 		a.out = OutFailed
-		a.failures++
 		var sent uint64
 		for _, l := range p.out.lanes {
 			sent += l.pos
 		}
 		a.bytesLost = sent - min64(sent, p.out.snd.cum)
-		s.pathStats().PipeFailures++
 		p.out.failed = true
 		p.out.forgetLaneBindings()
 		s.dropDatagramCopies(p)
@@ -41,6 +45,7 @@ func (s *Session) failPipeWithEvidence(p *Pipe, code uint64, cause error, fault 
 		}
 		s.probationFailed(p)
 		s.unsettle(p)
+		s.forgetCopies(p)
 		s.reinjectPipe(p)
 	}
 	if p.in != nil && a.in != InEnded {
@@ -55,18 +60,24 @@ func (s *Session) failPipeWithEvidence(p *Pipe, code uint64, cause error, fault 
 	if s.ping.outstanding != 0 && s.ping.pipe == p.id {
 		s.pingExpired()
 	}
-	s.act(Action{Kind: ActAbort, Pipe: p.id, Dir: DirBidi})
 	if !a.abandonSent && !s.mp.abandonQ.contains(p) {
 		s.mp.abandonQ.add(p)
 		a.abandonCode = code
 	}
 	s.keepaliveEnded(p)
 	s.emitPipeState(p)
+	s.endPipeCarrier(p)
 	s.checkTakeover()
 	if !wasDraining && code != wire.PipeResourceLimit && a.fate != 0 {
 		s.fateGroupHit(p)
 	}
-	s.maybeRetire(p)
+	if a.hs && a.held || a.replace != 0 {
+		// This provisional join never acquired a separate slot.
+		// Release it even when there is no route for an abandon exchange.
+		s.retire(p, true)
+	} else {
+		s.maybeRetire(p)
+	}
 	s.checkLastPipe(cause)
 	s.checkLingerDone()
 	s.wakeAllWriters()
@@ -102,13 +113,19 @@ func (s *Session) makeSuspect(p *Pipe) {
 	if a.out != OutActive {
 		return
 	}
+	a.stallStart = a.tref()
+	if ws, _, writing := s.writeStall(p); writing && (!s.ackStall(p) || ws < a.stallStart) {
+		a.stallStart = ws
+	}
+	a.ackLags.expire(a.stallStart)
 	a.out = OutSuspect
 	a.suspects++
-	a.suspectAt = s.now
-	a.recoveryAcked = false
+	a.suspectAt, a.unheard = s.now, true
+	a.recoveryAcked, a.stallQuiet = false, false
+	a.relievedAt = 0
 	a.suspHeld = true
 	a.suspFloor, a.suspDead = s.deadParams(a)
-	a.noSampleAt, a.noSample = s.now, true
+	a.noSampleAt, a.noSample, a.suspectEnd = s.now, true, p.out.snd.so
 	s.probationSuspect(p)
 	s.unsettle(p)
 	s.checkTakeover()
@@ -116,8 +133,22 @@ func (s *Session) makeSuspect(p *Pipe) {
 	a.needPing, a.suspPing = true, true
 	a.pingSince = s.now
 	s.emitPipeState(p)
+	// An idle sibling may share the outage. Probe through the normal
+	// rate-limited queue without resetting an already queued probe.
+	for _, q := range s.pipes {
+		s.probeIdleSibling(q)
+	}
 	if s.mp.ackChanged && s.mp.ackSource == p.id {
 		s.mp.redundantAt, s.mp.redundantPending = s.now, true
+	}
+}
+
+func (s *Session) probeIdleSibling(q *Pipe) {
+	b := q.mp
+	if b != nil && q.out != nil && b.out == OutActive && !b.unacked && !b.needPing && !b.topologyOut && q.availableForService() {
+		b.needPing, b.pingSince = true, s.now
+		s.armPathDeadline(q, pathProbe)
+		s.wakePipe(q)
 	}
 }
 
@@ -219,7 +250,7 @@ func (s *Session) peerAbandon(p *Pipe, code uint64) {
 	a.abandonCodeRecv = code
 	if a.joinerLocal && code == wire.PipeResourceLimit {
 		a.resLimited = true
-		s.joinRefused()
+		s.joinRefused(p)
 	}
 	if code == wire.NoError {
 		if !a.draining {
@@ -230,19 +261,40 @@ func (s *Session) peerAbandon(p *Pipe, code uint64) {
 		if code != wire.PipeResourceLimit {
 			code = wire.PipeFailed
 		}
+		if !a.carrierEnded {
+			a.notified = p.id + 1
+		}
 		s.failPipe(p, code, nil)
+		a.notified = 0
 	}
 	s.maybeRetire(p)
 }
 
 // joinRefused counts a refused local join and extends the refusal
-// backoff.
-func (s *Session) joinRefused() {
+// backoff. Joins under way together are refused for the same reason: one
+// allowed to start before the latest backoff began does not extend it. Any
+// other continues the series unless a join succeeded in between that the
+// peer has not abandoned for its limits.
+func (s *Session) joinRefused(p *Pipe) {
 	s.pathStats().JoinRefusals++
 	m := s.mp
+	m.lastJoinRefused = true
+	if m.backoffAt != 0 && p.mp.attachedAt <= m.backoffAt {
+		return
+	}
+	if p.mp.endsBackoff {
+		p.mp.endsBackoff = false
+		m.backoffJoins--
+	}
+	if m.backoffJoins > 0 {
+		m.backoffExp = 0
+	}
+	m.backoffJoins = 0
+	m.backoffAt = s.now
 	m.backoffExp++
 	d := Second << min(m.backoffExp-1, 6)
 	m.backoffUntil = s.now.Add(minD(d, 60*Second))
+	s.NotifyCapacity()
 }
 
 // unackedStream reports stream data on the pipe not yet acknowledged.
@@ -267,6 +319,7 @@ func (s *Session) checkDrain(p *Pipe) {
 	if a.out != OutDraining || !a.abandonSent || !a.abandonRecv || unackedStream(p) {
 		return
 	}
+	s.settleStall(p, s.now)
 	a.out = OutClosed
 	s.reinjectPipe(p)
 	for _, l := range p.out.lanes {
@@ -297,7 +350,7 @@ func (s *Session) maybeRetire(p *Pipe) {
 	if a == nil || a.retired {
 		return
 	}
-	if !a.abandonSent || !a.abandonAcked {
+	if !a.abandonSent {
 		return
 	}
 	if !a.abandonRecv && !a.unilateral {
@@ -309,16 +362,45 @@ func (s *Session) maybeRetire(p *Pipe) {
 	if p.in != nil && a.in != InEnded {
 		return
 	}
-	s.retire(p, false)
+	// Neither direction needs the carrier while the peer acknowledges
+	// our PIPE_ABANDON on a different attachment.
+	s.endPipeCarrier(p)
+	if a.abandonAcked {
+		s.retire(p, false)
+	}
+}
+
+// SetPipeFailure gives the cause of a pipe that ended without one.
+func (s *Session) SetPipeFailure(id uint64, cause error) {
+	if p := s.pipe(id); p != nil && p.mp != nil && p.mp.carrierEnded && p.mp.failCause == nil {
+		p.mp.failCause = cause
+	}
+}
+
+func (s *Session) endPipeCarrier(p *Pipe) {
+	a := p.mp
+	if a.carrierEnded {
+		return
+	}
+	a.carrierEnded = true
+	cause := a.failCause
+	if a.failures != 0 {
+		cause = pipeEndCause(cause)
+	}
+	s.act(Action{Kind: ActAbort, Pipe: p.id, Dir: DirBidi})
+	s.emit(Event{Kind: EvPipeEnd, Pipe: p.id, Cause: cause})
 }
 
 // retire frees the attachment's state; its ID stays used. keepBackoff preserves
 // refusal backoff when the peer's attachment was never established.
 func (s *Session) retire(p *Pipe, keepBackoff bool) {
+	s.settleStall(p, s.now)
+	s.resetTrialPipe(p)
 	a := p.mp
 	// The pipe's end, whichever path led here: what it still retains is
 	// owed again (once per frame, so an earlier reinjection is not
 	// repeated), or a unilateral end would drop it with the log.
+	s.forgetCopies(p)
 	s.reinjectPipe(p)
 	s.releaseHistory(p)
 	s.releaseTiming(p)
@@ -355,7 +437,7 @@ func (s *Session) retire(p *Pipe, keepBackoff bool) {
 			s.prepareAdditional().bits[p.id] = true
 		}
 	}
-	s.act(Action{Kind: ActAbort, Pipe: p.id, Dir: DirBidi})
+	s.endPipeCarrier(p)
 	for i, q := range s.pipes {
 		if q == p {
 			copy(s.pipes[i:], s.pipes[i+1:])
@@ -422,8 +504,11 @@ func (s *Session) servingCounts() (out, in int) {
 
 // checkLastPipe handles the loss of the last serving pipe of a direction,
 // by removal or by a hold: suspend with resume, else close, with
-// CONNECTION_CLOSE on the live outbound pipes, held ones included.
+// CONNECTION_CLOSE on the live outbound pipes, held ones included. In a
+// suspended session the loss of a stalled pipe can leave another one that no
+// longer has to prove itself against it.
 func (s *Session) checkLastPipe(cause error) {
+	s.checkResumed()
 	if s.state != StateActive && s.state != StateDraining {
 		return
 	}

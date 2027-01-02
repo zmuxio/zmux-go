@@ -60,6 +60,7 @@ func (m *dueStarts) prepare(plan reconcilePlan) {
 		// Passing a gated group on to the next keeps the opportunity of
 		// the plan's first choice.
 		group, quota = plan.choices[0].group, plan.choices[0].quota
+		key.upgrade = plan.choices[0].upgrade
 	}
 	if group != nil {
 		key.group = group.ID
@@ -125,13 +126,13 @@ func (m *dueStarts) ownerLocked() *startOwner {
 // suppressStart reports a blocked start of demand on key. A recovery start
 // counts only once its scheduled retry and its race stagger arrived;
 // waiting for them is no suppression.
-func (ctl *SessionController) suppressStart(demand *controllerDemand, key CarrierCacheKey, cutoff time.Time, err error) {
+func (ctl *SessionController) suppressStart(demand *controllerDemand, key CarrierCacheKey, grace time.Time, err error) {
 	var recovery *Conn
 	var stagger time.Time
 	if demand.session != nil && demand.starts.recovery() {
 		recovery, stagger = demand.session, demand.starts.raceStagger()
 	}
-	ctl.cache.suppressStart(key, demand.starts.opportunity(), suppressionReason(err), recovery, cutoff, stagger)
+	ctl.cache.suppressStart(key, demand.starts.opportunity(), suppressionReason(err), recovery, grace, stagger)
 }
 
 // suppressWaitingStarts reports the n further starts of demand's current

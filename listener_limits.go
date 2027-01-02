@@ -1,7 +1,6 @@
 package zmux
 
 import (
-	"fmt"
 	"net"
 	"time"
 
@@ -21,7 +20,8 @@ import (
 // and PendingJoinTimeout are fixed for a carrier on its arrival.
 type ListenerLimits struct {
 	// MaxSuspended bounds the suspended sessions it holds. Zero is 1024;
-	// the longest-suspended are closed with ZMUX_RESUME_TIMEOUT.
+	// the longest-suspended are closed with ZMUX_RESUME_TIMEOUT. An outage
+	// suspends a session only after Liveness.DeadTimeout.
 	MaxSuspended int
 	// MaxPending bounds the carriers of the listener before they belong to
 	// a session: a carrier holds one of its slots from its arrival, through
@@ -29,21 +29,28 @@ type ListenerLimits struct {
 	// wait for its partner, the classification, join verification and the
 	// exchange of transport parameters, and through a stall, until it
 	// enters a session, is closed or is handed to a fallback. Zero is 1024;
-	// a negative value is unlimited. When every slot is taken, a new
-	// carrier closes the oldest stalled carrier to take its slot, or, with
-	// none stalled, is closed at once (ListenerStats.Rejected). Stalled
-	// carriers hold at most half of MaxPending; a carrier to be stalled
-	// beyond that is closed (AdmissionStats.StallOverflow).
+	// a negative value is unlimited.
+	//
+	// Any source may use every free slot, so many clients behind one proxy
+	// or address translator can connect at once. When all slots are taken,
+	// a new carrier displaces the oldest stalled carrier. With none
+	// stalled, it displaces the newest carrier of the source that holds the
+	// most, until the sources hold equal shares; a source below the largest
+	// share then displaces the oldest carrier among those with the largest,
+	// so that many sources with a carrier each do not keep a new one out. A
+	// carrier that can displace none, and a displaced one, is closed
+	// (ListenerStats.Refused). A source is a client address aggregated to
+	// its source prefix (SourcePrefixV4, SourcePrefixV6).
+	//
+	// A displaced carrier frees its slot at once, before the callback it is
+	// in (Decide, WrapPipe) returns. At most MaxPending such callbacks run
+	// on; until one returns, no further carrier is displaced. Callbacks
+	// should return when their context ends.
+	//
+	// While carriers from ever new sources arrive at a rate R, one keeps its
+	// slot for about MaxPending/R. A client is set up only within that time,
+	// so raise MaxPending for clients on paths with a long round-trip time.
 	MaxPending int
-	// MaxPendingPerSource bounds those carriers per source (zero: 8),
-	// stalled ones included: a new carrier beyond it is refused, and a
-	// source holds at most MaxPendingPerSource - 1 stalled carriers, a
-	// carrier to be stalled beyond that being closed. A source is a client
-	// address aggregated to its source prefix (SourcePrefixV4,
-	// SourcePrefixV6); deployments behind a carrier-grade NAT raise it.
-	// The minimum is 2. Each half of a split bootstrap holds a slot
-	// until the pair is complete.
-	MaxPendingPerSource int
 	// FirstRecordTimeout closes a carrier whose first record does not
 	// arrive in time after the last handshake phase, the admission or
 	// split pairing. WrapPipe shares the interval unless it runs a
@@ -85,12 +92,10 @@ type ListenerLimits struct {
 	// IPv6 source by its first *SourcePrefixV6 bits (0 to 128; nil: 64),
 	// ports and zones ignored. An explicit 0 is valid and aggregates every
 	// source of that family into one. This one aggregation is used by
-	// everything the listener keeps per source: the MaxPendingPerSource
-	// slots, the count of a source's stalled carriers and the stall
-	// duration (ListenerAdapter.StallDuration). A shorter prefix groups
-	// more clients into one share, which tightens the bound against one
-	// network and lets its clients crowd each other out; the defaults suit
-	// public listeners. A value beyond the address length is invalid.
+	// everything the listener keeps per source: its share of MaxPending
+	// and the stall duration (ListenerAdapter.StallDuration). A shorter
+	// prefix groups more clients into one share; the defaults suit public
+	// listeners. A value beyond the address length is invalid.
 	// After SetLimits, new carriers count at the new prefixes at once; a
 	// carrier already held keeps the source it was counted under until it
 	// leaves.
@@ -120,11 +125,6 @@ func (r ListenerLimits) resolve() (ListenerLimits, error) {
 	} else if r.MaxPending < 0 {
 		r.MaxPending = -1
 	}
-	if r.MaxPendingPerSource == 0 {
-		r.MaxPendingPerSource = core.DefaultMaxPendingPerSource
-	} else if r.MaxPendingPerSource < 2 {
-		return r, fmt.Errorf("%w: ListenerConfig.Limits.MaxPendingPerSource=%d, use zero or at least 2", ErrInvalidConfig, r.MaxPendingPerSource)
-	}
 	if r.FirstRecordTimeout == 0 {
 		r.FirstRecordTimeout = DefaultFirstRecordTimeout
 	} else if r.FirstRecordTimeout < 0 {
@@ -138,16 +138,16 @@ func (r ListenerLimits) resolve() (ListenerLimits, error) {
 	if r.PendingJoinTimeout == 0 {
 		r.PendingJoinTimeout = DefaultJoinTimeout
 	} else if r.PendingJoinTimeout < 0 || r.PendingJoinTimeout > MaxJoinTimeout {
-		return r, configRange("ListenerConfig.Limits.PendingJoinTimeout", r.PendingJoinTimeout, 0, MaxJoinTimeout)
+		return r, configRange("ListenerConfig.Limits.PendingJoinTimeout", r.PendingJoinTimeout, MaxJoinTimeout)
 	}
 	var ok4, ok6 bool
 	r.SourcePrefixV4, ok4 = resolvePrefix(r.SourcePrefixV4, defaultSourcePrefixV4, 32)
 	r.SourcePrefixV6, ok6 = resolvePrefix(r.SourcePrefixV6, defaultSourcePrefixV6, 128)
 	if !ok4 {
-		return r, configRange("ListenerConfig.Limits.SourcePrefixV4", *r.SourcePrefixV4, 0, 32)
+		return r, configRange("ListenerConfig.Limits.SourcePrefixV4", *r.SourcePrefixV4, 32)
 	}
 	if !ok6 {
-		return r, configRange("ListenerConfig.Limits.SourcePrefixV6", *r.SourcePrefixV6, 0, 128)
+		return r, configRange("ListenerConfig.Limits.SourcePrefixV6", *r.SourcePrefixV6, 128)
 	}
 	if r.SessionReceiveGrowthLimit < 0 {
 		r.SessionReceiveGrowthLimit = -1
@@ -185,9 +185,9 @@ func (l *Listener) Limits() ListenerLimits {
 // and return an error wrapping ErrInvalidConfig. New carriers and the next
 // decisions on held ones use them at once: changed source prefixes count
 // new carriers at once, while a held carrier keeps the source it was
-// counted under until it leaves; lowered pending bounds refuse or
-// displace new carriers until the count is below them, but close no
-// carrier already held; a lowered MaxSuspended closes the
+// counted under until it leaves; a lowered MaxPending applies to new
+// carriers, which then displace or are refused, and closes no carrier by
+// itself; a lowered MaxSuspended closes the
 // longest-suspended sessions beyond it with ZMUX_RESUME_TIMEOUT; a changed
 // FirstRecordTimeout, HandshakeTimeout or PendingJoinTimeout applies to
 // carriers that arrive afterwards; a carrier keeps the values in effect on
@@ -223,5 +223,5 @@ func (l *Listener) applyLimits(r *ListenerLimits) []suspension {
 // storeAdmissionLimits is used during construction and under pmu thereafter.
 func (l *Listener) storeAdmissionLimits(r *ListenerLimits) {
 	l.lim.Store(r)
-	l.pending.MaxTotal, l.pending.MaxPerSource = r.MaxPending, r.MaxPendingPerSource
+	l.pending.MaxTotal = r.MaxPending
 }

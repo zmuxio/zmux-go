@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/djylb/timeshim"
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
@@ -76,6 +77,14 @@ type GroupTarget struct {
 // ReplaceIntent names members that must retire after replacements settle.
 // Avoid lists candidates the replacement must not use: for example the
 // carrier the replaced member ran on, while the host suspects it.
+//
+// Observations are optional evidence (Reading.Reference). While the intent is
+// under way each must stay valid, or the decision is stale and a StaleReferenceError
+// names the one that is not. For trouble in the
+// receiving direction use PipeReceive.ExtraDelay, or with peer quality reports
+// PipeReceive.Loss, or PipeReceive.PeerThroughput together with a
+// PipeReceive.PeerLimit of SendLimitNone or SendLimitLocal. A low PipeReceive.Throughput alone
+// proves nothing: the peer may have had little to send.
 type ReplaceIntent struct {
 	Observations []QualityReference
 	Avoid        []CandidateAvoidance
@@ -135,7 +144,7 @@ type ControllerOptions struct {
 }
 
 const (
-	controllerStagger               = 250 * time.Millisecond
+	controllerStagger               = carrierio.RaceStagger
 	defaultOpeners                  = 4
 	defaultPendingOwners            = 64
 	defaultCleanupAttachments       = 8
@@ -185,6 +194,8 @@ type SessionController struct {
 	work      int
 	cleanup   int
 	pending   []*controllerDemand
+	silent    []*controllerWork            // overdue ones that had half of their time, the longest first
+	yielding  *controllerWork              // the last one stopped for its permits
 	bound     map[*SessionControl]struct{} // bindings counted by controls
 	mu        sync.Mutex
 	closed    bool
@@ -228,13 +239,23 @@ func (ctl *SessionController) candidates() *candidateRegistry { return ctl.regis
 
 // NewSessionController registers candidates and binds the single domain owner.
 func NewSessionController(opts ControllerOptions) (*SessionController, error) {
-	if opts.Domain == "" || opts.Choice > ChoiceD160 || opts.Limits.ConcurrentOpeners < 0 || opts.Limits.PendingOwners < 0 || opts.Limits.CleanupAttachments < 0 ||
-		opts.Limits.AttemptTimeout < 0 || opts.Limits.AttemptTimeout > MaxJoinTimeout {
-		return nil, ErrInvalidConfig
+	switch l := opts.Limits; {
+	case opts.Domain == "":
+		return nil, configError("ControllerOptions.Domain is empty")
+	case opts.Choice > ChoiceD160:
+		return nil, configError("ControllerOptions.Choice=%v: unknown choice", opts.Choice)
+	case l.ConcurrentOpeners < 0:
+		return nil, configNonnegative("ControllerOptions.Limits.ConcurrentOpeners", l.ConcurrentOpeners)
+	case l.PendingOwners < 0:
+		return nil, configNonnegative("ControllerOptions.Limits.PendingOwners", l.PendingOwners)
+	case l.CleanupAttachments < 0:
+		return nil, configNonnegative("ControllerOptions.Limits.CleanupAttachments", l.CleanupAttachments)
+	case l.AttemptTimeout < 0:
+		return nil, configNonnegative("ControllerOptions.Limits.AttemptTimeout", l.AttemptTimeout)
 	}
 	if ratio, ok := opts.UpgradeRatio.get(); ok {
 		if !(ratio > 1) || math.IsInf(ratio, 0) {
-			return nil, ErrInvalidConfig
+			return nil, configError("ControllerOptions.UpgradeRatio=%v: use a finite value above 1", ratio)
 		}
 	} else {
 		opts.UpgradeRatio = Set(1.25)
@@ -255,9 +276,23 @@ func NewSessionController(opts ControllerOptions) (*SessionController, error) {
 	index := make(map[CandidateID]int, len(list))
 	for i, c := range list {
 		_, duplicate := index[c.ID]
-		if c.ID == "" || c.CacheKey == "" || c.Opener == nil && c.CanStart || c.Kind == 0 || int(c.Kind) >= len(carrierKindNames) || duplicate ||
-			len(c.Layout) > opts.Limits.CleanupAttachments {
-			return nil, fmt.Errorf("%w: invalid candidate at index %d", ErrInvalidConfig, i)
+		problem := ""
+		switch {
+		case c.ID == "":
+			problem = "the ID is empty"
+		case duplicate:
+			problem = "the ID appears twice"
+		case c.CacheKey == "":
+			problem = "the CacheKey is empty"
+		case c.Opener == nil && c.CanStart:
+			problem = "CanStart needs an Opener"
+		case c.Kind == 0 || int(c.Kind) >= len(carrierKindNames):
+			problem = "the Kind is not set or unknown"
+		case len(c.Layout) > opts.Limits.CleanupAttachments:
+			problem = fmt.Sprintf("the Layout has %d attachments, more than Limits.CleanupAttachments=%d", len(c.Layout), opts.Limits.CleanupAttachments)
+		}
+		if problem != "" {
+			return nil, configError("ControllerOptions.Candidates[%d] %q: %s", i, c.ID, problem)
 		}
 		if len(c.Layout) != 0 {
 			if _, err := (MemberSpec{Candidate: c.ID, Attachments: c.Layout}).corePlan(); err != nil {
@@ -311,6 +346,24 @@ func (ctl *SessionController) watch() <-chan struct{} {
 	ctl.mu.Lock()
 	defer ctl.mu.Unlock()
 	return ctl.changed
+}
+
+// Capture both notifications before reading the gates. A closed channel
+// stays ready even when the change precedes the wait.
+type admissionWatch struct {
+	domain, cache <-chan struct{}
+	sequence      uint64
+}
+
+func (ctl *SessionController) watchAdmission(round *recoveryRound) admissionWatch {
+	ctl.mu.Lock()
+	w := admissionWatch{domain: ctl.changed, sequence: ctl.changeSequence}
+	if round != nil {
+		w.sequence -= round.cleanupSignals
+	}
+	ctl.mu.Unlock()
+	w.cache = ctl.cache.watch()
+	return w
 }
 
 // A demand is present at most once, including while its target is replaced.
@@ -403,13 +456,13 @@ func (ctl *SessionController) permitContestLocked(d *controllerDemand, permits c
 
 // admissible is acquire's verdict without its effects: no queue place, no
 // permit and no key reservation. acquire decides again atomically.
-func (ctl *SessionController) admissible(c Candidate, intent AttemptCause, demand *controllerDemand, attachments int, cutoff time.Time) (time.Time, error) {
+func (ctl *SessionController) admissible(c Candidate, intent AttemptCause, demand *controllerDemand, attachments int, grace time.Time) (time.Time, error) {
 	ctl.mu.Lock()
 	defer ctl.mu.Unlock()
 	if ctl.closed {
 		return time.Time{}, net.ErrClosed
 	}
-	next, err := ctl.cache.admissible(candKey(c.CacheKey, c), intent, demand.session, cutoff)
+	next, err := ctl.cache.admissible(candKey(c.CacheKey, c), intent, demand.session, grace)
 	if err != nil {
 		return next, err
 	}
@@ -426,7 +479,7 @@ func (ctl *SessionController) admissible(c Candidate, intent AttemptCause, deman
 // awaitPermits applies a choice that found the demand ready but for shared
 // permits: the demand takes its ready place and holds the permit classes
 // it needs, as a grant would, so the domain accumulates them for it.
-func (ctl *SessionController) awaitPermits(demand *controllerDemand, attachments int) error {
+func (ctl *SessionController) awaitPermits(demand *controllerDemand, intent AttemptCause, attachments int) error {
 	ctl.mu.Lock()
 	defer ctl.mu.Unlock()
 	if ctl.closed {
@@ -436,7 +489,26 @@ func (ctl *SessionController) awaitPermits(demand *controllerDemand, attachments
 		return err
 	}
 	ctl.setDemandPermitsLocked(demand, controllerPermits{opener: true, cleanup: attachments})
+	ctl.stopSilentLocked(intent)
 	return nil
+}
+
+// stopSilentLocked stops the overdue attempt that has waited the longest, so
+// that its permits go to a recovery or an Open that lacks them. Each has had
+// half of its time: dials that only became slower than usual still succeed.
+// One is stopped at a time: the next only once the permits of the one before
+// are back, or its deadline has passed without.
+func (ctl *SessionController) stopSilentLocked(intent AttemptCause) {
+	if len(ctl.silent) == 0 || intent != AttemptRecovery && intent != AttemptBootstrap {
+		return
+	}
+	if w := ctl.yielding; w != nil && (!w.returned || !w.cleaned) && ctl.opts.ClockDomain.clockSource().Now().Before(w.deadline) {
+		return
+	}
+	w := ctl.silent[0]
+	ctl.silent = slices.Delete(ctl.silent, 0, 1)
+	ctl.yielding = w
+	w.key.stop()
 }
 
 func (ctl *SessionController) queueLocked(d *controllerDemand) error {
@@ -523,9 +595,12 @@ func (ctl *SessionController) Close() error {
 // RekeyCandidates moves registered candidates to new cache keys. A key
 // names the experience namespace (score, cooldown, retry cadence,
 // history) used for future decisions of every session this controller
-// serves; it is not the candidate's identity. Members and attempts keep
-// the key they were started or bound with, and their feedback is charged
-// to it. The update is atomic: an unknown ID returns
+// serves; it is not the candidate's identity. Members keep the key they were
+// bound with, and their feedback is charged to it. All attempts in progress
+// under a replaced key are stopped and begin again under the new key at once,
+// those that CarrierCache.NetworkChanged let start as well, which a later
+// NetworkChanged lets go on. So keep a candidate's key while the address it is
+// dialed from stays the same. The update is atomic: an unknown ID returns
 // ErrNoEligibleCandidate, an empty key ErrInvalidConfig, and nothing
 // changes.
 func (ctl *SessionController) RekeyCandidates(keys map[CandidateID]string) error {
@@ -638,9 +713,9 @@ func rankCandidates(list []Candidate, scores map[CandidateID]CarrierScore) {
 	})
 }
 
-// acquire reserves a key. A nonzero cutoff is the latest recovery start the
-// session can still use before its grace expires.
-func (ctl *SessionController) acquire(c Candidate, intent AttemptCause, demand *controllerDemand, attachments int, cutoff time.Time) (*controllerWork, time.Time, error) {
+// acquire reserves a key. A nonzero grace is when the suspended session
+// ends without a pipe.
+func (ctl *SessionController) acquire(c Candidate, intent AttemptCause, demand *controllerDemand, attachments int, grace time.Time) (*controllerWork, time.Time, error) {
 	ctl.mu.Lock()
 	defer ctl.mu.Unlock()
 	key := candKey(c.CacheKey, c)
@@ -648,7 +723,7 @@ func (ctl *SessionController) acquire(c Candidate, intent AttemptCause, demand *
 		return nil, time.Time{}, net.ErrClosed
 	}
 	var reservedAt time.Time
-	token, next, err := ctl.cache.admitChecked(key, intent, demand.session, cutoff, func() error {
+	token, next, err := ctl.cache.admitChecked(key, intent, demand.session, grace, func() error {
 		if err := ctl.grantPermitsLocked(demand, controllerPermits{opener: true, cleanup: attachments}); err != nil {
 			return err
 		}
@@ -656,7 +731,9 @@ func (ctl *SessionController) acquire(c Candidate, intent AttemptCause, demand *
 		return nil
 	})
 	if err != nil {
-		if !sharedControllerBlock(err) {
+		if sharedControllerBlock(err) {
+			ctl.stopSilentLocked(intent)
+		} else {
 			ctl.blockedLocked(demand)
 		}
 		return nil, next, err
@@ -665,30 +742,56 @@ func (ctl *SessionController) acquire(c Candidate, intent AttemptCause, demand *
 }
 
 type controllerWork struct {
-	affinity           *affinityChoice
-	eligibility        eligibilityStamp
-	reservedAt         time.Time
-	ctl                *SessionController
-	round              *recoveryRound
-	key                keyReservation
-	demand             *controllerDemand
-	quotaDirections    Directions
-	terminal, returned bool // guarded by ctl.mu
-	cleanupOnce        sync.Once
-	attachments        int
+	affinity        *affinityChoice
+	eligibility     eligibilityStamp
+	reservedAt      time.Time
+	ctl             *SessionController
+	round           *recoveryRound
+	key             keyReservation
+	demand          *controllerDemand
+	quotaDirections Directions
+	// guarded by ctl.mu
+	terminal, returned, cleaned bool
+	yield                       timeshim.Timer
+	deadline                    time.Time // set once the answer is overdue
+
+	cleanupOnce sync.Once
+	attachments int
 }
 
-// The attempt and its callback may finish in either order.
+// releaseKey ends the attempt's place on its key. The opener may still run.
 func (w *controllerWork) releaseKey() {
 	w.ctl.mu.Lock()
 	defer w.ctl.mu.Unlock()
 	if !w.terminal {
 		w.terminal = true
-		if w.returned {
-			w.key.release()
+		if w.yield != nil {
+			w.yield.Stop()
+		}
+		w.ctl.silent = slices.DeleteFunc(w.ctl.silent, func(x *controllerWork) bool { return x == w })
+		w.key.release()
+		w.ctl.signalLocked()
+	}
+}
+
+// overdue lets others have the key, and from half of the time until deadline
+// the permits if they lack them.
+func (w *controllerWork) overdue(deadline time.Time) {
+	w.ctl.mu.Lock()
+	defer w.ctl.mu.Unlock()
+	if w.terminal {
+		return
+	}
+	w.key.markOverdue()
+	w.deadline = deadline
+	w.yield = timeshim.AfterFuncAt(w.ctl.opts.ClockDomain.clockSource(), w.reservedAt.Add(deadline.Sub(w.reservedAt)/2), func() {
+		w.ctl.mu.Lock()
+		defer w.ctl.mu.Unlock()
+		if !w.terminal {
+			w.ctl.silent = append(w.ctl.silent, w)
 			w.ctl.signalLocked()
 		}
-	}
+	})
 }
 
 func (w *controllerWork) releaseWork() {
@@ -698,9 +801,6 @@ func (w *controllerWork) releaseWork() {
 		return
 	}
 	w.returned = true
-	if w.terminal {
-		w.key.release()
-	}
 	w.ctl.work--
 	w.demand.billedOpeners--
 	w.ctl.signalLocked()
@@ -708,7 +808,12 @@ func (w *controllerWork) releaseWork() {
 }
 
 func (w *controllerWork) releaseCleanup() {
-	w.cleanupOnce.Do(func() { w.ctl.releaseCleanup(w.attachments, w.round, w.demand) })
+	w.cleanupOnce.Do(func() {
+		w.ctl.mu.Lock()
+		w.cleaned = true
+		w.ctl.mu.Unlock()
+		w.ctl.releaseCleanup(w.attachments, w.round, w.demand)
+	})
 }
 
 func (ctl *SessionController) releaseCleanup(attachments int, round *recoveryRound, billed *controllerDemand) {
@@ -728,13 +833,28 @@ func (ctl *SessionController) validateTarget(t SessionTarget) (SessionTarget, er
 	t.Groups = slices.Clone(t.Groups)
 	t.Replace = slices.Clone(t.Replace)
 	for i, g := range t.Groups {
-		if g.ID == "" || g.Rotation.MaxAge < 0 || g.MaxReplaceBatch < 0 {
-			return t, ErrInvalidConfig
+		path := fmt.Sprintf("SessionTarget group %q", g.ID)
+		switch {
+		case g.ID == "":
+			return t, configError("SessionTarget.Groups[%d].ID is empty", i)
+		case g.Rotation.MaxAge < 0:
+			return t, configNonnegative(path+" Rotation.MaxAge", g.Rotation.MaxAge)
+		case g.MaxReplaceBatch < 0:
+			return t, configNonnegative(path+" MaxReplaceBatch", g.MaxReplaceBatch)
 		}
 		g.Quotas = slices.Clone(g.Quotas)
 		for j, q := range g.Quotas {
-			if q.ID == "" || q.Count < 0 || q.PrimaryPercent < 0 || q.PrimaryPercent > 100 || q.Directions == 0 || q.Directions&^Both != 0 || q.Count != 0 && len(q.Candidates) == 0 {
-				return t, ErrInvalidConfig
+			switch {
+			case q.ID == "":
+				return t, configError("%s Quotas[%d].ID is empty", path, j)
+			case q.Count < 0:
+				return t, configNonnegative(fmt.Sprintf("%s quota %q Count", path, q.ID), q.Count)
+			case q.PrimaryPercent < 0 || q.PrimaryPercent > 100:
+				return t, configRange(fmt.Sprintf("%s quota %q PrimaryPercent", path, q.ID), q.PrimaryPercent, 100)
+			case q.Directions == 0 || q.Directions&^Both != 0:
+				return t, configError("%s quota %q Directions=%v: use Send, Receive or Both", path, q.ID, q.Directions)
+			case q.Count != 0 && len(q.Candidates) == 0:
+				return t, configError("%s quota %q has a Count and no Candidates", path, q.ID)
 			}
 			q.Candidates = slices.Clone(q.Candidates)
 			for k, candidate := range q.Candidates {
@@ -754,7 +874,7 @@ func (ctl *SessionController) validateTarget(t SessionTarget) (SessionTarget, er
 		slices.SortFunc(g.Quotas, func(a, b MemberQuota) int { return cmp.Compare(a.ID, b.ID) })
 		for j := 1; j < len(g.Quotas); j++ {
 			if g.Quotas[j-1].ID == g.Quotas[j].ID {
-				return t, ErrInvalidConfig
+				return t, configError("%s has quota %q twice", path, g.Quotas[j].ID)
 			}
 		}
 		t.Groups[i] = g
@@ -762,12 +882,12 @@ func (ctl *SessionController) validateTarget(t SessionTarget) (SessionTarget, er
 	slices.SortFunc(t.Groups, func(a, b GroupTarget) int { return cmp.Compare(a.ID, b.ID) })
 	for i := 1; i < len(t.Groups); i++ {
 		if t.Groups[i-1].ID == t.Groups[i].ID {
-			return t, ErrInvalidConfig
+			return t, configError("SessionTarget has group %q twice", t.Groups[i].ID)
 		}
 	}
 	for i, r := range t.Replace {
 		if r.ID == "" || len(r.Members) == 0 {
-			return t, ErrInvalidConfig
+			return t, configError("SessionTarget.Replace[%d] needs an ID and Members", i)
 		}
 		r.Observations = slices.Clone(r.Observations)
 		r.Members = slices.Clone(r.Members)
@@ -838,8 +958,13 @@ const (
 type ControllerSnapshot struct {
 	BindingGeneration, PreviousGeneration uint64
 	BindingCause                          BindingCause
-	NextRetry                             time.Time
-	// Reason is the blocking reason; Block is its detail.
+	// NextRetry is when a start that only waits for its time may be made, the
+	// earliest of the candidates; zero while none waits for one.
+	NextRetry time.Time
+	// Reason is why the controller cannot start a pipe that it wants, and
+	// BlockNone if nothing stops it. After failed dials it is, for example,
+	// BlockCooling or BlockRecoveryWait, and NextRetry tells until when.
+	// Block is the detailed error.
 	Reason      BlockReason
 	Block       error
 	LastRefusal error // latest refusal at the opener fence
@@ -956,12 +1081,14 @@ func (ctl *SessionController) bind(c *Conn, previous *SessionControl, initial Se
 		case c.control != previous:
 			return nil, ErrStaleBinding
 		case previous != nil && previous.ctl == ctl:
-			return nil, ErrInvalidConfig
+			return nil, configError("the session is already bound to this controller")
 		case c.bindingGeneration == math.MaxUint64:
-			return nil, ErrInvalidConfig
+			return nil, configError("the session's binding generations are used up")
 		}
-		if slices.ContainsFunc(target.Replace, func(r ReplaceIntent) bool { return len(r.Observations) > 0 }) {
-			return nil, ErrStaleDecision
+		for n, intent := range target.Replace {
+			if len(intent.Observations) != 0 { // none can be of a binding that begins now
+				return nil, staleObservation(n, 0, intent.Observations[0])
+			}
 		}
 		if err := ctl.validateBindingLocked(c, target); err != nil {
 			return nil, err
@@ -1166,7 +1293,8 @@ func (sc *SessionControl) SetDialAfter(candidate CandidateID, after time.Time) e
 	})
 }
 
-// Snapshot captures target progress and subscribes to its next commit.
+// Snapshot captures target progress. Membership.Changed of the session tells when
+// it changes.
 func (sc *SessionControl) Snapshot() (ControllerSnapshot, error) {
 	if sc == nil {
 		return ControllerSnapshot{}, net.ErrClosed
@@ -1235,7 +1363,7 @@ func (sc *SessionControl) Done() <-chan struct{} {
 	return sc.done
 }
 
-func (sc *SessionControl) wait(ch, domain, cache <-chan struct{}, until time.Time) {
+func (sc *SessionControl) wait(ch <-chan struct{}, w admissionWatch, until time.Time) {
 	var timer *timeshim.ChanTimer
 	var tick <-chan time.Time
 	if !until.IsZero() {
@@ -1247,8 +1375,8 @@ func (sc *SessionControl) wait(ch, domain, cache <-chan struct{}, until time.Tim
 	select {
 	case <-sc.ctx.Done():
 	case <-ch:
-	case <-domain:
-	case <-cache:
+	case <-w.domain:
+	case <-w.cache:
 	case <-tick:
 	}
 }
@@ -1273,7 +1401,7 @@ func (sc *SessionControl) cancelBatchesLocked(keep *CapacityChange) {
 
 func (ctl *SessionController) validateBindingLocked(c *Conn, t SessionTarget) error {
 	reg := ctl.candidates()
-	remaining := c.s.SessionPolicy().Limits.Envelope()
+	remaining := c.s.SessionPolicy().Limits.AttachmentLimit()
 	for _, g := range t.Groups {
 		for _, q := range g.Quotas {
 			least := math.MaxInt
@@ -1305,7 +1433,7 @@ func (ctl *SessionController) validateBindingLocked(c *Conn, t SessionTarget) er
 			continue
 		}
 		if !reg.indexedMember(c.s, MemberID(m.ID)) {
-			return ErrInvalidConfig
+			return configError("member %v does not match the layout registered for candidate %q", m.ID, m.Candidate)
 		}
 	}
 	return nil

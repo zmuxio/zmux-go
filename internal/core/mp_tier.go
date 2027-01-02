@@ -19,30 +19,32 @@ type class struct {
 	standby       bool
 	probOK        bool
 	holdReturning bool
+	proven        bool // leaves out pipes awaiting proof
 }
 
 // tierInfo is one usable tier of a gate.
 type tierInfo struct {
-	active  *Pipe   // the usable pipe with the smallest OWD (session-affinity)
-	lo, hi  int     // its pipes: gate.pipes[lo:hi]
-	q, r    float64 // Q_t and R_t
-	prio    uint64
-	offered float64 // X_t
-	sat     bool
+	active                           *Pipe   // the usable pipe with the smallest OWD (session-affinity)
+	lo, hi                           int     // its pipes: gate.pipes[lo:hi]
+	q, r                             float64 // Q_t and R_t
+	totalQ, totalR, activeQ, activeR float64
+	prio                             uint64
+	offered                          float64 // X_t
+	unknown, activeUnknown, sat      bool
 }
 
 // gate is the tier gate at one decision.
 type gate struct {
-	pipes        []*Pipe // usable pipes, tier by tier, in attachment order within a tier
-	tiers        []tierInfo
-	quality      []pathEstimate // lazy snapshot, indexed like pipes
-	oldest       Time
-	last         int // index of the least-preferred eligible tier
-	fed          int // index of the least-preferred tier offered excess data
-	cls          class
-	dataWaiting  bool
-	allSat       bool
-	affinityOnly bool // cascade capacity is limited to the active pipe of each tier
+	base delayBase
+
+	pipes                 []*Pipe // usable pipes, tier by tier, in attachment order within a tier
+	tiers                 []tierInfo
+	quality               []pathEstimate // lazy snapshot, indexed like pipes
+	oldest                Time
+	last                  int // index of the least-preferred eligible tier
+	fed, activeFed        int // last tiers offered flexible and active-only bytes
+	cls                   class
+	dataWaiting, rrPruned bool
 }
 
 func (g *gate) tierOf(p *Pipe) int {
@@ -120,6 +122,10 @@ func maySend(p *Pipe, control bool) bool {
 		(a.out == OutActive || control && a.liveOut())
 }
 
+func (p *Pipe) effectiveOut() bool {
+	return p.mp != nil && !p.mp.awaitingProof && p.availableForService() && maySend(p, false)
+}
+
 func mayReceive(p *Pipe) bool {
 	if p == nil || p.in == nil || p.in.ended {
 		return false
@@ -135,7 +141,9 @@ func (s *Session) pipeUsable(p *Pipe, probOK bool) bool {
 	if a == nil || !maySend(p, false) {
 		return false
 	}
-	return !a.penalized && (probOK || !a.inProbation() && !a.reval)
+	// An unverified sibling may still carry a repair when no proven
+	// route remains. It cannot outrank a proven path or supply coverage.
+	return !a.penalized && (probOK || !a.awaitingProof && !a.inProbation() && !a.reval)
 }
 
 func (s *Session) classUsable(c class, p *Pipe) bool {
@@ -143,13 +151,13 @@ func (s *Session) classUsable(c class, p *Pipe) bool {
 		return false
 	}
 	_, sb := p.mp.effPrio()
-	return sb == c.standby && s.pipeUsable(p, c.probOK) && (!c.holdReturning || !p.mp.awaitingFailback())
+	return sb == c.standby && s.pipeUsable(p, c.probOK) && (!c.proven || !p.mp.awaitingProof) && (!c.holdReturning || !p.mp.awaitingFailback())
 }
 
 // usableClass returns the class of this moment; ok is false when no pipe
 // is usable.
 func (s *Session) usableClass() (class, bool) {
-	var active, settled [2]bool
+	var active, proven, settled [2]bool
 	var holdReturning bool
 	for _, p := range s.pipes {
 		if p.mp != nil && p.mp.health.snapshot.Send.Settled && s.pipeUsable(p, false) {
@@ -164,7 +172,8 @@ func (s *Session) usableClass() (class, bool) {
 		_, standby := p.mp.effPrio()
 		i := b2i(standby)
 		active[i] = true
-		if !p.mp.inProbation() && !p.mp.reval && (!holdReturning || !p.mp.awaitingFailback()) {
+		proven[i] = proven[i] || !p.mp.awaitingProof
+		if !p.mp.awaitingProof && !p.mp.inProbation() && !p.mp.reval && (!holdReturning || !p.mp.awaitingFailback()) {
 			if !standby {
 				return class{holdReturning: holdReturning}, true
 			}
@@ -173,6 +182,9 @@ func (s *Session) usableClass() (class, bool) {
 	}
 	if settled[1] {
 		return class{standby: true, holdReturning: holdReturning}, true
+	}
+	if proven[0] || proven[1] {
+		return class{standby: !proven[0], probOK: true, proven: true}, true
 	}
 	return class{standby: !active[0], probOK: true}, active[0] || active[1]
 }
@@ -201,9 +213,6 @@ func (s *Session) orderedCandidates() []*Pipe {
 	m.candidateGen, m.candidatesValid = m.stateGen, true
 	return m.candidateOrder
 }
-
-// rateOf is R_p of an outbound pipe.
-func (s *Session) rateOf(p *Pipe) float64 { return p.out.snd.re.value() }
 
 // notsentLowat is the carrier low-water mark of multipath sessions.
 const notsentLowat = 32 << 10
@@ -282,6 +291,7 @@ func (s *Session) buildGateFor(g *gate, datagram *outDgram, size int, carrier ui
 		return nil
 	}
 	g.cls = c
+	g.rrPruned = false
 	g.pipes = g.pipes[:0]
 	g.tiers = g.tiers[:0]
 	g.quality = g.quality[:0]
@@ -290,8 +300,8 @@ func (s *Session) buildGateFor(g *gate, datagram *outDgram, size int, carrier ui
 			g.pipes = append(g.pipes, p)
 		}
 	}
-	g.affinityOnly = datagram == nil && s.cfg.Policy == PolicySessionAffinity
 	base := s.owdBase()
+	g.base = base
 	for lo := 0; lo < len(g.pipes); {
 		pr, _ := g.pipes[lo].mp.effPrio()
 		active := g.pipes[lo]
@@ -311,44 +321,77 @@ func (s *Session) buildGateFor(g *gate, datagram *outDgram, size int, carrier ui
 		g.tiers = append(g.tiers, tierInfo{prio: pr, lo: lo, hi: hi, active: active})
 		lo = hi
 	}
-	// The cascade: only multi-tier gates need the
-	// offered data and its age.
-	g.last, g.fed, g.allSat, g.dataWaiting = 0, 0, false, false
-	if len(g.tiers) == 1 {
-		return g
-	}
-	x, oldest, has, spreadETA := s.waitingData()
-	g.oldest, g.dataWaiting = oldest, has
-	if datagram != nil {
-		x += uint64(size)
-		if !has || datagram.at < oldest {
-			oldest = datagram.at
-		}
-		has, spreadETA = true, true
-	}
-	if spreadETA {
-		g.affinityOnly = false
-		s.gateQuality(g)
-	}
-	offered := float64(x)
-	d := s.cfg.OverflowDelay
-	for i := range g.tiers {
-		t := &g.tiers[i]
-		if g.affinityOnly {
-			t.q, t.r = s.committed(t.active), s.rateOf(t.active)
-		} else {
-			for j := t.lo; j < t.hi; j++ {
-				p := g.pipes[j]
-				t.q += s.committed(p)
-				if spreadETA {
-					t.r += g.quality[j].rate
-				} else {
-					t.r += s.rateOf(p)
+	if len(g.tiers) > 1 {
+		for i := range g.tiers {
+			t := &g.tiers[i]
+			for _, p := range g.tierPipes(i) {
+				c := s.routeService(p)
+				q := s.committed(p)
+				t.totalQ += q
+				if !c.known {
+					c.rate = 0
+				}
+				t.totalR += c.rate
+				t.unknown = t.unknown || !c.known
+				if p == t.active {
+					t.activeQ, t.activeR, t.activeUnknown = q, c.rate, !c.known
 				}
 			}
 		}
-		t.offered = offered
-		drain := (t.q + offered) > t.r*float64(d)/1e9
+	}
+	return s.cascade(g, datagram, size)
+}
+
+// A chunk spends offered bytes. Pipe readings stay fixed for the batch.
+func (s *Session) cascade(g *gate, datagram *outDgram, size int) *gate {
+	g.last, g.fed, g.activeFed, g.dataWaiting = 0, 0, 0, false
+	if len(g.tiers) <= 1 {
+		return g
+	}
+	flexible, active, oldest, has := s.waitingData()
+	g.oldest, g.dataWaiting = oldest, has
+	if datagram != nil {
+		flexible += uint64(size)
+		if !has || datagram.at < oldest {
+			oldest = datagram.at
+		}
+		has = true
+	}
+	shared, restricted := float64(flexible), float64(active)
+	d := s.cfg.OverflowDelay
+	seconds := float64(d) / 1e9
+	for i := range g.tiers {
+		t := &g.tiers[i]
+		t.offered = shared + restricted
+		if shared > 0 {
+			g.fed = i
+		}
+		if restricted > 0 {
+			g.activeFed = i
+		}
+		// Serve constrained demand first. The active pipe contributes only
+		// its unused room to the rest of the tier.
+		var used float64
+		constrained := restricted > 0
+		unknown := false
+		if constrained {
+			unknown = t.activeUnknown
+			if unknown {
+				restricted = 0
+			}
+			t.q, t.r = t.activeQ, t.activeR
+			used = min(restricted, max(0, t.r*seconds-t.q))
+			restricted -= used
+		}
+		if shared > 0 || !constrained {
+			t.q, t.r, unknown = t.totalQ, t.totalR, t.unknown
+		}
+		room := t.r*seconds - t.q
+		drain := restricted > 0 || !unknown && shared+used > room
+		if unknown {
+			shared = 0
+		}
+		shared = max(0, shared-max(0, room-used))
 		aged := false
 		if has {
 			since := oldest
@@ -363,14 +406,6 @@ func (s *Session) buildGateFor(g *gate, datagram *outDgram, size int, carrier ui
 		}
 		t.sat = drain || aged
 		g.last = i
-		if offered > 0 {
-			g.fed = i
-		}
-		g.allSat = t.sat
-		room := t.r*float64(d)/1e9 - t.q
-		if room > 0 {
-			offered = max(0, offered-room)
-		}
 		if !t.sat {
 			break
 		}
@@ -378,38 +413,67 @@ func (s *Session) buildGateFor(g *gate, datagram *outDgram, size int, carrier ui
 	return g
 }
 
-// takes reports whether an eligible pipe takes new data now: a pipe of a
-// tier that is eligible only because data waited longer than D takes data
-// only while no pipe of a more-preferred tier can take bytes.
-func (s *Session) takes(g *gate, p *Pipe) bool {
-	takes, _ := s.tierRequirement(g, p)
-	return takes
+// streamOpen tests the lane the direction would actually use.
+func (s *Session) streamOpen(p *Pipe, st *Stream) bool {
+	if st == nil || p.out.lo == nil || len(p.out.lanes) == 1 {
+		return s.open(p)
+	}
+	writes, l, _ := s.lanePlace(p, nil, st)
+	return writes && !l.shut && !l.refused && (s.mp.unpaced == p || s.laneOpen(p, l))
 }
 
-// tierRequirement returns the open, preferred path preventing a lower
-// tier from taking a chunk. A concrete waiter can subscribe to that path.
-func (s *Session) tierRequirement(g *gate, p *Pipe) (bool, *Pipe) {
-	if !g.admits(s, p) {
-		return false, nil
+// A partially blocked pipe can still carry other directions.
+func (s *Session) laneBlockedFor(p *Pipe, st *Stream) bool {
+	return p.out.lo != nil && len(p.out.lanes) > 1 && !s.streamOpen(p, st) && s.open(p)
+}
+
+func (s *Session) activeFor(g *gate, ti int, st *Stream) *Pipe {
+	active := g.tiers[ti].active
+	if !s.laneBlockedFor(active, st) {
+		return active
 	}
-	ti := g.tierOf(p)
-	if ti <= g.fed {
-		return true, nil
+	var best *Pipe
+	base := g.base
+	for _, q := range g.tierPipes(ti) {
+		if s.streamOpen(q, st) && (best == nil || owdFrom(q.mp, base) < owdFrom(best.mp, base)) {
+			best = q
+		}
+	}
+	return best
+}
+
+func (s *Session) takes(g *gate, p *Pipe) bool {
+	return g.admits(s, p) && s.tierBlocker(g, g.tierOf(p), nil, 0) == nil
+}
+
+// tierBlocker returns the preferred writer to subscribe to for age overflow.
+// A positive need denotes reinjection, including an indivisible preamble.
+func (s *Session) tierBlocker(g *gate, ti int, st *Stream, need uint64) *Pipe {
+	if ti == 0 {
+		return nil
+	}
+	active := need == 0 && st != nil && s.policyOf(st) == PolicySessionAffinity
+	if active && ti <= g.activeFed || !active && ti <= g.fed {
+		return nil
 	}
 	for i := range ti {
-		if g.affinityOnly {
-			if q := g.tiers[i].active; s.open(q) {
-				return false, q
+		if active {
+			if q := s.activeFor(g, i, st); q != nil && s.streamOpen(q, st) {
+				return q
 			}
 			continue
 		}
 		for _, q := range g.tierPipes(i) {
-			if s.open(q) {
-				return false, q
+			if need != 0 {
+				if s.resendRoom(q, st) >= need {
+					return q
+				}
+			} else if s.streamOpen(q, st) {
+				return q
 			}
 		}
 	}
-	return true, nil
+	return nil
 }
 
 // tierMark is when a tier last became eligible.
@@ -419,10 +483,8 @@ type tierMark struct {
 }
 
 func (m *multiPath) eligibleSince(prio uint64) (Time, bool) {
-	for _, t := range m.tierSince {
-		if t.prio == prio {
-			return t.since, true
-		}
+	if i, ok := slices.BinarySearchFunc(m.tierSince, prio, func(t tierMark, p uint64) int { return cmp.Compare(t.prio, p) }); ok {
+		return m.tierSince[i].since, true
 	}
 	return 0, false
 }
@@ -437,79 +499,66 @@ func (s *Session) refreshTierPlacement() {
 
 func (s *Session) refreshTiers(g *gate) {
 	m := s.mp
-	keep := m.tierSince[:0]
-	if g != nil {
-		for i := 0; i <= g.last; i++ {
-			pr := g.tiers[i].prio
-			since, ok := Time(0), false
-			for _, t := range m.tierSince {
-				if t.prio == pr {
-					since, ok = t.since, true
+	if g == nil || g.last != 0 || len(m.tierSince) != 1 || m.tierSince[0].prio != g.tiers[0].prio {
+		keep := m.tierScratch[:0]
+		if g != nil {
+			for i := 0; i <= g.last; i++ {
+				pr := g.tiers[i].prio
+				since, ok := m.eligibleSince(pr)
+				if !ok {
+					since = s.now
 				}
+				keep = append(keep, tierMark{pr, since})
 			}
-			if !ok {
-				since = s.now
-			}
-			keep = append(keep, tierMark{pr, since})
 		}
+		m.tierSince, m.tierScratch = keep, m.tierSince
 	}
-	m.tierSince = keep
-	s.reportSaturation(g)
+	if len(m.satRep) != 0 || g != nil && g.tiers[0].sat {
+		s.reportSaturation(g)
+	}
 	s.checkTakeover()
 	m.tierAt = s.tierDeadline(g)
 }
 
 type satReport struct {
 	prio uint64
-	sat  bool
 	at   Time
+	sat  bool
 }
 
+// Merge in priority order. An absent tier is unsaturated, but retains
+// its last notification until the rate limit expires.
 func (s *Session) reportSaturation(g *gate) {
 	m := s.mp
-	seen := func(pr uint64) (bool, bool) {
-		if g == nil {
-			return false, false
-		}
-		for i := 0; i <= g.last && i < len(g.tiers); i++ {
-			if g.tiers[i].prio == pr {
-				return g.tiers[i].sat, true
-			}
-		}
-		return false, false
-	}
+	var tiers []tierInfo
 	if g != nil {
-		for i := 0; i <= g.last; i++ {
-			t := g.tiers[i]
-			found := false
-			for j := range m.satRep {
-				r := &m.satRep[j]
-				if r.prio != t.prio {
-					continue
-				}
-				found = true
-				if r.sat != t.sat && s.now >= r.at.Add(saturationEvery) {
-					r.sat, r.at = t.sat, s.now
-					s.emit(Event{Kind: EvTierSaturation, Code: t.prio, Saturated: t.sat})
-				}
-			}
-			if !found && t.sat {
-				m.satRep = append(m.satRep, satReport{t.prio, true, s.now})
-				s.emit(Event{Kind: EvTierSaturation, Code: t.prio, Saturated: true})
-			}
-		}
+		tiers = g.tiers[:g.last+1]
 	}
-	out := m.satRep[:0]
-	for _, r := range m.satRep {
-		if _, ok := seen(r.prio); ok {
-			out = append(out, r)
-			continue
+	old, out := m.satRep, m.satScratch[:0]
+	for len(old) != 0 || len(tiers) != 0 {
+		var r satReport
+		existing := len(old) != 0 && (len(tiers) == 0 || old[0].prio <= tiers[0].prio)
+		if existing {
+			r, old = old[0], old[1:]
+		} else {
+			r.prio = tiers[0].prio
 		}
-		if r.sat {
-			s.emit(Event{Kind: EvTierSaturation, Code: r.prio, Saturated: false})
+		sat := false
+		if len(tiers) != 0 && tiers[0].prio == r.prio {
+			sat, tiers = tiers[0].sat, tiers[1:]
 		}
+		if !existing || s.now >= r.at.Add(saturationEvery) {
+			if !r.sat && !sat {
+				continue
+			}
+			if r.sat != sat {
+				r.at, r.sat = s.now, sat
+				s.emit(Event{Kind: EvTierSaturation, Code: r.prio, Saturated: sat})
+			}
+		}
+		out = append(out, r)
 	}
-	m.satRep = out
+	m.satRep, m.satScratch = out, m.satRep
 }
 
 // tierDeadline is the next moment the age test can change a decision.
@@ -519,19 +568,21 @@ func (s *Session) tierDeadline(g *gate) Time {
 		return Never
 	}
 	next := Never
-	if g != nil && g.dataWaiting {
+	consider := func(at Time) {
+		if at > s.now {
+			next = minT(next, at)
+		}
+	}
+	if g != nil && g.dataWaiting && len(m.tierSince) > 0 {
 		oldest := g.oldest
 		d := s.cfg.OverflowDelay
-		next = minT(next, oldest.Add(d))
-		for _, t := range m.tierSince {
-			next = minT(next, maxT(oldest, t.since).Add(d))
+		consider(oldest.Add(d))
+		for _, t := range m.tierSince[1:] {
+			consider(maxT(oldest, t.since).Add(d))
 		}
 	}
 	for _, r := range m.satRep {
-		next = minT(next, r.at.Add(saturationEvery))
-	}
-	if next <= s.now {
-		return Never
+		consider(r.at.Add(saturationEvery))
 	}
 	return next
 }
@@ -539,9 +590,9 @@ func (s *Session) tierDeadline(g *gate) Time {
 // waitingData is X of the most-preferred tier and the age of its oldest
 // byte: stream data ready within stream and session credit and not yet
 // committed to a pipe, plus pending reinjection.
-func (s *Session) waitingData() (uint64, Time, bool, bool) {
-	spreadETA := s.cfg.Policy == PolicySpreadETA
-	var fresh, lost uint64
+func (s *Session) waitingData() (uint64, uint64, Time, bool) {
+	var fresh, active, lost uint64
+	room := s.conn.sendMax - min64(s.conn.sendMax, s.conn.sent)
 	var oldest Time
 	has := false
 	it := s.sched.iter()
@@ -550,19 +601,22 @@ func (s *Session) waitingData() (uint64, Time, bool, bool) {
 		if m := sp.mps; m != nil {
 			lost += m.resend.total()
 		}
-		r := s.readyBytes(st)
+		r := min(s.readyBytes(st), room)
 		if r == 0 && (sp.mps == nil || sp.mps.resend.len() == 0) {
 			continue
 		}
-		spreadETA = spreadETA || s.policyOf(st) == PolicySpreadETA
-		fresh += r
+		room -= r
+		if s.policyOf(st) == PolicySessionAffinity {
+			active += r
+		} else {
+			fresh += r
+		}
 		w := max(sp.creditAt, st.waitStart(), s.conn.creditAt)
 		if !has || w < oldest {
 			oldest, has = w, true
 		}
 	}
-	room := s.conn.sendMax - min64(s.conn.sendMax, s.conn.sent)
-	return min64(fresh, room) + lost, oldest, has, spreadETA
+	return fresh + lost, active, oldest, has
 }
 
 // readyBytes is a stream direction's data ready to send within its own
@@ -640,9 +694,6 @@ func (s *Session) SetPipe(id uint64, o PipeSettings) error {
 	if o.Weight != nil {
 		a.weight = *o.Weight
 	}
-	if o.RecvPriority != nil && *o.RecvPriority != a.recvPrio || o.RecvStandby != nil && *o.RecvStandby != a.recvStandby {
-		s.pathChange()
-	}
 	req := false
 	if o.RecvPriority != nil {
 		a.recvPrio = *o.RecvPriority
@@ -657,7 +708,7 @@ func (s *Session) SetPipe(id uint64, o PipeSettings) error {
 		s.armPathDeadline(p, pathProbationEnd)
 		s.armPathDeadline(p, pathProbationProbe)
 		if s.probationBase(p) < 0 && a.prob.on {
-			a.prob.on = false
+			s.endProbation(p, s.now)
 		}
 	}
 	if o.Liveness != nil {
@@ -681,7 +732,6 @@ func (s *Session) SetPipe(id uint64, o PipeSettings) error {
 		s.mp.control.valid = false
 		s.mp.invalidateCandidates()
 		s.emitPriority(p)
-		s.pickChanged()
 	}
 	s.checkTakeover()
 	s.refreshProbeDeadlines()
@@ -693,6 +743,7 @@ func (s *Session) emitPriority(p *Pipe) {
 	if p.out == nil {
 		return
 	}
+	s.dropPipeTrial(p)
 	pr, sb := p.mp.effPrio()
 	s.emit(Event{Kind: EvPipePriority, Pipe: p.id, Code: pr, Saturated: sb, Count: p.mp.weight, Source: p.mp.prioSource()})
 }

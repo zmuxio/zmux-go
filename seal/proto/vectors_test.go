@@ -759,7 +759,7 @@ func genNegatives(t testing.TB) []negativeVector {
 		raw   []byte
 	}{
 		{name: "unknown-critical", raw: item(5, 0), class: "tlv_unknown_critical"},
-		{name: "order-descending", raw: append(item(14, 0), item(6, 0)...), class: "tlv_order"},
+		{name: "order-descending", raw: append(item(reservedType, 0), item(6, 0)...), class: "tlv_order"},
 		{name: "duplicate-ignorable", raw: append(item(6, 0), item(6, 0)...), class: "tlv_order"},
 		{name: "duplicate-padding", raw: append(item(0, 1, 0), item(0, 1, 0)...), class: "tlv_order"},
 		{name: "padding-after-higher-type", raw: append(item(6, 0), item(0, 0)...), class: "tlv_order"},

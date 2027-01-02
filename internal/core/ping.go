@@ -12,6 +12,8 @@ type pingState struct {
 	next         uint64 // next request sequence number
 	outstanding  uint64 // seq+1 of the outstanding request, 0 = none
 	sentAt       Time   // when it was produced
+	late         uint64 // seq+1 of the oldest request that timed out unanswered
+	lateAt       Time   // when that was produced
 	expires      Time   // stops being outstanding then
 	oweSeq       uint64 // the largest unanswered request
 	reqSeen      uint64 // largest request seq + 1 received
@@ -22,10 +24,13 @@ type pingState struct {
 	lastRTTAt    Time   // when lastRTT was measured
 	fence        uint64 // seq+1 that completes the GOAWAY fence
 	pipe         uint64 // pipe that carried the outstanding request
-	nextTry      Time   // blocked by the plain QMux sliding window, or zero
-	want         bool   // a request should be sent
-	requestFirst bool   // the first record of an endpoint without a carrier RTT
-	owe          bool   // a response is owed
+	keepPipe     uint64
+	nextTry      Time // blocked by the plain QMux sliding window, or zero
+	keepRequest  bool // next request is this idle period's first keep-alive
+	keepSent     bool // still eligible for one retry on another path
+	want         bool // a request should be sent
+	requestFirst bool // the first record of an endpoint without a carrier RTT
+	owe          bool // a response is owed
 }
 
 func (p *pingState) wants() bool { return p.owe || p.want && p.outstanding == 0 || p.requestFirst }
@@ -104,6 +109,9 @@ func (s *Session) writePingRequest(w *recWriter) {
 		}
 		p.next++
 		p.pipe = w.b.Pipe
+		if p.keepRequest {
+			p.keepRequest, p.keepSent, p.keepPipe = false, true, p.pipe
+		}
 		p.outstanding = seq + 1
 		p.maxSent = seq + 1
 		p.sentAt = s.now
@@ -142,22 +150,64 @@ func (s *Session) onPing(f *wire.Frame) *wire.Error {
 		return nil
 	}
 	p.respSeen = f.Value + 1
-	if p.outstanding != 0 && f.Value+1 >= p.outstanding {
-		rtt := s.now.Sub(p.sentAt)
+	if now := p.outstanding != 0 && f.Value+1 >= p.outstanding; now || p.late != 0 && f.Value+1 == p.late {
+		at := p.lateAt
+		if now {
+			at = p.sentAt
+			p.outstanding = 0
+		}
+		rtt := s.now.Sub(at)
 		p.lastRTT, p.lastRTTAt = rtt, s.now
-		p.outstanding = 0
 		p.completed++
 		s.tunePingSample(rtt)
 		s.pacePing(rtt)
+		s.pingAnswered(rtt)
 		p.wakeAll(s)
 		if p.fence != 0 && f.Value+1 >= p.fence {
 			s.fenceDone()
 		}
 	}
+	if f.Value+1 >= p.late {
+		p.late = 0
+	}
 	return nil
 }
 
-// pingExpired handles an outstanding request that timed out.
+// retryKeepAlive keeps the original idle deadline. A timeout can
+// precede suspicion, so remember the path even after pingExpired.
+func (s *Session) retryKeepAlive() {
+	p := &s.ping
+	if !p.keepSent || s.state == StateSuspended || s.isClosing() {
+		return
+	}
+	if old := s.pipe(p.keepPipe); old != nil && old.mp.out != OutSuspect && old.mp.out != OutFailed {
+		return
+	}
+	next, _ := s.primary()
+	// Do not spend the single retry on another silent path before
+	// its probe returns. A later Join may be the first usable route.
+	if next == nil || next.id == p.keepPipe || !next.effectiveOut() {
+		return
+	}
+	p.keepSent = false
+	if p.outstanding != 0 && p.pipe == p.keepPipe {
+		s.pingExpired()
+	}
+	p.want = true
+	s.wakeAllWriters()
+}
+
+// pingTimedOut lets another request out. The answer can still come, and
+// measures the round trip then.
+func (s *Session) pingTimedOut() {
+	p := &s.ping
+	if p.late == 0 {
+		p.late, p.lateAt = p.outstanding, p.sentAt
+	}
+	s.pingExpired()
+}
+
+// pingExpired handles an outstanding request that has no answer to wait for.
 func (s *Session) pingExpired() {
 	p := &s.ping
 	p.outstanding = 0

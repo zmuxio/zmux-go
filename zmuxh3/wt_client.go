@@ -13,12 +13,17 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/zmuxio/zmux-go"
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/zmuxhttp"
 )
 
 // Transport opens one WebTransport session per owned QUIC connection.
 // Close cancels its pending dials and closes its owned connections.
 type Transport struct {
+	// Dialer applies only when DialAddr is nil. QUIC uses only Resolver,
+	// LocalAddr (*net.UDPAddr), ControlContext or Control before bind,
+	// and Timeout and Deadline across resolution and all handshake attempts.
+	Dialer          *net.Dialer
 	TLSClientConfig *tls.Config
 	QUICConfig      *quic.Config
 	DialAddr        func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error)
@@ -223,7 +228,9 @@ func Dial(ctx context.Context, t *Transport, rawURL string, h http.Header, cred 
 	tlsConf.NextProtos = []string{http3.NextProtoH3}
 	dial := t.DialAddr
 	if dial == nil {
-		dial = dialQUIC
+		dial = func(ctx context.Context, addr string, tlsCfg *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+			return dialQUIC(ctx, addr, tlsCfg, conf, t.Dialer)
+		}
 	}
 	qc, err := dial(setup, authority, tlsConf, wtQUICConfig(t.QUICConfig))
 	if err != nil {
@@ -279,7 +286,7 @@ func Dial(ctx context.Context, t *Transport, rawURL string, h http.Header, cred 
 		if qc.Context().Err() != nil {
 			return
 		}
-		timer := time.NewTimer(lingerTimeout(qc.ConnectionStats().SmoothedRTT))
+		timer := time.NewTimer(carrierio.Linger(qc.ConnectionStats().SmoothedRTT))
 		defer timer.Stop()
 		select {
 		case <-sess.controlDone:

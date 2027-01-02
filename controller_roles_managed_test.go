@@ -6,6 +6,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/zmuxio/zmux-go/internal/core"
 )
 
 func TestQuotaRolesManaged(t *testing.T) {
@@ -20,7 +22,7 @@ func TestQuotaRolesManaged(t *testing.T) {
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain})
 		var candidates []Candidate
 		for _, id := range []CandidateID{"x", "y"} {
-			candidates = append(candidates, Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw,
+			candidates = append(candidates, Candidate{ID: id, CacheKey: string(id), Kind: CarrierByteStream,
 				Layout: testMemberSpec(id, Both).Attachments, Opener: testMemberOpener(env)})
 		}
 		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: candidates})
@@ -28,7 +30,7 @@ func TestQuotaRolesManaged(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = ctl.Close(); synctest.Wait() }()
-		env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		advanceClock(clk, time.Second)
 		target := func(revision uint64, percent int) SessionTarget {
 			return SessionTarget{Revision: revision, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q", Count: 3,
@@ -57,7 +59,8 @@ func TestQuotaRolesManaged(t *testing.T) {
 			env.client.peek(func() {
 				for _, m := range snap.Capacity.Members {
 					for _, id := range m.Pipes {
-						pi, _ := env.client.s.PipeInfo(uint64(id))
+						var pi core.PipeSnapshot
+						env.client.s.PipeReadings(uint64(id), env.client.clk.now(), &pi)
 						if pi.Standby != pi.ReceiveStandby {
 							t.Errorf("pipe %d directions disagree: %+v", id, pi)
 						}
@@ -78,6 +81,7 @@ func TestQuotaRolesManaged(t *testing.T) {
 		// Applying the same roles notifies nothing; a flip notifies a
 		// capacity change.
 		synctest.Wait()
+		changed := env.client.Membership().Changed()
 		snap, err := sc.Snapshot()
 		if err != nil {
 			t.Fatal(err)
@@ -91,14 +95,14 @@ func TestQuotaRolesManaged(t *testing.T) {
 		}
 		sc.applyPreferences(target0.Revision, prefs)
 		select {
-		case <-snap.Capacity.Changed:
+		case <-changed:
 			t.Fatal("unchanged roles notified a capacity change")
 		default:
 		}
 		prefs[0].standby = !prefs[0].standby
 		sc.applyPreferences(target0.Revision, prefs)
 		select {
-		case <-snap.Capacity.Changed:
+		case <-changed:
 		default:
 			t.Fatal("a role flip did not notify a capacity change")
 		}

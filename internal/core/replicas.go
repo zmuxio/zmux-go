@@ -9,6 +9,9 @@ type replicaBudget struct {
 	ready   bool
 }
 
+// replicaSpan is how long originals earn.
+const replicaSpan = 10 * Second
+
 type replicaBucket struct {
 	second          Time
 	original, extra uint64

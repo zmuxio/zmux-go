@@ -14,6 +14,8 @@ func newCreditRig(t *testing.T) *creditRig {
 	s, _ := multiSession(t, 65535, 0)
 	s.ack = newAckState(s)
 	s.SetNow(Time(Second))
+	// Credit, not the startup flight, holds the data back.
+	s.pipes[0].path().setRate(s.now, 1e9, true)
 	return &creditRig{t: t, s: s}
 }
 
@@ -217,7 +219,7 @@ func TestCreditHoldEnds(t *testing.T) {
 }
 
 // Redundant copies neither prove nor disprove a backlog: a batch of copies
-// alone counts as no stream data and limits no window it falls in.
+// alone is a delivery to measure, and limits no window it falls in.
 func TestCopiesLeaveDeliveryAlone(t *testing.T) {
 	r, p, q := newCreditPaths(t)
 	s := r.s
@@ -231,18 +233,40 @@ func TestCopiesLeaveDeliveryAlone(t *testing.T) {
 	if st.snd.mps.bind.pipe == p.id {
 		to = q
 	}
-	to.out.lanes[0].info.LowWater = true // unpaced
 	if !s.deliveryUnrestricted(to) {
 		t.Fatal("the pipe itself is restricted")
 	}
 	s.cfg.ReplicaPercent = 100
-	c := &copyRec{st: st, end: st.snd.q.end, queued: true}
-	s.mp.copies = append(s.mp.copies, c)
-	to.mp.copyQ = append(to.mp.copyQ, c)
+	s.queueCopy(&to.mp.copyQ, &copyRec{st: st, end: st.snd.q.end})
 	s.wakeAllWriters()
 	r.drain(to)
 	x := to.out.snd.samples.at(to.out.snd.samples.n - 1)
-	if to.mp.redundantBytes == 0 || x.stream || x.limits&limitRestricted != 0 {
+	if to.mp.redundantBytes == 0 || !x.stream || x.limits&limitRestricted != 0 {
 		t.Fatalf("copied %d bytes, stream %v, limits %b", to.mp.redundantBytes, x.stream, x.limits)
+	}
+}
+
+// What the carrier tells of its queue decides no load: data that waited all
+// the time proves a backlog, unless the limiter held it back.
+func TestDeliveryLoadOfAnyCarrier(t *testing.T) {
+	for _, lowWater := range []bool{false, true} {
+		r := newCreditRig(t)
+		s, p := r.s, r.s.pipes[0]
+		s.conn.sendMax, s.loc[0].limit, s.peer.MaxStreamDataBidiRem = 1<<30, 10, 1<<30
+		p.out.lanes[0].info.LowWater = lowWater
+		if s.blind(p) == lowWater {
+			t.Fatal("not the carrier asked for")
+		}
+		r.stream(1 << 20)
+		r.drain(p)
+		ps := &p.out.snd
+		if ps.samples.n < 2 {
+			t.Fatalf("%d batches sent", ps.samples.n)
+		}
+		for i := range ps.samples.n {
+			if x := ps.samples.at(i); !x.stream || s.deliveryLoad(x.limits, x.stream) != LoadBacklogged {
+				t.Errorf("low-water mark %t, batch %d: stream %t, limits %b", lowWater, i, x.stream, x.limits)
+			}
+		}
 	}
 }

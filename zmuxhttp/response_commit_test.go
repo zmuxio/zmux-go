@@ -187,7 +187,8 @@ func TestTakeoverResponseCommit(t *testing.T) {
 }
 func checkResponseCapacity(t *testing.T, l *zmux.Listener, available bool) {
 	t.Helper()
-	a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{})
+	// A request of httptest.NewRequest holds the slot of this source.
+	a, err := l.Adapter().Arrive(netip.MustParseAddrPort("192.0.2.1:1"), netip.AddrPort{})
 	if a != nil {
 		a.Release()
 	}

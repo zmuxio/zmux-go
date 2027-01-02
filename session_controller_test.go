@@ -17,7 +17,7 @@ import (
 
 func testChange(t *testing.T, c *Conn, add []MemberSpec, drain ...MemberID) *CapacityChange {
 	t.Helper()
-	v, err := c.Membership().Capacity()
+	v, err := capacityOf(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestCapacitySharesPhysicalConnectionAcrossLanes(t *testing.T) {
 		if _, err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		if v, err := e.client.Membership().Capacity(); err != nil || v.LocalCarriers != 2 || v.OwnAttachments != 3 {
+		if v, err := capacityOf(e.client); err != nil || v.LocalCarriers != 2 || v.OwnAttachments != 3 {
 			t.Fatalf("two lanes on one physical connection: %+v, %v", v, err)
 		}
 		for i, id := range r.Pipes {
@@ -124,7 +124,7 @@ func TestCapacitySharesPhysicalConnectionAcrossLanes(t *testing.T) {
 			}
 			synctest.Wait()
 			want := 2 - i
-			if v, err := e.client.Membership().Capacity(); err != nil || v.LocalCarriers != want {
+			if v, err := capacityOf(e.client); err != nil || v.LocalCarriers != want {
 				t.Fatalf("after retiring lane %d: %+v, %v, want %d physical connections", id, v, err, want)
 			}
 		}
@@ -151,12 +151,12 @@ func TestControllerBootstrapStagger(t *testing.T) {
 		}()
 		firstStarted, secondStarted, late := make(chan struct{}), make(chan struct{}), newCountingCarrier()
 		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: domain, Candidates: []Candidate{
-			{ID: "first", CacheKey: "first", Kind: CarrierRaw, CanStart: true, Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
+			{ID: "first", CacheKey: "first", Kind: CarrierByteStream, CanStart: true, Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 				close(firstStarted)
 				<-ctx.Done()
 				return []PipeIO{{R: late, W: late}}, nil
 			}},
-			{ID: "second", CacheKey: "second", Kind: CarrierRaw, CanStart: true, Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+			{ID: "second", CacheKey: "second", Kind: CarrierByteStream, CanStart: true, Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 				close(secondStarted)
 				if req.Stage != OpenBootstrap || len(req.Layout) != 1 || req.Layout[0].Directions != Both {
 					return nil, errors.New("wrong bootstrap layout")
@@ -220,7 +220,7 @@ func TestPeerMemberRevocationDrains(t *testing.T) {
 		if err := e.server.Membership().SetSessionPolicy(policy); err != nil {
 			t.Fatal(err)
 		}
-		v, err := e.server.Membership().Capacity()
+		v, err := capacityOf(e.server)
 		if err != nil || v.Covered != Both {
 			t.Fatalf("revocation lost bootstrap coverage: %+v, %v", v, err)
 		}
@@ -243,13 +243,13 @@ func TestControllerRecoveryRacesAlternativesInOneBatch(t *testing.T) {
 		first, second := make(chan OpenRequest, 1), make(chan OpenRequest, 1)
 		permitWinner := make(chan struct{})
 		candidates := []Candidate{
-			{ID: "first", CacheKey: "first", Kind: CarrierRaw, Layout: []AttachmentSpec{{Directions: Send}},
+			{ID: "first", CacheKey: "first", Kind: CarrierByteStream, Layout: []AttachmentSpec{{Directions: Send}},
 				Opener: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 					first <- r
 					<-ctx.Done()
 					return nil, ctx.Err()
 				}},
-			{ID: "standby", CacheKey: "standby", Kind: CarrierRaw, Standby: true, Layout: []AttachmentSpec{{Directions: Send}},
+			{ID: "standby", CacheKey: "standby", Kind: CarrierByteStream, Standby: true, Layout: []AttachmentSpec{{Directions: Send}},
 				Opener: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
 					second <- r
 					select {
@@ -325,7 +325,7 @@ func TestControllerRecoveryWithdrawnWhenExternalCarrierFillsNeed(t *testing.T) {
 		started, release := make(chan struct{}), make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
 		late := newCountingCarrier()
-		candidate := Candidate{ID: "repair", CacheKey: "repair", Kind: CarrierRaw,
+		candidate := Candidate{ID: "repair", CacheKey: "repair", Kind: CarrierByteStream,
 			Layout: []AttachmentSpec{{Directions: Send}},
 			Opener: func(context.Context, OpenRequest) ([]PipeIO, error) {
 				close(started)

@@ -56,7 +56,7 @@ func TestReplaceIntentDoneStopsBlocking(t *testing.T) {
 		}
 		// Evidence that no longer matches anything is not checked any more.
 		stale := target
-		stale.Replace = []ReplaceIntent{{ID: "replace", Members: []MemberID{base}, Observations: []QualityReference{{member: base}}}}
+		stale.Replace = []ReplaceIntent{{ID: "replace", Members: []MemberID{base}, Observations: []QualityReference{{binding: &evidenceBinding{member: base}}}}}
 		var check error
 		env.client.locked(func() { check = sc.checkQualityLocked(stale, false) })
 		if check != nil {
@@ -71,7 +71,7 @@ func TestReplaceIntentDoneStopsBlocking(t *testing.T) {
 		}
 		live := v.Capacity.Members[0].ID
 		pending := stale
-		pending.Replace = []ReplaceIntent{{ID: "other", Members: []MemberID{live}, Observations: []QualityReference{{member: live}}}}
+		pending.Replace = []ReplaceIntent{{ID: "other", Members: []MemberID{live}, Observations: []QualityReference{{binding: &evidenceBinding{member: live}}}}}
 		env.client.locked(func() { check = sc.checkQualityLocked(pending, false) })
 		if !errors.Is(check, ErrStaleDecision) {
 			t.Fatalf("an unsatisfied intent's stale evidence: %v", check)
@@ -89,7 +89,7 @@ func avoidRig(t *testing.T, env *mpEnv, ids ...CandidateID) (*SessionControl, ma
 		n := new(int)
 		opens[id] = n
 		open := testMemberOpener(env)
-		cands = append(cands, Candidate{ID: id, CacheKey: string(id), Layout: testMemberSpec("", Both).Attachments, Kind: CarrierRaw,
+		cands = append(cands, Candidate{ID: id, CacheKey: string(id), Layout: testMemberSpec("", Both).Attachments, Kind: CarrierByteStream,
 			Opener: func(ctx context.Context, r OpenRequest) ([]PipeIO, error) { *n++; return open(ctx, r) }})
 	}
 	ctl, err := NewSessionController(ControllerOptions{Domain: "avoid", ClockDomain: env.client.clk.domain, Candidates: cands})
@@ -97,7 +97,7 @@ func avoidRig(t *testing.T, env *mpEnv, ids ...CandidateID) (*SessionControl, ma
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ctl.Close(); <-ctl.Done() })
-	env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
+	env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 	sc, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: ids[0], Pipes: []PipeID{0}}}})
 	if err != nil {
 		t.Fatal(err)

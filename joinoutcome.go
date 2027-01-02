@@ -158,9 +158,6 @@ func (o *joinOutcome) releaseLocked() {
 		return
 	}
 	o.published = true
-	if o.end != nil && o.err != nil {
-		o.end.firstRTT.resolve(o.err)
-	}
 	close(o.done)
 	if o.attempt != nil {
 		o.attempt.attachedLocked(o.index, o.err)

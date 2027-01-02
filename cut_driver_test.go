@@ -370,7 +370,8 @@ func cutCalls(t *testing.T, script string, at int, mode string, tape *callTape) 
 			}
 		}
 		for _, done := range closing {
-			if e := <-done; e != nil {
+			// The close may give up the data that waits for credit.
+			if e := <-done; e != nil && !errors.Is(e, ErrDrainIncomplete) {
 				t.Fatal(e)
 			}
 		}

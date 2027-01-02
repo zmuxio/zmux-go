@@ -101,8 +101,8 @@ func TestExportedDefaults(t *testing.T) {
 // TestDatagramStreamBytesSetting: zero is 512 KiB, a negative value
 // unlimited, a positive value itself.
 func TestDatagramStreamBytesSetting(t *testing.T) {
-	if d := core.DefaultConfig(); d.DgramStreamSize != DefaultDatagramStreamBytes || d.DgramStreamQ != 32 {
-		t.Fatalf("core defaults: %d bytes, %d entries", d.DgramStreamSize, d.DgramStreamQ)
+	if d := core.DefaultConfig(); d.DgramStreamSize != DefaultDatagramStreamBytes {
+		t.Fatalf("core defaults: %d bytes", d.DgramStreamSize)
 	}
 	for v, want := range map[int64]uint64{0: 512 << 10, -1: 0, 4096: 4096} {
 		cc, err := (&Config{Datagram: DatagramConfig{StreamReceiveBytes: v}}).coreConfig(core.RoleInitiator, core.RoleInitiator)
@@ -115,15 +115,15 @@ func TestDatagramStreamBytesSetting(t *testing.T) {
 	}
 }
 
-// DatagramStreamQueue: zero is 32, a negative value no per-stream count.
-func TestDatagramStreamQueueSetting(t *testing.T) {
-	for v, want := range map[int]int{0: 32, -1: -1, 7: 7} {
-		cc, err := (&Config{Datagram: DatagramConfig{StreamQueue: v}}).coreConfig(core.RoleInitiator, core.RoleInitiator)
+// The datagram counts are optional: zero and negative values set none.
+func TestDatagramQueueCountSettings(t *testing.T) {
+	for v, want := range map[int]int{0: 0, -1: 0, 7: 7} {
+		cc, err := (&Config{Datagram: DatagramConfig{SendQueue: v, ReceiveQueue: v, StreamQueue: v}}).coreConfig(core.RoleInitiator, core.RoleInitiator)
 		if err != nil {
 			t.Fatalf("%d: %v", v, err)
 		}
-		if cc.DgramStreamQ != want {
-			t.Fatalf("%d: %d, want %d", v, cc.DgramStreamQ, want)
+		if cc.DgramSendQ != want || cc.DgramRecvQ != want || cc.DgramStreamQ != want {
+			t.Fatalf("%d: %d, %d, %d, want %d", v, cc.DgramSendQ, cc.DgramRecvQ, cc.DgramStreamQ, want)
 		}
 	}
 }

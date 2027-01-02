@@ -69,21 +69,21 @@ func TestStreamAndSessionStats(t *testing.T) {
 
 	// The preamble is not payload: every count is in payload bytes.
 	got := ss.Stats()
-	if got.BytesRead != 4000 || got.RecvBuffered != 6000 || got.RecvWindow == 0 || got.BytesWritten != 0 ||
-		got.DatagramsReceived != 1 || got.DatagramBytesReceived != 6 || got.BytesSent != 0 {
+	if got.Receive.BytesRead != 4000 || got.Receive.BytesUnread != 6000 || got.Receive.Window == 0 || got.Send.BytesWritten != 0 ||
+		got.Receive.DatagramsReceived != 1 || got.Receive.DatagramBytesRead != 6 || got.Send.BytesSent != 0 {
 		t.Fatalf("receiver %+v", got)
 	}
-	if sent := cs.Stats(); sent.BytesWritten != 10000 || sent.BytesSent != 10000 || sent.BytesAcknowledged != 10000 ||
-		sent.SendBuffered != 0 || sent.DatagramsSent != 1 || sent.DatagramBytesSent != 6 {
+	if sent := cs.Stats(); sent.Send.BytesWritten != 10000 || sent.Send.BytesSent != 10000 || sent.Send.BytesAcked != 10000 ||
+		sent.Send.BytesUnsent != 0 || sent.Send.DatagramsSent != 1 || sent.Send.DatagramBytesSent != 6 {
 		t.Fatalf("sender %+v", sent)
 	}
 	st := s.Stats()
-	if st.StreamsActive != 1 || st.RecvBuffered != 6000 || st.BytesRead != 4000 ||
-		st.DatagramBytesReceived != 10 || st.DatagramsReceived != 2 {
+	if st.Streams.Active != 1 || st.Receive.BytesUnread != 6000 || st.Receive.BytesRead != 4000 ||
+		st.Datagrams.BytesRead != 10 || st.Datagrams.Received != 2 {
 		t.Fatalf("server session %+v", st)
 	}
-	if st := c.Stats(); st.DatagramBytesSent != 10 || st.DatagramsSent != 2 || st.BytesWritten != 10000 ||
-		st.PipesActive != 1 || st.PipesAdded != 1 || st.SendBuffered != 0 {
+	if st := c.Stats(); st.Datagrams.BytesSent != 10 || st.Datagrams.Sent != 2 || st.Send.BytesWritten != 10000 ||
+		st.Pipes.Active != 1 || st.Pipes.Added != 1 || st.Send.BytesUnsent != 0 {
 		t.Fatalf("client session %+v", st)
 	}
 
@@ -102,13 +102,13 @@ func TestStreamAndSessionStats(t *testing.T) {
 	if _, err := s.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := s.Stats().StreamsActive; n != 0 {
+	if n := s.Stats().Streams.Active; n != 0 {
 		t.Fatalf("%d active streams after release", n)
 	}
-	if got := ss.Stats(); got.BytesRead != 10000 || got.BytesReceived != 10000 || got.RecvBuffered != 0 {
+	if got := ss.Stats(); got.Receive.BytesRead != 10000 || got.Receive.BytesReceived != 10000 || got.Receive.BytesUnread != 0 {
 		t.Fatalf("released receiver %+v", got)
 	}
-	if got := cs.Stats(); got.BytesWritten != 10000 || got.BytesSent != 10000 {
+	if got := cs.Stats(); got.Send.BytesWritten != 10000 || got.Send.BytesSent != 10000 {
 		t.Fatalf("released sender %+v", got)
 	}
 
@@ -116,8 +116,11 @@ func TestStreamAndSessionStats(t *testing.T) {
 	if _, err := c.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if st := c.Stats(); st.SmoothedRTT <= 0 || st.LatestRTT <= 0 || st.MinRTT <= 0 {
-		t.Fatalf("RTT %v %v %v", st.SmoothedRTT, st.MinRTT, st.LatestRTT)
+	rtt := pipeStatsOf(t, c, 0).RTT
+	for name, r := range map[string]Reading[time.Duration]{"smoothed": rtt.Smoothed, "latest": rtt.Latest, "base": rtt.Base} {
+		if d, ok := r.Get(); !ok || d <= 0 {
+			t.Fatalf("%s round trip %v", name, r)
+		}
 	}
 }
 
@@ -131,7 +134,7 @@ func TestStreamCreditWaits(t *testing.T) {
 		if _, err := client.TryOpenBi(); err == nil {
 			t.Fatal("an open without credit succeeded")
 		}
-		if got := client.Stats().StreamCreditWaits; got != 0 {
+		if got := client.Stats().Streams.OpenWaits; got != 0 {
 			t.Fatalf("StreamCreditWaits = %d after an open that did not wait", got)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
@@ -144,7 +147,7 @@ func TestStreamCreditWaits(t *testing.T) {
 			t.Fatalf("an open without credit returned: %v", err)
 		default:
 		}
-		if got := client.Stats().StreamCreditWaits; got != 1 {
+		if got := client.Stats().Streams.OpenWaits; got != 1 {
 			t.Fatalf("StreamCreditWaits = %d, want 1", got)
 		}
 		cancel()
@@ -190,8 +193,7 @@ type unsentConn struct {
 func (u *unsentConn) Unsent() (uint64, bool) { return u.n.Load(), true }
 
 // TestCarrierUnsentCapability checks the optional unsent count of a
-// sending half: the driver queries it and PipeStats.QueuedBytes reports
-// it, with QueueDelay following.
+// sending half: the driver queries it and PipeSend.BytesQueued reports it.
 func TestCarrierUnsentCapability(t *testing.T) {
 	leakcheck.Check(t)
 	a, b := tcpPair(t)
@@ -210,7 +212,7 @@ func TestCarrierUnsentCapability(t *testing.T) {
 	if _, err := c.Observation().Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ps := c.Observation().PipeStats(); len(ps) != 1 || ps[0].QueuedBytes != 777 {
+	if ps := allPipes(c); len(ps) != 1 || ps[0].Send.BytesQueued.value != 777 {
 		t.Fatalf("pipe stats after write: %+v", ps)
 	}
 	st.Reset(0)

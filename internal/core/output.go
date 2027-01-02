@@ -71,15 +71,23 @@ func (s *Session) WantsWrite(pipe, lane uint64) bool {
 	if s.mp != nil {
 		return s.mpWantsWrite(p, ol)
 	}
-	if lane == 0 && (s.controlPending() || s.nextDatagram(p, false, 7) != nil) {
+	if lane == 0 && (s.nonStreamControlPending() || s.nextDatagram(p, false, 7) != nil) || s.streamControlPending(p, ol) {
 		return true
 	}
-	return s.dataPendingOn(p, ol) && !s.limHeld(p) && (s.shp == nil || !s.shapeHeld(p))
+	return s.dataPendingOn(p, ol) && !s.limHeld(p) && (s.shp == nil || !s.shapeHeld(p, ol))
 }
 
 // dataPendingOn checks lane placement without a multipath decision.
 func (s *Session) dataPendingOn(p *Pipe, ol *outLane) bool {
 	return s.dataPending(p, ol, nil)
+}
+
+// laneHasData reports whether lane ol of p has stream data to send.
+func (s *Session) laneHasData(p *Pipe, ol *outLane) bool {
+	if s.mp == nil {
+		return s.dataPendingOn(p, ol)
+	}
+	return s.anyStreamOn(p, ol)
 }
 
 // dataPending checks credit, retransmit budget and, when supplied, the
@@ -90,7 +98,7 @@ func (s *Session) dataPending(p *Pipe, ol *outLane, d *decision) bool {
 	}
 	it := s.sched.iter()
 	for st := it.next(); st != nil; st = it.next() {
-		if !s.canSendNow(st) || d != nil && !s.onPipe(d, st) {
+		if !s.canSendOn(st, d) || d != nil && !s.onPipe(d, st) {
 			continue
 		}
 		if p == nil || p.out.lo == nil {
@@ -119,9 +127,13 @@ func (s *Session) blockedDue() bool {
 }
 
 func (s *Session) controlPending() bool {
+	return s.ctlHead != nil || s.nonStreamControlPending()
+}
+
+func (s *Session) nonStreamControlPending() bool {
 	if s.pend.maxData || budgetReleased(s.conn.growWait.Done()) ||
 		s.peerStreamCreditPending(0) || s.peerStreamCreditPending(1) || s.blockedDue() ||
-		s.pend.goaway || s.ctlHead != nil {
+		s.pend.goaway {
 		return true
 	}
 	if s.ping.wants() {
@@ -135,7 +147,8 @@ func (s *Session) controlPending() bool {
 
 // canSendNow reports whether the stream could put a frame out now; it uses
 // the same plan as sendChunk so that write interest never spins (W8).
-func (s *Session) canSendNow(st *Stream) bool {
+func (s *Session) canSendNow(st *Stream) bool { return s.canSendOn(st, nil) }
+func (s *Session) canSendOn(st *Stream, d *decision) bool {
 	if !s.openingTurn(st) {
 		return false
 	}
@@ -154,7 +167,7 @@ func (s *Session) canSendNow(st *Stream) bool {
 		}
 		return s.conn.sendMax-min64(s.conn.sendMax, s.conn.sent) >= pre
 	}
-	pl := s.planChunk(st)
+	pl := s.planChunk(st, d)
 	return pl.n > 0 || pl.fin || pl.open
 }
 
@@ -238,16 +251,16 @@ func (s *Session) planNativeResend(st *Stream) (chunkPlan, bool) {
 }
 
 // planChunk computes the next frame of a stream that has an identifier.
-func (s *Session) planChunk(st *Stream) chunkPlan {
+func (s *Session) planChunk(st *Stream, d *decision) chunkPlan {
 	if m := st.snd.mps; m != nil && (m.resend.len() > 0 || m.finResend) {
 		if rp, ok := s.planResend(st); ok {
 			return rp
 		}
 	}
-	return s.planNewChunk(st)
+	return s.planNewChunk(st, d)
 }
 
-func (s *Session) planNewChunk(st *Stream) chunkPlan {
+func (s *Session) planNewChunk(st *Stream, d *decision) chunkPlan {
 	sp := &st.snd
 	var p chunkPlan
 	p.off = max64(sp.sent, sp.q.base)
@@ -258,7 +271,7 @@ func (s *Session) planNewChunk(st *Stream) chunkPlan {
 	p.connCredit = s.conn.sendMax - min64(s.conn.sendMax, s.conn.sent)
 	p.n = min(min64(p.avail, min64(p.credit, p.connCredit)), maxStreamFrame)
 	if p.off >= sp.sent {
-		p.n = s.capRetained(p.n)
+		p.n = min(p.n, s.retainedRoom(d))
 	}
 	// The first frame carries the whole preamble.
 	if p.off == 0 && sp.preLen > 0 && p.n < sp.preLen {
@@ -305,7 +318,8 @@ func (s *Session) writeWorkOn(p *Pipe, ol *outLane) bool {
 		return ol.frozen.ready() <= s.now
 	}
 	if s.shp != nil && s.shapeDelayed(p) {
-		return false
+		// Nothing goes, but the wait of data at a closed gate is counted.
+		return p.sh.uncounted(ol) && !s.limHeld(p) && s.Established() && s.streamWorkOn(p, ol)
 	}
 	if p.id == 0 && ol.lane == 0 && !ol.tpSent {
 		return true
@@ -324,9 +338,12 @@ func (s *Session) writeWorkOn(p *Pipe, ol *outLane) bool {
 	if !s.limHeld(p) && s.streamWorkOn(p, ol) {
 		return true
 	}
-	return ol.lane == 0 && (s.sessionControlOn(p) || s.shapeWants(p, 0) ||
+	if ol.lane != 0 {
+		return s.mp == nil && s.ctlHead != nil && len(ol.boundSt) != 0
+	}
+	return s.sessionControlOn(p) || s.shapeWants(p, 0) ||
 		s.recordDatagrams(p) ||
-		p.mp != nil && s.pathControlOn(p))
+		p.mp != nil && s.pathControlOn(p)
 }
 
 func (s *Session) sessionControlOn(p *Pipe) bool {
@@ -340,25 +357,20 @@ func (s *Session) sessionControlOn(p *Pipe) bool {
 	return s.carriesPrimary(p, primary)
 }
 
-// rateMoment records what a write opportunity of p says to its rate
-// estimate (the delivery-rate window): one that ends while data waits for
-// p (its budget spent, the write call's bound reached, a capped frame, the
-// limiter holding the pipe) makes p the bottleneck; one that ends with
-// nothing more for p, empty or not, is an application-limited moment.
-// Taking a waiting end for one marks every byte in flight
-// application-limited: a pipe whose writer is woken while held (arriving
-// data wakes it on a pipe loaded in both directions), or whose write calls
-// are bounded (multipath), then never takes a bottleneck sample.
+// Record application and peer credit limits for quality reports.
 func (s *Session) rateMoment(p *Pipe) {
 	// All lanes share one send order and limiter. An idle lane or a
 	// control-only batch must not renew the application-limited bubble
 	// while another lane has data waiting for its turn.
 	ps := &p.out.snd
 	if s.dataForPipe(p) {
-		ps.re.blocked()
+		p.path().re.blocked()
+		if s.heldLocally(p, s.now) {
+			s.heldWithData(p)
+		}
 		return
 	}
-	ps.re.appLimited(ps.so)
+	p.path().re.appLimited(ps.so)
 	// For a delivery window the moment is the peer's while data for p waits
 	// for its credit, and the application's otherwise.
 	if s.creditHolds(p) {
@@ -372,8 +384,8 @@ func (s *Session) streamWorkOn(p *Pipe, ol *outLane) bool {
 	if s.sched.mask != 0 {
 		return true
 	}
-	return p.mp != nil && (ol.lane == 0 && len(p.mp.copyQ) != 0 ||
-		p.out.isCopy(ol) && len(p.mp.selfCopyQ) != 0)
+	return p.mp != nil && (s.trialReady(p) || ol.lane == 0 && p.mp.copyQ.first != nil ||
+		p.out.isCopy(ol))
 }
 
 func (s *Session) pathControlOn(p *Pipe) bool {
@@ -411,7 +423,7 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	if s.exchange != awaitingPeer {
 		s.expireHandshake()
 	}
-	if s.mp != nil && s.mp.prefixScheduler != nil && s.mp.prefixAt != 0 && s.mp.prefixAt <= s.now {
+	if s.mp != nil && s.mp.prefixNext() <= s.now {
 		// Leave a simultaneous health verdict and repair to the timer.
 		// Only the timer has given pending acknowledgements a turn.
 		s.refreshRelativeStalls(s.now)
@@ -447,18 +459,16 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	if ol.info.BatchBound {
 		// Split the mark between one batch across the slots and one
 		// pending turn. A large indivisible record can still go alone.
-		w.recBound = int(min(uint64(w.recBound), s.NotsentLowat(p.id, s.lowWaterFloor())/2))
+		w.recBound = int(min(uint64(w.recBound), s.lowat(p)/2))
 	}
 	w.quality, w.qualityOn = s.ack, p
+	ol.gate.waits = false
 	b.owner, b.provisional = ol, s.holdSends() && !s.earlyAccepted
 	b.trackProgress = p.member != nil && p.member.rotation != nil
 	if s.ack != nil && s.hasPeer() && (p.out.snd.lim != nil || backlogBound(p) ||
 		s.streamWorkOn(p, ol) || s.dg != nil && (s.dg.sendCount != 0 || s.dg.copyCount != 0) ||
 		s.mp != nil && s.mp.prefixScheduler != nil && s.mp.prefixPending != 0) {
 		w.dataRoom = s.paceRoom(p)
-		if w.dataRoom > 0 && !s.dataTurn(p, ol) {
-			w.dataRoom = 0
-		}
 	}
 	// Every record of the pipe goes through its Shaper, a lane's PIPE_LANE
 	// record included: it is planned, padded and
@@ -519,12 +529,16 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 		if ps != nil && ps.reqLead && !s.controlPending() && (s.ack == nil || s.ack.deadline() > s.now) {
 			s.shapeInject(&w)
 		}
-		if lane == 0 {
+		if lo := p.out.lo; lo != nil {
+			lo.asm, lo.asmLane = b, ol
+		}
+		s.writeControl(&w)
+		s.writeData(&w, p, ol)
+		if s.ctlHead != nil || lane == 0 && s.blockedDue() {
 			s.writeControl(&w)
 		}
-		s.writeData(&w, p, ol)
-		if lane == 0 && (s.blockedDue() || s.ctlHead != nil) {
-			s.writeControl(&w)
+		if lo := p.out.lo; lo != nil {
+			lo.asm, lo.asmLane = nil, nil
 		}
 		s.shapeInject(&w)
 	}
@@ -538,8 +552,10 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 	w.end()
 	w.chargeGate()
 	if w.dataSpent > 0 {
-		s.tookTurn(p, ol)
 		w.newData = w.dataSpent > w.copied
+		if p.out.lo != nil {
+			s.tookTurn(p, ol, w.newData)
+		}
 		// The bound of a backlog-bound carrier has no timer until it is found
 		// full: the next turn reads its count again.
 		w.capped = w.capped || w.dataRoom == 0 && backlogBound(p)
@@ -564,13 +580,16 @@ func (s *Session) PollTransmit(pipe, lane uint64, b *Batch, limit int, now Time)
 func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) bool {
 	lane, now := ol.lane, s.now
 	s.afterBatch(w, p, ol)
-	if !w.closed && !w.delayed && (w.capped || w.controlFull) {
+	if !w.closed && !w.delayed && (w.capped || w.controlFull || paceGoesOn(w, p)) {
 		s.wakeLaneWriter(p, ol)
 	}
 	if s.ack != nil {
 		s.rateMoment(p)
 	}
 	ol.writing, ol.streamWrite = true, w.streamWrite
+	if ol.lane == 0 && p.datagramRecords != 0 {
+		s.passHeldHeads(p)
+	}
 	if ol.lane == 0 && p.mp != nil && p.mp.needPing {
 		s.wakePingWaiters()
 	}
@@ -580,8 +599,9 @@ func (s *Session) handOff(w *recWriter, p *Pipe, ol *outLane, ps *pipeShape) boo
 			ps.refreshRecordFlows()
 		}
 	}
-	if !ol.notWritable {
-		ol.stallAt = now
+	ol.stallAt = now
+	if !ol.inSendOrder() {
+		ol.stallAt = Never
 	}
 	if p.mp != nil {
 		if len(p.out.tierWaiters) != 0 {
@@ -635,7 +655,7 @@ func (s *Session) afterBatch(w *recWriter, p *Pipe, ol *outLane) {
 		s.ack.onSent(p, ol, start, w, s.now, ahead)
 	}
 	if w.traffic {
-		p.lastTraffic = s.now
+		p.trafficOut = s.now
 	}
 	if p.mp != nil {
 		s.mpAfterBatch(w, p, ol, start, ahead)
@@ -662,8 +682,8 @@ func (s *Session) queuedOn(p *Pipe) uint64 {
 	}
 	var q uint64
 	for _, l := range p.out.lanes {
-		// Retain the last reported backlog for placement until the carrier
-		// reports a replacement value. Age alone is no evidence it drained.
+		// Retain the last reported backlog for placement until the next
+		// query. Age alone is no evidence it drained.
 		q += l.handed + l.unsent
 	}
 	return q
@@ -691,46 +711,116 @@ func (ol *outLane) freshUnsent(q *pathQuality, now Time) bool {
 	if !ol.unsentKnown || q == nil {
 		return ol.unsentKnown
 	}
+	return now < ol.unsentUntil(q, now)
+}
+
+// unsentUntil ends the life of a count when the bytes it covers could be
+// confirmed, at the rate the path showed last once its reading expired.
+func (ol *outLane) unsentUntil(q *pathQuality, now Time) Time {
 	at, ok := q.unsentAt[ol.lane]
-	return ok && now.Sub(at) < rateWindow
+	if !ok {
+		return 0
+	}
+	c, known := q.path.confirmation(now, ol.unsent)
+	if r := q.path.provenRate(); !known && r > 0 {
+		c = q.path.confirmationAt(now, ol.unsent, r)
+	} else if !known {
+		c, _ = q.path.confirmation(now, 0)
+	}
+	return at.Add(c + q.path.u)
 }
 
-// NotsentLowat is the low-water mark the carrier of a pipe should use now:
-// max(floor, R_p x RTT_min_p / 8), the floor
-// 32 KiB in a multipath session and 128 KiB on a single pipe. Without a
-// measured rate or a minimum RTT (a single pipe without pipe
-// acknowledgement among them) the floor.
-func (s *Session) NotsentLowat(pipe, floor uint64) uint64 {
-	p := s.pipe(pipe)
-	if p == nil || p.out == nil || s.ack == nil || !p.out.snd.re.measured {
-		return floor
+// InitialLowWater is the mark of a carrier about to attach.
+func (s *Session) InitialLowWater() int { return int(s.lowWaterFloor()) }
+
+// NotsentLowat is the carrier low-water mark. A carrier polled for
+// unsent bytes needs service for both the recheck and the next write.
+func (s *Session) NotsentLowat(pipe uint64) uint64 { return s.lowat(s.pipe(pipe)) }
+
+func (s *Session) lowat(p *Pipe) uint64 { return max(s.lowWaterFloor(), s.lowWaterEstimate(p)) }
+
+// lowWaterEstimate is what the measured path asks for, 0 without one.
+func (s *Session) lowWaterEstimate(p *Pipe) (mark uint64) {
+	if p == nil || p.out == nil || s.ack == nil {
+		return 0
 	}
-	r := p.rtt()
-	if r == nil || !r.has || r.min <= 0 {
-		return floor
+	x := p.path()
+	if backlogBound(p) {
+		mark = bytesAt(x.provenRate(), 2*limGranularity)
 	}
-	return max64(floor, uint64(p.out.snd.re.value()*float64(r.min)/1e9/8))
+	if r := p.rtt(); r != nil && r.has && r.min > 0 && x.re.hasSample {
+		mark = max(mark, bytesAt(x.re.value(), r.min/8))
+	}
+	return mark
 }
 
-// SetCarrierUnsent records the bytes the carrier of a lane holds unsent,
-// as its adapter reports them (an optional capability, declared by the
-// first count).
+// SetCarrierUnsent records a valid count, including a measured zero.
 func (s *Session) SetCarrierUnsent(pipe, lane, n uint64, now Time) {
-	if p := s.pipe(pipe); p != nil && p.out != nil {
-		if ol := p.out.lane(lane); ol != nil {
-			if q := p.pathQuality(); q != nil {
-				changed := !ol.freshUnsent(q, now) || ol.unsent != n
-				if q.unsentAt == nil {
-					q.unsentAt = make(map[uint64]Time)
-				}
-				q.unsentAt[lane] = now
-				if changed {
-					s.wakePrefix()
-				}
-			}
-			ol.unsent, ol.unsentKnown = n, true
-			p.out.backlog = true
+	p := s.pipe(pipe)
+	if p == nil || p.out == nil {
+		return
+	}
+	ol := p.out.lane(lane)
+	if ol == nil {
+		return
+	}
+	if q := p.pathQuality(); q != nil {
+		if !ol.freshUnsent(q, now) || ol.unsent != n {
+			s.wakePrefix()
 		}
+		if q.unsentAt == nil {
+			q.unsentAt = make(map[uint64]Time)
+		}
+		q.unsentAt[lane] = now
+	}
+	ol.unsent = n
+	if !ol.unsentKnown {
+		ol.unsentKnown = true
+		s.refreshCarrierBound(p)
+	}
+	if p.out.snd.gated && s.gateSpace(p) > 0 {
+		s.openGate(p)
+		s.paceReleased()
+	}
+}
+
+// CarrierUnsentUnavailable withdraws a lane's count after a failed query.
+func (s *Session) CarrierUnsentUnavailable(pipe, lane uint64, now Time) {
+	p := s.pipe(pipe)
+	if p == nil || p.out == nil {
+		return
+	}
+	if ol := p.out.lane(lane); ol != nil && ol.unsentKnown {
+		s.SetNow(now)
+		ol.unsent, ol.unsentKnown = 0, false
+		s.wakePrefix()
+		s.refreshCarrierBound(p)
+	}
+}
+
+// A partial count cannot bound the carrier: the gate needs one of every
+// lane. The limiter covers the hops behind it and leaves the pace to a
+// carrier that shows its own queue.
+func (s *Session) refreshCarrierBound(p *Pipe) {
+	d := p.out
+	covered := true
+	for _, l := range d.lanes {
+		if !l.unsentKnown && !l.refused {
+			covered = false
+			break
+		}
+	}
+	if d.backlog == covered {
+		return
+	}
+	d.backlog = covered
+	if !covered && d.snd.gated {
+		s.openGate(p)
+		s.paceReleased()
+	}
+	if l := d.snd.lim; l != nil {
+		l.unpaced = !s.blind(p)
+		s.paceRefresh(p, l)
 	}
 }
 
@@ -763,12 +853,12 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 			s.wakeLaneWriter(p, ol)
 		}
 		if err == nil && p.sh != nil {
-			p.sh.resumeRecordWait(ol)
+			p.sh.laneReady(ol)
 			if b.Lane == 0 && p.sh.delayActive {
 				p.sh.refreshRecordCopyDelay()
 			}
 		}
-		if n > 0 {
+		if n > 0 && ol.stallAt != Never {
 			p.out.tookAt = now
 		}
 		ol.handed -= min64(ol.handed, b.pos)
@@ -784,7 +874,7 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 			if n > 0 && err == nil {
 				s.SetWritable(b.Pipe, b.Lane, true, now)
 			} else {
-				ol.stallAt = s.now
+				ol.stallAt = Never
 			}
 		}
 		if p.mp != nil {
@@ -807,7 +897,7 @@ func (s *Session) WriteDone(b *Batch, n int, err error, now Time, physicalFault 
 		}
 		s.PipeWriteFailed(b.Pipe, b.Lane, err, fault, now)
 	} else if err == nil && b.owner != nil && b.owner == ol && b.Lane == 0 {
-		s.routeDatagrams()
+		s.routeWaitingDatagrams()
 	}
 	b.owner = nil
 	s.checkLingerDone()
@@ -1126,6 +1216,12 @@ func (s *Session) discardAcceptQueues() {
 // writeControl writes the coalesced control state ahead of
 // data.
 func (s *Session) writeControl(w *recWriter) {
+	if w.b.Lane != 0 {
+		if s.ctlHead != nil {
+			s.writeBoundControls(w)
+		}
+		return
+	}
 	if s.ack != nil && s.mp == nil {
 		s.ack.write(w, s.now)
 	}
@@ -1136,7 +1232,6 @@ func (s *Session) writeControl(w *recWriter) {
 	}
 	if s.pend.maxData {
 		s.reclaimReceiveWindow()
-		s.tuneConnUpdate()
 		v := s.nextReceiveCredit()
 		if v > s.conn.adv || s.conn.adv == 0 || s.pend.forceMaxData {
 			if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(v), true, v <= s.conn.adv, func(b []byte) []byte { return wire.AppendMaxData(b, v) }) {
@@ -1146,10 +1241,6 @@ func (s *Session) writeControl(w *recWriter) {
 			s.pend.forceMaxData = false
 			if s.mp != nil && (s.conn.peerBlock || s.conn.recv >= s.conn.adv) {
 				s.copyMaxData = true
-			}
-			if t := s.conn.tune; t != nil && v > s.conn.adv {
-				s.refreshEvidence(t)
-				t.sent(s.conn.adv, v, s.conn.recv == s.conn.adv)
 			}
 			s.conn.adv = v
 			s.conn.peerBlock = false
@@ -1177,12 +1268,8 @@ func (s *Session) writeControl(w *recWriter) {
 			s.wakeAllWriters()
 		}
 	}
-	for st := s.ctlHead; st != nil; {
-		next := st.ctlNext
-		if !s.writeStreamCtl(w, st) {
-			return
-		}
-		st = next
+	if s.ctlHead != nil && !s.writeStreamControls(w) {
+		return
 	}
 	if s.dataBlockedDue() {
 		v := s.conn.sendMax
@@ -1225,9 +1312,100 @@ func (w *recWriter) streamCountControl(kind descKind, bidi bool, count uint64, r
 	return true
 }
 
+// Without multipath, sending controls follow an existing binding.
+// An unbound control starts one on lane zero.
+func (d *outDir) controlBits(st *Stream, ol *outLane) uint8 {
+	const sending = ctlReset | ctlBlocked
+	bits := st.ctl
+	if ol.lane != 0 {
+		bits &= sending
+	}
+	if bits&sending != 0 {
+		lane := d.boundLane(st)
+		if lane == nil {
+			lane = d.lanes[0]
+		}
+		if ol != lane {
+			bits &^= sending
+		}
+	}
+	return bits
+}
+
+func (s *Session) streamControlPending(p *Pipe, ol *outLane) bool {
+	if p.out.lo == nil {
+		return s.ctlHead != nil
+	}
+	if ol.lane != 0 {
+		if s.ctlHead != nil {
+			for _, b := range ol.boundSt {
+				if b.st.inCtl && p.out.controlBits(b.st, ol) != 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for st := s.ctlHead; st != nil; st = st.ctlNext {
+		if p.out.controlBits(st, ol) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Data lanes visit only their own bindings and newly placed directions.
+// A terminal frame can remove a binding by swapping in the last one.
+func (s *Session) writeBoundControls(w *recWriter) {
+	//goland:noinspection GoMaybeNil // a batch's pipe is there until the batch is written
+	ol, d := w.b.owner, s.pipe(w.b.Pipe).out
+	write := func(st *Stream) bool {
+		if !st.inCtl {
+			return true
+		}
+		bits := d.controlBits(st, ol)
+		return bits == 0 || s.writeStreamCtl(w, st, bits, d)
+	}
+	for i := 0; i < len(ol.boundSt); {
+		st := ol.boundSt[i].st
+		if !write(st) {
+			return
+		}
+		if i < len(ol.boundSt) && ol.boundSt[i].st == st {
+			i++
+		}
+	}
+	for _, st := range w.b.touched {
+		if _, bound := d.lo.laneOf[st]; !bound && !write(st) {
+			return
+		}
+	}
+}
+
+func (s *Session) writeStreamControls(w *recWriter) bool {
+	var d *outDir
+	if s.mp == nil && s.feat.LanesOut && w.b.owner != nil {
+		//goland:noinspection GoMaybeNil // a batch's pipe is there until the batch is written
+		if out := s.pipe(w.b.Pipe).out; out.lo != nil {
+			d = out
+		}
+	}
+	for st := s.ctlHead; st != nil; {
+		next, bits := st.ctlNext, st.ctl
+		if d != nil {
+			bits = d.controlBits(st, w.b.owner)
+		}
+		if bits != 0 && !s.writeStreamCtl(w, st, bits, d) {
+			return false
+		}
+		st = next
+	}
+	return true
+}
+
 // writeStreamCtl writes the pending control frames of one stream; it
 // returns false when the batch is full.
-func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
+func (s *Session) writeStreamCtl(w *recWriter, st *Stream, bits uint8, d *outDir) bool {
 	if st.ctlWaits() {
 		// Its frames keep their bits and follow the opening STREAM frame.
 		ctl := st.ctl
@@ -1236,11 +1414,8 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 		return true
 	}
 	id := st.id
-	if st.ctl&ctlMaxStreamData != 0 {
+	if bits&ctlMaxStreamData != 0 {
 		r := &st.rcv
-		if !r.finKnown && !r.stopped {
-			s.tuneStreamUpdate(st)
-		}
 		v := max(r.readOff+r.window, r.adv)
 		if !r.finKnown && !r.stopped && (v > r.adv || st.forceMSD) {
 			if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(v), true, v <= r.adv,
@@ -1252,16 +1427,12 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 			if s.mp != nil && (r.highest >= r.adv || r.blockedAtLimit()) {
 				s.markCopyMSD(st)
 			}
-			if r.tune != nil && v > r.adv {
-				s.refreshEvidence(r.tune)
-				r.tune.sent(r.adv, v, r.highest == r.adv)
-			}
 			r.adv = max64(r.adv, v)
 			st.forceMSD = false
 		}
 		s.clearCtl(st, ctlMaxStreamData)
 	}
-	if st.ctl&ctlStop != 0 {
+	if bits&ctlStop != 0 {
 		r := &st.rcv
 		c := st.ext.stopCode
 		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(c), true, r.stopSent,
@@ -1275,7 +1446,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 		r.stopSent = true
 		st.ctl &^= ctlStop
 	}
-	if st.ctl&ctlReset != 0 {
+	if bits&ctlReset != 0 {
 		sp := &st.snd
 		// Outside multipath the data below the Reliable Size precedes the
 		// reset on the pipe.
@@ -1295,6 +1466,9 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 				return false
 			}
 			s.announce(st, w.pipe)
+			if d != nil {
+				d.touchDirection(w.b, st)
+			}
 			sp.resetSent = true
 			st.ctl &^= ctlReset
 			w.logFrame(frameDesc{kind: dReset, id: id})
@@ -1311,7 +1485,7 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 			}
 		}
 	}
-	if st.ctl&ctlPrio != 0 {
+	if bits&ctlPrio != 0 {
 		x := st.x()
 		seq, u, inc := x.reqSeq, x.reqUrgency, x.reqIncr
 		n := 4 + varint.SizeVarint(id) + varint.SizeVarint(seq) + 1
@@ -1323,17 +1497,20 @@ func (s *Session) writeStreamCtl(w *recWriter, st *Stream) bool {
 		x.reqSent = seq
 		st.ctl &^= ctlPrio
 	}
-	if st.ctl&ctlBlocked != 0 && st.snd.blocked == st.snd.maxData+1 {
+	if bits&ctlBlocked != 0 && st.snd.blocked == st.snd.maxData+1 {
 		v := st.snd.maxData
 		if !w.historyRoom(len(w.descs)+1) || !w.controlFrame(1+varint.SizeVarint(id)+varint.SizeVarint(v), true, st.snd.blockedReported == v+1,
 			func(b []byte) []byte { return wire.AppendStreamDataBlocked(b, id, v) }) {
 			return false
 		}
 		s.announce(st, w.pipe)
+		if d != nil {
+			d.touchDirection(w.b, st)
+		}
 		st.snd.blockedReported = v + 1
 		w.logFrame(frameDesc{kind: dStreamDataBlocked, id: id, val: v})
 	}
-	st.ctl &^= ctlBlocked
+	st.ctl &^= bits & ctlBlocked
 	if st.ctl == 0 {
 		s.unlinkCtl(st)
 		if st.rcv.stopSent && st.ext.stopCode == wire.CodePacketError {
@@ -1358,13 +1535,21 @@ func (s *Session) writeData(w *recWriter, p *Pipe, ol *outLane) {
 	if ol.lane == 0 && s.dg != nil {
 		dgPipe = p
 	}
+	if lp != nil {
+		// Data that is held has no turn to hand on: this writer goes ahead
+		// and waits for the release.
+		if first := s.turnLane(lp, ol, d); first != ol && w.passesTurn() {
+			s.wakeLaneWriter(lp, first)
+			return
+		}
+	}
 	s.writeScheduledData(w, lp, ol, d, dgPipe)
 }
 
 // writeScheduledData shares stream scheduling with early data. Only an
 // established, datagram-capable lane zero supplies dgPipe.
 func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *decision, dgPipe *Pipe) {
-	if lp != nil {
+	if lp != nil && lp.out.lo.asm == nil {
 		// Placement counts the directions this batch carries as bound to
 		// its lane while it is assembled.
 		lp.out.lo.asm, lp.out.lo.asmLane = w.b, ol
@@ -1376,12 +1561,16 @@ func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *dec
 		// opens it, once one has data to send: a plan is made only for a
 		// record that goes.
 		if w.open && w.room() <= 0 && !w.nextRecord() {
+			if w.gateWaiting && lp != nil {
+				// What is left may be the data of other lanes.
+				w.gateWaiting = s.laneHasData(lp, ol)
+			}
 			return
 		}
 		progressed := false
 		it := s.sched.iter()
 		for st := it.next(); st != nil; st = it.next() {
-			if (d != nil || lp != nil) && !s.canSendNow(st) {
+			if (d != nil || lp != nil) && !s.canSendOn(st, d) {
 				s.holdFreshCredit(st)
 				continue
 			}
@@ -1390,9 +1579,10 @@ func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *dec
 			}
 			if lp != nil {
 				writes, other, want := s.lanePlace(lp, ol, st)
-				if other != nil {
-					// Its lane is another: that lane's writer may be idle,
-					// so it is woken to take the data.
+				if other != nil && s.writeWorkOn(lp, other) && (!other.gate.counting && w.dataRoom != 0 || w.passesTurn()) {
+					// Another lane writes it now: that lane's writer may be
+					// idle, so it is woken to take the data, or to have its
+					// wait for the shaping gate counted.
 					s.wakeLaneWriter(lp, other)
 				}
 				if want {
@@ -1408,7 +1598,9 @@ func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *dec
 				if preferStream && !beforeFin {
 					urgency--
 				}
-				sent, full := s.writeDatagram(w, dgPipe, urgency)
+				// A copy takes the same turns, also where originals go
+				// ahead of their stream's FIN.
+				sent, full := s.writeDatagram(w, dgPipe, urgency, int(st.urgency)-b2i(preferStream))
 				if full {
 					return
 				}
@@ -1429,8 +1621,7 @@ func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *dec
 				if lp != nil {
 					// The direction binds to this lane once the batch is
 					// produced (bindBatch); it is listed once.
-					_, bound := lp.out.lo.laneOf[st]
-					w.b.touch(st, bound)
+					lp.out.touchDirection(w.b, st)
 				}
 				progressed, preferStream = true, false
 				break
@@ -1440,7 +1631,7 @@ func (s *Session) writeScheduledData(w *recWriter, lp *Pipe, ol *outLane, d *dec
 			if dgPipe == nil || !s.recordDatagrams(dgPipe) {
 				return
 			}
-			sent, _ := s.writeDatagram(w, dgPipe, 7)
+			sent, _ := s.writeDatagram(w, dgPipe, 7, 7)
 			if !sent {
 				return
 			}
@@ -1466,7 +1657,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 		return chunkSkip
 	}
 	if !st.idSet {
-		if !s.canSendNow(st) {
+		if !s.canSendOn(st, d) {
 			t := typeIndex(st.bidi)
 			if s.hasPeer() && s.loc[t].next >= s.loc[t].limit {
 				s.markStreamsBlocked(t)
@@ -1482,7 +1673,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 			return chunkSkip
 		}
 	}
-	p := s.planChunk(st)
+	p := s.planChunk(st, d)
 	if d != nil && p.resend && p.n != 0 && sp.mps.repair.covers(p.off) {
 		r := &sp.mps.repair
 		target, eligible := s.repairTarget(d, st, min64(p.n, r.hi-p.off))
@@ -1495,7 +1686,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 			if native, ok := s.planNativeResend(st); ok {
 				p = native
 			} else {
-				p = s.planNewChunk(st)
+				p = s.planNewChunk(st, d)
 			}
 		case target != d.p:
 			s.chosen(d, target)
@@ -1521,7 +1712,7 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	repair := p.resend && n != 0 && sp.mps.repair.covers(off)
 	if repair {
 		r := &sp.mps.repair
-		n = min64(n, r.hi-off) // the pending range already reserves bucket credit
+		n = min64(n, r.hi-off)
 		if n == 0 || off == 0 && n < sp.preLen {
 			return chunkSkip
 		}
@@ -1530,7 +1721,14 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 			fin = false
 		}
 	}
-	if c := s.chunkRoom(d, st); d != nil && !p.resend && n > c {
+	if d != nil && p.resend {
+		if room := s.reinjectRoom(d.p); n > room {
+			if room == 0 || off == 0 && room < sp.preLen {
+				return chunkSkip
+			}
+			n, fin = room, false
+		}
+	} else if c := s.chunkRoom(d, st); d != nil && n > c {
 		// One scheduling decision per chunk.
 		n, fin = c, false
 		if off == 0 && sp.preLen > n {
@@ -1546,6 +1744,9 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	}
 	if (n > 0 || fin) && w.dataHeld() {
 		return chunkFull // the limiter or the shaping gate holds the pipe's data back
+	}
+	if s.paceShort(w, n) {
+		return chunkFull
 	}
 	hdr := wire.StreamHeaderLen(st.id, off, int(n), true)
 	fits := w.room() - hdr // plans a record (shaping)
@@ -1626,15 +1827,16 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 		s.pathStats().BytesReinjected += n
 		if !repair && n != 0 {
 			s.chargeResend(st, off, off+n)
-			sp.mps.oppSent.add(off, off+n)
+			sp.mps.noteCopy(w.pipe, off, n)
 		}
-		if d != nil {
+		if d != nil && d.p.mp.held1 {
 			d.p.mp.holdSent += n
 		}
 		m := sp.mps
 		if repair {
 			source := m.repair.source
-			s.commitPrefixRepair(m, off, n)
+			s.commitPrefixRepair(st, off, n)
+			m.noteCopy(w.pipe, off, n)
 			if source != nil && sp.sendEnd() > max64(sp.sent, sp.q.base) &&
 				(sp.sent >= sp.maxData || s.conn.sent >= s.conn.sendMax) {
 				s.penalize(source)
@@ -1675,6 +1877,9 @@ func (s *Session) sendChunk(w *recWriter, st *Stream, d *decision) chunkResult {
 	}
 	newEnd := off + n
 	if newEnd > sp.sent {
+		if d != nil {
+			d.pipeRoom -= min(d.pipeRoom, newEnd-sp.sent)
+		}
 		s.advanceFlight(st, newEnd)
 	}
 	if fin {

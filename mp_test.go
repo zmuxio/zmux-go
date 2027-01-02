@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -55,14 +54,14 @@ func newMPEnvOn(t testing.TB, ccfg *Config, lcfg *ListenerConfig) *mpEnv {
 
 // newMemMPEnv is newMPEnv over in-memory pipes. Configs without a clock
 // use timeshim.Real so that synctest also drives the session on Windows.
-func newMemMPEnv(t *testing.T, ccfg, scfg *Config) *mpEnv {
+func newMemMPEnv(t testing.TB, ccfg, scfg *Config) *mpEnv {
 	t.Helper()
 	lc := listenerFor(scfg)
 	lc.InstanceID = []byte("instance")
 	return newMemMPEnvOn(t, ccfg, lc)
 }
 
-func newMemMPEnvOn(t *testing.T, ccfg *Config, lcfg *ListenerConfig) *mpEnv {
+func newMemMPEnvOn(t testing.TB, ccfg *Config, lcfg *ListenerConfig) *mpEnv {
 	t.Helper()
 	if ccfg.Runtime.ClockDomain == nil {
 		ccfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
@@ -182,12 +181,28 @@ func TestMultipathTransferAndFailover(t *testing.T) {
 		t.Fatal(err)
 	}
 	half := len(payload) / 2
-	if _, err := s.Write(payload[:half]); err != nil {
-		t.Fatal(err)
-	}
 	// Both pipes carry data; then the added pipe fails in the middle and
-	// its unacknowledged data is reinjected.
-	waitTestSignal(t, placed, "data placed on the joined pipe")
+	// its unacknowledged data is reinjected. The turns go to the pipes with
+	// room, so the first one alone can take any fixed amount while the
+	// writer of the other waits for the processor.
+	const most = 64 << 20 // 12 MiB is the most seen with 16 processes on 4 cores
+	var want []byte
+	for both := false; !both; {
+		if len(want) >= most {
+			t.Fatalf("the joined pipe carried too little of %d bytes\nclient %+v\n%+v\nserver %+v\n%+v",
+				len(want), e.client.Stats(), allPipes(e.client), e.server.Stats(), allPipes(e.server))
+		}
+		if _, err := s.Write(payload[:half]); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, payload[:half]...)
+		select {
+		case <-placed:
+			both = true
+		default:
+		}
+	}
+	want = append(want, payload[half:]...)
 	if err := p2.Abort(); err != nil {
 		t.Fatal(err)
 	}
@@ -196,32 +211,32 @@ func TestMultipathTransferAndFailover(t *testing.T) {
 	}
 	_ = s.Close()
 	got := <-done
-	if !bytes.Equal(got, payload) {
-		t.Fatalf("received %d bytes, want %d intact", len(got), len(payload))
+	if !bytes.Equal(got, want) {
+		t.Fatalf("received %d bytes, want %d intact", len(got), len(want))
 	}
 	var used int
-	for _, ps := range e.client.Observation().PipeStats() {
-		if ps.BytesSent > 1<<16 {
+	for _, ps := range allPipes(e.client) {
+		if ps.Send.BytesSent > 1<<16 {
 			used++
 		}
 	}
 	if used < 1 {
-		t.Fatalf("no pipe carried data: %+v", e.client.Observation().PipeStats())
+		t.Fatalf("no pipe carried data: %+v", allPipes(e.client))
 	}
 	// The abort is one failure of the two attachments; whatever it
 	// reinjected went again as copies of the stream.
-	cs := e.client.Stats()
-	if cs.PipesAdded != 2 || cs.PipeFailures != 1 || cs.Reinjections > 1 {
-		t.Fatalf("added %d, failures %d, reinjections %d", cs.PipesAdded, cs.PipeFailures, cs.Reinjections)
+	cs, cd := e.client.Stats(), e.client.Diagnostics()
+	if cs.Pipes.Added != 2 || cs.Pipes.Failed != 1 || cd.Reinjections > 1 {
+		t.Fatalf("added %d, failures %d, reinjections %d", cs.Pipes.Added, cs.Pipes.Failed, cd.Reinjections)
 	}
 	// What went again earned nothing the second time.
-	if m := e.client.Shaping().Meters(); m.EarnedBytes == 0 || m.EarnedBytes+cs.BytesReinjected+cs.BytesRedundant > cs.BytesSent {
-		t.Fatalf("earned %d of %d sent, %d again, %d copies", m.EarnedBytes, cs.BytesSent, cs.BytesReinjected, cs.BytesRedundant)
+	if m := e.client.Shaping().Meters(); m.EarnedBytes == 0 || m.EarnedBytes+cd.BytesReinjected+cd.BytesRedundant > cs.Send.BytesSent {
+		t.Fatalf("earned %d of %d sent, %d again, %d copies", m.EarnedBytes, cs.Send.BytesSent, cd.BytesReinjected, cd.BytesRedundant)
 	}
-	if st, ok := p2.Stats(); ok && (st.FailureCount != 1 || st.Failure == nil) {
+	if st := p2.Stats(); st.Failure == nil {
 		t.Fatalf("the failed pipe: %+v", st)
 	}
-	if ss := s.Stats(); ss.BytesWritten != uint64(len(payload)) || ss.BytesSent < ss.BytesWritten {
+	if ss := s.Stats(); ss.Send.BytesWritten != uint64(len(want)) || ss.Send.BytesSent < ss.Send.BytesWritten {
 		t.Fatalf("stream stats %+v", ss)
 	}
 }
@@ -241,15 +256,12 @@ func TestMultipathEventsAndStats(t *testing.T) {
 		}
 		seen[ev.Kind] = true
 	}
-	st, ok := p.Stats()
-	if !ok {
-		t.Fatal("pipe gone")
-	}
-	if st.Label != "second" || st.Weight != 3 || st.Outbound != OutboundActive {
+	st := pipeStat(t, p)
+	if st.Label != "second" || st.Send.Weight != 3 || st.Send.State != OutboundActive {
 		t.Fatalf("stats %+v", st)
 	}
-	if !st.Local || st.LanesOut != 1 || st.LanesIn != 1 || st.Lanes != nil {
-		t.Fatalf("own attachment without lanes: %+v", st)
+	if lanes := p.Lanes(); !st.JoinedLocally || len(lanes.Send) != 1 || len(lanes.Receive) != 1 {
+		t.Fatalf("own attachment without further lanes: %+v, %+v", st, lanes)
 	}
 	// Revalidation completes when the acknowledgement covers its PIPE_PING.
 	if err := p.Revalidate(); err != nil {
@@ -260,14 +272,14 @@ func TestMultipathEventsAndStats(t *testing.T) {
 			return ev.Kind == EventPipeHealthChanged && ev.PipeID == p.ID() && ev.Direction == DirectionSendOnly
 		})
 	}
-	if st := pipeStat(t, p); st.PingsSent == 0 || st.PingsAnswered == 0 || st.PingsAnswered > st.PingsSent {
+	if st := pipeDetails(t, p); st.PingsSent == 0 || st.PingsAnswered == 0 || st.PingsAnswered > st.PingsSent {
 		t.Fatalf("probe counters: %+v", st)
 	}
-	if cs := e.client.Stats(); cs.PipesActive != 2 || cs.PipesAdded != 2 {
-		t.Fatalf("pipes active %d, added %d, want 2, 2", cs.PipesActive, cs.PipesAdded)
+	if cs := e.client.Stats(); cs.Pipes.Active != 2 || cs.Pipes.Added != 2 {
+		t.Fatalf("pipes active %d, added %d, want 2, 2", cs.Pipes.Active, cs.Pipes.Added)
 	}
-	for _, ps := range e.server.Observation().PipeStats() {
-		if ps.PipeID != 0 && ps.Local {
+	for _, ps := range allPipes(e.server) {
+		if ps.PipeID != 0 && ps.JoinedLocally {
 			t.Fatalf("the acceptor reports the peer's join as its own: %+v", ps)
 		}
 	}
@@ -314,7 +326,7 @@ func TestStreamPipeBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := s.Stats(); st.PipeBound || st.PipeID != 0 {
+	if st := s.Stats(); st.Send.PipeBound || st.Send.PipeID != 0 {
 		t.Fatalf("before any data: %+v", st)
 	}
 	if _, err := s.Write([]byte("x")); err != nil {
@@ -327,7 +339,7 @@ func TestStreamPipeBound(t *testing.T) {
 	if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
 		t.Fatal(err)
 	}
-	if st := s.Stats(); !st.PipeBound || st.PipeID != 0 {
+	if st := s.Stats(); !st.Send.PipeBound || st.Send.PipeID != 0 {
 		t.Fatalf("binding after delivery: %+v", st)
 	}
 	s.Reset(0)
@@ -344,8 +356,8 @@ func TestClearRedundant(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	redundant := func() (n uint64) {
-		for _, ps := range e.client.Observation().PipeStats() {
-			n += ps.BytesRedundant
+		for _, d := range allDetails(e.client) {
+			n += d.BytesRedundant
 		}
 		return n
 	}
@@ -398,11 +410,8 @@ func TestClearRedundant(t *testing.T) {
 	r.Stop(0)
 }
 
-// TestPipeStatsAbsentDirection checks the Go form of an absent direction:
-// a pipe joined send-only reports, at the joiner, InboundNone and every
-// inbound field 0, and at the peer OutboundNone and every outbound field
-// 0 (priority sources and weight included), while the present direction
-// keeps its values.
+// TestPipeStatsAbsentDirection checks a pipe with one direction: the other one
+// reads zero at both ends, and the present one keeps its values.
 func TestPipeStatsAbsentDirection(t *testing.T) {
 	leakcheck.Check(t)
 	e := newMPEnv(t, mpConfig(), mpConfig())
@@ -412,8 +421,8 @@ func TestPipeStatsAbsentDirection(t *testing.T) {
 	var peer PipeStats
 	for {
 		var found bool
-		for _, ps := range e.server.Observation().PipeStats() {
-			if ps.PipeID == p.ID() && ps.Inbound == InboundOpen && ps.BytesReceived > 0 {
+		for _, ps := range allPipes(e.server) {
+			if ps.PipeID == p.ID() && ps.Receive.State == InboundOpen && ps.Receive.BytesReceived > 0 {
 				peer, found = ps, true
 			}
 		}
@@ -424,50 +433,62 @@ func TestPipeStatsAbsentDirection(t *testing.T) {
 			t.Fatalf("the peer never saw pipe %d open: %v", p.ID(), err)
 		}
 	}
-	want := PipeStats{Health: peer.Health, Epoch: peer.Epoch, EpochKnown: peer.EpochKnown, ReplaceBy: peer.ReplaceBy, RecordMode: peer.RecordMode, PipeID: peer.PipeID, MemberID: peer.MemberID, Local: peer.Local, PeerAttached: peer.PeerAttached, FateGroup: peer.FateGroup, Label: peer.Label,
-		Carrier: peer.Carrier, Inbound: peer.Inbound, AttachedFor: peer.AttachedFor,
-		FailureCount: peer.FailureCount, Failure: peer.Failure, ReceivePriority: peer.ReceivePriority,
-		ReceiveStandby: peer.ReceiveStandby, RequestSeq: peer.RequestSeq, BytesReceived: peer.BytesReceived,
-		RecordsReceived: peer.RecordsReceived, BytesDuplicateReceived: peer.BytesDuplicateReceived,
-		SinceLastReceive: peer.SinceLastReceive, SinceLastTraffic: peer.SinceLastTraffic, LanesIn: peer.LanesIn,
-		Lanes: peer.Lanes}
-	if !reflect.DeepEqual(peer, want) { //nolint:govet // want copies peer.Failure as is; only the send-side fields must be zero
+	remote, ok := e.server.Pipe(p.ID())
+	if !ok {
+		t.Fatal("pipe gone at the peer")
+	}
+	if peer.Send != (PipeSend{}) || peer.RTT != (PipeRTT{}) {
 		t.Fatalf("receive-only pipe at the peer: %+v", peer)
 	}
-	if peer.Health.Send != (DirectionHealth{}) {
+	if h := remote.Stats().Health; h.Send != (DirectionHealth{}) {
 		t.Fatal("receive-only pipe has send health")
 	}
-	if peer.BytesReceived == 0 || peer.LanesIn == 0 {
+	if lanes := remote.Lanes(); peer.Receive.BytesReceived == 0 || len(lanes.Receive) == 0 || len(lanes.Send) != 0 {
 		t.Fatalf("the present inbound direction reads 0: %+v", peer)
 	}
-	own, ok := p.Stats()
-	if !ok {
-		t.Fatal("pipe gone")
+	own := pipeStat(t, p)
+	details := pipeDetails(t, p)
+	if own.Receive != (PipeReceive{}) || details.RecordsReceived != 0 || details.PriorityRequested != 0 || details.RequestSeq != 0 {
+		t.Fatalf("send-only pipe at the joiner: %+v, %+v", own, details)
 	}
-	if own.Inbound != InboundNone || own.BytesReceived != 0 || own.RecordsReceived != 0 || own.LanesIn != 0 ||
-		own.SinceLastReceive != 0 || own.ReceivePriority != 0 || own.RequestSeq != 0 {
-		t.Fatalf("send-only pipe at the joiner: %+v", own)
+	if own.Send.State == OutboundNone || own.Send.BytesSent == 0 || own.Send.Weight == 0 || details.PrioritySource != SettingDefault {
+		t.Fatalf("the present outbound direction reads 0: %+v, %+v", own, details)
 	}
-	if own.Outbound == OutboundNone || own.BytesSent == 0 || own.Weight == 0 || own.SendPrioritySource == "" {
-		t.Fatalf("the present outbound direction reads 0: %+v", own)
+}
+
+// Wait for protocol retirement without consuming the events under test.
+// A failed pipe can finish its carrier work before the abandon exchange.
+func waitPipeRetirement(t *testing.T, p *Pipe) {
+	t.Helper()
+	for {
+		var changed <-chan struct{}
+		p.c.peek(func() {
+			if _, _, ok := p.c.s.PipeState(p.id); ok {
+				changed = p.c.s.WatchCapacity()
+			}
+		})
+		if changed == nil {
+			return
+		}
+		waitTestSignal(t, changed, "pipe retirement")
 	}
 }
 
 // TestRetiredPipeHandle checks a handle after retirement: its reads
-// report absence, and its operations fail with ErrPipeGone.
+// report the end, and its operations fail with ErrPipeGone.
 func TestRetiredPipeHandle(t *testing.T) {
 	leakcheck.Check(t)
 	e := newMPEnv(t, mpConfig(), mpConfig())
 	p := e.addPipe(t, PipeOptions{})
-	if _, ok := p.Stats(); !ok {
+	if !p.Stats().EndedAt.IsZero() {
 		t.Fatal("a live pipe reads as gone")
 	}
 	if err := p.Abort(); err != nil {
 		t.Fatal(err)
 	}
-	waitTestSignal(t, p.Done(), "pipe retirement")
-	if _, ok := p.Stats(); ok {
-		t.Fatal("completed pipe still in session")
+	waitPipeRetirement(t, p)
+	if p.Stats().EndedAt.IsZero() {
+		t.Fatal("retired pipe still in session")
 	}
 	for name, err := range map[string]error{"SetWeight": p.Update(PipeUpdate{Weight: Set[uint64](2)}), "SetSendPriority": p.Update(PipeUpdate{SendPriority: Set[uint64](1)}),
 		"Revalidate": p.Revalidate(), "Close": p.Close(), "Abort": p.Abort()} {
@@ -488,9 +509,9 @@ func TestPipesRetiredEvent(t *testing.T) {
 	if err := p.Abort(); err != nil {
 		t.Fatal(err)
 	}
-	waitTestSignal(t, p.Done(), "pipe retirement")
-	if _, ok := p.Stats(); ok {
-		t.Fatal("completed pipe still in session")
+	waitPipeRetirement(t, p)
+	if p.Stats().EndedAt.IsZero() {
+		t.Fatal("retired pipe still in session")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -541,10 +562,8 @@ func TestPriorityChangedSource(t *testing.T) {
 	if ev := next(e.server, 6); ev.Source != "peer" {
 		t.Fatalf("the peer's request reported as %q", ev.Source)
 	}
-	for _, ps := range e.server.Observation().PipeStats() {
-		if ps.PipeID == p.ID() && ps.SendPrioritySource != "peer" {
-			t.Fatalf("stats say %q", ps.SendPrioritySource)
-		}
+	if d := detailsOf(t, e.server, p.ID()); d.PrioritySource != SettingPeer {
+		t.Fatalf("diagnostics say %q", d.PrioritySource)
 	}
 	// A local setting wins over the request.
 	if err := p.Update(PipeUpdate{SendPriority: Set[uint64](2)}); err != nil {

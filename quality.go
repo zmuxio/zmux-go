@@ -9,29 +9,29 @@ import (
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
-// QualityBand asks for EventPipeQualityChanged events: emitted for an
-// outbound pipe when its smoothed RTT leaves +-RTT around the last
-// reported value, or its delivery rate leaves [last/RateRatio,
-// last*RateRatio]; at most one per pipe per MinInterval, the latest values
-// winning. The zero QualityBand reports nothing. A negative RTT, or a
-// RateRatio other than 0 or a finite number of at least 1, is invalid
-// (ErrInvalidConfig).
+// QualityBand narrows EventPipeQualityChanged. The zero QualityBand is the
+// default: every new measurement counts, at most one event per pipe per
+// second. With RTT or RateRatio set, an event needs a change beyond it. A
+// negative RTT, or a RateRatio other than 0 or a finite number of at least 1,
+// is ErrInvalidConfig.
 type QualityBand struct {
-	// RTT is the band around the reported smoothed RTT. Zero turns this
-	// half off.
+	// RTT asks for an event when PipeRTT.Smoothed has moved by more than this
+	// since the last event. 0 does not look at it.
 	RTT time.Duration
-	// RateRatio is the factor around the reported delivery rate. Zero
-	// turns this half off.
+	// RateRatio asks for an event when PipeSend.Capacity has changed by more
+	// than this factor since the last event, at least 1. 0 does not look at it.
 	RateRatio float64
-	// MinInterval is the least time between two events of a pipe. Zero
-	// is DefaultMinInterval (1 s); a negative value sets no minimum.
+	// MinInterval is the least time between two events of a pipe. 0 is
+	// DefaultMinInterval (1 s), a negative value sets no minimum.
 	MinInterval time.Duration
 }
 
 // CapacityFloor asks for EventCapacityBelow once the summed delivery rate
 // of the usable, non-standby outbound pipes falls below Rate (bytes per
-// second, as every delivery rate of the API), and
-// EventCapacityRestored once it is back at Rate*RecoveryRatio. A zero Rate
+// second, as every delivery rate of the API) while data is sent, and
+// EventCapacityRestored once it is back at Rate*RecoveryRatio. A little data
+// does not prove that: the shortage stays until enough is sent to show the
+// higher rate, or until the floor is set again. A zero Rate
 // turns it off, so the zero CapacityFloor reports nothing. A zero
 // RecoveryRatio means DefaultRecoveryRatio, 1.25 (1 is no hysteresis); any other must be a
 // finite number of at least 1 (a smaller one would restore below the
@@ -60,8 +60,8 @@ func (b QualityBand) core() (core.QualityBand, error) {
 	return core.QualityBand{RTT: core.Duration(b.RTT), RateRatio: b.RateRatio, MinInterval: mi}, nil
 }
 
-// SetQualityBand sets the default band of the session's pipes; the zero
-// QualityBand clears it.
+// SetQualityBand sets the band of the session's pipes without one of their
+// own.
 func (view Observation) SetQualityBand(b QualityBand) error {
 	c := view.c
 	if !c.ok() {
@@ -71,18 +71,14 @@ func (view Observation) SetQualityBand(b QualityBand) error {
 	if err != nil {
 		return err
 	}
-	var p *core.QualityBand
-	if b != (QualityBand{}) {
-		p = &cb
-	}
 	return lockedError(c, func() error {
-		_ = c.s.SetQualityBand(-1, p)
+		c.s.SetDefaultQualityBand(cb)
 		return nil
 	})
 }
 
-// QualityBand returns the default band of the session's pipes, the zero
-// QualityBand when none is set. It does not fail or wait.
+// QualityBand returns the band of the session's pipes without one of their
+// own. It does not fail or wait.
 func (view Observation) QualityBand() QualityBand {
 	c := view.c
 	if !c.ok() {
@@ -90,9 +86,6 @@ func (view Observation) QualityBand() QualityBand {
 	}
 	return lockedValue(c, func() QualityBand {
 		b := c.s.DefaultQualityBand()
-		if b == nil {
-			return QualityBand{}
-		}
 		return QualityBand{RTT: time.Duration(b.RTT), RateRatio: b.RateRatio, MinInterval: time.Duration(b.MinInterval)}
 	})
 }

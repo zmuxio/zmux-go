@@ -94,7 +94,11 @@ type DatagramCarrierMode uint8
 
 // Datagram carrier requirements.
 const (
+	// DatagramPreferNative uses records for a datagram larger than the
+	// carrier's datagrams are on the current path.
 	DatagramPreferNative DatagramCarrierMode = iota + 1
+	// DatagramRequireNative refuses such a datagram with a
+	// DatagramTooLargeError.
 	DatagramRequireNative
 )
 
@@ -130,10 +134,10 @@ func (o DatagramSendOptions) validate() error {
 }
 func (o DatagramSendOptions) validateAt(path string) error {
 	if o.Copy > DatagramAdaptive {
-		return configRange(path+".Copy", o.Copy, 0, DatagramAdaptive)
+		return configRange(path+".Copy", o.Copy, DatagramAdaptive)
 	}
 	if o.Carrier > DatagramRequireNative {
-		return configRange(path+".Carrier", o.Carrier, 0, DatagramRequireNative)
+		return configRange(path+".Carrier", o.Carrier, DatagramRequireNative)
 	}
 	if o.Copy == DatagramDuplicate && o.Copies < 1 || o.Copy != DatagramDuplicate && o.Copies != 0 {
 		return fmt.Errorf("%w: %s.Copies=%d, use a positive count for DatagramDuplicate and zero otherwise", ErrInvalidConfig, path, o.Copies)
@@ -186,6 +190,10 @@ type DatagramPathQuality struct {
 	Tracking, Awaiting, Arrived, Expired uint64
 	RoundTrip, Variation                 time.Duration
 	Samples                              uint64
+	// Incomplete reports that memory pressure or a full report left some
+	// datagrams of the last 10 s without a record. The counts then miss
+	// both arrivals and losses.
+	Incomplete bool
 }
 
 // DatagramPath describes the current outgoing payload limits in bytes.
@@ -200,7 +208,7 @@ type DatagramPath struct {
 	Native bool
 }
 
-// DatagramDropReason is a local admission refusal.
+// DatagramDropReason is why a datagram was dropped on the send side.
 type DatagramDropReason core.DatagramDropReason
 
 // Reasons a datagram can be dropped before carrier handoff.
@@ -217,9 +225,26 @@ const (
 	DatagramDropFlowClosed = DatagramDropReason(core.DatagramDropFlowClosed)
 	// DatagramDropCoDel is a queued datagram CoDel dropped as it left.
 	DatagramDropCoDel = DatagramDropReason(core.DatagramDropCoDel)
+	// DatagramDropTooLarge is a queued datagram that no path takes any
+	// more, as after a smaller path MTU or a change of pipes. One that may use
+	// records is offered to them first.
+	DatagramDropTooLarge = DatagramDropReason(core.DatagramDropTooLarge)
+	// DatagramDropMemory is a datagram the memory budget had no room for
+	// when it was to leave the queue.
+	DatagramDropMemory = DatagramDropReason(core.DatagramDropMemory)
+	// DatagramDropCarrier is a datagram the carrier's channel refused.
+	DatagramDropCarrier = DatagramDropReason(core.DatagramDropCarrier)
+	// DatagramDropNotNegotiated is a datagram queued during the handshake
+	// for a peer that then turned out not to take it.
+	DatagramDropNotNegotiated = DatagramDropReason(core.DatagramDropNotNegotiated)
 )
 
-// DatagramDrops counts send-side datagram drops by reason.
+// DatagramDrops counts send-side datagram drops by reason. Every datagram
+// submitted is queued, sent or counted here. A call that returned a
+// [DatagramDroppedError] is counted, one that returned another error submitted
+// nothing. Sent means handed to the
+// carrier: a loss that the carrier keeps to itself, such as that of a QUIC
+// DATAGRAM frame dropped in the QUIC library or on the network, is not a drop.
 type DatagramDrops core.DatagramDrops
 
 // CapsuleDrops counts dropped PacketStream capsules by reason.

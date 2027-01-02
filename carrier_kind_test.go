@@ -46,7 +46,7 @@ func TestShaperFromFirstRecord(t *testing.T) {
 	defer cancel()
 	// A carrier that already completed Establish can shape its first record.
 	go func() { _ = lst.HandlePipe(ctx, NetPipe(secureTestConn{rs}), PipeHint{}) }()
-	c, err := Start(ctx, PipeIO{R: a, W: a, Carrier: CarrierRaw}, RoleClient, nil)
+	c, err := Start(ctx, PipeIO{R: a, W: a, Carrier: CarrierByteStream}, RoleClient, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,11 +64,11 @@ func TestShaperFromFirstRecord(t *testing.T) {
 	if len(sizes) == 0 || zeros[0] == 0 || uint64(zeros[0]) > floor+4 {
 		t.Fatalf("first record %v with %v padding bytes, want some and at most the %d floor", sizes, zeros, floor)
 	}
-	if got := k.seen(); len(got) == 0 || got[0] != (ShapedPipe{PipeID: 0, Carrier: CarrierRaw}) {
+	if got := k.seen(); len(got) == 0 || got[0] != (ShapedPipe{PipeID: 0, Carrier: CarrierByteStream}) {
 		t.Fatalf("factory saw %v", got)
 	}
 	for _, x := range []*Conn{c, s} {
-		if st := x.Observation().PipeStats(); len(st) != 1 || st[0].Carrier != CarrierRaw {
+		if st := allPipes(x); len(st) != 1 || st[0].Carrier != CarrierByteStream {
 			t.Fatalf("pipe stats %+v", st)
 		}
 	}

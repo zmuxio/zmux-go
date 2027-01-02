@@ -12,6 +12,7 @@ import (
 // statsMP is a multipath session with pipe 0 and one more attachment.
 func statsMP() (*Session, *Pipe) {
 	s := capacityMP()
+	s.exchange = exchanged
 	s.prepareAdditional()
 	s.mp.usableGroups = []uint64{join.GroupX25519, join.GroupX25519MLKEM768}
 	p := capacityExtra(s)
@@ -20,6 +21,7 @@ func statsMP() (*Session, *Pipe) {
 
 func TestStatsPenaltiesOncePerEpisode(t *testing.T) {
 	s, p := statsMP()
+	p.out.snd.so, p.out.snd.elicitEnd = 1, 1
 	s.penalize(p)
 	s.penalize(p) // the same episode
 	if got := s.SessionStats().Penalties; got != 1 {
@@ -117,21 +119,27 @@ func TestStatsJoinRefusalsAndFailures(t *testing.T) {
 	if got := s.SessionStats().PipeFailures - before; got != 1 {
 		t.Fatalf("PipeFailures rose by %d, want 1", got)
 	}
-	if pi, ok := s.PipeInfo(5); !ok || !errors.Is(pi.Failure, cause) || pi.FailureCount != 1 {
-		t.Fatalf("PipeInfo failure %v (%d)", pi.Failure, pi.FailureCount)
+	if x := snapshotOf(t, s, 5); !errors.Is(x.Failure, cause) {
+		t.Fatalf("failure %v", x.Failure)
 	}
 }
 
 func TestStatsSchedulerAnswers(t *testing.T) {
 	s, _ := statsMP()
-	st := s.newStream(true, true)
-	st.snd.mpState()
-	req := &PickRequest{Gen: s.mp.pickGen, Pipes: []PickPipe{{Pipe: 0}}, keys: []*Stream{st, st, st}}
+	req := &PickRequest{Gen: s.mp.pickGen, Pipes: []PickPipe{{Pipe: 0}}}
+	for range 3 {
+		st := s.newStream(true, true)
+		st.snd.mpState().pick.state = pickPending
+		req.keys = append(req.keys, st)
+	}
 	s.AnswerPick(req, []PickAnswer{{Index: 0, Bytes: 10}, {Wait: true}, {Index: 7}}, false)
 	got := s.SessionStats()
 	// The Wait answer is neither applied as a pipe nor a fallback.
 	if got.SchedulerAnswers != 1 || got.SchedulerFallbacks != 1 {
 		t.Fatalf("answers %d, fallbacks %d, want 1, 1", got.SchedulerAnswers, got.SchedulerFallbacks)
+	}
+	for _, st := range req.keys {
+		st.snd.mps.pick.state = pickPending
 	}
 	s.AnswerPick(req, nil, true) // the policy failed: every answer falls back
 	if got := s.SessionStats().SchedulerFallbacks; got != 4 {
@@ -149,9 +157,14 @@ func TestStatsZeroMultipathRTT(t *testing.T) {
 	p.out.snd.samples.push(sample{end: 1, sent: s.now})
 	s.ack.advanced(p, lane, wire.AckEntry{PipeID: p.id, Position: 1}, s.now)
 
-	if pi, _ := s.PipeInfo(p.id); !pi.HasRTT || pi.RTTSource != "ack" || pi.LatestRTT != 0 ||
-		pi.SmoothedRTT != 0 || pi.MinRTT != 0 {
-		t.Fatalf("zero multipath RTT: %+v", pi)
+	x := snapshotOf(t, s, p.id)
+	for name, r := range map[string]Reading[Duration]{"latest": x.LatestRTT, "smoothed": x.RTT, "base": x.BaseRTT} {
+		if !r.Current(s.now) || r.Value != 0 {
+			t.Fatalf("%s of a zero multipath RTT: %+v", name, r)
+		}
+	}
+	if d := detailsOf(t, s, p.id); d.RTTSource != RTTFromAcks {
+		t.Fatalf("source %d", d.RTTSource)
 	}
 	q := p.mp.quality
 	if floor, ok := q.floor(s.now); !ok || floor != 0 || q.currentRTT(s.now, unobservedRTT) != 0 {
@@ -166,14 +179,14 @@ func TestStatsPingsAnswered(t *testing.T) {
 	s, p := statsMP()
 	a := p.mp
 	a.pingEnds = []uint64{100, 200}
-	p.out.snd.cum = 150
+	p.out.lanes[0].acked = 150
 	s.pingsAcked(p)
 	if a.pingsAnswered != 1 || len(a.pingEnds) != 1 {
 		t.Fatalf("answered %d, outstanding %v", a.pingsAnswered, a.pingEnds)
 	}
-	p.out.snd.cum = 200
+	p.out.lanes[0].acked = 200
 	s.pingsAcked(p)
-	if pi, _ := s.PipeInfo(p.id); pi.PingsAnswered != 2 {
+	if pi := detailsOf(t, s, p.id); pi.PingsAnswered != 2 {
 		t.Fatalf("PingsAnswered = %d, want 2", pi.PingsAnswered)
 	}
 }
@@ -181,7 +194,7 @@ func TestStatsPingsAnswered(t *testing.T) {
 func TestStatsDuplicateReceived(t *testing.T) {
 	s, p := statsMP()
 	s.feat.Multipath = true
-	s.rxPipe = p
+	s.rxPipe, p.in = p, &inDir{}
 	st := s.newStream(true, false)
 	st.id, st.idSet = 1, true
 	st.rcv.adv, st.rcv.window = 1<<20, 1<<20
@@ -197,38 +210,45 @@ func TestStatsDuplicateReceived(t *testing.T) {
 	if got := s.SessionStats().BytesDuplicateReceived; got != 50 {
 		t.Fatalf("BytesDuplicateReceived = %d, want 50", got)
 	}
-	if pi, _ := s.PipeInfo(p.id); pi.BytesDuplicateRecv != 50 {
-		t.Fatalf("pipe BytesDuplicateRecv = %d, want 50", pi.BytesDuplicateRecv)
+	if pi := detailsOf(t, s, p.id); pi.Duplicate != 50 {
+		t.Fatalf("pipe Duplicate = %d, want 50", pi.Duplicate)
 	}
 }
 
-func TestStatsLaneInfos(t *testing.T) {
+func TestStatsLanes(t *testing.T) {
 	s, p := statsMP()
 	s.feat.PipeAck = true
-	if pi, _ := s.PipeInfo(p.id); pi.Lanes != nil || pi.LanesOut != 1 {
-		t.Fatalf("a pipe without lanes: %+v, %d", pi.Lanes, pi.LanesOut)
-	}
-	p.out.lanes = append(p.out.lanes, &outLane{lane: 1 << 32, pos: 1 << 40, acked: 30, refused: true})
+	p.out.lanes = append(p.out.lanes,
+		&outLane{lane: 1, confirmed: true, pos: 1 << 40, acked: 30, unsent: 7, unsentKnown: true},
+		&outLane{lane: 2, pos: 3},
+		&outLane{lane: 1 << 32, refused: true})
 	p.out.lanes[0].pos, p.out.lanes[0].acked = 10, 5
-	p.in = &inDir{lanes: []*inLane{{lane: 0, pos: 40}, {lane: 1, pos: 0}}}
-	pi, _ := s.PipeInfo(p.id)
-	want := []LaneInfo{{Lane: 0, PositionSent: 10, PositionAcked: 5, PositionReceived: 40, HasOut: true, HasAck: true, HasIn: true},
-		{Lane: 1, HasIn: true}, {Lane: 1 << 32, PositionSent: 1 << 40, PositionAcked: 30, HasOut: true, HasAck: true}}
-	if len(pi.Lanes) != len(want) {
-		t.Fatalf("lanes %+v", pi.Lanes)
+	p.in = &inDir{lanes: []*inLane{{lane: 0, pos: 40}, {lane: 1, expectLane: true}}}
+	out, in, refused, ok := s.Lanes(p.id, s.now)
+	if !ok || refused != 1 || len(out) != 3 || len(in) != 2 {
+		t.Fatalf("lanes %+v, %+v, %d refused, %v", out, in, refused, ok)
 	}
-	for i := range want {
-		if pi.Lanes[i] != want[i] {
-			t.Fatalf("lane %d: %+v, want %+v", i, pi.Lanes[i], want[i])
-		}
+	if l := out[0]; l.Lane != 0 || l.BytesSent != 10 || l.Acked.Value != 5 || !l.Acked.Has || l.Queued.Has || l.State != LaneOpen {
+		t.Fatalf("lane 0: %+v", l)
 	}
-	if pi.LanesOut != 2 || pi.LanesIn != 2 || pi.LanesRefused != 1 || pi.BytesSent != 1<<40+10 {
-		t.Fatalf("lanes out %d in %d refused %d, sent %d", pi.LanesOut, pi.LanesIn, pi.LanesRefused, pi.BytesSent)
+	if l := out[1]; l.Lane != 1 || l.BytesSent != 1<<40 || l.Acked.Value != 30 || l.State != LaneOpen {
+		t.Fatalf("lane 1: %+v", l)
+	}
+	if l := out[2]; l.State != LaneOpening || l.Writable {
+		t.Fatalf("an unconfirmed lane: %+v", l)
+	}
+	if in[0].BytesReceived != 40 || in[0].State != LaneOpen || in[1].Lane != 1 || in[1].State != LaneOpening {
+		t.Fatalf("receive lanes %+v", in)
+	}
+	if x := snapshotOf(t, s, p.id); x.BytesSent != 1<<40+13 || x.BytesReceived != 40 {
+		t.Fatalf("pipe sent %d, received %d", x.BytesSent, x.BytesReceived)
 	}
 	s.feat.PipeAck, s.feat.Multipath = false, false
-	pi, _ = s.PipeInfo(p.id)
-	if l := pi.Lanes[0]; !l.HasOut || l.HasAck || l.PositionAcked != 0 || !l.HasIn {
-		t.Fatalf("positions without acknowledgements: %+v", l)
+	if out, _, _, _ = s.Lanes(p.id, s.now); out[0].Acked.Has {
+		t.Fatalf("acknowledged without acknowledgements: %+v", out[0])
+	}
+	if _, _, _, ok = s.Lanes(99, s.now); ok {
+		t.Fatal("lanes of an unknown pipe")
 	}
 }
 
@@ -237,7 +257,7 @@ func TestStatsGauges(t *testing.T) {
 	s.mp.retained = 123
 	p.mp.out = OutSuspect
 	g := s.Gauges()
-	if g.PipesActive != 1 || g.Retained != 123 || g.StreamsActive != 0 {
+	if g.PipesActive != 1 || g.BytesRetained != 123 || g.StreamsActive != 0 {
 		t.Fatalf("gauges %+v", g)
 	}
 	st := s.newStream(true, true)
@@ -250,11 +270,11 @@ func TestStatsGauges(t *testing.T) {
 	s.syncUnsent(st)
 	s.conn.buffered = 7
 	g = s.Gauges()
-	if g.StreamsActive != 1 || g.SendBuffered != 6 || g.RecvBuffered != 7 {
+	if g.StreamsActive != 1 || g.BytesUnsent != 6 || g.BytesUnread != 7 {
 		t.Fatalf("stream gauges %+v", g)
 	}
-	if g.HasRTT {
-		t.Fatal("an RTT before the first sample")
+	if x := snapshotOf(t, s, p.id); x.RTT.Has || x.LatestRTT.Has || x.BaseRTT.Has {
+		t.Fatalf("an RTT before the first sample: %+v", x)
 	}
 }
 
@@ -270,7 +290,7 @@ func TestStatsStreamInfo(t *testing.T) {
 		t.Fatalf("datagram %q %v", p, ok)
 	}
 	in := s.StreamInfo(st)
-	if in.DatagramsReceived != 2 || in.DatagramsDroppedRecv != 1 || in.DatagramBytesReceived != 3 {
+	if in.DatagramsReceived != 2 || in.DatagramsDropped != 1 || in.DatagramBytesRead != 3 {
 		t.Fatalf("datagrams %+v", in)
 	}
 	// Received bytes are distinct and exclude the preamble; once the
@@ -300,15 +320,15 @@ func TestStatsStreamInfo(t *testing.T) {
 
 func TestStatsBytesLost(t *testing.T) {
 	s, p := statsMP()
+	s.feat.PipeAck = true
 	ol := p.out.lanes[0]
 	ol.pos, p.out.records, p.out.snd.cum = 1000, 10, 400
-	if pi, _ := s.PipeInfo(p.id); pi.BytesLost != 0 || pi.RecordsLost != 0 {
-		t.Fatalf("before the failure: %d bytes, %d records lost", pi.BytesLost, pi.RecordsLost)
+	if d := detailsOf(t, s, p.id); d.UnackedAtFailure.Has || d.RecordsLost.Has {
+		t.Fatalf("before the failure: %+v bytes, %+v records lost", d.UnackedAtFailure, d.RecordsLost)
 	}
 	s.failPipe(p, 0, nil)
-	pi, _ := s.PipeInfo(p.id)
-	if pi.BytesLost != 600 || pi.RecordsLost != 6 {
-		t.Fatalf("%d bytes, %d records lost, want 600, 6", pi.BytesLost, pi.RecordsLost)
+	if d := detailsOf(t, s, p.id); d.UnackedAtFailure.Value != 600 || d.RecordsLost.Value != 6 {
+		t.Fatalf("%+v bytes, %+v records lost, want 600, 6", d.UnackedAtFailure, d.RecordsLost)
 	}
 }
 
@@ -332,7 +352,7 @@ func setTestKeys(s *Session, suite uint64, key []byte) {
 }
 
 // TestStreamDatagramBytes (N18): a stream's datagram queue is bounded by
-// count and by payload bytes, the oldest dropped and counted one by one;
+// an optional count and by charged bytes, the oldest dropped and counted one by one;
 // an unlimited byte bound leaves the count; a datagram above the byte
 // bound is kept alone; the session total includes the stream; the
 // defaults keep 32 datagrams of 9000 bytes.
@@ -349,9 +369,9 @@ func TestStreamDatagramBytes(t *testing.T) {
 		}
 		return s, st
 	}
-	s, st := fill(32, 16<<10, 10, 4<<10)
-	if in := s.StreamInfo(st); len(st.dg.q) != 4 || in.DatagramsDroppedRecv != 6 || st.dg.size != 16<<10 {
-		t.Fatalf("16 KiB: %d kept, %d dropped, %d bytes", len(st.dg.q), in.DatagramsDroppedRecv, st.dg.size)
+	s, st := fill(32, recvCharge(4, 16<<10), 10, 4<<10)
+	if in := s.StreamInfo(st); len(st.dg.q) != 4 || in.DatagramsDropped != 6 || st.dg.size != recvCharge(4, 16<<10) {
+		t.Fatalf("16 KiB: %d kept, %d dropped, %d bytes", len(st.dg.q), in.DatagramsDropped, st.dg.size)
 	}
 	if s.dg.recvSize != st.dg.size || s.stats.DatagramsDroppedRecv != 6 {
 		t.Fatalf("session: %d bytes, %d dropped", s.dg.recvSize, s.stats.DatagramsDroppedRecv)
@@ -476,17 +496,17 @@ func TestConfiguredDeadlines(t *testing.T) {
 
 func TestPipeReplacementDeadline(t *testing.T) {
 	s := capacitySession()
-	if st, _ := s.PipeInfo(0); st.EpochKnown || st.ReplaceBy != Never {
+	if st := detailsOf(t, s, 0); st.EpochKnown || st.ReplaceBy != Never {
 		t.Fatalf("non-multipath pipe: epoch known %t, replace by %d", st.EpochKnown, st.ReplaceBy)
 	}
 	s, p := statsMP()
 	p.mp.joinEpoch, p.mp.joinEpochKnown, p.mp.attachedAt = 5, true, 100
 	s.cfg.EpochPeriod = Second
-	if st, _ := s.PipeInfo(p.id); !st.EpochKnown || st.Epoch != 5 || st.ReplaceBy != Time(100+2*Second) {
+	if st := detailsOf(t, s, p.id); !st.EpochKnown || st.Epoch != 5 || st.ReplaceBy != Time(100+2*Second) {
 		t.Fatalf("epoch %d (known %t), replace by %d", st.Epoch, st.EpochKnown, st.ReplaceBy)
 	}
 	s.cfg.EpochPeriod = Duration(Never)
-	if st, _ := s.PipeInfo(p.id); st.ReplaceBy != Never {
+	if st := detailsOf(t, s, p.id); st.ReplaceBy != Never {
 		t.Fatalf("overflowing replacement deadline %d", st.ReplaceBy)
 	}
 }

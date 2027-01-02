@@ -15,9 +15,8 @@ func mpBenchSession(n int) (*Session, *gate) {
 	for i, p := range s.pipes {
 		p.id = uint64(2 * i)
 		a := p.mp
-		a.rtt = rttEst{has: true, min: Duration(10+i) * Millisecond, smoothed: Duration(12+i) * Millisecond}
+		a.rtt = rttEst{has: true, minV: validity{expires: Never}, min: Duration(10+i) * Millisecond, smoothed: Duration(12+i) * Millisecond}
 		measuredRate(p, float64(1e6*(i+1)))
-		p.out.snd.re.measured = i%2 == 0
 	}
 	g := s.buildGate(&s.mp.gateBuf)
 	return s, g

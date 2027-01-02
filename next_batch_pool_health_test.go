@@ -61,12 +61,11 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 		}
 		advanceClock(clk, hold/2)
 		send, _ := e.client.Pipe(replacement.Pipes[0])
-		if h, ok := send.Health(); !ok || h.Send.Proof != PipeHealthProofProbe {
+		if h := send.Stats().Health; h.Send.Proof != PipeHealthProofProbe {
 			t.Fatalf("missing send proof before receive revalidation: %+v", h)
 		}
-		first, ok := rx.Health()
-		if !ok || first.Receive.Proof != PipeHealthProofRecord || first.AttachedAt.IsZero() ||
-			!first.Receive.StableSince.Equal(first.AttachedAt) || first.Receive.Settled {
+		first := rx.Stats().Health
+		if first.Receive.Proof != PipeHealthProofRecord || first.Receive.StableSince.IsZero() || first.Receive.Settled {
 			t.Fatalf("initial verified record: %+v", first)
 		}
 		if err := rx.Revalidate(); err != nil {
@@ -77,7 +76,7 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 			t.Fatalf("before settle: %v", err)
 		}
 		advanceClock(clk, hold)
-		waiting, _ := rx.Health()
+		waiting := rx.Stats().Health
 		if waiting.Receive.Proof != PipeHealthProofNone || waiting.Receive.Settled {
 			t.Fatalf("prior receive proof survived revalidation: %+v", waiting)
 		}
@@ -88,7 +87,7 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		proved, _ := rx.Health()
+		proved := rx.Stats().Health
 		// The record restores receive service after revalidation.
 		if proved.Receive.Proof != PipeHealthProofRecord || !proved.Receive.StableSince.Equal(clk.Now()) || proved.Receive.Generation <= first.Receive.Generation || proved.Receive.Settled {
 			t.Fatalf("fresh receive record: %+v", proved)
@@ -100,8 +99,8 @@ func TestSplitReplacementRequiresCurrentReceiveRecord(t *testing.T) {
 		advanceClock(clk, time.Microsecond)
 		result, err := tx.Commit()
 		if err != nil || len(result.Draining) != 1 || result.Draining[0] != old.Member || result.Capacity.Covered != Both {
-			sendHealth, _ := send.Health()
-			stats, _ := send.Stats()
+			sendHealth := send.Stats().Health
+			stats := pipeDetails(t, send)
 			t.Fatalf("replacement commit: %+v, %v, send health %+v, probes %d/%d", result, err, sendHealth,
 				stats.PingsAnswered, stats.PingsSent)
 		}

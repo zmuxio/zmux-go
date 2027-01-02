@@ -140,7 +140,7 @@ func (a *ackState) carrierLoss(p *Pipe) (loss carrierLoss, ok bool) {
 	if !known {
 		base = info.CounterStart
 	}
-	if !next.At.After(base.At) {
+	if next.At.Before(base.At) {
 		return loss, false
 	}
 	if !base.Known || base.Source != next.Source || base.Generation != next.Generation || next.Sent < base.Sent || next.Lost < base.Lost ||
@@ -232,7 +232,7 @@ func (s *Session) qualityPipeAdmits(p *Pipe) bool {
 	if a.firstRecord || !maySend(p, true) || a.out == OutDraining && a.abandonSent && a.abandonRecv {
 		return false
 	}
-	if a.out == OutActive {
+	if a.out == OutActive && !a.awaitingProof {
 		return true
 	}
 	first, _ := s.primary()

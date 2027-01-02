@@ -73,13 +73,19 @@ func main() {
 	_, err = io.ReadFull(in, prefix)
 	check(err)
 	check(second.Abort())
-	for _, peer := range []*zmux.Conn{client, server} {
-		for {
-			event, err := peer.NextEvent(ctx)
-			check(err)
-			if event.Kind == zmux.EventSessionSuspended {
-				break
-			}
+	// Watch service coverage. This also detects a stall while the
+	// carriers are still open and the session has yet to suspend.
+	var now zmux.ConnSnapshot
+	for {
+		changed := client.Membership().Changed()
+		client.Snapshot(&now)
+		if now.Capacity.Covered&zmux.Send == 0 {
+			break
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			check(ctx.Err())
 		}
 	}
 

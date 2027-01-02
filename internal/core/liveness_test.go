@@ -107,8 +107,8 @@ func TestRaiseIncomingStreams(t *testing.T) {
 }
 
 // T_dead_p = max(suspect_floor, 2 x (PTO + queue), dead_timeout), where an
-// unset dead_timeout is T_fail with resume, and at least half the effective
-// idle timeout without.
+// unset dead_timeout is at least half the effective idle timeout, including
+// when resume was negotiated.
 func TestDeadLimitFormula(t *testing.T) {
 	for _, c := range []struct {
 		name     string
@@ -117,9 +117,9 @@ func TestDeadLimitFormula(t *testing.T) {
 		idle     uint64
 		want     Duration
 	}{
-		{name: "resume: the 2 s of T_fail", resume: true, d: 100 * Millisecond, f: 250 * Millisecond, want: 2 * Second},
-		{name: "resume: 8 x PTO", resume: true, d: Second, f: 250 * Millisecond, want: 8 * Second},
-		{name: "resume: floor above T_fail", resume: true, d: 100 * Millisecond, f: 5 * Second, want: 5 * Second},
+		{name: "resume: idle disabled", resume: true, d: 100 * Millisecond, f: 250 * Millisecond, want: 15 * Second},
+		{name: "resume: 8 x PTO", resume: true, d: Second, f: 250 * Millisecond, idle: 10000, want: 8 * Second},
+		{name: "resume: floor above T_fail", resume: true, d: 100 * Millisecond, f: 5 * Second, idle: 8000, want: 5 * Second},
 		{name: "no resume: half the idle timeout", d: 100 * Millisecond, f: 250 * Millisecond, idle: 40000, want: 20 * Second},
 		{name: "no resume: T_fail above it", d: 2 * Second, f: 250 * Millisecond, idle: 4000, want: 16 * Second},
 		{name: "dead_timeout above", resume: true, d: 100 * Millisecond, f: 250 * Millisecond, dt: 60 * Second, want: 60 * Second},
@@ -136,9 +136,7 @@ func TestDeadLimitFormula(t *testing.T) {
 	}
 }
 
-// L_in = 15 s + n_in / 8 s + max(2 s, 2 x srtt_max, G_p - 15 s), measured from
-// the last complete record, for each term that can lead, on a virtual clock:
-// the pipe is open up to the limit and fails at it.
+// Each term may set the deadline, up to the non-final pipe limit.
 func TestInboundSilenceLimit(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -147,8 +145,10 @@ func TestInboundSilenceLimit(t *testing.T) {
 		want Duration
 	}{
 		{name: "the 2 s", want: 15*Second + 3*Second/8 + 2*Second},
-		{name: "srtt_max", srtt: 3 * Second, want: 15*Second + 3*Second/8 + 6*Second},
-		{name: "G_p", srtt: 3 * Second, gap: 25 * Second, want: 15*Second + 3*Second/8 + 10*Second},
+		{name: "srtt_max", srtt: 2 * Second, want: 19*Second + 3*Second/8},
+		{name: "G_p", srtt: Second, gap: 19 * Second, want: 19*Second + 3*Second/8},
+		{name: "slow return hits original cap", srtt: 3 * Second, want: 8 * (3*Second + 26*Millisecond)},
+		{name: "long gap", gap: 25 * Second, want: 20 * Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, p := probeSession(DefaultConfig())
@@ -156,9 +156,12 @@ func TestInboundSilenceLimit(t *testing.T) {
 			p.mp.rtt.smoothed = c.srtt
 			p.mp.lastAdvance, p.mp.lastRecord = Time(100*Second), Time(100*Second)
 			q := &Pipe{id: 1, in: p.in, mp: &attach{out: OutNone, in: InOpen, maxGap: c.gap, lastRecord: Time(Second), weight: 1}}
-			r := &Pipe{id: 3, in: p.in, mp: &attach{out: OutNone, in: InOpen, lastRecord: Time(100 * Second), weight: 1}}
+			r := &Pipe{id: 3, in: p.in, mp: &attach{out: OutNone, in: InOpen, weight: 1}}
 			s.pipes = append(s.pipes, q, r)
 			s.refreshPathTopology()
+			// Another path supplies a record after q's probe interval.
+			s.SetNow(Time(Second + 15*Second + 3*Second/8 + Millisecond))
+			s.inboundRecord(r)
 			due := Time(Second).Add(c.want)
 			if next := s.mpNextTimeout(); next > due {
 				t.Fatalf("next timeout %v after the limit %v", next, due)

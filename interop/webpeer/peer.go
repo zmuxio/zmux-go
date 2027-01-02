@@ -205,8 +205,8 @@ func reportJoins(ctx context.Context, c *zmux.Conn, w io.Writer) {
 			continue
 		}
 		for _, p := range c.Pipes() {
-			if s, ok := p.Stats(); ok && p.ID() == ev.PipeID {
-				_, _ = fmt.Fprintf(w, "MODE %v\n", s.RecordMode)
+			if p.ID() == ev.PipeID {
+				_, _ = fmt.Fprintf(w, "MODE %v\n", p.Stats().RecordMode)
 			}
 		}
 	}
@@ -225,7 +225,7 @@ func Join(ctx context.Context, c *zmux.Conn, dial func() (zmux.PipeIO, error)) e
 			fmt.Printf("JOIN %v refused: %v\n", m, err)
 			continue
 		}
-		s, _ := p.Stats()
+		s := p.Stats()
 		fmt.Printf("MODE %v\n", s.RecordMode)
 		return nil
 	}

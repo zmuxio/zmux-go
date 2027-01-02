@@ -104,9 +104,9 @@ func TestPacketEgressSelectsBeforeSizing(t *testing.T) {
 	set(reliable, wide)
 	tooLarge(801, 800)
 	_ = write(800, PacketCapsule, nil)
-	s.cfg.DgramStreamSize = 800
+	s.cfg.DgramStreamSize = uint64(sendCharge(1, 800))
 	_ = write(800, PacketCapsuleQueued, nil) // Z3 also applies to a guarded path
-	s.cfg.DgramStreamSize = 2000
+	s.cfg.DgramStreamSize = uint64(sendCharge(3, 2000))
 	set(wide, reliable)
 	s.DispatchCapsules()
 	if stats := s.PacketStats(st); stats.SentCapsules != 1 || stats.PendingCapsuleBytes != 800 {

@@ -143,7 +143,7 @@ type CarrierInfo struct {
 	// Source is the carrier's client address: what a trusted intermediary
 	// reports (TrustedProxies; port 0 when it reports none), what the
 	// host gave as PipeHint.Source, and otherwise Peer. The listener's
-	// per-source limits and the stall duration count it aggregated to
+	// share of MaxPending and the stall duration count it aggregated to
 	// its source prefix (ListenerLimits.SourcePrefixV4, SourcePrefixV6),
 	// the port ignored.
 	Source netip.AddrPort
@@ -337,9 +337,8 @@ const (
 	// VerdictStall reads and discards what arrives, sends nothing, and
 	// closes the carrier gracefully when the peer ends it or after a
 	// duration between StallMin and StallMax. A stalled carrier keeps its
-	// source's slot (ListenerConfig.Limits.MaxPendingPerSource) until it is
-	// closed; a source holds at most MaxPendingPerSource - 1 stalled
-	// carriers, and one beyond that is closed at once.
+	// slot until it is closed and is the first to give way when every slot
+	// (ListenerConfig.Limits.MaxPending) is taken.
 	VerdictStall
 	// VerdictClose closes the carrier at once.
 	VerdictClose
@@ -404,17 +403,17 @@ type VariantStat struct {
 	Accepted, Fallback uint64
 	// Takeover counts carriers delivered to the byte-stream target on VerdictTakeover.
 	Takeover uint64
-	// Stalled counts stall outcomes, including Takeover without a target
-	// and stalls that exceed the quota.
+	// Stalled counts stall outcomes, including Takeover without a target.
 	Stalled uint64
 	// Closed counts Close outcomes labeled with this variant.
 	Closed uint64
 }
 
 // AdmissionStats are the outcomes of a listener's admission,
-// each carrier that took its source slot and whose outcome is known
+// each carrier that took a slot and whose outcome is known
 // counted once, so that the sum of the fields is the number of such
-// carriers. All are zero without an Admission.
+// carriers. A carrier closed before its outcome to make room for another
+// counts in ListenerStats.Refused alone. All are zero without an Admission.
 type AdmissionStats struct {
 	Accepted uint64 // VerdictAccept
 	// Fallback counts carriers handed to a fallback target.
@@ -428,9 +427,6 @@ type AdmissionStats struct {
 	// or had a Skip outside the prefix or an unknown verdict. It also
 	// counts prepared takeovers closed before delivery.
 	Closed uint64
-	// StallOverflow counts stall attempts closed because they could not
-	// acquire or commit a stall slot.
-	StallOverflow uint64
 	// TooLarge counts first messages closed for exceeding the limit after Defer.
 	TooLarge uint64
 	// PeekTimedOut counts carriers whose admission ended on expiry.
@@ -441,9 +437,9 @@ type AdmissionStats struct {
 }
 
 type admissionCounters struct {
-	variants                                                                                              map[string]*VariantStat
-	accepted, fallback, takeover, stalled, closed, stallOverflow, tooLarge, peekTimedOut, handshakeFailed atomic.Uint64
-	mu                                                                                                    sync.Mutex
+	variants                                                                               map[string]*VariantStat
+	accepted, fallback, takeover, stalled, closed, tooLarge, peekTimedOut, handshakeFailed atomic.Uint64
+	mu                                                                                     sync.Mutex
 }
 
 // variant counts a final verdict of variant v.
@@ -477,7 +473,7 @@ func (c *admissionCounters) variant(v string, verdict AdmissionVerdict) {
 
 func (c *admissionCounters) snapshot() AdmissionStats {
 	return AdmissionStats{Accepted: c.accepted.Load(), Fallback: c.fallback.Load(), Takeover: c.takeover.Load(), Stalled: c.stalled.Load(),
-		Closed: c.closed.Load(), StallOverflow: c.stallOverflow.Load(), TooLarge: c.tooLarge.Load(), PeekTimedOut: c.peekTimedOut.Load(),
+		Closed: c.closed.Load(), TooLarge: c.tooLarge.Load(), PeekTimedOut: c.peekTimedOut.Load(),
 		HandshakeFailed: c.handshakeFailed.Load()}
 }
 
@@ -517,7 +513,7 @@ func (a *Admission) Validate() error {
 		case a.StallMax < 0:
 			a.err = configNonnegative("ListenerConfig.Admission.StallMax", a.StallMax)
 		case a.MaxMessage < 0 || a.MaxMessage > MaxRecordSize:
-			a.err = configRange("ListenerConfig.Admission.MaxMessage", a.MaxMessage, 0, MaxRecordSize)
+			a.err = configRange("ListenerConfig.Admission.MaxMessage", a.MaxMessage, MaxRecordSize)
 		case a.MaxPeek != 0 && a.MaxPeek < a.Peek:
 			a.err = fmt.Errorf("%w: ListenerConfig.Admission.MaxPeek=%d, use zero or at least Peek (%d)", ErrInvalidConfig, a.MaxPeek, a.Peek)
 		case a.StallMin > a.StallMax:
@@ -552,11 +548,10 @@ func drawDuration(lo, hi time.Duration) time.Duration {
 }
 
 // sourceKey is the one aggregation of a source for the listener's
-// per-source state (the source slots, the count of stalled carriers, the
-// stall duration): the address, an IPv4-mapped one as IPv4, to its source
-// prefix (ListenerLimits.SourcePrefixV4, SourcePrefixV6, as in effect
-// now), the port and the zone ignored; the zero Prefix for an invalid
-// address. Nothing else aggregates a source. The key is taken once, at
+// per-source state (its share of the slots, the stall duration): the
+// address, an IPv4-mapped one as IPv4, to its source prefix
+// (ListenerLimits.SourcePrefixV4, SourcePrefixV6, as in effect now), the
+// port and the zone ignored; the zero Prefix for an invalid address. Nothing else aggregates a source. The key is taken once, at
 // arrival, and kept with the carrier (Arrival.key, its pending slot), so
 // a later SetLimits never changes the source a held carrier releases.
 func (l *Listener) sourceKey(src netip.AddrPort) netip.Prefix {
@@ -639,8 +634,7 @@ func (l *Listener) stallDuration(key netip.Prefix) time.Duration {
 // ---- arrivals ----
 
 // Arrival is a carrier that an entry point of a Listener took: it holds a
-// slot of its source (ListenerConfig.Limits.MaxPendingPerSource) and a slot of
-// the listener (MaxPending) from its arrival, before any handshake,
+// slot of the listener (ListenerConfig.Limits.MaxPending) from its arrival, before any handshake,
 // through the admission and until the carrier enters a session, is closed
 // or is handed to a fallback. Listener.Serve, HandlePipe and the
 // HTTP handlers make their own; an adapter with its own accept loop takes
@@ -653,7 +647,7 @@ type Arrival struct {
 	key  netip.Prefix
 
 	value    any         // Decision.Value of that acceptance
-	stopSlot func() bool // unregister the initial reservation at transfer
+	stopSlot func()      // unregister the initial reservation at transfer
 	first    *attachment // reservation for the first carrier
 	deferred *deferral   // a head decision deferred to the first carrier
 	variant  string      // Decision.Variant of that acceptance
@@ -674,15 +668,17 @@ type admissionHandoff struct {
 	delivered   bool // written by the dispatch owner, read after its last release
 }
 
-func (h *admissionHandoff) prepare(l *Listener, ok bool) bool {
+func (h *admissionHandoff) prepare(a *attachmentLife, ok bool) bool {
 	if h == nil {
 		return true
 	}
 	h.preparation.Do(func() {
-		if !ok {
-			l.st.adm.handshakeFailed.Add(1)
-		} else if h.decision.Verdict == VerdictAccept {
-			l.st.adm.count(h.decision)
+		if ok {
+			if h.decision.Verdict == VerdictAccept {
+				a.listener.st.adm.count(h.decision)
+			}
+		} else if a.settle() {
+			a.listener.st.adm.handshakeFailed.Add(1)
 		}
 		h.prepared.Store(ok)
 	})
@@ -691,9 +687,9 @@ func (h *admissionHandoff) prepare(l *Listener, ok bool) bool {
 
 // The attachment's last reference settles a prepared handoff which never
 // reached the host, including cancellation between adapter stages.
-func (h *admissionHandoff) end(l *Listener) {
-	if h.prepare(l, false) && h.info != nil && !h.delivered {
-		l.st.adm.count(Decision{Verdict: VerdictClose, Variant: h.decision.Variant})
+func (h *admissionHandoff) end(a *attachmentLife) {
+	if h.prepare(a, false) && h.info != nil && !h.delivered && a.settle() {
+		a.listener.st.adm.count(Decision{Verdict: VerdictClose, Variant: h.decision.Variant})
 	}
 }
 
@@ -705,11 +701,10 @@ type deferral struct {
 	info  CarrierInfo
 }
 
-// Arrive takes a slot of source and a slot of the listener for a carrier
-// that arrived from peer (source zero: peer). When every slot of the
-// listener is taken, the oldest stalled carrier is closed to make room; a
-// source without a free slot, a full listener with no stalled carrier and
-// a closed listener (net.ErrClosed) refuse the carrier
+// Arrive takes a slot of the listener for a carrier that arrived from peer,
+// counted for source (zero: peer). When every slot is taken, another
+// carrier is closed to make room (ListenerLimits.MaxPending); with none to displace, and on a closed
+// listener (net.ErrClosed), the carrier is refused
 // (ListenerStats.Refused): the caller closes the carrier without a
 // handshake.
 func (a *ListenerAdapter) Arrive(source, peer netip.AddrPort) (*Arrival, error) {
@@ -731,8 +726,9 @@ func (l *Listener) arrive(source, peer netip.AddrPort) (*Arrival, error) {
 	}
 	a := &Arrival{l: l, src: source, peer: peer, key: key}
 	if !a.keep(owner) {
+		err := owner.cancellation(context.Background())
 		owner.release()
-		return nil, net.ErrClosed
+		return nil, err
 	}
 	return a, nil
 }
@@ -742,11 +738,11 @@ func (l *Listener) arrive(source, peer netip.AddrPort) (*Arrival, error) {
 func (a *Arrival) keep(owner *attachment) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.first != nil || a.l.stopCtx.Err() != nil {
+	if a.first != nil || owner.cancellation(context.Background()) != nil {
 		return false
 	}
 	a.first = owner
-	a.stopSlot = context.AfterFunc(a.l.stopCtx, a.Release)
+	a.stopSlot = owner.onStop(func() { a.end(owner) })
 	return true
 }
 
@@ -760,36 +756,31 @@ func (a *Arrival) moveLocked() *attachment {
 	return owner
 }
 
-// enter takes the slots of a carrier from the source of key, counting a
-// refusal; the error is net.ErrClosed, errRefused (the source's share) or
-// errRejected (every slot taken, none stalled).
+// enter takes a slot for a carrier from the source of key, counting a
+// refusal; the error is net.ErrClosed or errRefused (every slot taken, and
+// none to displace).
 func (l *Listener) enter(key netip.Prefix) (*attachment, error) {
 	l.pmu.Lock()
 	closed := l.stopCtx.Err() != nil
 	var owner *attachment
 	var evicted func()
-	r := core.EnterSourceFull
 	if !closed {
+		displaced, displace := context.WithCancel(context.Background())
 		var slot *core.PendingSlot
-		slot, evicted, r = l.pending.Enter(key)
-		if r == core.EnterOK {
+		if slot, evicted = l.pending.Enter(key, displace); slot != nil {
 			owner = newAttachment(l, false)
-			owner.slot = slot
+			owner.slot, owner.displaced = slot, displaced
 		}
 	}
 	l.pmu.Unlock()
 	if evicted != nil {
 		evicted()
 	}
-	switch {
-	case closed:
+	if owner == nil {
 		l.st.refused.Add(1)
-		return nil, net.ErrClosed
-	case r == core.EnterFull:
-		l.st.refused.Add(1)
-		return nil, errRejected
-	case r != core.EnterOK:
-		l.st.refused.Add(1)
+		if closed {
+			return nil, net.ErrClosed
+		}
 		return nil, errRefused
 	}
 	return owner, nil
@@ -802,9 +793,9 @@ func (a *Arrival) Release() {
 	if a == nil {
 		return
 	}
-	owner := a.settleAbandonment(true)
+	owner := a.settleAbandonment(nil)
 	if owner != nil {
-		owner.handoff.prepare(a.l, false)
+		owner.handoff.prepare(owner.attachmentLife, false)
 		if owner.pipe.own != nil {
 			closePipe(owner.pipe)
 		}
@@ -812,11 +803,28 @@ func (a *Arrival) Release() {
 	}
 }
 
-// settleAbandonment counts a deferred decision whose carrier never arrived
-// or could not be admitted. Release also takes the parked reservation.
-// Cancellation after begin can settle the deferral on its own.
-func (a *Arrival) settleAbandonment(takeReservation bool) *attachment {
+// end releases the parked owner when its slot is taken away.
+func (a *Arrival) end(owner *attachment) {
 	a.mu.Lock()
+	parked := a.first == owner
+	a.mu.Unlock()
+	if !parked {
+		return // its current stage ends it
+	}
+	owner.gaveWay()
+	a.Release()
+}
+
+// settleAbandonment counts a deferred decision whose carrier never arrived
+// or could not be admitted, unless it gave way. The carrier is held's, nil
+// for the parked reservation, which the call then takes.
+// Cancellation after begin can settle the deferral on its own.
+func (a *Arrival) settleAbandonment(held *attachment) *attachment {
+	a.mu.Lock()
+	owner := held
+	if owner == nil {
+		owner = a.first
+	}
 	if a.deferred != nil {
 		// Read the configured clock outside the lock. Keep the deferral
 		// visible until its count is published, so a competing cleanup
@@ -825,16 +833,19 @@ func (a *Arrival) settleAbandonment(takeReservation bool) *attachment {
 		now := a.l.clk.Now()
 		a.mu.Lock()
 		if dfr := a.deferred; dfr != nil {
-			if dfr.clock.expired(now) == boundPeek {
+			switch {
+			case owner != nil && !owner.settle(): // counted already
+			case dfr.clock.expired(now) == boundPeek:
 				a.l.st.adm.peekTimedOut.Add(1)
-			} else {
+			default:
 				a.l.st.adm.closed.Add(1)
 			}
 			a.deferred = nil
 		}
 	}
-	var owner *attachment
-	if takeReservation {
+	if held != nil {
+		owner = nil
+	} else {
 		owner = a.moveLocked()
 	}
 	a.mu.Unlock()
@@ -929,8 +940,8 @@ func (a *Arrival) prepareCarrier(ctx context.Context, first bool, prepare func(c
 	}
 	a.mu.Unlock()
 	defer owner.release()
-	defer func() { owner.handoff.prepare(a.l, err == nil) }()
-	setup, unlink := a.SetupContext(ctx)
+	defer func() { owner.handoff.prepare(owner.attachmentLife, err == nil) }()
+	setup, unlink := owner.stopContext(ctx)
 	defer unlink()
 	// The clock's phase picks the bound: the carrier's (or an earlier
 	// deferred peek) during the outer handshake, then the admission's
@@ -1041,13 +1052,16 @@ func (a *Arrival) HandshakeFailed() {
 		defer closePipe(owner.pipe)
 	}
 	expired := owner.clock.expired(a.l.clk.Now())
+	if owner.handoff != nil && expired != boundPeek && expired != boundFirst {
+		owner.handoff.prepare(owner.attachmentLife, false)
+		return
+	}
 	switch {
+	case !owner.settle():
 	case expired == boundPeek:
 		a.l.st.adm.peekTimedOut.Add(1)
 	case expired == boundFirst:
 		a.l.st.timedOut.Add(1) // the outer handshake is complete
-	case owner.handoff != nil:
-		owner.handoff.prepare(a.l, false)
 	case a.l.cfg.Admission != nil:
 		a.l.st.adm.handshakeFailed.Add(1)
 	case expired != boundNone:
@@ -1167,7 +1181,8 @@ func (a *Arrival) receive(ctx context.Context, p PipeIO, mode arrivalMode) (*att
 	if err == nil && result.kind == admissionContinue {
 		return owner, nil
 	}
-	a.settleAbandonment(false)
+	owner.gaveWay()
+	a.settleAbandonment(owner)
 	if owner.rollback() {
 		closePipe(owner.pipe)
 	}
@@ -1184,7 +1199,7 @@ func (a *Arrival) receive(ctx context.Context, p PipeIO, mode arrivalMode) (*att
 // prefix read and the decision taken, and VerdictFallback hands it to
 // ListenerConfig.Fallback. Once the arrival is accepted, further
 // carriers of it (a QUIC connection's further streams) are handed on
-// without an admission, each taking a slot of the source. hint.Source is
+// without an admission, each taking a slot of its own. hint.Source is
 // ignored: the arrival's source applies. Hand on the first carrier alone
 // and further ones only once it has been accepted (Admitted): first
 // carriers handed on concurrently are each admitted on their own, with a
@@ -1204,7 +1219,7 @@ func (a *Arrival) HandlePipe(ctx context.Context, p PipeIO, hint PipeHint) error
 
 // Take hands p, a carrier of the arrival that its admission accepted
 // (Admitted), to the listener, or refuses it at once, before it waits for
-// anything: the listener has stopped setup, or the source has no slot for a further
+// anything: the listener has stopped setup, or there is no slot for a further
 // carrier. p takes the
 // arrival's slots, as with HandlePipe, and is closed when refused. run
 // completes setup and waits for the attached pipe or lane to end, even when
@@ -1230,13 +1245,18 @@ func (a *Arrival) Take(ctx context.Context, p PipeIO, hint PipeHint) (run func(c
 	}
 	var once sync.Once
 	var result error
-	stop := context.AfterFunc(a.l.stopCtx, func() {
-		once.Do(func() { result = net.ErrClosed; closePipe(owner.pipe); owner.release() })
+	stop := owner.onStop(func() {
+		once.Do(func() {
+			result = owner.cancellation(context.Background())
+			owner.gaveWay()
+			closePipe(owner.pipe)
+			owner.release()
+		})
 	})
 	return func(ctx context.Context) error {
 		once.Do(func() {
 			stop()
-			if r := owner.handoff; r != nil && r.info == nil && !r.prepare(a.l, ctx.Err() == nil) {
+			if r := owner.handoff; r != nil && r.info == nil && !r.prepare(owner.attachmentLife, ctx.Err() == nil) {
 				result = errRejected
 			} else {
 				result = setup(ctx)
@@ -1318,14 +1338,14 @@ func (a *Arrival) admit(ctx context.Context, owner *attachment, async bool) admi
 	if tk := owner.handoff; tk != nil && tk.info != nil {
 		// A request carrier decided on its start (AdmitRequest).
 		if !tk.prepared.Load() {
-			tk.prepare(a.l, false)
+			tk.prepare(owner.attachmentLife, false)
 			closePipe(owner.pipe)
 			return admissionResult{kind: admissionFailed, err: errRejected}
 		}
 		return a.fallback(ctx, owner, nil)
 	}
 	if a.isAccepted() {
-		if !owner.handoff.prepare(a.l, true) {
+		if !owner.handoff.prepare(owner.attachmentLife, true) {
 			closePipe(p)
 			return admissionResult{kind: admissionFailed, err: errRejected}
 		}
@@ -1336,7 +1356,9 @@ func (a *Arrival) admit(ctx context.Context, owner *attachment, async bool) admi
 	var d Decision
 	if !safeLog(a.l.cfg.Logger, "carrier admission", func() { q, prefix, d = a.admitPipe(ctx, owner) }) {
 		closePipe(p)
-		a.l.st.adm.closed.Add(1)
+		if owner.settle() {
+			a.l.st.adm.closed.Add(1)
+		}
 		return admissionResult{kind: admissionFailed, err: errRejected}
 	}
 	switch d.Verdict {
@@ -1435,7 +1457,7 @@ func (a *Arrival) admitPipe(ctx context.Context, owner *attachment) (q PipeIO, p
 	p := owner.pipe
 	l := a.l
 	adm := l.cfg.Admission
-	ctx, cancel := l.stopContext(ctx)
+	ctx, cancel := owner.stopContext(ctx)
 	defer cancel()
 	a.mu.Lock()
 	dfr := a.deferred
@@ -1447,6 +1469,7 @@ func (a *Arrival) admitPipe(ctx context.Context, owner *attachment) (q PipeIO, p
 	when, err := l.carrierHandshake(ctx, p, limit, nil)
 	if err != nil {
 		switch {
+		case !owner.settle():
 		case owner.clock.expired(l.clk.Now()) == boundPeek:
 			l.st.adm.peekTimedOut.Add(1)
 		case dfr != nil && ctx.Err() != nil:
@@ -1467,7 +1490,7 @@ func (a *Arrival) admitPipe(ctx context.Context, owner *attachment) (q PipeIO, p
 		info = &dfr.info
 	}
 	if !l.clk.Now().Before(deadline) {
-		l.st.adm.peekTimedOut.Add(1)
+		owner.countPeekTimeout()
 		closePipe(p)
 		return PipeIO{}, nil, Decision{Verdict: VerdictClose}
 	}
@@ -1502,7 +1525,7 @@ func (a *Arrival) admitPipe(ctx context.Context, owner *attachment) (q PipeIO, p
 		}
 		if fired {
 			if !resumable {
-				l.st.adm.peekTimedOut.Add(1)
+				owner.countPeekTimeout()
 				closePipe(p)
 				return PipeIO{}, nil, Decision{Verdict: VerdictClose}
 			}
@@ -1519,7 +1542,7 @@ func (a *Arrival) admitPipe(ctx context.Context, owner *attachment) (q PipeIO, p
 		if failed {
 			// Nothing to decide on, and nothing a fallback could be given
 			// back whole.
-			a.count(Decision{Verdict: VerdictClose})
+			a.countClosed(owner, "")
 			closePipe(p)
 			return PipeIO{}, nil, Decision{Verdict: VerdictClose}
 		}
@@ -1531,9 +1554,11 @@ func (a *Arrival) admitPipe(ctx context.Context, owner *attachment) (q PipeIO, p
 		d := a.planPipeDecision(owner, info, Decision{Verdict: adm.Refuse})
 		dd = decided{Decision: d, prefix: prefix}
 	case tooLong || oversized:
-		if dfr != nil {
+		switch {
+		case !owner.settle():
+		case dfr != nil:
 			l.st.adm.tooLarge.Add(1)
-		} else {
+		default:
 			l.st.adm.closed.Add(1)
 		}
 		dd = decided{Verdict: VerdictClose, prefix: prefix}
@@ -1574,12 +1599,12 @@ func (a *Arrival) planPipeDecision(owner *attachment, info *CarrierInfo, d Decis
 	if d.Verdict == VerdictFallback || d.Verdict == VerdictTakeover {
 		if a.l.cfg.Fallback != nil {
 			owner.handoff = &admissionHandoff{decision: d, info: info}
-			owner.handoff.prepare(a.l, true)
+			owner.handoff.prepare(owner.attachmentLife, true)
 			return d
 		}
 		d.Verdict = VerdictStall
 	}
-	return a.count(d)
+	return a.count(owner, d)
 }
 
 // pendingHandshake runs every distinct active handshake once. Async
@@ -1730,7 +1755,7 @@ type decided struct {
 // decide calls Decide with ctx ending at deadline, outside every lock,
 // again after each VerdictMore with the longer prefix that more reads (nil:
 // VerdictMore is VerdictClose), bounds the result and counts the outcome
-// (a stall's aggregate count is stallSlot's); whole: the prefix is a
+// (a stall's aggregate count is stallPipe's); whole: the prefix is a
 // message, replayed whole or not at all. With deferrable (an upgrade's
 // head) VerdictDefer is returned as it is, uncounted: the decision is
 // deferred to the carrier; elsewhere it is VerdictClose. A decision not
@@ -1750,9 +1775,9 @@ func (a *Arrival) decide(ctx context.Context, owner *attachment, info *CarrierIn
 				}
 			}
 			if errors.Is(dctx.Err(), context.DeadlineExceeded) {
-				l.st.adm.peekTimedOut.Add(1)
+				owner.countPeekTimeout()
 			} else {
-				l.st.adm.closed.Add(1)
+				a.countClosed(owner, "")
 			}
 			return decided{Verdict: VerdictClose, prefix: prefix}
 		}
@@ -1760,7 +1785,7 @@ func (a *Arrival) decide(ctx context.Context, owner *attachment, info *CarrierIn
 			if deferrable {
 				return decided{Verdict: VerdictDefer, prefix: prefix}
 			}
-			return decided{Decision: a.count(Decision{Verdict: VerdictClose, Variant: d.Variant}), prefix: prefix}
+			return decided{Decision: a.count(owner, Decision{Verdict: VerdictClose, Variant: d.Variant}), prefix: prefix}
 		}
 		if d.Verdict != VerdictMore {
 			d = d.bound(len(prefix))
@@ -1774,11 +1799,12 @@ func (a *Arrival) decide(ctx context.Context, owner *attachment, info *CarrierIn
 			return decided{Decision: record(d), prefix: prefix}
 		}
 		if more == nil || ended || d.Need <= len(prefix) || d.Need > l.cfg.Admission.r.maxPeek {
-			return decided{Decision: a.count(Decision{Verdict: VerdictClose, Variant: d.Variant}), prefix: prefix}
+			return decided{Decision: a.count(owner, Decision{Verdict: VerdictClose, Variant: d.Variant}), prefix: prefix}
 		}
 		next, fired, resumable, failed := more(prefix, d.Need)
 		if failed {
-			return decided{Decision: a.count(Decision{Verdict: VerdictClose, Variant: d.Variant}), prefix: prefix}
+			a.countClosed(owner, d.Variant)
+			return decided{Verdict: VerdictClose, prefix: prefix}
 		}
 		if fired {
 			if resumable {
@@ -1788,7 +1814,7 @@ func (a *Arrival) decide(ctx context.Context, owner *attachment, info *CarrierIn
 				}
 				return decided{Decision: record(Decision{Verdict: v, Variant: d.Variant}), prefix: next}
 			}
-			l.st.adm.peekTimedOut.Add(1)
+			owner.countPeekTimeout()
 			return decided{Verdict: VerdictClose, prefix: prefix}
 		}
 		prefix, ended = next, len(next) < d.Need
@@ -1798,7 +1824,9 @@ func (a *Arrival) decide(ctx context.Context, owner *attachment, info *CarrierIn
 // callDecide runs Decide once; ok false: dctx ended first (a decision
 // returned after that is not used, however the select chose).
 func (a *Arrival) callDecide(dctx context.Context, owner *attachment, info *CarrierInfo, prefix []byte) (Decision, bool) {
-	if dctx.Err() != nil || a.l.stopCtx.Err() != nil {
+	// The setup's context follows the two others a moment later.
+	live := func() bool { return dctx.Err() == nil && owner.displaced.Err() == nil && a.l.stopCtx.Err() == nil }
+	if !live() {
 		return Decision{}, false // ended before the call: Decide is not run
 	}
 	if info.Framing == FramingRecords {
@@ -1820,7 +1848,7 @@ func (a *Arrival) callDecide(dctx context.Context, owner *attachment, info *Carr
 	case d = <-res:
 	case <-dctx.Done():
 	}
-	return d, dctx.Err() == nil && a.l.stopCtx.Err() == nil
+	return d, live()
 }
 
 // bound is d with the fields its verdict does not use cleared. Accept,
@@ -1841,8 +1869,24 @@ func (d Decision) bound(n int) Decision {
 	return d
 }
 
-// count counts a final decision and keeps the value of an acceptance.
-func (a *Arrival) count(d Decision) Decision {
+// countClosed counts a carrier closed before its decision.
+func (a *Arrival) countClosed(owner *attachment, variant string) {
+	a.count(owner, Decision{Verdict: VerdictClose, Variant: variant})
+}
+
+// countPeekTimeout counts a carrier without a decision by its peek deadline.
+func (a *attachmentLife) countPeekTimeout() {
+	if a.settle() {
+		a.listener.st.adm.peekTimedOut.Add(1)
+	}
+}
+
+// count counts a final decision, a close as the carrier's one outcome, and
+// keeps the value of an acceptance.
+func (a *Arrival) count(owner *attachment, d Decision) Decision {
+	if d.Verdict == VerdictClose && !owner.settle() {
+		return d
+	}
 	if d.Verdict == VerdictAccept {
 		a.mu.Lock()
 		a.value, a.variant = d.Value, d.Variant
@@ -2068,7 +2112,7 @@ func (l *Listener) admitRequest(w http.ResponseWriter, r *http.Request, trusted 
 	}
 	a, err := l.arrive(trusted.RequestSource(r))
 	if err != nil {
-		// Refused (its source holds its share, or the listener is
+		// Refused (there is no slot for it, or the listener is
 		// closed): nothing was read or written, the host serves it.
 		httpx.ServeFallback(fallback, w, r)
 		return nil, false
@@ -2138,7 +2182,7 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 		owner.clock.startPeek(now)
 	}
 	requestContext := httpx.WithoutAuthenticatedEnvelope(r.Context())
-	ctx, cancel := l.stopContext(requestContext)
+	ctx, cancel := owner.stopContext(requestContext)
 	defer cancel()
 	deadline, _ := owner.clock.Deadline()
 	// A request without a body is decided on its head: one known to have
@@ -2199,12 +2243,12 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 			var fired, resumable, failed bool
 			prefix, fired, resumable, failed = more(nil, adm.Peek)
 			if failed {
-				l.st.adm.closed.Add(1)
+				a.countClosed(owner, "")
 				a.Release()
 				panic(http.ErrAbortHandler)
 			}
 			if fired && !resumable {
-				l.st.adm.peekTimedOut.Add(1)
+				owner.countPeekTimeout()
 				a.Release()
 				panic(http.ErrAbortHandler)
 			}
@@ -2226,7 +2270,7 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 			return d
 		}
 		if d.Verdict != VerdictAccept && !takeover {
-			return a.count(d)
+			return a.count(owner, d)
 		}
 		request := &admissionHandoff{decision: d}
 		if takeover {
@@ -2251,7 +2295,7 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 		}
 		a.mu.Unlock()
 		if !parked {
-			request.prepare(a.l, false)
+			request.prepare(owner.attachmentLife, false)
 		}
 		return d
 	}
@@ -2259,7 +2303,7 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 	d, prefix := dd.Decision, dd.prefix
 	if ctx.Err() != nil || l.stopCtx.Err() != nil {
 		if d.Verdict == VerdictFallback || d.Verdict == VerdictStall {
-			l.st.adm.count(Decision{Verdict: VerdictClose, Variant: d.Variant})
+			a.countClosed(owner, d.Variant)
 		}
 		a.Release()
 		panic(http.ErrAbortHandler)
@@ -2287,7 +2331,7 @@ func (a *Arrival) decideRequest(w http.ResponseWriter, r *http.Request, kind req
 		delivered := false
 		defer func() {
 			if !delivered {
-				l.st.adm.count(Decision{Verdict: VerdictClose, Variant: d.Variant})
+				a.countClosed(owner, d.Variant)
 			}
 		}()
 		if owner.commitFallback(ctx) == nil {

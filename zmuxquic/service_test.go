@@ -26,7 +26,7 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ql.Close() }()
-	qc, err := dialLoopback(ctx, ql.Addr().String(), clientTLS, testQUIC(nil), false)
+	qc, err := dialLoopback(ctx, ql.Addr().String(), clientTLS, testQUIC(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 	unknown := wire.AppendPipeLane(nil, make([]byte, 16), 0, 1)
 	rejectLane(qc, append(varint.AppendVarint(nil, uint64(len(unknown))), unknown...))
 
-	other, err := dialLoopback(ctx, ql.Addr().String(), clientTLS, testQUIC(nil), false)
+	other, err := dialLoopback(ctx, ql.Addr().String(), clientTLS, testQUIC(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,8 +186,12 @@ func TestNextBatchTransportAdmissionAndLanes(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	lanes.Wait()
-	if stats := s.Observation().PipeStats(); len(stats) != 1 || stats[0].LanesIn < 2 {
-		t.Fatalf("server did not receive authenticated lanes after admission stopped: %+v", stats)
+	p, ok := s.Pipe(0)
+	if !ok {
+		t.Fatal("no bootstrap pipe")
+	}
+	if lanes := p.Lanes(); len(s.Pipes()) != 1 || len(lanes.Receive) < 2 {
+		t.Fatalf("server did not receive authenticated lanes after admission stopped: %+v", lanes)
 	}
 	_ = c.Close()
 	_ = s.Close()

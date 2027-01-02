@@ -54,6 +54,8 @@ func (f *Features) Acked() bool { return f.Multipath || f.PipeAck }
 
 // workProbe is used by deterministic core work traces.
 type workProbe struct {
+	uncertainty                Duration
+	service                    func(*Pipe, Time) serviceReading
 	gates, pathScans           int
 	ecfRejected, blestRejected int
 	etaFast, etaSlow, bleNeed  float64
@@ -72,7 +74,12 @@ type feedbackQueues struct {
 
 // Session is the sans-IO state of one zmux session.
 type Session struct {
-	directionObserver func(uint64, Directions, MeasurementField, uint64, *MeasuredQuality)
+	// retireObserver runs before the session gives a pipe up, nil without.
+	retireObserver func(pipe uint64)
+	// directionObserver is never nil: delivery is measured with and without
+	// a host that logs it. observing: there is one.
+	directionObserver func(uint64, Directions, MeasurementField, uint64)
+	observing         bool
 	// peerLossSeq is the last accepted loss report of each inbound carrier.
 	peerLossSeq map[LossScope]uint64
 
@@ -135,7 +142,6 @@ type Session struct {
 	peer             wire.Params
 	conn             connFlow
 	cfg              RuntimeConfig
-	envelope         int
 	stats            liveCounters
 	rem              [2]remoteCount
 	loc              [2]localCount // [bidi, uni]
@@ -158,12 +164,13 @@ type Session struct {
 	dgRecord, dgLimit int    // raw admission ceilings refreshed with path eligibility
 	dgPath, dgNative  int    // previous outgoing payload sizing snapshot
 	creditStreams     int    // queued MAX_STREAM_DATA controls
-	unsent            uint64 // sum of the streams' unsentPayload (syncUnsent): SessionGauges.SendBuffered
+	unsent            uint64 // sum of the streams' unsentPayload (syncUnsent): SessionGauges.BytesUnsent
 	evHead            int
 	acct              shapeacct.Book // the direction's shaping accounts
 	localRecvLow      uint64
 	localRecvHigh     uint64
 	initConnWin       uint64 // the initial session window
+	endedAt           Time   // when it was CLOSED
 	suspendedAt       Time   // when the current suspension began
 	feat              Features
 	pend              pendingCtl
@@ -321,9 +328,11 @@ type drainState struct {
 	left         int
 	outstanding  int // reliable batches already in the carrier at close
 	writeErr     error
-	outcome      DrainOutcome
+	unsent       uint64 // payload discarded at the close
+	discards     bool   // the close discarded payload or a stream's end
 	on           bool
 	carriersDone bool
+	outcome      DrainOutcome
 }
 
 type closeFrame struct {
@@ -342,10 +351,7 @@ type closeFrame struct {
 
 // New creates a session. The bootstrap pipe is attached with AttachBootstrap.
 func New(cfg Config, now Time) *Session {
-	if cfg.DatagramCopyLimit < 1 {
-		panic("zmux: core requires a positive DatagramCopyLimit")
-	}
-	s := &Session{cfg: cfg.runtimeConfig(), envelope: cfg.SessionPolicy.Limits.Envelope(), policy: cfg.SessionPolicy, now: now, start: now, declared: cfg.Declared}
+	s := &Session{cfg: cfg.runtimeConfig(), policy: cfg.SessionPolicy, now: now, start: now, declared: cfg.Declared}
 	s.cfg.ShapeLimits = cfg.ShapeLimits.Clone()
 	if cfg.ShapeBudget == nil {
 		s.cfg.ShapeBudget = new(shaping.Budget) // unset resolves to Lightweight
@@ -376,6 +382,7 @@ func New(cfg Config, now Time) *Session {
 			r.target, r.slots = cfg.receiveTargets[i], cfg.receiveSlots[i]
 		}
 	}
+	s.directionObserver = func(uint64, Directions, MeasurementField, uint64) {}
 	s.conn.initRecv(l.InitialMaxData)
 	loanCap := cfg.ReceiveLoanBudget
 	if loanCap == 0 {
@@ -458,14 +465,14 @@ func randUint64() uint64 {
 // SetNow advances the session clock for API calls; the driver calls it
 // with the current time before every API operation.
 func (s *Session) SetNow(now Time) {
+	if now > s.now {
+		s.now = now
+	}
 	if over := s.underPressure(); over != s.conn.rx.pressure {
 		s.conn.rx.pressure = over
 		if over {
 			s.trimPeak()
 		}
-	}
-	if now > s.now {
-		s.now = now
 	}
 }
 
@@ -500,7 +507,10 @@ func (s *Session) Config() *RuntimeConfig { return &s.cfg }
 
 // SessionStats returns a copy of the counters, SuspendedTime including the
 // current suspension.
-func (s *Session) SessionStats() Stats {
+func (s *Session) SessionStats() Stats { return s.StatsAt(s.now) }
+
+// StatsAt is SessionStats with a current suspension counted up to now.
+func (s *Session) StatsAt(now Time) Stats {
 	st := Stats{sessionCounters: s.stats.sessionCounters}
 	if c := s.stats.packetCounters; c != nil {
 		st.packetCounters = *c
@@ -513,7 +523,7 @@ func (s *Session) SessionStats() Stats {
 		st.StreamGapsStarted, st.StreamGapsFilled, st.StreamGapWait = trace.started, trace.filled, trace.wait
 	}
 	if s.state == StateSuspended {
-		st.SuspendedTime = Duration(Time(st.SuspendedTime).Add(s.now.Sub(s.suspendedAt)))
+		st.SuspendedTime = Duration(Time(st.SuspendedTime).Add(now.Sub(s.suspendedAt)))
 	}
 	return st
 }
@@ -801,12 +811,24 @@ func (s *Session) srtt() Duration {
 	if s.cfg.traceRTT() > 0 {
 		return s.cfg.traceRTT()
 	}
-	return 333 * Millisecond
+	return unobservedRTT
 }
 
 // CloseLimit bounds how long a close waits for the carriers to take
 // CONNECTION_CLOSE. Only carriers that missed the bound are aborted.
 const CloseLimit = Second
+
+// PipeLinger is how long the carrier of pipe id may take to end once closed:
+// lingerTimeout, where the SRTT of that pipe counts although it failed.
+func (s *Session) PipeLinger(id uint64) time.Duration {
+	d := s.srtt()
+	if p := s.pipe(id); p != nil {
+		if r, ok := p.srtt(); ok {
+			d = max(d, r)
+		}
+	}
+	return carrierio.Linger(time.Duration(d))
+}
 
 // lingerTimeout is min(2 s, max(250 ms, 3 x SRTT)).
 func (s *Session) lingerTimeout() Duration {
@@ -850,6 +872,7 @@ func (s *Session) closeWith(e *SessionError, fr *closeFrame) {
 	s.err = e
 	s.endSuspension()
 	s.state = StateClosing
+	s.NotifyCapacity()
 	for _, p := range s.pipes {
 		s.releaseTiming(p)
 	}
@@ -986,6 +1009,7 @@ func (s *Session) closeSilently(e *SessionError, graceful bool) {
 	s.err = e
 	s.endSuspension()
 	s.state = StateClosing
+	s.NotifyCapacity()
 	for _, p := range s.pipes {
 		s.releaseTiming(p)
 	}
@@ -1048,7 +1072,10 @@ func (s *Session) finishClose() {
 		// A carrier that never reported its result outlived the close bound.
 		s.drain.outcome = DrainUnknown
 	}
-	s.state = StateClosed
+	for _, p := range s.pipes {
+		s.settleStall(p, s.now)
+	}
+	s.state, s.endedAt = StateClosed, s.now
 	s.discardAcceptQueues()
 	s.drain.left = 0
 	s.drain.on = false
@@ -1066,6 +1093,7 @@ func (s *Session) finishClose() {
 		s.shp.delayed = 0
 	}
 	if s.dg != nil {
+		s.releaseDatagramWindow()
 		s.dg.reportTimers.Clear()
 		s.dg.expiry.Clear()
 	}
@@ -1185,6 +1213,11 @@ func (s *Session) wakeAll() {
 	}
 	s.wakeEstablishment()
 	s.ping.wakeAll(s)
+	for _, p := range s.pipes {
+		if p.mp != nil {
+			p.mp.ping.wakeAll(s)
+		}
+	}
 	if s.dg != nil {
 		s.dg.wakeAll(s)
 	}
@@ -1193,6 +1226,11 @@ func (s *Session) wakeAll() {
 
 func (s *Session) wakeAllWriters() {
 	for _, p := range s.pipes {
+		// Every writer gets a new decision, including those waiting for an ACK.
+		if p.mp != nil && p.mp.placementWait {
+			p.mp.placementWait = false
+			s.armPathDeadline(p, pathPlacement)
+		}
 		if p.out != nil {
 			s.wakePipe(p)
 		}
@@ -1204,13 +1242,11 @@ func (s *Session) wakeAllWriters() {
 func (s *Session) wakePipe(p *Pipe) bool {
 	blocked, woke := false, false
 	for _, l := range p.out.lanes {
-		if s.writeWorkOn(p, l) {
-			if l.notWritable {
-				blocked = true
-			} else {
-				s.wakeLaneWriter(p, l)
-				woke = true
-			}
+		if l.notWritable {
+			blocked = blocked || l.stallAt != Never || s.writeWorkOn(p, l)
+		} else if s.writeWorkOn(p, l) {
+			s.wakeLaneWriter(p, l)
+			woke = true
 		}
 	}
 	if blocked && p.mp != nil {

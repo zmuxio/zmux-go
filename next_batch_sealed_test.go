@@ -293,7 +293,7 @@ func TestMessageDriverConsumesRecordBeforeEnd(t *testing.T) {
 		}
 		defer func() { _ = server.conn.Close() }()
 		synctest.Wait()
-		count := client.Stats().RecordsReceived
+		count := client.Diagnostics().RecordsReceived
 		if count == 0 {
 			t.Fatal("client did not receive the peer's parameters")
 		}
@@ -302,7 +302,7 @@ func TestMessageDriverConsumesRecordBeforeEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if got := client.Stats().RecordsReceived; got != count+1 {
+		if got := client.Diagnostics().RecordsReceived; got != count+1 {
 			t.Fatalf("records received = %d, want %d", got, count+1)
 		}
 	})

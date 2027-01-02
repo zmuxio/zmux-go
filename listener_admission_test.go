@@ -91,7 +91,7 @@ func TestAdmissionEveryEntry(t *testing.T) {
 
 // TestAdmissionSource checks the one source of a carrier: PipeHint.Source
 // given to HandlePipe, or the peer, is CarrierInfo.Source, and the
-// per-source limit counts it, whatever the peer.
+// pending limit counts it, whatever the peer.
 func TestAdmissionSource(t *testing.T) {
 	leakcheck.Check(t)
 	infos := make(chan CarrierInfo, 4)
@@ -104,7 +104,7 @@ func TestAdmissionSource(t *testing.T) {
 		}
 		return Decision{Verdict: VerdictClose}
 	}}
-	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Admission: adm, Limits: ListenerLimits{MaxPendingPerSource: 2}})
+	lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Admission: adm, Limits: ListenerLimits{MaxPending: 2}})
 	defer func() { _ = lst.Close() }()
 	ctx := context.Background()
 	src := netip.MustParseAddrPort("203.0.113.7:0")
@@ -116,7 +116,7 @@ func TestAdmissionSource(t *testing.T) {
 	if info.Source != src || info.Peer != netip.MustParseAddrPort("192.0.2.1:1000") {
 		t.Fatalf("source %v, peer %v", info.Source, info.Peer)
 	}
-	// A second carrier consumes the last slot, even with a different peer.
+	// A second carrier of the source takes the last slot, whatever its peer.
 	other := &net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1}
 	x, y := net.Pipe()
 	held := make(chan struct{})
@@ -124,15 +124,16 @@ func TestAdmissionSource(t *testing.T) {
 	if info := <-infos; info.Source != src {
 		t.Fatalf("second carrier source %v", info.Source)
 	}
-	// A third carrier's source is full, so it is refused before admission.
+	// A third carrier's source holds them all, so it is refused before admission.
 	c, d := net.Pipe()
 	if err := lst.HandlePipe(ctx, NetPipe(addrConn{c, other}), PipeHint{Source: netip.MustParseAddrPort("203.0.113.7:9")}); err == nil {
-		t.Fatal("a third carrier of a full source was taken")
+		t.Fatal("a third carrier of the one source was taken")
 	}
 	if _, err := d.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("refused carrier: %v", err)
 	}
-	// Without PipeHint.Source the peer is the source.
+	// Without PipeHint.Source the peer is the source: it holds nothing yet
+	// and displaces a carrier of the one that holds both slots.
 	e, f := net.Pipe()
 	done2 := make(chan struct{})
 	go func() { _ = lst.HandlePipe(ctx, NetPipe(addrConn{e, other}), PipeHint{}); close(done2) }()
@@ -147,21 +148,21 @@ func TestAdmissionSource(t *testing.T) {
 	_ = y.Close()
 	_ = d.Close()
 	_ = f.Close()
-	if st := lst.Stats(); st.Refused != 1 || st.Admission.Closed != 3 {
+	if st := lst.Stats(); st.Refused != 2 || st.Admission.Closed != 2 {
 		t.Fatalf("stats %+v", st)
 	}
 }
 
-// TestAdmissionSlotBeforeHandshake checks that a carrier takes its source
-// slot before its TLS handshake: connections that never finish their
-// handshake hold the source's slots, and further ones from the source are
-// closed without a handshake, while another source is served.
+// TestAdmissionSlotBeforeHandshake checks that a carrier takes its slot
+// before its TLS handshake: connections that never finish their handshake
+// hold every slot, and further ones of their source are closed without a
+// handshake.
 func TestAdmissionSlotBeforeHandshake(t *testing.T) {
 	leakcheck.Check(t)
 	synctest.Test(t, func(t *testing.T) {
 		srvTLS, _ := selfSignedTLS(t)
 		var decided atomic.Int32
-		lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Admission: decideWith(VerdictClose, &decided), Limits: ListenerLimits{MaxPendingPerSource: 2}})
+		lst := mustNewListener(&ListenerConfig{Config: mpConfig(), Admission: decideWith(VerdictClose, &decided), Limits: ListenerLimits{MaxPending: 2}})
 		defer func() { _ = lst.Close() }()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

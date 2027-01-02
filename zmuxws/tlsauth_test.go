@@ -67,7 +67,7 @@ func TestPipeAuthExporter(t *testing.T) {
 		t.Fatal(err)
 	}
 	echo(t, ctx, c, s, 64<<10)
-	if n := len(c.Observation().PipeStats()); n != 2 {
+	if n := len(allPipes(c)); n != 2 {
 		t.Fatalf("%d pipes", n)
 	}
 	closeBoth(c, s)

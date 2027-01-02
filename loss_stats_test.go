@@ -38,12 +38,12 @@ func TestPipeStatsLoss(t *testing.T) {
 		t.Fatalf("echo %q, %v", got, err)
 	}
 	p, _ := e.client.Pipe(0)
-	stats, ok := p.Stats()
-	if !ok {
+	d := p.Diagnostics()
+	if !d.EndedAt.IsZero() {
 		t.Fatal("bootstrap pipe retired")
 	}
-	if stats.BytesLost != 0 || stats.RecordsLost != 0 {
-		t.Fatalf("without loss: %d bytes, %d records lost", stats.BytesLost, stats.RecordsLost)
+	if _, lost := d.BytesUnackedAtFailure.Last(); lost {
+		t.Fatalf("without a failure: %v unacknowledged", d.BytesUnackedAtFailure)
 	}
 	// A failed pipe retires at once here, so its failure figures are
 	// checked in the core (TestStatsBytesLost).

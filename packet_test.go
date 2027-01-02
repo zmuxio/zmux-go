@@ -364,7 +364,7 @@ func TestPacketStreamResumesInterruptedRead(t *testing.T) {
 			t.Fatalf("incomplete capsule returned: %v", err)
 		default:
 		}
-		if got := ss.Stats().BytesRead; got != 6 {
+		if got := ss.Stats().Receive.BytesRead; got != 6 {
 			t.Fatalf("read %d bytes before cancellation, want the six-byte prefix", got)
 		}
 		cancel()

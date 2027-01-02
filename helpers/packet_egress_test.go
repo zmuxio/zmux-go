@@ -81,11 +81,9 @@ func TestSplicePacketsEgressAsymmetric(t *testing.T) {
 		a, b := net.Pipe()
 		client, in := pair(t, a, b, cfg, cfg)
 		a, b = net.Pipe()
-		capped := *cfg
-		capped.Datagram.StreamReceiveBytes = 16
 		peer := *cfg
 		peer.Windows.InitialStreamReceiveWindow, peer.Windows.MaxStreamReceiveWindow = 4096, 4096
-		out, server := pair(t, a, b, &capped, &peer)
+		out, server := pair(t, a, b, cfg, &peer)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 		defer cancel()
 		progress := &progressLog{}
@@ -127,7 +125,6 @@ func TestSplicePacketsEgressAsymmetric(t *testing.T) {
 			}
 		}
 		write(forward, 1, 33) // negotiated bound
-		write(forward, 2, 17) // destination DatagramStreamBytes
 		write(reverse, 3, 9)  // destination record bound
 		write(reverse, 4, 8)
 		read(forward, 4, 8, true)
@@ -166,11 +163,11 @@ func TestSplicePacketsEgressAsymmetric(t *testing.T) {
 		res := <-done
 		ab, ba := res.AtoB, res.BtoA
 		if ab.DatagramsAsCapsules != 1 || ab.DatagramBytes != 10024 || ab.Drops[SpliceDropTooLarge] != 1 ||
-			ab.Drops[SpliceDropQueueFull] != 1 || ab.Drops[SpliceDropNoPath] != 1 || ba.DatagramsAsCapsules != 0 || ba.DatagramBytes != 8 || ba.Drops[SpliceDropTooLarge] != 1 {
+			ab.Drops[SpliceDropQueueFull] != 0 || ab.Drops[SpliceDropNoPath] != 1 || ba.DatagramsAsCapsules != 0 || ba.DatagramBytes != 8 || ba.Drops[SpliceDropTooLarge] != 1 {
 			t.Fatalf("AtoB %+v; BtoA %+v", ab, ba)
 		}
 		stats := ab.Handoffs.Stats()
-		if stats.Accepted != ab.CompleteOutputBytes+4 || stats.PreAdmissionRefunded != 33 {
+		if stats.Accepted != ab.CompleteOutputBytes+4 || stats.PreAdmissionRefunded != 13 {
 			t.Fatalf("handoffs %+v, complete bytes %d", stats, ab.CompleteOutputBytes)
 		}
 		progress.check(t, res)

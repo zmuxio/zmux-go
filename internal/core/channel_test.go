@@ -2,12 +2,22 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
+	"github.com/zmuxio/zmux-go/internal/carrierio"
 	"github.com/zmuxio/zmux-go/internal/wire"
 	"github.com/zmuxio/zmux-go/shaping"
 	"github.com/zmuxio/zmux-go/varint"
 )
+
+// nonNil is p, which the test expects to be there.
+func nonNil[T any](p *T) *T {
+	if p == nil {
+		panic("zmux: the test lost its object")
+	}
+	return p
+}
 
 // testChannel is a carrier datagram channel of a fixed size.
 type testChannel struct {
@@ -264,7 +274,7 @@ func TestHeldStreamDatagrams(t *testing.T) {
 		if st := s.SessionStats(); st.DatagramsReceived != 2 || st.DatagramsReceivedChannel != 2 {
 			t.Fatalf("delivered: %+v", st)
 		}
-		if s.dg.held.Len() != 1 || s.dg.recvSize != uint64(len("other")) {
+		if s.dg.held.Len() != 1 || s.dg.recvSize != recvCharge(1, uint64(len("other"))) {
 			t.Fatalf("held %d, %d bytes", s.dg.held.Len(), s.dg.recvSize)
 		}
 	})
@@ -272,7 +282,7 @@ func TestHeldStreamDatagrams(t *testing.T) {
 		s, _ := channelSession(t, nil, false)
 		f := wire.Frame{Kind: wire.KindDatagram, Type: wire.TypeDatagram,
 			Data: append(varint.AppendVarint(varint.AppendVarint([]byte{0}, peerStream+1), 0), 'r')}
-		if err := s.onDatagram(nil, &f, nil, false); err != nil {
+		if err := s.onDatagram(s.pipes[0], &f, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		st, _ := s.lookupStream(peerStream, true)
@@ -299,7 +309,7 @@ func TestHeldStreamDatagrams(t *testing.T) {
 	})
 	t.Run("byte limit drops the oldest", func(t *testing.T) {
 		s, p := channelSession(t, &testChannel{hasID: true, max: 1200}, true)
-		s.cfg.DgramRecvSize = 2 * 40 // two payloads of 40 bytes
+		s.cfg.DgramRecvSize = recvCharge(2, 2*40) // two payloads of 40 bytes
 		for seq, x := range []string{"1", "2", "3"} {
 			s.ReceiveChannelDatagram(p.id, streamFrame(uint64(seq), peerStream, x+string(make([]byte, 39))), 0)
 		}
@@ -319,8 +329,8 @@ func TestHeldStreamDatagrams(t *testing.T) {
 		for seq := range n {
 			s.ReceiveChannelDatagram(p.id, streamFrame(uint64(seq), peerStream, "x"), 0)
 		}
-		if bound := s.cfg.DgramStreamQ; s.dg.held.Len() > bound {
-			t.Fatalf("%d held, more than %d", s.dg.held.Len(), bound)
+		if bound := int(s.cfg.DgramRecvSize / recvCharge(1, 1)); s.dg.held.Len() != bound {
+			t.Fatalf("%d held, want %d", s.dg.held.Len(), bound)
 		}
 		if st := s.SessionStats(); st.DatagramsDroppedRecv != uint64(n-s.dg.held.Len()) {
 			t.Fatalf("%+v with %d held", st, s.dg.held.Len())
@@ -346,4 +356,75 @@ func TestHeldStreamDatagrams(t *testing.T) {
 			t.Fatalf("channel count above the total: %+v", st)
 		}
 	})
+}
+
+func TestChannelUnreportedLimit(t *testing.T) {
+	s, p := channelSession(t, &testChannel{max: 1200}, true)
+	p.out.lanes[0].info.MaxRecord = wire.RecordFloor
+	u := ChannelUse{Limit: carrierio.UnknownDatagramLimit, Room: 900, HasID: true, ID: 64}
+	s.PollChannel(p.id, u, nil, s.now)
+	maxPayload, _, native, ok := s.DatagramPath(nil, 0)
+	if !ok || native != 900-12 || maxPayload != 65535-10 || s.packetPathMax(p, PacketEgressNative) != 900-3 {
+		t.Fatalf("maximum %d native %d (%t)", maxPayload, native, ok)
+	}
+	strict := DatagramOptions{Carrier: DatagramRequireNative}
+	var large *DatagramTooLargeError
+	if err := s.TrySendDatagram(nil, 0, make([]byte, 1300), strict, s.now); !errors.As(err, &large) || large.Max != 900-12 {
+		t.Fatal(err)
+	}
+	u.Room = 1350
+	s.PollChannel(p.id, u, nil, s.now)
+	if err := s.TrySendDatagram(nil, 0, make([]byte, 1300), strict, s.now); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := s.PollChannel(p.id, u, nil, s.now)
+	if len(out) != 1 || len(out[0].Frame) != 1305 {
+		t.Fatalf("after growth: %d frames", len(out))
+	}
+	s.ChannelDone(out, s.now)
+}
+
+func TestDatagramNewDemandRefreshesBlockedHead(t *testing.T) {
+	s, p := channelSession(t, &testChannel{max: 1400}, true)
+	sig := NewSignal()
+	s.SetChannelSignal(p.id, sig)
+	u := ChannelUse{Limit: 1400} // takes none for the moment
+	s.PollChannel(p.id, u, nil, s.now)
+	for i := range 2 {
+		s.TakeWakes(nil)
+		if err := s.TrySendDatagram(nil, 0, make([]byte, 1250), DatagramOptions{}, s.now); err != nil {
+			t.Fatal(err)
+		}
+		if !sig.queued {
+			t.Fatalf("no refresh on send %d", i+1)
+		}
+		if s.WantsWrite(p.id, 0) {
+			t.Fatal("a full channel selected record")
+		}
+		s.SetNow(s.now.Add(Second))
+	}
+	u.Room = 1350
+	out, _ := s.PollChannel(p.id, u, nil, s.now)
+	s.ChannelDone(out, s.now)
+	if len(out) != 2 {
+		t.Fatalf("after growth: %d frames", len(out))
+	}
+}
+
+// completionShaper plans native units and answers events with callbacks.
+type completionShaper struct {
+	nopShaper
+	prepare func(*shaping.DatagramView, *shaping.DatagramPlan)
+	event   func(*shaping.Event, *shaping.Effects)
+	caps    shaping.Caps
+}
+
+func (sh *completionShaper) Capabilities() shaping.Caps { return sh.caps }
+func (sh *completionShaper) PlanDatagram(v *shaping.DatagramView, p *shaping.DatagramPlan) {
+	sh.prepare(v, p)
+}
+func (sh *completionShaper) OnEvent(e *shaping.Event, r *shaping.Effects) {
+	if sh.event != nil {
+		sh.event(e, r)
+	}
 }

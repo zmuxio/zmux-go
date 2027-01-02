@@ -31,7 +31,7 @@ type outageUndo struct {
 	entry                 *cacheEntry
 	anchor                time.Time
 	priorCooling          cacheCooling
-	priorFaultRetry       time.Time
+	priorFaultAt          time.Time
 	priorRecovery         RecoveryCadence
 	recovery              RecoveryCadence
 	failure, short, late  float64
@@ -99,7 +99,7 @@ func (u *outageUndo) captureCooling(e *cacheEntry) {
 		u.priorCooling = e.cooling
 		u.priorCooling.Short = slices.Clone(e.cooling.Short)
 		u.priorEpisode = e.episode
-		u.priorFaultRetry = e.faultRetry
+		u.priorFaultAt = e.faultAt
 	}
 }
 
@@ -131,7 +131,10 @@ func (j *outageJournal) suspend() {
 }
 
 func (cc *CarrierCache) restoreCoolingLocked(key CarrierCacheKey, e *cacheEntry, u *outageUndo, now time.Time) {
-	e.cooling, e.episode, e.faultRetry = u.priorCooling, u.priorEpisode, u.priorFaultRetry
+	e.cooling, e.episode, e.faultAt = u.priorCooling, u.priorEpisode, u.priorFaultAt
+	if !e.cooling.measuredAt().After(cc.changedAt) {
+		endEarly(&e.cooling.until, &e.cooling.cut, cc.changedAt)
+	}
 	if !e.cooling.committed() {
 		e.health.stop()
 	}
@@ -198,8 +201,11 @@ func (j *outageJournal) retract() {
 		if u.cooled && u.episode != 0 && e.episode == u.episode {
 			cc.restoreCoolingLocked(key, e, u, now)
 		}
-		if u.recovered && e.recovery == u.recovery {
+		if u.recovered && e.recovery.sameRound(u.recovery) {
 			e.recovery = u.priorRecovery
+			if !e.recovery.RetryAt.Add(-e.recovery.Sampled).After(cc.changedAt) {
+				endEarly(&e.recovery.RetryAt, &e.recovery.cut, cc.changedAt)
+			}
 		}
 	}
 	j.keys, j.order = nil, nil

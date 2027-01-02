@@ -16,11 +16,36 @@ import (
 
 func pipeStat(t *testing.T, p *Pipe) PipeStats {
 	t.Helper()
-	st, ok := p.Stats()
-	if !ok {
+	st := p.Stats()
+	if !st.EndedAt.IsZero() {
 		t.Fatal("pipe gone")
 	}
 	return st
+}
+
+func pipeDetails(t *testing.T, p *Pipe) PipeDiagnostics {
+	t.Helper()
+	d := p.Diagnostics()
+	if !d.EndedAt.IsZero() {
+		t.Fatal("pipe gone")
+	}
+	return d
+}
+
+func detailsOf(t *testing.T, c *Conn, id PipeID) PipeDiagnostics {
+	t.Helper()
+	p, ok := c.Pipe(id)
+	if !ok {
+		t.Fatalf("no pipe %d", id)
+	}
+	return pipeDetails(t, p)
+}
+
+func allDetails(c *Conn) (all []PipeDiagnostics) {
+	for _, p := range c.Pipes() {
+		all = append(all, p.Diagnostics())
+	}
+	return all
 }
 
 func TestProbeOptionsValidation(t *testing.T) {
@@ -66,15 +91,15 @@ func TestProbePerPipeInterval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newMemMPEnv(t, mpConfig(), mpConfig())
 		p := e.addPipe(t, PipeOptions{Liveness: Set(PipeLiveness{ProbeInterval: time.Second})})
-		base := pipeStat(t, p).PingsSent
+		base := pipeDetails(t, p).PingsSent
 		synctest.Sleep(3500 * time.Millisecond)
-		if n := pipeStat(t, p).PingsSent - base; n < 2 || n > 5 {
+		if n := pipeDetails(t, p).PingsSent - base; n < 2 || n > 5 {
 			t.Fatalf("%d probes in 3.5 s at a 1 s interval", n)
 		}
 		// Pipe 0 keeps the session's 15 s (its PIPE_PING frames in this busy
 		// session also come from answers and return-pipe liveness).
 		interval := lockedValue(e.client, func() time.Duration {
-			pi, _ := e.client.s.PipeInfo(0)
+			pi, _ := e.client.s.View(e.client.clk.now()).Details(0)
 			return time.Duration(pi.ProbeInterval)
 		})
 		if k := interval; k != 15*time.Second {
@@ -107,7 +132,7 @@ func TestProbesDoNotKeepSessionAlive(t *testing.T) {
 			synctest.Sleep(2500 * time.Millisecond)
 			var pings uint64
 			for _, c := range []*Conn{e.client, e.server} {
-				for _, st := range c.Observation().PipeStats() {
+				for _, st := range allDetails(c) {
 					pings += st.PingsSent
 				}
 			}
@@ -133,7 +158,7 @@ func TestProbesDoNotKeepSessionAlive(t *testing.T) {
 			e := newMemMPEnv(t, cfg(time.Second), cfg(-1))
 			p := e.addPipe(t, PipeOptions{})
 			pings := func() (n uint64) {
-				for _, st := range e.client.Observation().PipeStats() {
+				for _, st := range allDetails(e.client) {
 					n += st.PingsSent
 				}
 				return n
@@ -171,13 +196,13 @@ func TestNextBatchFProbeAnsweredOnSamePair(t *testing.T) {
 		if !ok {
 			t.Fatal("peer has no attached pair")
 		}
-		before, reverse := pipeStat(t, pipe), pipeStat(t, peer)
+		before, reverse := pipeDetails(t, pipe), pipeDetails(t, peer)
 		for range 30 {
 			synctest.Sleep(50 * time.Millisecond)
 			synctest.Wait()
-			after := pipeStat(t, pipe)
+			after := pipeDetails(t, pipe)
 			if after.PingsSent > before.PingsSent {
-				if after.PingsAnswered <= before.PingsAnswered || pipeStat(t, peer).RecordsSent <= reverse.RecordsSent {
+				if after.PingsAnswered <= before.PingsAnswered || pipeDetails(t, peer).RecordsSent <= reverse.RecordsSent {
 					t.Fatal("probe was not answered on its pair")
 				}
 				return
@@ -213,7 +238,7 @@ func TestProbeThroughShaperNotSuspect(t *testing.T) {
 		var plans atomic.Int64
 		mustSetShaper(t, e.client, func(ShapedPipe) shaping.Shaper { return delayCounter{delay: 400 * time.Millisecond, plans: &plans} }, nil)
 		p0, _ := e.client.Pipe(0)
-		base := pipeStat(t, p0).PingsSent
+		base := pipeDetails(t, p0).PingsSent
 		synctest.Sleep(4 * time.Second)
 		synctest.Wait()
 		ctx, cancel := context.WithCancel(t.Context())
@@ -230,7 +255,7 @@ func TestProbeThroughShaperNotSuspect(t *testing.T) {
 				t.Fatalf("event %v on pipe %d under a 400 ms shaping delay", ev.Kind, ev.PipeID)
 			}
 		}
-		n := pipeStat(t, p0).PingsSent - base
+		n := pipeDetails(t, p0).PingsSent - base
 		if n < 2 {
 			t.Fatalf("%d probes in 4 s of virtual time", n)
 		}
@@ -260,7 +285,7 @@ func TestIdleSessionQuietForHalfTheTimeout(t *testing.T) {
 			synctest.Sleep(2 * time.Second) // the exchanges of the join
 			sent := func() (n uint64) {
 				for _, c := range []*Conn{e.client, e.server} {
-					for _, st := range c.Observation().PipeStats() {
+					for _, st := range allDetails(c) {
 						n += st.PingsSent
 					}
 				}

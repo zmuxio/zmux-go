@@ -196,17 +196,6 @@ func (x PipePathQualityReason) String() string {
 	return "PipePathQualityReason(" + strconv.FormatUint(uint64(x), 10) + ")"
 }
 
-// String returns the name of x, or QualitySource(n) for a value without one.
-func (x QualitySource) String() string {
-	switch x {
-	case QualityLocal:
-		return "local"
-	case QualityPeer:
-		return "peer"
-	}
-	return "QualitySource(" + strconv.FormatUint(uint64(x), 10) + ")"
-}
-
 // String returns the name of x, or RejectAction(n) for a value without one.
 func (x RejectAction) String() string {
 	switch x {

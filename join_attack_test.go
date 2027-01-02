@@ -222,7 +222,7 @@ func (e *atkEnv) suspend() {
 	e.t.Helper()
 	_ = e.first.Close()
 	for _, c := range []*Conn{e.c, e.s} {
-		if c.Stats().PipesActive != 0 {
+		if c.Stats().Pipes.Active != 0 {
 			waitTestEvent(e.t, e.ctx, c, "suspension", func(ev Event) bool {
 				return ev.Kind == EventSessionSuspended
 			})
@@ -321,7 +321,7 @@ func (e *atkEnv) capture(mode RecordMode) ([]byte, *Pipe) {
 	}
 	var attempted *Pipe
 	for _, pipe := range e.c.Pipes() {
-		if ps, ok := pipe.Stats(); ok && ps.Local && ps.Outbound == OutboundJoining {
+		if ps := pipe.Stats(); ps.JoinedLocally && ps.Send.State == OutboundJoining {
 			attempted = pipe
 			break
 		}
@@ -519,7 +519,7 @@ func TestJoinThirdParty(t *testing.T) {
 					t.Fatal("plaintext in the Hello")
 				}
 				e.alive(e.c)
-				if at.answer != nil && !errors.Is(err, context.Canceled) && e.c.Stats().JoinFailures == 0 {
+				if at.answer != nil && !errors.Is(err, context.Canceled) && e.c.Diagnostics().Joins.FailuresInARow == 0 {
 					t.Fatalf("join failed with %v and no JoinFailures", err)
 				}
 				if n, _ := st.TryRead(make([]byte, 16)); n != 0 {
@@ -599,14 +599,14 @@ func TestJoinBoundRelayRefused(t *testing.T) {
 	if err := e.ctx.Err(); err != nil {
 		t.Fatalf("waiting for the refused carrier to close: %v", err)
 	}
-	if got := e.s.Stats().JoinAuthFailures; got != 1 {
+	if got := e.s.Diagnostics().Joins.NotAuthentic; got != 1 {
 		t.Fatalf("origin recorded %d join authentication failures, want 1", got)
 	}
 	if _, _, err := join.ParseHelloExact(a.bytes(), join.Stream); err != nil {
 		t.Fatalf("the third party read more than one Hello: %v", err)
 	}
-	if st := e.s.Stats(); st.PipesActive != 0 {
-		t.Fatalf("origin active pipes %d", st.PipesActive)
+	if st := e.s.Stats(); st.Pipes.Active != 0 {
+		t.Fatalf("origin active pipes %d", st.Pipes.Active)
 	}
 	e.rejoinDelivers(RecordBound, secret)
 	runtime.KeepAlive(st)
@@ -670,7 +670,7 @@ func TestJoinSealedRelay(t *testing.T) {
 	if _, err := out.Write(append([]byte{0, 40}, make([]byte, 40)...)); err != nil {
 		t.Fatal(err)
 	}
-	for ps, ok := sp.Stats(); ok && ps.Inbound == InboundOpen; ps, ok = sp.Stats() {
+	for sp.Stats().Receive.State == InboundOpen {
 		waitTestEvent(t, e.ctx, e.s, "end of the injected record's pipe", func(ev Event) bool {
 			return ev.PipeID == sp.ID() || ev.Kind == EventPipesRetired
 		})
@@ -834,7 +834,7 @@ func TestSessionCryptoTamperFailsJoins(t *testing.T) {
 	// The joiner hears nothing from an acceptor that failed the Hello: it
 	// is given up once the failure is counted.
 	waitTestEvent(t, ctx, s, "join authentication failure", func(ev Event) bool { return ev.Kind == EventJoinAuthFailed })
-	if n := s.Stats().JoinAuthFailures; n != 1 {
+	if n := s.Diagnostics().Joins.NotAuthentic; n != 1 {
 		t.Fatalf("%d authentication failures, want 1", n)
 	}
 	cancel()
@@ -857,13 +857,13 @@ func TestReplayMovesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitTestAttachment(t, e.ctx, p, e.s)
-			before := e.s.Observation().PipeStats()
-			added := e.s.Stats().PipesAdded
+			before := allPipes(e.s)
+			added := e.s.Stats().Pipes.Added
 			// A joiner that gave up abandons its ID over the live pipe: its Hello is dropped.
 			hello, attempted := e.capture(mode)
-			waitTestSignal(t, attempted.Done(), "abandoned pipe retirement")
-			if _, replied := e.offer(hello); replied || e.s.Stats().JoinReplays != 1 {
-				t.Fatalf("abandoned Hello: replied=%v, replays=%d", replied, e.s.Stats().JoinReplays)
+			waitPipeRetirement(t, attempted)
+			if _, replied := e.offer(hello); replied || e.s.Diagnostics().Joins.Replayed != 1 {
+				t.Fatalf("abandoned Hello: replied=%v, replays=%d", replied, e.s.Diagnostics().Joins.Replayed)
 			}
 			// A Hello not seen yet gets a Reply, with no attachment state.
 			fresh, _ := e.forge(20, join.Mode(mode), nil, nil)
@@ -877,12 +877,12 @@ func TestReplayMovesNothing(t *testing.T) {
 			if _, err := io.Copy(io.Discard, nc); err != nil {
 				t.Fatal(err)
 			}
-			after := e.s.Observation().PipeStats()
-			if len(after) != len(before) || e.s.Stats().PipesAdded != added {
+			after := allPipes(e.s)
+			if len(after) != len(before) || e.s.Stats().Pipes.Added != added {
 				t.Fatalf("pipes %d -> %d", len(before), len(after))
 			}
 			for i := range after {
-				if after[i].PipeID != before[i].PipeID || after[i].FailureCount != 0 {
+				if after[i].PipeID != before[i].PipeID || after[i].Failure != nil {
 					t.Fatalf("a replay changed pipe %+v", after[i])
 				}
 			}
@@ -901,12 +901,12 @@ func TestReplayMovesNothing(t *testing.T) {
 			if _, err := st.Write(make([]byte, 512)); err != nil {
 				t.Fatal(err)
 			}
-			added := e.s.Stats().PipesAdded
+			added := e.s.Stats().Pipes.Added
 			hello, _ := e.capture(mode)
 			if _, replied := e.offer(hello); !replied {
 				t.Fatal("no Reply")
 			}
-			if s := e.s.Stats(); s.PipesActive != 0 || s.PipesAdded != added {
+			if s := e.s.Stats(); s.Pipes.Active != 0 || s.Pipes.Added != added {
 				t.Fatalf("a replay ended the suspension: %+v", s)
 			}
 			p, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(e.addr)), PipeOptions{RecordMode: Set(mode)})
@@ -914,7 +914,7 @@ func TestReplayMovesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitTestAttachment(t, e.ctx, p, e.s)
-			if n := e.s.Stats().PipesActive; n != 1 {
+			if n := e.s.Stats().Pipes.Active; n != 1 {
 				t.Fatalf("%d active pipes after resumption, want 1", n)
 			}
 			runtime.KeepAlive(st)
@@ -941,7 +941,7 @@ func TestReplayBoundOtherCarrierFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitTestEvent(t, e.ctx, e.s, "join authentication failure", func(ev Event) bool { return ev.Kind == EventJoinAuthFailed })
-	if n := e.s.Stats().JoinAuthFailures; n != 1 {
+	if n := e.s.Diagnostics().Joins.NotAuthentic; n != 1 {
 		t.Fatalf("%d authentication failures, want 1", n)
 	}
 	// Only the listener's parameters (SPEC.md Section 13.2 rule 7), then the end.
@@ -989,7 +989,7 @@ func TestReplayTakesPipeID(t *testing.T) {
 	if _, err := e.c.AddPipe(e.ctx, NetPipe(e.dial(addr)), PipeOptions{}); err == nil {
 		t.Fatal("the original joined after its copy")
 	}
-	if n := e.s.Stats().JoinReplays; n != 1 {
+	if n := e.s.Diagnostics().Joins.Replayed; n != 1 {
 		t.Fatalf("JoinReplays %d", n)
 	}
 	e.alive(e.c)
@@ -1003,7 +1003,7 @@ func TestReplayTakesPipeID(t *testing.T) {
 func TestReplayFirstBatchDeduplicated(t *testing.T) {
 	t.Parallel()
 	e := newAtkEnv(t, atkOpts{})
-	before := e.s.Stats().StreamsOpenedRemote
+	before := e.s.Stats().Streams.OpenedByPeer
 	st, err := e.c.OpenBi(e.ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -1040,7 +1040,7 @@ func TestReplayFirstBatchDeduplicated(t *testing.T) {
 	if _, err := io.ReadFull(ss, tail); err != nil || string(tail) != "TAIL" {
 		t.Fatalf("after the batch: %q, %v", tail, err)
 	}
-	if opened := e.s.Stats().StreamsOpenedRemote - before; opened != 1 {
+	if opened := e.s.Stats().Streams.OpenedByPeer - before; opened != 1 {
 		t.Fatalf("first batch opened %d streams, want 1", opened)
 	}
 	runtime.KeepAlive(st)
@@ -1076,8 +1076,8 @@ func TestJoiningHasNoLiveness(t *testing.T) {
 		synctest.Wait() // Hello cannot be handed off until the peer reads.
 		synctest.Sleep(1500 * time.Millisecond)
 		synctest.Wait()
-		for _, ps := range e.client.Observation().PipeStats() {
-			if ps.PipeID != 0 && (ps.SuspectCount != 0 || ps.FailureCount != 0 || ps.Outbound == OutboundSuspect) {
+		for _, ps := range allPipes(e.client) {
+			if ps.PipeID != 0 && (!detailsOf(t, e.client, ps.PipeID).LastSuspectAt.IsZero() || ps.Failure != nil || ps.Send.State == OutboundSuspect) {
 				t.Fatalf("a JOINING pipe has liveness: %+v", ps)
 			}
 		}
@@ -1091,8 +1091,8 @@ func TestJoiningHasNoLiveness(t *testing.T) {
 		if r.err != nil {
 			t.Fatalf("the join: %v", r.err)
 		}
-		ps, ok := r.p.Stats()
-		if !ok || ps.Outbound != OutboundActive || ps.FailureCount != 0 || ps.SuspectCount != 0 {
+		ps := r.p.Stats()
+		if ps.Send.State != OutboundActive || ps.Failure != nil || !r.p.Diagnostics().LastSuspectAt.IsZero() {
 			t.Fatalf("a newly active pipe has a failure from before: %+v", ps)
 		}
 		runtime.KeepAlive(st)
@@ -1203,12 +1203,12 @@ func TestFirstBatchDroppedFrameCounted(t *testing.T) {
 		append(wire.AppendStreamHeader(nil, 8, 1<<60, 1, false, true), 'x'), // beyond flow control
 		{0xff}, // undecodable
 	} {
-		before := e.s.Stats().JoinBatchDropped
+		before := e.s.Diagnostics().Joins.FramesDropped
 		hello, _ := e.forge(uint64(20+2*i), join.Sealed, nil, batch)
 		if _, replied := e.offer(hello); !replied {
 			t.Fatalf("batch %d: no Reply", i)
 		}
-		if n := e.s.Stats().JoinBatchDropped; n == before {
+		if n := e.s.Diagnostics().Joins.FramesDropped; n == before {
 			t.Fatalf("batch %d: not counted", i)
 		}
 		e.alive(e.s)
@@ -1253,7 +1253,7 @@ func TestFirstBatchResetFinalSize(t *testing.T) {
 // ---- Unconfirmed carriers and the cap ----
 
 // A new authenticated Hello evicts the oldest Unconfirmed carrier and is never refused
-// for lack of room; a real join still passes. Config.Multipath.PendingPeerJoins sets the cap (zero: 4).
+// for lack of room; a real join still passes. Config.Multipath.PendingPeerJoins sets the cap (zero: the attachments the policy allows).
 func TestUnconfirmedEviction(t *testing.T) {
 	for _, limit := range []int{0, 2} {
 		t.Run(strconv.Itoa(limit), func(t *testing.T) {
@@ -1272,7 +1272,7 @@ func testUnconfirmedEviction(t *testing.T, limit int) {
 	peer := &atkEnv{t: t, c: e.client}
 	want := limit
 	if want == 0 {
-		want = 4
+		want = 4 + core.DefaultJoinHeadroom
 	}
 	joins := make([]chan error, want+2)
 	for i := range joins {
@@ -1320,7 +1320,7 @@ func testUnconfirmedEviction(t *testing.T, limit int) {
 			}
 		}
 	}
-	view, err := e.server.Membership().Capacity()
+	view, err := capacityOf(e.server)
 	if err != nil || view.PendingPeerJoins != want {
 		t.Fatalf("pending Joins: %+v, %v", view, err)
 	}
@@ -1361,7 +1361,7 @@ func TestCapCheckedAtConfirmed(t *testing.T) {
 				t.Fatalf("a prediction refused: %v", err)
 			}
 		}
-		before, err := e.server.Membership().Capacity()
+		before, err := capacityOf(e.server)
 		if err != nil || before.PeerAttachments != 2 || before.PendingPeerJoins != 2 {
 			t.Fatalf("before confirmation: %+v, %v", before, err)
 		}
@@ -1372,7 +1372,7 @@ func TestCapCheckedAtConfirmed(t *testing.T) {
 				confirmed++
 			}
 		}
-		after, err := e.server.Membership().Capacity()
+		after, err := capacityOf(e.server)
 		if err != nil || confirmed != 1 || after.PeerAttachments != 3 || after.PendingPeerJoins != 0 {
 			t.Fatalf("after confirmation, confirmed %d: %+v, %v", confirmed, after, err)
 		}
@@ -1412,7 +1412,7 @@ func TestDeclareEndToEndGates(t *testing.T) {
 	// A join held for keys updates the counter without publishing a session event.
 	poll := time.NewTicker(time.Millisecond)
 	defer poll.Stop()
-	for e.s.Stats().JoinPending == 0 {
+	for e.s.Diagnostics().Joins.WaitedForKeys == 0 {
 		select {
 		case err := <-result:
 			t.Fatalf("join ended before the peer held it: %v", err)
@@ -1431,10 +1431,10 @@ func TestDeclareEndToEndGates(t *testing.T) {
 	if err := <-result; err == nil {
 		t.Fatal("the peer has not declared: a join passed")
 	}
-	if e.s.Stats().JoinPending == 0 {
+	if e.s.Diagnostics().Joins.WaitedForKeys == 0 {
 		t.Fatal("the held join is not counted")
 	}
-	if n := e.s.Stats().JoinAuthFailures; n != 0 {
+	if n := e.s.Diagnostics().Joins.NotAuthentic; n != 0 {
 		t.Fatalf("a held join counted as %d auth failures", n)
 	}
 	e.s.Security().DeclareEndToEnd()
@@ -1454,7 +1454,7 @@ func TestWeakestRecordModeUnmanaged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := p.Stats(); st.RecordMode != RecordSealed {
+	if st := p.Stats(); st.RecordMode != RecordSealed {
 		t.Fatalf("joined pipe %v", st.RecordMode)
 	}
 	waitTestAttachment(t, e.ctx, p, e.s)
@@ -1513,7 +1513,7 @@ func TestWeakestRecordModeSecure(t *testing.T) {
 	if err := p.Abort(); err != nil {
 		t.Fatal(err)
 	}
-	waitTestSignal(t, p.Done(), "Trusted retirement")
+	waitPipeRetirement(t, p)
 	if m := c.Info().WeakestRecordMode; m != RecordSealed {
 		t.Fatalf("after Trusted retirement: %v", m)
 	}
@@ -1731,8 +1731,8 @@ func TestSealedRefusesLanes(t *testing.T) {
 	if n := opens.Load(); n != 0 {
 		t.Fatalf("a Sealed pipe opened %d lanes", n)
 	}
-	if st, _ := p.Stats(); st.LanesOut > 1 {
-		t.Fatalf("lanes %d", st.LanesOut)
+	if lanes := p.Lanes(); len(lanes.Send) != 1 {
+		t.Fatalf("lanes %+v", lanes)
 	}
 }
 
@@ -1882,7 +1882,7 @@ func TestSealedEndAtRecordBoundaryIsAFailure(t *testing.T) {
 	case <-e.ctx.Done():
 		t.Fatal("the stream's data did not all arrive")
 	}
-	if n := e.c.Stats().BytesReinjected; n == 0 {
+	if n := e.c.Diagnostics().BytesReinjected; n == 0 {
 		t.Fatal("no data reinjected after the pipe failed")
 	}
 	e.alive(e.s)
@@ -1911,7 +1911,7 @@ func TestBoundHelloWithoutBinding(t *testing.T) {
 	case <-e.ctx.Done():
 		t.Fatal(e.ctx.Err())
 	}
-	if n := e.s.Stats().JoinAuthFailures; n != 1 {
+	if n := e.s.Diagnostics().Joins.NotAuthentic; n != 1 {
 		t.Fatalf("join authentication failures: %d", n)
 	}
 	e.alive(e.s)
@@ -1961,7 +1961,7 @@ func TestJoinUnknownSuiteRejects(t *testing.T) {
 			case <-e.ctx.Done():
 				t.Fatal("no OnReject")
 			}
-			if n := e.s.Stats().JoinAuthFailures; n != 0 {
+			if n := e.s.Diagnostics().Joins.NotAuthentic; n != 0 {
 				t.Fatalf("join authentication failures: %d", n)
 			}
 			e.alive(e.s)
@@ -1969,7 +1969,7 @@ func TestJoinUnknownSuiteRejects(t *testing.T) {
 	}
 }
 
-// A carrier beyond the pending limit of its source, the first check of an
+// A carrier beyond the pending limit, the first check of an
 // accepted carrier, goes to the reject policy as pending_limit, then is
 // closed at once: without a slot it cannot be stalled.
 func TestPendingLimitRejects(t *testing.T) {
@@ -1984,7 +1984,7 @@ func TestPendingLimitRejects(t *testing.T) {
 				got := make(chan RejectInfo, 4)
 				cfg := atkConfig()
 				cfg.Runtime.ClockDomain = NewClockDomain(timeshim.Real)
-				lst := mustNewListener(&ListenerConfig{Config: cfg, Limits: ListenerLimits{MaxPendingPerSource: 2, FirstRecordTimeout: 30 * time.Second},
+				lst := mustNewListener(&ListenerConfig{Config: cfg, Limits: ListenerLimits{MaxPending: 2, FirstRecordTimeout: 30 * time.Second},
 					OnReject: func(i RejectInfo) RejectAction { got <- i; return x.act }})
 				defer func() { _ = lst.Close() }()
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1996,7 +1996,7 @@ func TestPendingLimitRejects(t *testing.T) {
 						_ = a.Close()
 					}
 				}()
-				for range 2 { // they hold the source's slots without a first record
+				for range 2 { // they hold the slots without a first record
 					a, b := net.Pipe()
 					held = append(held, a)
 					go func() { _ = lst.HandlePipe(ctx, NetPipe(b), PipeHint{Source: src}) }()

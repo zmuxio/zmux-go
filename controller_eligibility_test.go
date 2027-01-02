@@ -20,19 +20,11 @@ func eligibilitySendReference(t *testing.T, c *Conn, validFor time.Duration) Qua
 		c.s.SetNow(now)
 		c.s.PublishDeliveryForTest(0, core.MeasureDelivery(now.Add(-core.Millisecond), now, 10), now.Add(core.Duration(validFor)))
 	})
-	v, err := c.Membership().Capacity()
-	if err != nil {
-		t.Fatal(err)
+	ref, ok := pipeStatsOf(t, c, 0).Send.Throughput.Reference()
+	if !ok {
+		t.Fatal("bootstrap has no send delivery evidence")
 	}
-	for _, m := range v.Members {
-		for _, path := range m.Paths {
-			if path.Pipe == 0 && path.Send != nil && path.Send.Delivery != nil {
-				return path.Send.Delivery.Reference
-			}
-		}
-	}
-	t.Fatal("bootstrap has no send delivery evidence")
-	return QualityReference{}
+	return ref
 }
 
 func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
@@ -44,7 +36,7 @@ func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		started := make(chan OpenRequest, 1)
 		candidate := recoveryTestCandidate("bound", "bound", Both)
 		candidate.Opener = func(ctx context.Context, r OpenRequest) ([]PipeIO, error) {
@@ -74,6 +66,12 @@ func TestCandidateEligibilityLifecycleAndExpiry(t *testing.T) {
 		wrong := degraded
 		wrong.Direction = Receive
 		set(2, 2, ErrStaleDecision, wrong)
+		// The error names the one reference that is at fault.
+		wrong.State = EligibilityHealthy
+		err = sc.SetCandidateEligibility(EligibilityUpdate{Generation: 2, Sequence: 2, Qualifications: []CandidateQualification{degraded, wrong}})
+		if stale, ok := errors.AsType[*StaleReferenceError](err); !ok || stale.Reference != ref || stale.Field != "Qualifications[1].Reference" {
+			t.Fatalf("stale reference: %v", err)
+		}
 		set(2, 2, nil, degraded) // the failed update did not consume the sequence
 
 		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{
@@ -131,7 +129,7 @@ func TestCandidateEligibilityDirectionalSelectionAndFence(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		a, b := recoveryTestCandidate("a", "a", Both), recoveryTestCandidate("b", "b", Both)
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain})
 		for range 3 {
@@ -207,7 +205,7 @@ func TestCandidateEligibilityDirectionalSelectionAndFence(t *testing.T) {
 		if err := sc.SetCandidateEligibility(update); err != nil {
 			t.Fatal(err)
 		}
-		c.peek(func() { err = sc.checkOpenerStart(0, a, work, false) })
+		c.peek(func() { _, err = sc.checkOpenerStart(0, a, work, clk.Now().Add(time.Minute), func() {}) })
 		if !errors.Is(err, errReplan) {
 			t.Fatalf("reservation survived a qualification update: %v", err)
 		}
@@ -233,7 +231,7 @@ func TestCandidateEligibilityRetryAfterRetirement(t *testing.T) {
 				env := newMemMPEnv(t, cfg, server)
 				cleanupFakeMPEnv(t, env, clk)
 				c := env.client
-				c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+				c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 				spare := env.addPipe(t, PipeOptions{})
 				started := make(chan OpenRequest, 1)
 				candidate := recoveryTestCandidate("bound", "bound", Both)
@@ -270,7 +268,7 @@ func TestCandidateEligibilityRetryAfterRetirement(t *testing.T) {
 					t.Fatal(err)
 				}
 				advanceClock(clk, 3*time.Second)
-				if stats, ok := bootstrap.Stats(); ok {
+				if stats := bootstrap.Stats(); stats.EndedAt.IsZero() {
 					t.Fatalf("bootstrap still has attachment state after retirement: %+v", stats)
 				}
 				if !clk.Now().Before(ref.until) {
@@ -337,7 +335,7 @@ func TestCandidateEligibilityExpiryCreatesNoDemand(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		env.addPipe(t, PipeOptions{})
 		started := make(chan OpenRequest, 1)
 		candidate := recoveryTestCandidate("old", "old", Both)
@@ -409,7 +407,7 @@ func TestCandidateEligibilityRetryInvalidation(t *testing.T) {
 				env := newMemMPEnv(t, cfg, server)
 				cleanupFakeMPEnv(t, env, clk)
 				c := env.client
-				c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+				c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 				candidate := recoveryTestCandidate("bound", "bound", Both)
 				opts := ControllerOptions{Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate}}
 				ctl := newRecoveryTestController(t, opts)
@@ -452,7 +450,7 @@ func TestCandidateEligibilityRetryInvalidation(t *testing.T) {
 						t.Fatal(err)
 					}
 				case "policy", "authorization":
-					v, err := c.Membership().Capacity()
+					v, err := capacityOf(c)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -498,7 +496,7 @@ func TestCandidateEligibilityRanksWithinStageAndTier(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		a := recoveryTestCandidate("a", "a", Both)
 		worse := recoveryTestCandidate("worse", "worse", Both)
 		worse.Tier = 1
@@ -552,7 +550,7 @@ func TestCandidateDegradationGatesBeforePeerRetry(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		candidate := recoveryTestCandidate("bound", "bound", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{candidate},
@@ -605,7 +603,7 @@ func TestOpenerFenceGateOrder(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		a := recoveryTestCandidate("a", "a", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a},
@@ -628,12 +626,12 @@ func TestOpenerFenceGateOrder(t *testing.T) {
 		if err := sc.SetDialAfter(a.ID, clk.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		c.peek(func() { err = sc.checkOpenerStart(0, a, work, false) })
+		c.peek(func() { _, err = sc.checkOpenerStart(0, a, work, clk.Now().Add(time.Minute), func() {}) })
 		if controllerReason(err) != BlockCooling {
 			t.Fatalf("fence: %v (%v), want cooling", controllerReason(err), err)
 		}
 		ctl.cache.mu.Lock()
-		started := ctl.cache.m[key].started
+		started := !work.key.attempt.began.IsZero()
 		ctl.cache.mu.Unlock()
 		if started {
 			t.Fatal("a refused fence marked the key started")
@@ -653,10 +651,12 @@ func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 		env := newMemMPEnv(t, cfg, server)
 		cleanupFakeMPEnv(t, env, clk)
 		c := env.client
-		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		c.locked(func() { c.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		a := recoveryTestCandidate("a", "a", Both)
 		ctl := newRecoveryTestController(t, ControllerOptions{
 			Domain: t.Name(), ClockDomain: cfg.Runtime.ClockDomain, Candidates: []Candidate{a},
+			// The cooldown outlasts the attempt's time.
+			Cache: testCarrierCache(t, CarrierCacheOptions{ClockDomain: cfg.Runtime.ClockDomain, Backoff: Backoff{Min: time.Minute}}),
 		})
 		sc, err := ctl.Manage(c, SessionTarget{}, ManageOptions{Claims: []MemberClaim{{Candidate: a.ID, Pipes: []PipeID{0}}}})
 		if err != nil {
@@ -669,7 +669,7 @@ func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 			t.Fatalf("pick: %v", err)
 		}
 		defer func() { work.releaseKey(); work.releaseWork(); work.releaseCleanup() }()
-		v, err := c.Membership().Capacity()
+		v, err := capacityOf(c)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -684,8 +684,8 @@ func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 			if conn != c {
 				return
 			}
-			// Held at opener entry: no verdict runs, the key starts
-			// cooling and the clock passes the attempt's deadline.
+			// Held at opener entry: no verdict runs, the clock passes the
+			// attempt's deadline and the key starts cooling.
 			var deadline time.Time
 			c.locked(func() {
 				at := tx.attempts[0]
@@ -693,17 +693,20 @@ func TestOpenerEntryChecksDeadlineAfterKeyGates(t *testing.T) {
 				tx.deadlineTimer.Stop()
 				deadline = at.deadlineAt()
 			})
+			// The failure comes last, so that its cooldown outlasts the wait.
+			clk.AdvanceTo(deadline.Add(time.Second))
 			if err := ctl.cache.applyFeedback(key, CacheFailed, CarrierObservation{}, cacheFeedback{}); err != nil {
 				t.Error(err)
 			}
-			clk.AdvanceTo(deadline.Add(time.Second))
 		}
 		testHookOpenerEntry.Store(&hook)
 		defer testHookOpenerEntry.Store(nil)
 		_, err = tx.startMember(0, func(context.Context, OpenRequest) ([]PipeIO, error) {
 			t.Error("the opener started")
 			return nil, errors.New("unexpected")
-		}, func(expired bool) error { return sc.checkOpenerStart(0, a, work, expired) }, work)
+		}, func(deadline time.Time, stop func()) (time.Time, error) {
+			return sc.checkOpenerStart(0, a, work, deadline, stop)
+		}, work)
 		if controllerReason(err) != BlockCooling {
 			t.Fatalf("opener entry: %v (%v), want cooling", controllerReason(err), err)
 		}

@@ -283,10 +283,10 @@ func spreadCheck(t *testing.T, ctx context.Context, c *Conn) {
 	t.Helper()
 	// Attachment and probation change the pipe's health and wake NextEvent.
 	for {
-		ps := c.Observation().PipeStats()
+		ps := allPipes(c)
 		ready := len(ps) >= 2
 		for _, p := range ps {
-			ready = ready && p.Eligible
+			ready = ready && p.Send.AcceptsNewData
 		}
 		if ready {
 			break
@@ -304,21 +304,21 @@ func spreadCheck(t *testing.T, ctx context.Context, c *Conn) {
 		}
 	}()
 	before := map[PipeID]uint64{}
-	for _, p := range c.Observation().PipeStats() {
-		before[p.PipeID] = p.BytesSent
+	for _, p := range allPipes(c) {
+		before[p.PipeID] = p.Send.BytesSent
 	}
 	msg := make([]byte, 16<<20)
 	_, _ = rand.Read(msg)
 	if r := command(t, ctx, c, "echo", msg); r != string(msg) {
 		t.Fatal("multipath echo mismatch")
 	}
-	ps := c.Observation().PipeStats()
+	ps := allPipes(c)
 	if len(ps) < 2 || len(ps) != len(before) {
 		t.Fatalf("pipes changed during echo: before %v, after %+v", before, ps)
 	}
 	for _, p := range ps {
 		prior, ok := before[p.PipeID]
-		if !ok || p.BytesSent < prior || p.BytesSent-prior < interopSpreadTurn {
+		if !ok || p.Send.BytesSent < prior || p.Send.BytesSent-prior < interopSpreadTurn {
 			t.Fatalf("pipe %d did not carry a full turn: before %v, after %+v", p.PipeID, before, ps)
 		}
 	}

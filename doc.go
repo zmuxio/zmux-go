@@ -8,8 +8,8 @@
 //
 // Conn owns I/O and session lifetime. Membership, Tuning, Observation,
 // Security and Shaping return views of the same session. For example,
-// c.Observation().PipeStats() samples the pipes and c.Membership().Capacity()
-// reports coverage with the channel for the next change.
+// c.Membership().SessionPolicy() reads the limits that SetSessionPolicy
+// changes.
 // The adapter package defines optional carrier interfaces. The helpers
 // package relays streams between sessions.
 //
@@ -109,8 +109,20 @@
 // space. A successful send cannot tell you whether the peer read the sample.
 // QUIC and WebTransport can carry fitting samples on a native datagram
 // channel. Larger samples and ordinary HTTP/3 requests use records, where
-// retransmission can delay subsequent samples. SessionStats counts native
-// channel traffic separately in DatagramsSentChannel and DatagramsReceivedChannel.
+// retransmission can delay subsequent samples. SessionDiagnostics.Datagrams
+// counts native channel traffic separately.
+//
+// # State
+//
+// Conn.Snapshot reads the whole session at one moment: totals, coverage, every
+// pipe and the connections under them. Conn.Stats, Pipe.Stats, Stream.Stats and
+// Pipe.Lanes read one of them; Conn.Diagnostics and
+// Pipe.Diagnostics have the details behind it. They only read, at any time
+// and as often as you like. What is measured is a Reading, which has no value
+// until there is a measurement. EventPipeQualityChanged tells when to look
+// again. Conn.NetworkChanged and Pipe.NetworkChanged drop what was measured on
+// a network that the system has left. Once a session or a pipe has ended, its
+// snapshots keep the last values and have EndedAt set.
 //
 // # Events
 //
@@ -118,8 +130,8 @@
 // Conn.NextEvent, or received with a Config.Hooks.Tracer; both are optional. The
 // NextEvent queue holds at most one unread event per key (a pipe's state, a
 // tier, a kind of session event) and never drops one; a Tracer sees every
-// occurrence on a backlog of 256 events per session and is told how many it
-// lost. The current state is always available from Conn.Observation().PipeStats and
+// occurrence on a backlog (Tracer.Backlog) and is told how many it
+// lost. The current state is always available from Conn.Snapshot and
 // Conn.Info.
 //
 // # Errors
@@ -147,7 +159,7 @@
 // error codes (StreamCancelled).
 //
 // Rates are integer (uint64) bytes per second throughout (PickPipe.Rate,
-// PipeStats.DeliveryRate, Event.DeliveryRate, CapacityFloor.Rate); memory
+// PipeSend.Capacity, Event.Capacity, CapacityFloor.Rate); memory
 // budgets and usage, and byte sizes and limits, are int64 bytes.
 //
 // # Configuration

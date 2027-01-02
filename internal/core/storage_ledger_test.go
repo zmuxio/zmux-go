@@ -112,12 +112,12 @@ func TestBudgetObservationLifetimes(t *testing.T) {
 	if len(a.pingEnds) != 1 || a.combinedPings != 1 {
 		t.Fatal("overlapping renewal used last byte")
 	}
-	p.out.snd.cum = 1
+	p.out.lanes[0].acked = 1
 	s.pingsAcked(p)
 	if a.pingsAnswered != 1 || b.Used() != 0 {
 		t.Fatal("early group evidence")
 	}
-	p.out.snd.cum = 2
+	p.out.lanes[0].acked = 2
 	s.pingsAcked(p)
 	if a.pingsAnswered != 2 {
 		t.Fatal("group never settled")
@@ -129,8 +129,8 @@ func TestBudgetObservationLifetimes(t *testing.T) {
 	b.SetLimit(1 << 20)
 	s.recordPing(a, 3)
 	p.out.snd.sentDeliveryRecords(s, 0, records)
-	p.out.snd.re.recordRate(s, 1e8, false, true, 0, 0, nil)
-	if b.Used() != 8+p.out.snd.deliverySpace.price(1)+uint64(unsafe.Sizeof(rateSmp{})) {
+	p.path().setRate(s.now, 1e8, true)
+	if b.Used() != 8+p.out.snd.deliverySpace.price(1) || !p.path().re.measured {
 		t.Fatal("rate charge", b.Used())
 	}
 	s.releaseAckStorage(p)

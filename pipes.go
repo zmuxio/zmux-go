@@ -4,15 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"time"
 
 	"github.com/djylb/timeshim"
-	"github.com/zmuxio/zmux-go/internal/carrierstats"
 	"github.com/zmuxio/zmux-go/internal/core"
 	"github.com/zmuxio/zmux-go/internal/join"
-	"github.com/zmuxio/zmux-go/shaping"
 )
 
 // PipeOptions are the options of an attachment. The zero value is a
@@ -34,10 +31,9 @@ type PipeOptions struct {
 	// the session's (Config.Scheduling.Liveness). Default: the session's.
 	Liveness Change[PipeLiveness]
 	// QualityBand is the pipe's own quality band for EventPipeQualityChanged
-	// (its outbound direction). Default: the session's (Conn.Observation().SetQualityBand).
-	// Set(QualityBand{}) turns the pipe's reports off whatever the
-	// session's band is (the zero band is both halves off). A receive-only
-	// pipe has none: setting it is an ErrInvalidConfig error.
+	// Default: the session's (Conn.Observation().SetQualityBand).
+	// Set(QualityBand{}) reports every new measurement whatever the
+	// session's band is.
 	QualityBand Change[QualityBand]
 	// SendPriority is the tier of the local outbound direction (lower is
 	// preferred). Default: the peer's request, else tier 0.
@@ -99,9 +95,6 @@ func (o *PipeOptions) join(dir Direction) (core.JoinOptions, error) {
 		return j, err
 	}
 	if _, ok := o.QualityBand.get(); ok {
-		if dir == DirectionReceiveOnly {
-			return j, fmt.Errorf("%w: QualityBand on a receive-only pipe", ErrInvalidConfig)
-		}
 		if _, err = o.QualityBand.v.core(); err != nil {
 			return j, err
 		}
@@ -287,7 +280,7 @@ func (c *Conn) addPipeCall(ctx context.Context, p PipeIO, o PipeOptions, out *jo
 	if b, ok := o.QualityBand.get(); ok {
 		cb, _ := b.core() // checked by join
 		c.locked(func() {
-			_ = c.s.SetQualityBand(int64(pp.id), &cb) // join refused it on a receive-only pipe
+			_ = c.s.SetQualityBand(pp.id, &cb) // the pipe may have ended by now
 		})
 	}
 	if err := hostCall(c.cfg.Logger, "join handshake", func() error { return c.joinCarrier(ctx, pd, p, dir) }); err != nil {
@@ -374,7 +367,7 @@ func (p *Pipe) WaitHeld(ctx context.Context) error {
 }
 
 func (c *Conn) addPipe(p PipeIO, o PipeOptions, j core.JoinOptions, out *joinOutcome) (*Pipe, *pipeDrv, error) {
-	a, err := c.preparePipe(0, p, p, multiLowWater)
+	a, err := c.preparePipe(0, p, p, c.joinLowWater())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -492,9 +485,8 @@ func Clear[T any]() Change[T] { return Change[T]{state: 2} }
 //     follows the session's. A pipe already suspect keeps the SuspectFloor
 //     and DeadTimeout it turned suspect under.
 //   - QualityBand: set replaces the pipe's own band, the zero band
-//     turning the pipe's reports off; clear follows the session's
-//     (Conn.Observation().SetQualityBand). Nothing is sent. A pipe without an
-//     outbound direction refuses either with ErrInvalidConfig.
+//     reporting every new measurement; clear follows the session's
+//     (Conn.Observation().SetQualityBand). Nothing is sent.
 //
 // The fields fixed when the pipe is added (Direction, RecordMode, KeyGroup,
 // Label, FateGroup, ReturnOnReply) are not in PipeUpdate.
@@ -605,16 +597,6 @@ func (p *Pipe) Update(u PipeUpdate) error {
 		u.Weight.state|u.Probation.state|u.Liveness.state|u.Hold.state != 0
 	c := p.c
 	return lockedError(c, func() error {
-		if u.QualityBand.state != 0 {
-			// Checked before anything applies: a band needs an outbound direction.
-			hasOut, ok := c.s.PipeHasOut(p.id)
-			if !ok {
-				return ErrPipeGone
-			}
-			if !hasOut {
-				return fmt.Errorf("%w: QualityBand on a pipe without an outbound direction", ErrInvalidConfig)
-			}
-		}
 		if other {
 			if err := c.s.SetPipe(p.id, o); err != nil {
 				if errors.Is(err, core.ErrInvalid) {
@@ -625,7 +607,7 @@ func (p *Pipe) Update(u PipeUpdate) error {
 			p.held().apply(u)
 		}
 		if u.QualityBand.state != 0 {
-			if err := pipeErr(c.s.SetQualityBand(int64(p.id), band)); err != nil {
+			if err := pipeErr(c.s.SetQualityBand(p.id, band)); err != nil {
 				return err
 			}
 			change(&p.held().QualityBand, u.QualityBand)
@@ -691,7 +673,7 @@ func (p *Pipe) Options() PipeOptions {
 	c := p.c
 	return lockedValue(c, func() PipeOptions {
 		o := p.end.options()
-		if pi, ok := c.s.PipeInfo(p.id); ok {
+		if pi, ok := c.s.PipeTraits(p.id); ok {
 			switch {
 			case pi.HasOut && !pi.HasIn:
 				o.Direction = DirectionSendOnly
@@ -710,10 +692,10 @@ func (p *Pipe) Options() PipeOptions {
 	})
 }
 
-// Done returns a channel that is closed once the pipe has been removed and
-// its carrier's work in the library has ended, or the session has ended
-// (Wait then returns the session's error). It is closed at once for a pipe
-// that is gone. A select on it bounds the wait with a timer or a context.
+// Done closes once the pipe has failed or closed and its carrier work
+// has ended. A graceful close waits for drain. Protocol retirement can
+// follow later, so Stats and Conn.Pipe may still find the attachment.
+// To detect a loss of service before failure, watch ConnSnapshot.Capacity.
 func (p *Pipe) Done() <-chan struct{} {
 	if !p.ok() {
 		return closedDone
@@ -731,44 +713,52 @@ func (p *Pipe) Wait() error {
 	if !p.ok() {
 		return net.ErrClosed
 	}
-	e, c := p.end, p.c
 	<-p.Done()
-	if e == goneEnd {
-		return nil
-	}
-	var err error
-	c.peek(func() {
-		if e.retired {
-			err = e.err
-		} else {
-			err = c.errLocked()
-		}
-	})
-	return err
+	return p.end.err
 }
 
-// Revalidate probes an outbound pipe with PIPE_PING and holds back new stream
-// data while another outbound pipe is usable. An independent receive pipe
-// revalidates on the next verified record.
+// Ping measures the round trip on this pipe and returns it. While a probe of
+// the pipe is under way, such as zmux's own first one on a new pipe, Ping waits
+// for its answer and sends none. It is also the next sample of PipeStats.RTT. It only
+// measures: unlike Revalidate it casts no doubt on the pipe, which goes on
+// carrying data as before. An answer shows that the pipe works, as that of any
+// probe does, and a missing one counts as any other missing acknowledgement.
+// Pings of all pipes share a limit of a few a second, so one can wait for its
+// turn. In a session of one pipe that cannot have more it is Observation.Ping.
+// It returns ErrPipeDirection on a pipe that only
+// receives and ErrPipeGone once the pipe has ended.
+func (p *Pipe) Ping(ctx context.Context) (time.Duration, error) {
+	if !p.ok() {
+		return 0, net.ErrClosed
+	}
+	c := p.c
+	single := false
+	c.peek(func() { single = c.s.PingsAlone(p.id) })
+	if single {
+		return c.Observation().Ping(ctx)
+	}
+	return c.awaitPing(ctx, p.Done(),
+		func(sig *core.Signal) (uint64, error) { return c.s.PingPipe(p.id, sig) },
+		func(ticket uint64) (bool, core.Duration, error) {
+			done, rtt := c.s.PipePingDone(p.id, ticket)
+			return done, rtt, nil
+		},
+		func(sig *core.Signal) { c.s.CancelPipePingWait(p.id, sig) })
+}
+
+// Revalidate checks now whether the pipe still works, for example when the
+// application has doubts about it, and measures its round trip. It probes an
+// outbound pipe with PIPE_PING and holds back new stream data while another
+// outbound pipe is usable. An independent receive pipe revalidates on the next
+// verified record. What was measured before stays; if the network under the
+// pipe has changed, call NetworkChanged instead.
 func (p *Pipe) Revalidate() error {
 	if !p.ok() {
 		return net.ErrClosed
 	}
 	c := p.c
 	return lockedError(c, func() error {
-		return pipeErr(c.s.RevalidatePipes(p.id, false, c.clk.now()))
-	})
-}
-
-// RevalidatePipes revalidates every live outbound pipe (after a network
-// change).
-func (view Membership) RevalidatePipes() error {
-	c := view.c
-	if !c.ok() {
-		return net.ErrClosed
-	}
-	return lockedError(c, func() error {
-		return apiErr(c.s.RevalidatePipes(0, true, c.clk.now()))
+		return pipeErr(c.s.RevalidatePipe(p.id, c.clk.now()))
 	})
 }
 
@@ -817,6 +807,7 @@ func (p *Pipe) Abort() error {
 	}
 	c := p.c
 	return lockedError(c, func() error {
+		c.s.SetNow(c.clk.now())
 		c.warnLastPipeLocked(p.id)
 		return pipeErr(c.s.RemovePipe(p.id, false))
 	})
@@ -829,6 +820,12 @@ func pipeErr(err error) error {
 	return apiErr(err)
 }
 
+var errScheduler = configError("use a scheduler from the package's constructors")
+
+func errOneDirection(dir Direction) error {
+	return configError("direction %v: use DirectionSendOnly or DirectionReceiveOnly", dir)
+}
+
 // SetScheduler configures the send policy or the local receive
 // preference. The receive preference is neither sent to the peer nor used
 // for local sends. A nil policy selects SchedulerAffinity for the direction.
@@ -838,7 +835,7 @@ func (view Tuning) SetScheduler(dir Direction, s Scheduler) error {
 		return net.ErrClosed
 	}
 	if !validScheduler(s) {
-		return ErrInvalidConfig
+		return errScheduler
 	}
 	switch dir {
 	case DirectionReceiveOnly:
@@ -846,7 +843,7 @@ func (view Tuning) SetScheduler(dir Direction, s Scheduler) error {
 	case DirectionSendOnly:
 		c.locked(func() { c.setSendSchedulerLocked(s) })
 	default:
-		return ErrInvalidConfig
+		return errOneDirection(dir)
 	}
 	return nil
 }
@@ -881,7 +878,7 @@ func (view Tuning) Scheduler(dir Direction) (s Scheduler, err error) {
 	case DirectionSendOnly:
 		c.peek(func() { s = c.schedulerLocked(c.s.Policy()) })
 	default:
-		return nil, ErrInvalidConfig
+		return nil, errOneDirection(dir)
 	}
 	return s, nil
 }
@@ -966,234 +963,6 @@ func (s InboundState) String() string {
 	return "InboundState(?)"
 }
 
-// PipeStats is a snapshot of one attachment. Fields marked
-// estimate are the sender's estimators and change as
-// samples arrive; a gauge is a current value; the other counts only
-// increase. Each field holds a value it had during the call; the state
-// fields (the direction states, flags, priorities and their sources,
-// probation, the lanes present, Pipe) are read at one point, while
-// relations between counts hold for their final values, not in every
-// snapshot. An absent field is its zero value: an estimate or duration
-// before the first sample, the fields that need acknowledgements when
-// Info shows pipe acknowledgement not in use, and every field
-// of a direction the attachment does not have, whose state is then
-// OutboundNone or InboundNone.
-type PipeStats struct {
-	// Injections counts the outcomes of cover requests on the pipe, across
-	// its shaping instances; ShapingStats sums them over all pipes.
-	Injections shaping.InjectionStats
-	// RecordSplits counts the MaxLen/Flush record boundaries priced on the
-	// pipe.
-	RecordSplits shaping.RecordSplitStats
-	// Shaping are the account readings of the pipe's outbound attachment:
-	// its pipe accounts in full, and of each direction account what the
-	// pipe's own units paid (Conn.Shaping().Readings sums the session).
-	Shaping shaping.Readings
-	// ReplaceBy is the scheduled make-before-break replacement time.
-	// It is zero when no replacement time is scheduled.
-	ReplaceBy time.Time
-	// ProbationUntil is the end of the outbound pipe's probation, zero
-	// outside probation or for a base so large that it never ends.
-	ProbationUntil time.Time
-	Failure        error // why it failed, once it did
-	// Accounting contains completed I/O for every source with this attachment.
-	Accounting                                   *PipeAccounting
-	DatagramRecordQuality, DatagramNativeQuality *DatagramPathQuality
-	PeerRequest                                  *PeerRequest // the peer's latest request; nil before one
-	// CarrierSample is a detached snapshot of the outbound carrier connection.
-	CarrierSample      *CarrierSample
-	CarrierLoss        *CarrierLoss
-	Label              string
-	Variant            string // PipeIO.Variant
-	SendPrioritySource string
-	StandbySource      string
-	RTTSource          string // "ack", "kernel" or "ping"; "" before the first sample
-	// Lanes are the positions of each lane of a pipe with lanes; nil
-	// without, lane 0 then being the pipe itself.
-	Lanes  []LaneStats
-	Health PipeHealth
-	// Epoch is the epoch the pipe joined in, when EpochKnown is true.
-	Epoch        uint64
-	PipeID       PipeID
-	MemberID     MemberID // the member owning the pipe; zero: none
-	FateGroup    uint64
-	AttachedFor  time.Duration // gauge: time since attachment
-	SuspectCount uint64        // times the outbound pipe became suspect
-	FailureCount uint64        // 0 or 1: whether the attachment failed
-	// The effective priority and standby flag (Standby, below) of the
-	// outbound direction (lower priority preferred) and where they come
-	// from: "local", "peer" or "default".
-	SendPriority uint64
-	// ReceivePriority and ReceiveStandby (below) are requested of the peer
-	// for its outbound direction; RequestSeq is the sequence number of the
-	// last PIPE_STATUS request sent.
-	ReceivePriority uint64
-	RequestSeq      uint64
-	Weight          uint64        // gauge: outbound weight
-	SmoothedRTT     time.Duration // estimate
-	MinRTT          time.Duration // estimate
-	LatestRTT       time.Duration // most recent protocol RTT sample, when HasRTT
-	SinceLastRTT    time.Duration // age of that sample on the session clock
-	RTTVar          time.Duration // estimate
-	OneWayDelay     time.Duration // estimate; needs acknowledgements
-	DeliveryRate    uint64        // R_p in bytes per second, estimate; needs acknowledgements
-	// QueuedBytes is a gauge of the bytes the outbound carrier holds
-	// unsent, the adapter's unsent count summed over the lanes; 0 where
-	// the adapter reports none. QueueDelay is the estimate QueuedBytes /
-	// DeliveryRate, 0 when either is.
-	QueuedBytes   uint64
-	QueueDelay    time.Duration
-	BytesInFlight uint64 // gauge: sent and not acknowledged
-	// BytesSent and BytesReceived are the outbound and inbound positions
-	// over all lanes; BytesAcked the acknowledged outbound position.
-	BytesSent       uint64
-	BytesReceived   uint64
-	BytesAcked      uint64
-	RecordsSent     uint64
-	RecordsReceived uint64
-	// BytesReinjected counts stream bytes sent again elsewhere because
-	// this pipe failed or became suspect.
-	BytesReinjected uint64
-	// BytesLost is the outbound bytes sent and not acknowledged when the
-	// pipe failed, over all lanes (BytesSent - BytesAcked at that moment);
-	// 0 before a failure and without acknowledgements. They are carrier
-	// bytes with frame overhead, sent again elsewhere by reinjection,
-	// unlike BytesReinjected, the stream payload sent again. RecordsLost is
-	// its estimate in records, BytesLost x RecordsSent / BytesSent rounded
-	// up.
-	BytesLost              uint64
-	RecordsLost            uint64
-	BytesOpportunistic     uint64 // opportunistic copies sent on the outbound pipe
-	BytesRedundant         uint64 // redundant copies sent on the outbound pipe
-	BytesDuplicateReceived uint64 // duplicate stream bytes received on the inbound pipe
-	PingsSent              uint64
-	PingsAnswered          uint64        // PIPE_PINGs answered by an acknowledgement
-	SinceLastAck           time.Duration // gauge
-	SinceLastReceive       time.Duration // gauge
-	// SinceLastTraffic is a gauge of the time since a record carrying a traffic frame
-	// (STREAM, RESET_STREAM, RESET_STREAM_AT, STOP_SENDING or DATAGRAM) was
-	// sent on the pipe or completely received on it, or since the pipe
-	// became live. Probes, acknowledgements, other control frames and
-	// padding do not count.
-	SinceLastTraffic time.Duration
-	// LanesOut and LanesIn are gauges of the lanes of each direction, lane
-	// 0 included; LanesRefused counts own outbound lanes refused.
-	LanesOut, LanesIn uint64
-	LanesRefused      uint64
-	HasRTT            bool       // the protocol completed an RTT measurement
-	RecordMode        RecordMode // who protects its records
-	Local             bool       // this endpoint joined the attachment
-	// PeerAttached reports that the peer has attached the pipe
-	// (WaitAttached); once true it stays true.
-	PeerAttached bool
-	EpochKnown   bool
-	Carrier      CarrierKind // PipeIO.Carrier
-	// Outbound and Inbound are the states of the two directions;
-	// OutboundNone and InboundNone for one the attachment lacks.
-	Outbound       OutboundState
-	Inbound        InboundState
-	Standby        bool
-	ReceiveStandby bool
-	// Held reports a held attachment (PipeUpdate.Hold), HeldBy which ends
-	// hold it.
-	Held   bool
-	HeldBy HoldSource
-	// HoldSettled reports that this endpoint's hold has settled
-	// (Pipe.WaitHeld); false without a local hold.
-	HoldSettled  bool
-	InProbation  bool
-	Revalidating bool // awaiting revalidation
-	Eligible     bool // eligible under tier gating now
-	Writable     bool // the outbound carrier takes bytes now
-	Saturated    bool // the outbound pipe's tier is saturated
-}
-
-// LaneStats are the positions of one lane. The Known flags distinguish
-// a zero position from an unavailable position.
-type LaneStats struct {
-	PositionSentKnown, PositionAckedKnown, PositionReceivedKnown bool
-	Lane                                                         uint64
-	PositionSent                                                 uint64 // bytes written on the outbound lane, its first record included
-	PositionAcked                                                uint64 // the position the peer acknowledged on it
-	PositionReceived                                             uint64 // the position of the inbound lane
-}
-
-// PeerRequest is the peer's latest PIPE_STATUS request for the local
-// outbound direction.
-type PeerRequest struct {
-	Priority uint64
-	Standby  bool
-}
-
-// Stats returns the pipe's snapshot; false once the attachment is retired
-// (or the session that ended released it): a read reports the absence
-// rather than an error.
-func (p *Pipe) Stats() (PipeStats, bool) {
-	if !p.ok() {
-		return PipeStats{}, false
-	}
-	return p.stats(true)
-}
-
-func (p *Pipe) stats(sample bool) (PipeStats, bool) {
-	if !p.ok() {
-		return PipeStats{}, false
-	}
-	c := p.c
-	var st PipeStats
-	var provider outboundSample
-	ok := lockedValue(c, func() bool {
-		c.s.SetNow(c.clk.now()) // the durations since an event are current
-		pi, ok := c.s.PipeInfo(p.id)
-		if ok {
-			st = c.pipeStats(pi)
-			provider = c.outboundSampleLocked(st)
-		}
-		return ok
-	})
-	if ok {
-		st.attachCarrierObservation(provider, sample)
-	}
-	return st, ok
-}
-
-func (s OutboundState) carrierRefresh() bool {
-	switch s {
-	case OutboundActive, OutboundSuspect, OutboundDraining:
-		return true
-	case OutboundNone, OutboundJoining, OutboundFailed, OutboundClosed:
-		return false
-	}
-	return false
-}
-
-type outboundSample struct {
-	sampler *carrierstats.Sampler
-	writer  io.WriteCloser
-}
-
-func (c *Conn) outboundSampleLocked(st PipeStats) outboundSample {
-	if st.Outbound != OutboundNone {
-		if pd := c.pipes.get(uint64(st.PipeID)); pd != nil {
-			return outboundSample{sampler: pd.sampler, writer: pd.hc.io.W}
-		}
-	}
-	return outboundSample{}
-}
-
-func (st *PipeStats) attachCarrierObservation(source outboundSample, refresh bool) {
-	refresh = refresh && st.Outbound.carrierRefresh()
-	if source.sampler != nil {
-		st.CarrierSample = carrierObservation(source.sampler, refresh)
-	} else if refresh && source.writer != nil {
-		// HTTP may discover its transport only after the first write.
-		st.CarrierSample = outboundCarrierSample(source.writer, true)
-	}
-	if st.CarrierSample != nil {
-		st.CarrierLoss = st.CarrierSample.Loss
-	}
-}
-
 // endLocked is the end record of attachment id (under the lock).
 func (c *Conn) endLocked(id uint64) *pipeEnd {
 	if pd := c.pipes.get(id); pd != nil {
@@ -1209,7 +978,6 @@ func (c *Conn) Pipes() []*Pipe {
 		return nil
 	}
 	return lockedValue(c, func() []*Pipe {
-		c.s.SetNow(c.clk.now()) // the durations since an event are current
 		ids := c.s.PipeIDs(nil)
 		out := make([]*Pipe, len(ids))
 		for i, id := range ids {
@@ -1219,151 +987,17 @@ func (c *Conn) Pipes() []*Pipe {
 	})
 }
 
-// PipeStats returns a snapshot of every attachment. A session without
-// multipath reports pipe 0.
-func (view Observation) PipeStats() []PipeStats {
-	c := view.c
-	if !c.ok() {
-		return nil
-	}
-	return c.pipeStatsAll(true)
-}
-
-func (c *Conn) pipeStatsAll(sample bool) []PipeStats {
-	if c == nil {
-		return nil
-	}
-	out, providers := lockedPair(c, func() ([]PipeStats, []outboundSample) {
-		c.s.SetNow(c.clk.now()) // the durations since an event are current
-		ids := c.s.PipeIDs(nil)
-		out := make([]PipeStats, 0, len(ids))
-		providers := make([]outboundSample, 0, len(ids))
-		for _, id := range ids {
-			if pi, ok := c.s.PipeInfo(id); ok {
-				st := c.pipeStats(pi)
-				out = append(out, st)
-				providers = append(providers, c.outboundSampleLocked(st))
-			}
-		}
-		return out, providers
-	})
-	for i, provider := range providers {
-		out[i].attachCarrierObservation(provider, sample)
-	}
-	return out
-}
-
 // Pipe returns the handle of attachment id while the session knows it.
 func (c *Conn) Pipe(id PipeID) (*Pipe, bool) {
 	if !c.ok() {
 		return nil, false
 	}
 	return lockedPair(c, func() (*Pipe, bool) {
-		if _, ok := c.s.PipeInfo(uint64(id)); !ok {
+		if !c.s.HasPipe(uint64(id)) {
 			return nil, false
 		}
 		return &Pipe{c: c, id: uint64(id), end: c.endLocked(uint64(id))}, true
 	})
-}
-
-func (c *Conn) datagramQuality(q core.DatagramPathQuality) *DatagramPathQuality {
-	out := &DatagramPathQuality{Tracking: q.Tracking, Awaiting: q.Awaiting, Arrived: q.Arrived, Expired: q.Expired,
-		RoundTrip: time.Duration(q.RoundTrip), Variation: time.Duration(q.Variation), Samples: q.Samples}
-	if q.Samples > 0 {
-		out.SampledAt = c.clk.wall(q.SampledAt)
-	}
-	return out
-}
-
-func (c *Conn) pipeStats(pi core.PipeInfo) PipeStats {
-	st := PipeStats{Epoch: pi.Epoch, EpochKnown: pi.EpochKnown, PipeID: PipeID(pi.ID), RecordMode: c.pipeModeLocked(pi.ID), Local: pi.Local, PeerAttached: pi.PeerAttached, FateGroup: pi.FateGroup, Label: c.endLocked(pi.ID).options().Label,
-		Carrier: CarrierKind(pi.Carrier), Variant: c.variantLocked(pi.ID), Outbound: OutboundState(pi.OutState), Inbound: InboundState(pi.InState),
-		AttachedFor: time.Duration(pi.AttachedFor), SuspectCount: pi.SuspectCount, FailureCount: pi.FailureCount,
-		Failure: pi.Failure, SendPriority: pi.SendPriority, SendPrioritySource: pi.PrioritySource,
-		Standby: pi.Standby, StandbySource: pi.StandbySource, Held: pi.Held, HeldBy: HoldSource(pi.HeldBy), HoldSettled: pi.HoldSettled,
-		MemberID: MemberID(c.s.MemberOf(pi.ID)), ReceivePriority: pi.ReceivePriority,
-		ReceiveStandby: pi.ReceiveStandby, RequestSeq: pi.StatusSeq, Weight: pi.Weight,
-		InProbation: pi.InProbation, Revalidating: pi.Revalidating, Eligible: pi.Eligible,
-		Writable: pi.Writable, Saturated: pi.Saturated, RTTSource: pi.RTTSource, HasRTT: pi.HasRTT,
-		SmoothedRTT: time.Duration(pi.SmoothedRTT), MinRTT: time.Duration(pi.MinRTT),
-		LatestRTT: time.Duration(pi.LatestRTT), SinceLastRTT: time.Duration(pi.SinceLastRTT),
-		RTTVar: time.Duration(pi.RTTVar), OneWayDelay: time.Duration(pi.OWD),
-		DeliveryRate: rateBytes(pi.DeliveryRate), QueuedBytes: pi.QueuedBytes, BytesInFlight: pi.BytesInFlight,
-		BytesSent: pi.BytesSent, BytesReceived: pi.BytesReceived, BytesAcked: pi.BytesAcked,
-		RecordsSent: pi.RecordsSent, RecordsReceived: pi.RecordsReceived, BytesReinjected: pi.BytesReinjected,
-		RecordsLost: pi.RecordsLost, BytesLost: pi.BytesLost,
-		BytesOpportunistic: pi.BytesOpportunistic, BytesRedundant: pi.BytesRedundant,
-		BytesDuplicateReceived: pi.BytesDuplicateRecv, PingsSent: pi.PingsSent, PingsAnswered: pi.PingsAnswered,
-		SinceLastAck: time.Duration(pi.SinceLastAck), SinceLastReceive: time.Duration(pi.SinceLastReceive),
-		SinceLastTraffic: time.Duration(pi.SinceLastTraffic), LanesOut: pi.LanesOut, LanesIn: pi.LanesIn,
-		LanesRefused: pi.LanesRefused, Injections: pi.Injections, RecordSplits: pi.RecordSplits, Shaping: pi.Shaping}
-	if a := c.endLocked(pi.ID).accounting; a != nil {
-		acct := a.Snapshot()
-		st.Accounting = &acct
-	}
-	if q, ok := c.s.DatagramQuality(pi.ID, false); ok {
-		st.DatagramRecordQuality = c.datagramQuality(q)
-	}
-	if q, ok := c.s.DatagramQuality(pi.ID, true); ok {
-		st.DatagramNativeQuality = c.datagramQuality(q)
-	}
-	if h, ok := c.s.PipeHealth(pi.ID); ok {
-		st.Health = c.pipeHealth(h)
-	}
-	if pi.ReplaceBy != core.Never {
-		st.ReplaceBy = c.clk.wall(pi.ReplaceBy)
-	}
-	for _, l := range pi.Lanes {
-		st.Lanes = append(st.Lanes, LaneStats{Lane: l.Lane, PositionSent: l.PositionSent,
-			PositionAcked: l.PositionAcked, PositionReceived: l.PositionReceived,
-			PositionSentKnown: l.HasOut, PositionAckedKnown: l.HasAck, PositionReceivedKnown: l.HasIn})
-	}
-	if pi.PeerRequest {
-		st.PeerRequest = &PeerRequest{Priority: pi.PeerPriority, Standby: pi.PeerStandby}
-	}
-	if pi.InProbation && pi.ProbationUntil > 0 {
-		st.ProbationUntil = c.clk.wall(pi.ProbationUntil)
-	}
-	if pi.DeliveryRate > 0 {
-		st.QueueDelay = time.Duration(float64(pi.QueuedBytes) / pi.DeliveryRate * 1e9)
-	}
-	// A provisional bootstrap has physical directions and may already
-	// have transferred bytes. Only absent halves have no counters.
-	if !pi.HasOut {
-		st.clearOutbound()
-	}
-	if !pi.HasIn {
-		st.clearInbound()
-	}
-	return st
-}
-
-// clearOutbound zeroes the fields of the outbound direction, which an
-// attachment without one reports as absent: its state is
-// OutboundNone and every other field of the direction is 0.
-func (st *PipeStats) clearOutbound() {
-	st.Outbound = OutboundNone
-	st.SuspectCount = 0
-	st.SendPriority, st.SendPrioritySource, st.Standby, st.StandbySource = 0, "", false, ""
-	st.PeerRequest, st.Weight = nil, 0
-	st.ProbationUntil, st.InProbation, st.Revalidating = time.Time{}, false, false
-	st.Eligible, st.Writable, st.Saturated = false, false, false
-	st.RTTSource, st.SmoothedRTT, st.MinRTT, st.RTTVar, st.OneWayDelay, st.DeliveryRate = "", 0, 0, 0, 0, 0
-	st.LatestRTT, st.SinceLastRTT, st.HasRTT = 0, 0, false
-	st.QueuedBytes, st.QueueDelay, st.BytesInFlight = 0, 0, 0
-	st.BytesSent, st.BytesAcked, st.RecordsSent = 0, 0, 0
-	st.BytesReinjected, st.BytesOpportunistic, st.BytesRedundant = 0, 0, 0
-	st.RecordsLost, st.BytesLost = 0, 0
-	st.PingsSent, st.PingsAnswered, st.SinceLastAck = 0, 0, 0
-	st.LanesOut, st.LanesRefused = 0, 0
-}
-
-// clearInbound zeroes the fields of the inbound direction (clearOutbound).
-func (st *PipeStats) clearInbound() {
-	st.Inbound = InboundNone
-	st.ReceivePriority, st.ReceiveStandby, st.RequestSeq = 0, false, 0
-	st.BytesReceived, st.RecordsReceived, st.BytesDuplicateReceived = 0, 0, 0
-	st.SinceLastReceive, st.LanesIn = 0, 0
 }
 
 // pipeModeLocked is the record mode of an attachment.

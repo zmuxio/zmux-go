@@ -18,7 +18,7 @@ func (st *Stream) creditRoom() uint64 {
 	switch pq := st.optional().pkt; {
 	case sp.q.budget == nil || sp.q.budget.beyond == nil:
 		return math.MaxUint64
-	case pq != nil && (len(pq.q) != 0 || pq.suffix != nil):
+	case pq != nil && (pq.q.n != 0 || pq.suffix != nil):
 		return 0
 	}
 	return sp.maxData - min(sp.maxData, sp.q.end)

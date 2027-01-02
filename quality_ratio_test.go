@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/zmuxio/zmux-go/internal/core"
 )
 
 // TestQualityBandRatioRule: RateRatio 0 is off, a finite factor of at
@@ -48,7 +50,7 @@ func TestQualityDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	set := lockedValue(c, c.s.DefaultQualityBand)
-	if set == nil || set.MinInterval != 0 {
+	if set.RTT != core.Millisecond || set.MinInterval != 0 {
 		t.Fatalf("band %+v", set) // kept as set; the core applies the default where it reads it
 	}
 	if got := c.Observation().QualityBand(); got != (QualityBand{RTT: time.Millisecond}) {
@@ -64,7 +66,7 @@ func TestQualityDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	set = lockedValue(c, c.s.DefaultQualityBand)
-	if set != nil {
+	if set != (core.QualityBand{}) {
 		t.Fatalf("zero band kept %+v", set)
 	}
 }

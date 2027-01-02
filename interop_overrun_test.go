@@ -13,7 +13,7 @@ import (
 func TestDirectionObservationsSendOverrun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, cfg, server := fakeConfigs(func(c *Config) { c.Timeouts.MaxIdleTimeout = -1 })
-		h := newFirstRTTHost(t, cfg, server)
+		h := newScriptedHost(t, cfg, server)
 		c := h.conn
 		defer c.locked(func() { c.s.EndInternal("fixture complete") })
 		p := h.join(t)
@@ -43,9 +43,8 @@ func TestDirectionObservationsSendOverrun(t *testing.T) {
 			t.Fatalf("resumed read = %+v, %v", resumed, err)
 		}
 		for i, o := range dst {
-			if o.Source != QualityLocal || o.Direction != Send || o.PipeID != p.ID() ||
-				o.DeliveredBytes != uint64(i+3) || o.Delivery == nil || o.Load == nil || o.Load.Value != LoadUnknown ||
-				o.PhysicalLoss != nil || o.RTT != nil {
+			if o.Direction != Send || o.PipeID != p.ID() ||
+				o.DeliveredBytes != uint64(i+3) || !o.Throughput.has || o.Limit.has || o.Loss.has || o.RTT.has {
 				t.Fatalf("ACK publication = %+v", o)
 			}
 		}

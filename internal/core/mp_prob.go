@@ -11,26 +11,27 @@ const (
 
 // probState is the probation of one outbound pipe.
 type probState struct {
-	start     Time
-	k         int
-	ping      Time
-	upSince   Time
-	on        bool
-	pinged    bool
-	upCounted bool // the current ACTIVE period counts for the uptime cap
+	start       Time
+	k           int
+	ping        Time
+	streak      int
+	streakUntil Time
+	uptime      Duration
+	capped      bool
+	on          bool
+	pinged      bool
+	upCounted   bool // the current ACTIVE period counts for the uptime cap
 }
 
 // history is the probation history of a path: a pipe of fate group 0, or a
 // non-zero fate group of a joiner in one direction.
 type history struct {
-	k       int
-	endAt   Time
-	endBase Duration
-	uMax    Duration
-	ended   bool
-	pending bool // trouble in or soon after a probation: the next one raises k
-	trouble bool // the path has been suspect or failed
-	hasUMax bool
+	k                int
+	quietUntil       Time
+	uptime, previous Duration
+	pending          bool // trouble in or soon after a probation: the next one raises k
+	trouble          bool // the path has been suspect or failed
+	hasUptime        bool
 }
 
 type fateKey struct {
@@ -38,21 +39,20 @@ type fateKey struct {
 	group uint64
 }
 
-func (h *history) recent(at Time) bool {
-	return h.ended && at <= h.endAt.Add(MulD(probRecent, h.endBase))
-}
-
 func (h *history) troubleAt(inProb, upCounted bool, upSince, at Time) {
-	if upCounted {
-		up := at.Sub(upSince)
-		if !h.hasUMax || up > h.uMax {
-			h.uMax, h.hasUMax = up, true
-		}
+	if !inProb {
+		h.decay(at)
+	}
+	if upCounted && h.trouble {
+		// Alternating short and long up periods must both count.
+		h.previous, h.uptime = h.uptime, at.Sub(upSince)
+		h.hasUptime = true
 	}
 	h.trouble = true
-	if inProb || h.recent(at) {
+	if inProb || h.quietUntil != 0 {
 		h.pending = true
 	}
+	h.quietUntil = 0
 }
 
 func (h *history) nextK() int {
@@ -63,10 +63,9 @@ func (h *history) nextK() int {
 	return h.k
 }
 
-func (h *history) decay(quiet bool, now Time) {
-	if quiet && !h.pending && (h.k > 0 || h.hasUMax) && h.ended && !h.recent(now) {
-		h.k = 0
-		h.hasUMax = false
+func (h *history) decay(now Time) {
+	if !h.pending && h.quietUntil != 0 && now > h.quietUntil {
+		*h = history{}
 	}
 }
 
@@ -103,7 +102,11 @@ func (s *Session) probationBase(p *Pipe) Duration {
 		return opt
 	}
 	srtt4 := 4 * a.rtt.smoothed
-	if s.hist(p).trouble {
+	h := s.hist(p)
+	if !a.prob.on && a.out == OutActive {
+		h.decay(s.now)
+	}
+	if h.trouble {
 		return maxD(probationFloor, srtt4)
 	}
 	return srtt4
@@ -122,7 +125,7 @@ func (s *Session) backoffBase(p *Pipe) Duration {
 	return maxD(probationFloor, 4*a.rtt.smoothed)
 }
 
-// probationEnd is start + min(base x 2^k, max(base, 2 x U_max)).
+// The base follows the current RTT. The uptime cap belongs to this return.
 func (s *Session) probationEnd(p *Pipe) (Time, bool) {
 	a := p.mp
 	if !a.prob.on {
@@ -132,12 +135,9 @@ func (s *Session) probationEnd(p *Pipe) (Time, bool) {
 	if base < 0 {
 		return 0, false
 	}
-	l := base
-	for i := 0; i < a.prob.k && l < Duration(Never)/4; i++ {
-		l *= 2
-	}
-	if h := s.hist(p); h.hasUMax {
-		l = minD(l, maxD(base, 2*h.uMax))
+	l := MulD(base, 1<<a.prob.k)
+	if a.prob.capped {
+		l = minD(l, maxD(base, MulD(a.prob.uptime, 2)))
 	}
 	return a.prob.start.Add(l), true
 }
@@ -150,11 +150,16 @@ func (s *Session) startProbation(p *Pipe) {
 	}
 	h := s.hist(p)
 	if !a.prob.on && a.out != OutSuspect {
-		h.decay(true, s.now)
+		h.decay(s.now)
 	}
-	k := h.nextK()
-	a.prob = probState{on: s.probationBase(p) >= 0, start: s.now, k: k,
-		upCounted: h.trouble, upSince: s.now}
+	h.quietUntil = 0
+	a.prob = probState{on: s.probationBase(p) >= 0, start: s.now, k: h.nextK(),
+		upCounted: h.trouble, capped: h.hasUptime, uptime: maxD(h.uptime, h.previous),
+		streak: a.prob.streak}
+	if !a.prob.on {
+		s.endProbation(p, s.now)
+	}
+	s.resetTrialPipe(p)
 	if a.prob.on && a.liveOut() {
 		// The first probe goes at once.
 		a.prob.ping, a.prob.pinged = s.now, true
@@ -170,14 +175,34 @@ func (s *Session) startProbation(p *Pipe) {
 	s.capacityChanged()
 }
 
+// Count healthy time only after probation, including when it is disabled.
+func (s *Session) endProbation(p *Pipe, at Time) {
+	until := at.Add(MulD(s.backoffBase(p), probRecent))
+	p.mp.prob.on, p.mp.prob.streakUntil = false, until
+	s.scheduleJudgment()
+	s.hist(p).quietUntil = until
+}
+
+// A full backoff window of active service ends a replacement streak.
+func (s *Session) replacementStreak(p *Pipe) int {
+	b := &p.mp.prob
+	if !b.on && s.now > b.streakUntil {
+		return 0
+	}
+	return b.streak
+}
+
 // probationSuspect: the pipe became suspect.
 func (s *Session) probationSuspect(p *Pipe) {
 	a := p.mp
 	a.wasSuspect = true
+	if !a.draining && !a.resLimited {
+		a.prob.streak = min(probMaxK, s.replacementStreak(p)+1)
+	}
 	inProb := a.prob.on
 	a.prob.on = false
 	s.syncPipeHealth(p)
-	counted, since := a.prob.upCounted, a.prob.upSince
+	counted, since := a.prob.upCounted, a.prob.start
 	a.prob.upCounted = false
 	if a.draining || a.resLimited {
 		return
@@ -193,63 +218,65 @@ func (s *Session) probationFailed(p *Pipe) {
 		return
 	}
 	inProb := a.prob.on
-	counted, since := a.prob.upCounted, a.prob.upSince
+	counted, since := a.prob.upCounted, a.prob.start
 	a.prob.upCounted = false
 	s.hist(p).troubleAt(inProb, counted, since, s.now)
 }
 
 // ---- revalidation ----
 
-// RevalidatePipes asks for revalidation of one pipe (all == false) or of
-// every live outbound pipe. An outbound direction probes with PIPE_PING.
-// An explicitly selected receive-only pipe waits for its next valid record.
-func (s *Session) RevalidatePipes(id uint64, all bool, now Time) error {
+// RevalidatePipe asks for revalidation of one pipe. An outbound direction
+// probes with PIPE_PING. A receive-only pipe waits for its next valid record.
+func (s *Session) RevalidatePipe(id uint64, now Time) error {
 	s.SetNow(now)
 	if !s.multipathActive() {
 		return ErrNotNegotiated
 	}
-	if !all && s.pipe(id) == nil {
+	p := s.pipe(id)
+	if p == nil {
 		return ErrInvalid
 	}
-	for _, p := range s.pipes {
-		a := p.mp
-		if a == nil || (!all && p.id != id) || a.reval {
-			continue
-		}
-		if p.out == nil {
-			if !all && a.in == InOpen {
-				a.reval = true
-				s.syncPipeHealth(p)
-			}
-			continue
-		}
-		if a.out != OutActive && a.out != OutJoining {
-			continue
-		}
-		a.reval, a.revalPing = true, true
+	if a := p.mp; a != nil && p.out == nil && !a.reval && a.in == InOpen {
+		a.reval = true
 		s.syncPipeHealth(p)
-		if !a.needPing {
-			a.needPing = true
-			a.pingSince = s.now
-			s.armPathDeadline(p, pathProbe)
-		}
 	}
-	s.capacityChanged()
-	s.checkTakeover()
-	s.wakeAllWriters()
+	s.revalidateOut(p)
+	s.revalidationAsked()
 	return nil
 }
 
-// revalPingWritten records the end of the batch that carried the PIPE_PING.
-func (s *Session) revalPingWritten(p *Pipe) {
+func (s *Session) revalidateOut(p *Pipe) {
+	a := p.mp
+	if a == nil || p.out == nil || a.reval || a.out != OutActive && a.out != OutJoining {
+		return
+	}
+	s.resetTrialPipe(p)
+	a.reval, a.revalPing = true, true
+	s.syncPipeHealth(p)
+	s.owePing(p)
+}
+
+func (s *Session) revalidationAsked() {
+	s.capacityChanged()
+	s.checkTakeover()
+	s.wakeAllWriters()
+}
+
+// revalPingWritten records the probe record's end in send order.
+func (s *Session) revalPingWritten(p *Pipe, end uint64) {
 	a := p.mp
 	a.revalPing = false
-	a.revalEnd = p.out.snd.so
+	a.revalEnd = end
 }
 
 // When the next position cannot be funded, wait for the last ping
 // of the group. A partial ACK must never count as proof for it.
 func (s *Session) recordPing(a *attach, end uint64) {
+	for _, d := range []*directionEvidence{&a.health.send, &a.health.receive} {
+		if d.running && d.proof == HealthProofNone && d.probeEnd == 0 {
+			d.probeEnd = end // PIPE_PING always uses lane zero
+		}
+	}
 	n := len(a.pingEnds)
 	if a.combinedPings != 0 || n == cap(a.pingEnds) && !observationRoom(s, &a.pingEnds, max(1, 2*n)) {
 		a.combinedPings++
@@ -263,8 +290,10 @@ func (s *Session) recordPing(a *attach, end uint64) {
 // now covers as answered.
 func (s *Session) pingsAcked(p *Pipe) {
 	a := p.mp
+	acked := p.out.lanes[0].acked
+	a.ping.acked(s, acked)
 	n := 0
-	for n < len(a.pingEnds) && a.pingEnds[n] <= p.out.snd.cum {
+	for n < len(a.pingEnds) && a.pingEnds[n] <= acked {
 		n++
 	}
 	var position uint64
@@ -276,13 +305,13 @@ func (s *Session) pingsAcked(p *Pipe) {
 			releaseObservations(s, &a.pingEnds)
 		}
 	}
-	if a.combinedPings != 0 && a.pingThrough <= p.out.snd.cum {
+	if a.combinedPings != 0 && a.pingThrough <= acked {
 		position = a.pingThrough
 		a.pingsAnswered += a.combinedPings
 		a.pingThrough, a.combinedPings = 0, 0
 	}
 	if position != 0 {
-		if a.health.send.running && position > a.health.send.startPosition {
+		if d := &a.health.send; d.running && d.probeEnd != 0 && position >= d.probeEnd {
 			s.healthProof(p, DirOut)
 		}
 		a.health.proofAsked = false

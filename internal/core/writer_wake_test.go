@@ -60,10 +60,9 @@ func TestControlWriteReleasesPacedLane(t *testing.T) {
 	if l == nil {
 		t.Fatal("the pipe has no limiter")
 	}
-	pp := s.limParams()
+	l.setRate(s.now, initialRate, true)
 	l.hasTokens, l.tokens = true, -1
-	l.refresh(s.now, 0, p.out.snd.re.value(), s.srttOf(p), &pp)
-	s.trackPace(p, l, false)
+	s.paceRefresh(p, l)
 	if _, err := s.Ping(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +254,7 @@ func TestWriterWakeHeldCopy(t *testing.T) {
 	s.newDecision(&d, original, nil)
 	p.out.sig.Ready.Store(false) // discard installation wake
 	s.copyChunk(&d, &recWriter{}, st, 0, 1, false)
-	if k := drainRequested(t, s, p); len(k) != 0 || len(p.mp.copyQ) != 1 {
+	if k := drainRequested(t, s, p); len(k) != 0 || p.mp.copyQ.first == nil || p.mp.copyQ.first != p.mp.copyQ.last {
 		t.Fatalf("held copy sent %v", k)
 	}
 	if d := s.shapeDeadline(); d != p.sh.hold {
@@ -263,7 +262,7 @@ func TestWriterWakeHeldCopy(t *testing.T) {
 	}
 	s.SetNow(p.sh.hold)
 	s.shapeTimeout(s.now)
-	if k := drainRequested(t, s, p); !slices.Equal(k, []wire.Kind{wire.KindStream}) || len(p.mp.copyQ) != 0 {
+	if k := drainRequested(t, s, p); !slices.Equal(k, []wire.Kind{wire.KindStream}) || p.mp.copyQ.first != nil {
 		t.Fatalf("released copy sent %v", k)
 	}
 }
@@ -387,9 +386,10 @@ func TestProbeTurns(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, first, other := quietWriterPipes()
-			for range len(s.mp.pingTimes) - tc.slots {
-				s.mp.pingSent(s.now)
+			for range len(s.mp.pings) - tc.slots {
+				pingWindow(s.mp.pings[:]).take(s.now)
 			}
+			first.mp.pingsSent, other.mp.pingsSent = 1, 1
 			s.makeSuspect(first)
 			s.SetNow(s.now.Add(Millisecond))
 			s.makeSuspect(other)
@@ -406,6 +406,53 @@ func TestProbeTurns(t *testing.T) {
 			}
 			if frames := drainRequested(t, s, other); !slices.Contains(frames, wire.KindPipePing) {
 				t.Fatalf("second waiter sent %v", frames)
+			}
+		})
+	}
+}
+
+func TestEpochRepeatWithoutWriter(t *testing.T) {
+	for _, reason := range []string{"held", "blocked", "failed"} {
+		t.Run(reason, func(t *testing.T) {
+			s, _, p := quietWriterPipes()
+			p.mp.mode = join.Sealed
+			p.mp.live.ProbeInterval = 100 * Millisecond
+			s.mp.ep.list = []*epoch{{}}
+			if err := s.AdvanceEpoch(); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(drainRequested(t, s, p), wire.KindSessionEpoch) {
+				t.Fatal("no offer")
+			}
+			due := p.mp.epochAt
+			held := true
+			switch reason {
+			case "held":
+				if err := s.SetPipe(p.id, PipeSettings{Hold: &held}); err != nil {
+					t.Fatal(err)
+				}
+			case "blocked":
+				s.SetWritable(p.id, 0, false, s.now)
+			case "failed":
+				s.failPipe(p, wire.PipeFailed, nil)
+			}
+			s.HandleTimeout(due)
+			if next := s.NextTimeout(); next <= due {
+				t.Fatalf("next %v at %v", next, due)
+			}
+			switch reason {
+			case "held":
+				held = false
+				if err := s.SetPipe(p.id, PipeSettings{Hold: &held}); err != nil {
+					t.Fatal(err)
+				}
+			case "blocked":
+				s.SetWritable(p.id, 0, true, due)
+			case "failed":
+				return
+			}
+			if !slices.Contains(drainRequested(t, s, p), wire.KindSessionEpoch) {
+				t.Fatal("no repeat")
 			}
 		})
 	}

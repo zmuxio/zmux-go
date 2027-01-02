@@ -6,60 +6,58 @@ import (
 	"time"
 )
 
-// DatagramSizeRefresh bounds how stale a channel's maximum datagram may
-// be: the path MTU, and with it the maximum, may grow. A channel asks its
-// carrier at most this often (the QUIC and WebTransport channels
-// of zmuxquic and zmuxh3 alike); a probe sends nothing (an oversized
-// send the carrier refuses locally, or a read of the connection's state),
-// so a short refresh costs little and the maximum follows path MTU
-// discovery closely.
+// UnknownDatagramLimit marks a configured channel without a known hard limit.
+const UnknownDatagramLimit = -2
+
+// DatagramSizeRefresh limits on-demand probes of the current room.
 const DatagramSizeRefresh = 250 * time.Millisecond
 
 var sizeEpoch = time.Now()
 
-// DatagramSize is a datagram channel's current maximum payload, learned
-// from the carrier's refusals. It is safe for concurrent use; the zero
-// value knows none.
+// DatagramSize caches a channel's current room across concurrent writers.
 type DatagramSize struct {
 	changed  chan struct{}
-	max      atomic.Int64
-	probedAt atomic.Int64 // monotonic nanoseconds of the last probe, 0: none yet
+	room     atomic.Int64
+	probedAt atomic.Int64 // last observation in monotonic nanoseconds, zero if absent
 	mu       sync.Mutex
 }
 
-// Get returns the maximum, asking probe at most once per
-// DatagramSizeRefresh: probe reports the maximum now, ok false when the
-// channel takes none (not negotiated, or the probe failed otherwise).
+// Get refreshes room on demand. A refusal during a probe takes precedence.
 func (d *DatagramSize) Get(probe func() (n int64, ok bool)) int {
-	now := int64(time.Since(sizeEpoch)) + 1 // never 0
-	if last := d.probedAt.Load(); last != 0 && now-last < int64(DatagramSizeRefresh) {
-		return int(d.max.Load())
+	now := int64(time.Since(sizeEpoch)) + 1
+	last := d.probedAt.Load()
+	if last != 0 && now-last < int64(DatagramSizeRefresh) {
+		return int(d.room.Load())
 	}
 	n, ok := probe()
 	if !ok {
 		n = 0
 	}
-	d.Set(n)
-	// After the result: a concurrent caller that sees a recent probe reads it.
-	d.probedAt.Store(now)
-	return int(d.max.Load())
+	d.mu.Lock()
+	if d.probedAt.Load() == last {
+		d.store(n, now)
+	}
+	d.mu.Unlock()
+	return int(d.room.Load())
 }
 
-// Set records a maximum a refused send reported.
+// Set records the room reported by a refused send.
 func (d *DatagramSize) Set(n int64) {
-	n = max(n, 0)
-	if d.max.Swap(n) == n {
-		return
-	}
 	d.mu.Lock()
-	if d.changed != nil {
-		close(d.changed)
-		d.changed = nil
-	}
+	d.store(n, int64(time.Since(sizeEpoch))+1)
 	d.mu.Unlock()
 }
 
-// Changed signals the next observed change to the cached limit.
+func (d *DatagramSize) store(n, now int64) {
+	n = max(n, 0)
+	if d.room.Swap(n) != n && d.changed != nil {
+		close(d.changed)
+		d.changed = nil
+	}
+	d.probedAt.Store(now)
+}
+
+// Changed signals the next observed change to room.
 func (d *DatagramSize) Changed() <-chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()

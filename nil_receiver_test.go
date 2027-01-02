@@ -23,6 +23,9 @@ func TestNilReceivers(t *testing.T) {
 			args := make([]reflect.Value, m.Type.NumIn()-1)
 			for j := range args {
 				args[j] = reflect.Zero(m.Type.In(j + 1))
+				if args[j].Type() == reflect.TypeFor[*ConnSnapshot]() {
+					args[j] = reflect.ValueOf(new(ConnSnapshot))
+				}
 			}
 			func() {
 				defer func() {

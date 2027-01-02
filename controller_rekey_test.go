@@ -1,9 +1,7 @@
 package zmux
 
 import (
-	"context"
 	"errors"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,7 +11,7 @@ import (
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
-func rawKey(key string) CarrierCacheKey { return CarrierCacheKey{Key: key, Kind: CarrierRaw} }
+func rawKey(key string) CarrierCacheKey { return CarrierCacheKey{Key: key, Kind: CarrierByteStream} }
 
 // cacheState reads a key's admission and recovery state without creating
 // its entry.
@@ -28,7 +26,7 @@ func cacheState(cache *CarrierCache, key CarrierCacheKey, c *Conn) (inFlight, de
 	for _, w := range e.waiters {
 		waiting = waiting || w == c
 	}
-	return e.inFlight, demand, waiting
+	return e.flying() != nil, demand, waiting
 }
 
 func TestRekeyCandidatesIsAtomic(t *testing.T) {
@@ -66,41 +64,26 @@ func TestRekeyCandidatesIsAtomic(t *testing.T) {
 	}
 }
 
-// An attempt admitted before a rekey charges its result and releases its
-// token on the old key; the member keeps the old key for its feedback and
-// is not retired; the next attempt is admitted under the new key.
-func TestRekeyKeepsMemberAndAttemptKeys(t *testing.T) {
+// A member keeps the key it was dialed under for its feedback and is not
+// retired by a rekey; the next attempt is admitted under the new key.
+func TestRekeyKeepsMemberKey(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, client, server := fakeConfigs(func(cfg *Config) { cfg.Timeouts.MaxIdleTimeout = -1 })
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: client.Runtime.ClockDomain})
-		entered, release := make(chan struct{}), make(chan struct{})
-		var once sync.Once
-		dial := testMemberOpener(env)
-		x := Candidate{ID: "x", CacheKey: "old", Kind: CarrierRaw, Layout: testMemberSpec("x", Both).Attachments,
-			Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
-				once.Do(func() { close(entered) })
-				<-release
-				return dial(ctx, req)
-			}}
+		x := Candidate{ID: "x", CacheKey: "old", Kind: CarrierByteStream, Layout: testMemberSpec("x", Both).Attachments,
+			Opener: testMemberOpener(env)}
 		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain, Cache: cache, Candidates: []Candidate{x}})
 		sc, err := ctl.Manage(env.client, SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g",
 			Quotas: []MemberQuota{{ID: "q", Count: 1, Directions: Both, Candidates: []TargetCandidate{{ID: "x"}}}}}}}, ManageOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		<-entered
+		synctest.Wait()
 		if err := ctl.RekeyCandidates(map[CandidateID]string{"x": "new"}); err != nil {
 			t.Fatal(err)
 		}
-		if old, _, _ := cacheState(cache, rawKey("old"), env.client); !old {
-			t.Fatal("the admitted attempt lost its token on the old key")
-		}
-		if fresh, _, _ := cacheState(cache, rawKey("new"), env.client); fresh {
-			t.Fatal("the new key holds the admitted attempt's token")
-		}
-		close(release)
 		synctest.Wait()
 
 		var member MemberID
@@ -130,7 +113,7 @@ func TestRekeyKeepsMemberAndAttemptKeys(t *testing.T) {
 		if old, _, _ := cacheState(cache, rawKey("old"), env.client); old {
 			t.Fatal("the attempt's token was not released on the old key")
 		}
-		if cache.Score("old", CarrierRaw, "").SuccessWeight == 0 || cache.Score("new", CarrierRaw, "").Weight != 0 {
+		if cache.Score("old", CarrierByteStream, "").SuccessWeight == 0 || cache.Score("new", CarrierByteStream, "").Weight != 0 {
 			t.Fatal("the attempt's result was not charged to the old key")
 		}
 
@@ -138,7 +121,7 @@ func TestRekeyKeepsMemberAndAttemptKeys(t *testing.T) {
 		env.client.locked(func() {
 			sc.observeMembersLocked([]core.MemberHealthChange{{ID: core.MemberID(member), At: env.client.clk.now(), Failed: true}})
 		})
-		if cache.Score("old", CarrierRaw, "").ShortDropWeight == 0 || cache.Score("new", CarrierRaw, "").ShortDropWeight != 0 {
+		if cache.Score("old", CarrierByteStream, "").ShortDropWeight == 0 || cache.Score("new", CarrierByteStream, "").ShortDropWeight != 0 {
 			t.Fatal("the drop was not charged to the member's key")
 		}
 		// The next start is admitted under the candidate's new key.
@@ -166,7 +149,7 @@ func TestRekeyKeepsMemberAndAttemptKeys(t *testing.T) {
 				t.Errorf("second member attribution %+v", key)
 			}
 		})
-		if cache.Score("new", CarrierRaw, "").SuccessWeight == 0 {
+		if cache.Score("new", CarrierByteStream, "").SuccessWeight == 0 {
 			t.Fatal("the second member was not admitted under the new key")
 		}
 	})

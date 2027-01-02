@@ -127,7 +127,7 @@ type PipeIO struct {
 	Framing          Framing
 	// Carrier is the carrier's kind, which the adapters and NetPipe,
 	// SecureTLS and StreamPipe set on both ends and a Candidate's dial sets
-	// to its Kind (CarrierRaw for raw TCP or TLS); 0 when nothing set it.
+	// to its Kind (CarrierByteStream for raw TCP or TLS); 0 when nothing set it.
 	// The session reports it to its ShaperFactory, in pipe events and in
 	// PipeStats.
 	Carrier CarrierKind
@@ -186,11 +186,11 @@ func (p PipeIO) validate() error {
 }
 
 // NetPipe returns the PipeIO of a bidirectional net.Conn (TCP, TLS, Unix,
-// or any net.Conn view such as a WebSocket library's), of kind CarrierRaw:
+// or any net.Conn view such as a WebSocket library's), of kind CarrierByteStream:
 // set Carrier for a view of a carrier of another kind.
 func NetPipe(c net.Conn) PipeIO {
 	c = carrierio.DecoderSource(c)
-	return PipeIO{R: c, W: c, Carrier: CarrierRaw}
+	return PipeIO{R: c, W: c, Carrier: CarrierByteStream}
 }
 
 // The optional capabilities of a PipeIO half. zmux looks for them on the

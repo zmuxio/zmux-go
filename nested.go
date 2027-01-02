@@ -77,7 +77,7 @@ func streamPipe(s *Stream, outer *Conn) PipeIO {
 	})
 	pair.read.s, pair.read.outer = s, outer
 	pair.write.s, pair.write.read = s, &pair.read
-	return PipeIO{R: &pair.read, W: &pair.write, Carrier: CarrierRaw}
+	return PipeIO{R: &pair.read, W: &pair.write, Carrier: CarrierByteStream}
 }
 
 type stPipeR struct {
@@ -182,7 +182,10 @@ func (w *stPipeW) CarrierConn() any { return w.read.outer }
 // only where lanes pay off (the outer session has lanes or more than one
 // pipe) and only with stream credit that leaves the application at least
 // half of the outer peer's streams.
-func (w *stPipeW) OpenLane(_ context.Context) (io.WriteCloser, error) {
+func (w *stPipeW) OpenLane(ctx context.Context) (io.WriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	o := w.read.outer
 	s, ok := o.openNestedLane()
 	if !ok {
@@ -211,42 +214,53 @@ func (l *laneStream) Close() error { return l.finish(false, l.outer.releaseNeste
 
 func (l *laneStream) Abort(_ error) { _ = l.finish(true, l.outer.releaseNestedLane) }
 
-// lanesPayOff: over a single TCP pipe the outer streams share one ordered
-// byte stream and lanes would recover nothing.
-func (c *Conn) lanesPayOff() bool {
-	return lockedValue(c, func() bool {
-		n := 0
-		for _, id := range c.s.PipeIDs(nil) {
-			if pi, ok := c.s.PipeInfo(id); ok && pi.HasOut && (pi.OutState == core.OutActive || pi.OutState == core.OutJoining) {
-				n++
-				if pi.LanesOut > 1 {
-					return true
-				}
+// Outer streams over one ordered byte stream cannot avoid head-of-line blocking.
+func (c *Conn) lanesPayOffLocked() bool {
+	n := 0
+	for _, id := range c.s.PipeIDs(nil) {
+		if pi, ok := c.s.PipeTraits(id); ok && pi.HasOut && (pi.OutState == core.OutActive || pi.OutState == core.OutJoining) {
+			n++
+			if pi.LanesOut > 1 || n > 1 {
+				return true
 			}
 		}
-		return n > 1
-	})
+	}
+	return false
 }
 
-// openNestedLane opens an outer stream as a lane of a nested pipe in one
-// step under the outer session's lock: only with stream
-// credit that no application opener waits for, never waiting itself, and
-// while the lanes of all nested pipes on c stay at most half of the outer
-// peer's initial_max_streams_bidi.
-func (c *Conn) openNestedLane() (*Stream, bool) {
-	if !c.lanesPayOff() {
-		return nil, false
+// Beyond the initial grant, prove there is still one application slot
+// per nested lane. Provisional streams consume no stream identifiers.
+func (c *Conn) reserveApplicationSlotsLocked(n int) bool {
+	var reserved []*core.Stream
+	for len(reserved) < n {
+		st, err := c.s.TryOpen(true, nil, nil)
+		if err != nil {
+			break
+		}
+		reserved = append(reserved, st)
 	}
+	for _, st := range reserved {
+		c.s.Release(st)
+	}
+	return len(reserved) == n
+}
+
+func (c *Conn) openNestedLane() (*Stream, bool) {
 	return lockedPair(c, func() (*Stream, bool) {
 		p, ok := c.s.PeerParams()
-		if !ok || uint64(c.nestedLanes+1) > p.MaxStreamsBidi/2 || c.s.OpenersWaiting(true) {
+		if !ok || c.s.OpenersWaiting(true) || !c.lanesPayOffLocked() {
 			return nil, false
 		}
 		st, err := c.s.TryOpen(true, nil, nil)
 		if err != nil {
 			return nil, false
 		}
-		c.nestedLanes++
+		next := c.nestedLanes + 1
+		if uint64(next) > p.MaxStreamsBidi/2 && !c.reserveApplicationSlotsLocked(next) {
+			c.s.Release(st)
+			return nil, false
+		}
+		c.nestedLanes = next
 		return newStream(c.newHandle(st)), true
 	})
 }

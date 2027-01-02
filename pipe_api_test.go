@@ -16,7 +16,7 @@ import (
 	"github.com/zmuxio/zmux-go/internal/leakcheck"
 )
 
-// Pipe.Wait and Done return once a pipe is gone: nil for a graceful removal,
+// Pipe.Wait and Done report carrier completion: nil for a graceful removal,
 // ErrPipeAborted for an abort; a pipe that is already gone answers at once.
 // HS-28.
 func TestPipeWaitDone(t *testing.T) {
@@ -205,7 +205,12 @@ func (f *faultConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func (f *faultConn) brk() { close(f.broken); _ = f.Close() }
+// Wake the local reader first. Closing the socket here would also let
+// the peer abandon the pipe before the injected error reaches the owner.
+func (f *faultConn) brk() {
+	close(f.broken)
+	_ = f.SetReadDeadline(time.Unix(1, 0))
+}
 
 // A pipe whose carrier fails reports the carrier's error through Wait.
 func TestPipeWaitCarrierFault(t *testing.T) {
@@ -236,31 +241,17 @@ func TestPipeWaitCarrierFault(t *testing.T) {
 	}
 }
 
-// A quality band needs an outbound direction: AddPipe and Update refuse it
-// on a receive-only pipe, and Update applies none of its fields then.
-func TestPipeQualityBandReceiveOnly(t *testing.T) {
+// A receive-only pipe takes a quality band like any other. It sends no ping.
+func TestReceiveOnlyPipe(t *testing.T) {
 	leakcheck.Check(t)
 	e := newMPEnv(t, mpConfig(), mpConfig())
 	band := QualityBand{RTT: 50 * time.Millisecond}
-	if err := e.addPipeErr(PipeOptions{Direction: DirectionReceiveOnly, QualityBand: Set(band)}); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("AddPipe of a receive-only pipe with a band: %v", err)
+	p := e.addPipe(t, PipeOptions{Direction: DirectionReceiveOnly, QualityBand: Set(band)})
+	if err := p.Update(PipeUpdate{QualityBand: Set(QualityBand{})}); err != nil {
+		t.Fatal(err)
 	}
-	p := e.addPipe(t, PipeOptions{Direction: DirectionReceiveOnly})
-	before, ok := p.Stats()
-	if !ok || before.CarrierSample != nil {
-		t.Fatalf("receive-only pipe stats: ok = %t, sample = %+v", ok, before.CarrierSample)
-	}
-	for _, stats := range e.client.Observation().PipeStats() {
-		if stats.PipeID == p.ID() && stats.CarrierSample != nil {
-			t.Fatalf("receive-only pipe sample in bulk stats = %+v", stats.CarrierSample)
-		}
-	}
-	err := p.Update(PipeUpdate{ReceivePriority: Set[uint64](before.ReceivePriority + 5), QualityBand: Set(band)})
-	if !errors.Is(err, ErrInvalidConfig) || errors.Is(err, ErrPipeGone) {
-		t.Fatalf("Update with a band on a receive-only pipe: %v", err)
-	}
-	if after, _ := p.Stats(); after.ReceivePriority != before.ReceivePriority {
-		t.Fatal("a refused Update applied a field")
+	if _, err := p.Ping(t.Context()); !errors.Is(err, ErrPipeDirection) {
+		t.Errorf("Ping = %v", err)
 	}
 }
 
@@ -798,7 +789,7 @@ func TestJoinReportHoldsRetirement(t *testing.T) {
 		if err := p.Abort(); err != nil {
 			t.Fatal(err)
 		}
-		<-p.Done()
+		waitPipeRetirement(t, p)
 		e.client.peek(func() {
 			h := e.client.events.held[uint64(p.ID())]
 			if h == nil || !h.retired || e.client.events.lookup(eventKey{kind: EventPipesRetired}) != nil {
@@ -927,7 +918,7 @@ func TestAddPipeConfirmationContext(t *testing.T) {
 				if pending == nil {
 					t.Fatal("join missing before confirmation")
 				}
-				if st, ok := pending.Stats(); !ok || st.Outbound != OutboundActive || st.PeerAttached {
+				if st := pending.Stats(); st.Send.State != OutboundActive || st.PeerAttached {
 					t.Fatalf("expected a locally active pipe still waiting for its peer: %+v", st)
 				}
 				var want error
@@ -970,7 +961,7 @@ func TestAddPipeConfirmationContext(t *testing.T) {
 				}
 				synctest.Wait()
 				if want != nil {
-					if st, ok := pending.Stats(); ok && (st.PeerAttached || st.Outbound == OutboundActive) {
+					if st := pending.Stats(); st.PeerAttached || st.Send.State == OutboundActive {
 						t.Fatalf("late Confirm revived failed pipe: %+v", st)
 					}
 				}

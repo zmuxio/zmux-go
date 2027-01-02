@@ -21,15 +21,15 @@ type nativePlan struct {
 func (n *nativePlan) pending() bool { return n.flow != nil || n.replica }
 
 func (ps *pipeShape) settleNativeCopyDelay() {
-	if ps.native.replica && len(ps.p.datagramCopies) > 0 {
-		c := &ps.p.datagramCopies[0]
+	if ps.native.replica && ps.p.datagramCopies.n > 0 {
+		c := ps.p.datagramCopies.at(0)
 		ps.s.settleDatagramDelay(&c.delay, min(ps.native.ready, c.deadline))
 	}
 }
 
 func (ps *pipeShape) startNativeCopyDelay(ch ChannelUse) {
-	if ps.native.replica && len(ps.p.datagramCopies) > 0 {
-		c := &ps.p.datagramCopies[0]
+	if ps.native.replica && ps.p.datagramCopies.n > 0 {
+		c := ps.p.datagramCopies.at(0)
 		if ps.s.now < ps.native.ready && ch.takes(c.data.len()) {
 			c.delay.start, c.delay.waiting = ps.s.now, true
 		}
@@ -78,8 +78,8 @@ func (ps *pipeShape) validateNative(ch ChannelUse) {
 			}
 			ps.cancelNative(r)
 		}
-	} else if len(p.datagramCopies) == 0 || !ch.supports(p.datagramCopies[0].data.len()) ||
-		s.now >= ps.native.ready && !ch.takes(p.datagramCopies[0].data.len()) {
+	} else if p.datagramCopies.n == 0 || !ch.supports(p.datagramCopies.at(0).data.len()) ||
+		s.now >= ps.native.ready && !ch.takes(p.datagramCopies.at(0).data.len()) {
 		ps.cancelNative(shaping.ReasonClippedRoom)
 	}
 }
@@ -125,7 +125,7 @@ func (s *Session) nativePadding(ps *pipeShape, ch ChannelUse, n int, f *datagram
 		// at the deadline it expires before the writer may dispatch it.
 		var prior Duration
 		if f != nil {
-			prior = f.queue[0].delay.spent
+			prior = f.waited(&f.queue[0], s.now)
 		} else if c != nil {
 			prior = c.delay.spent
 		}

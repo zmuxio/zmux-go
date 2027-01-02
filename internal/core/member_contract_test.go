@@ -8,14 +8,16 @@ import (
 )
 
 func TestPairedEvidenceRetainsReceiveProbeUntilLocalACK(t *testing.T) {
-	s, p := probeSession(DefaultConfig())
-	s.ack = newAckState(s)
+	s, p, _ := quietWriterPipes()
 	s.syncPipeHealth(p)
-	p.out.snd.so = 16
-	p.out.lanes[0].pos = 16
-	p.mp.pingEnds = []uint64{16}
-	p.mp.health.receive.probeEnd = 16
-	e := wire.AckEntry{PipeID: p.id, Position: 16}
+	p.mp.needPing = true
+	b := GetBatch()
+	defer PutBatch(b)
+	if !s.PollTransmit(p.id, 0, b, DefaultBatch, s.now) {
+		t.Fatal("missing probe")
+	}
+	s.WriteDone(b, b.Len(), nil, s.now)
+	e := wire.AckEntry{PipeID: p.id, Position: p.out.lanes[0].pos}
 	if err := s.mpAckEntry(e, s.now, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +84,7 @@ func TestTryReserveOpenerOwnsCapacity(t *testing.T) {
 	cfg.SessionPolicy.Limits = CapacityLimits{SteadyAttachments: 1, LocalCarriers: 2, PendingPeerJoins: 1}
 	s := New(cfg, 0)
 	defer s.Discard()
-	_, changed := s.WatchCapacity()
+	changed := s.WatchCapacity()
 	if !s.TryReserveOpener() || s.Openers() != 1 {
 		t.Fatal("first reservation failed")
 	}
@@ -92,7 +94,7 @@ func TestTryReserveOpenerOwnsCapacity(t *testing.T) {
 		t.Fatal("reservation did not notify capacity waiters")
 	}
 	if s.TryReserveOpener() || s.Openers() != 1 {
-		t.Fatal("openers exceeded the attachment envelope")
+		t.Fatal("openers exceeded the attachment limit")
 	}
 	s.ReleaseOpener()
 	if !s.TryReserveOpener() {

@@ -142,7 +142,8 @@ func handleLane(ctx context.Context, l *Listener, p PipeIO, first wire.Parts, wa
 // when it ends; a retiring driver's close pass, released when the pass
 // returns; and a graceful close's deferred abort (graceHeld), settled
 // exactly once by whichever comes first of the abort bound, an escalation
-// to abort, and the cancellation of the lane's own caller (endLane).
+// to abort, the cancellation of the lane's own caller (endLane), and the end
+// of the last worker, which leaves nothing to abort.
 type inboundLane struct {
 	owner     *attachment
 	close     func()
@@ -243,12 +244,17 @@ func (c *Conn) acceptLane(ctx context.Context, p PipeIO, conn any, pipe, lane ui
 		}
 		pd.inLanes[child] = struct{}{}
 		finished := func() {
+			held := false
 			c.peek(func() {
 				child.workers--
 				if child.workers == 0 {
 					delete(pd.inLanes, child)
+					held, child.graceHeld = child.graceHeld, false
 				}
 			})
+			if held {
+				wait.release()
+			}
 			wait.release()
 		}
 		if unused != nil {

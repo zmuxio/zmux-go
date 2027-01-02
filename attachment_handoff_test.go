@@ -879,9 +879,10 @@ func TestHTTPRequestDecisionAfterSetupTimeout(t *testing.T) {
 			t.Fatalf("timeout %v", v)
 		}
 		req.Header.Set("X-Route", "changed")
-		if a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{}); err == nil {
+		// Another carrier of the same source finds no slot.
+		if a, err := l.Adapter().Arrive(netip.MustParseAddrPort(req.RemoteAddr), netip.AddrPort{}); err == nil {
 			a.Release()
-			t.Fatal("pending quota escaped slow decision")
+			t.Fatal("the slow decision lost its slot")
 		}
 		close(gate)
 		if route := <-got; route != "first" {
@@ -1226,7 +1227,6 @@ func TestBootstrapPublicationOrdersJoinAndLane(t *testing.T) {
 }
 
 // HS-18, HS-19. A send-only carrier still goes through stall admission.
-// With one pending slot the quota keeps that slot free of stalls.
 func TestTakeoverStatsWriteOnlyWithoutTarget(t *testing.T) {
 	for _, limit := range []int{1, 4} {
 		l := mustNewListener(&ListenerConfig{Limits: ListenerLimits{MaxPending: limit}, Admission: &Admission{
@@ -1240,9 +1240,6 @@ func TestTakeoverStatsWriteOnlyWithoutTarget(t *testing.T) {
 			t.Fatal("send-only carrier accepted")
 		}
 		want := AdmissionStats{Stalled: 1}
-		if limit == 1 {
-			want = AdmissionStats{StallOverflow: 1}
-		}
 		if got := l.Stats().Admission; got != want {
 			t.Fatalf("limit %d: %+v, want %+v", limit, got, want)
 		}

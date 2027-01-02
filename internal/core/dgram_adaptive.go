@@ -116,6 +116,7 @@ func (s *Session) ReportDatagramLoss(id, generation uint64, channel bool, at Tim
 
 func (s *Session) resetDatagramEvidence(p *Pipe, channel bool, generation uint64, expired bool) {
 	h := &p.feedback().sent[b2i(channel)]
+	h.space.release(s, &h.entries)
 	*h = datagramDispatches{source: datagramSource{
 		generation: generation, revision: h.source.revision + 1, expired: expired,
 	}}
@@ -138,12 +139,18 @@ func (s *Session) expireDatagramSource(p *Pipe, channel bool) {
 	s.resetDatagramEvidence(p, channel, generation, generation != 0)
 }
 
-func (s *Session) replaceDatagramPath(p *Pipe) {
+// expireDatagramPath ends what was measured or planned for the path p left.
+func (s *Session) expireDatagramPath(p *Pipe) {
 	if p.sh != nil {
 		p.sh.cancelNative(shaping.ReasonStaleGeneration)
 	}
 	s.expireDatagramSource(p, false)
 	s.expireDatagramSource(p, true)
+}
+
+// unbindDatagramChannel drops the channel of the carrier p lost. Its
+// successor announces its own.
+func (s *Session) unbindDatagramChannel(p *Pipe) {
 	p.chBinding, p.chUse = datagramChannelBinding{}, ChannelUse{}
 	s.wake(p.chSig)
 }
@@ -196,7 +203,7 @@ func (l datagramLatch) evaluate(now Time, originalRun, otherRun uint64, enter, r
 // qualifying impairment enter a latch: only a planning evaluation does.
 func (s *Session) datagramPairNow(original, other *Pipe, originalChannel, otherChannel, enter bool) (datagramPair, bool) {
 	left, right := original.datagramFeedback, other.datagramFeedback
-	if left == nil || right == nil {
+	if left == nil || right == nil || original.out == nil || other.out == nil {
 		return datagramPair{}, false
 	}
 	pair := left.pairs[datagramPairKey{other, originalChannel, otherChannel}]
@@ -206,7 +213,7 @@ func (s *Session) datagramPairNow(original, other *Pipe, originalChannel, otherC
 	} else {
 		pair.loss = datagramLatch{}
 	}
-	if a.timingFresh(s.now) && b.timingFresh(s.now) {
+	if a.timingFresh(s.now, original.path().generation) && b.timingFresh(s.now, other.path().generation) {
 		at, bt := a.rtt+4*a.variation, b.rtt+4*b.variation
 		pair.timing = pair.timing.evaluate(s.now, a.timingRun, b.timingRun, enter && 2*at > 3*bt, 4*at > 5*bt)
 	} else {

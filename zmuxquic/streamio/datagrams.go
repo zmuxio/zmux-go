@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 
 	"github.com/quic-go/quic-go"
 	"github.com/zmuxio/zmux-go/carrier"
@@ -23,44 +22,45 @@ type DatagramEndpoint interface {
 // carry so quic-go always rejects it before queuing anything.
 var datagramProbe = make([]byte, 1<<16)
 
-// DatagramMTU caches the observed payload limit for one endpoint.
+// DatagramMTU caches an endpoint's current room.
 type DatagramMTU struct {
-	size  carrierio.DatagramSize
-	limit atomic.Int64 // declared once for the endpoint
+	size carrierio.DatagramSize
 }
 
-func datagramLimit(err error, overhead int) (int64, bool) {
+// Zero denotes an absent channel. An enabled channel can have zero room.
+func datagramRoom(err error, overhead int) (int64, bool) {
 	tooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err)
 	if !ok {
 		return 0, false
 	}
-	return tooLarge.MaxDatagramPayloadSize - int64(overhead), true
+	return 1 + max(0, tooLarge.MaxDatagramPayloadSize-int64(overhead)), true
 }
 
-// Capacity returns the fixed service capacity and current room. quic-go's
-// size error combines peer and path bounds, so the adapter declares the first
-// usable room as its service capacity. Later probes update room only.
+// Capacity reports an unknown structural limit and the current room.
+// A size rejection combines peer and path limits.
 func (m *DatagramMTU) Capacity(send func([]byte) error, overhead int, enabled func() bool) (limit, room int) {
-	room = m.size.Get(func() (int64, bool) {
+	n := m.size.Get(func() (int64, bool) {
 		if enabled != nil && !enabled() {
 			return 0, false
 		}
-		return datagramLimit(send(datagramProbe), overhead)
+		if size, ok := datagramRoom(send(datagramProbe), overhead); ok {
+			return size, true
+		}
+		return 1, true
 	})
-	if room > 0 && m.limit.Load() == 0 {
-		m.limit.CompareAndSwap(0, int64(room))
+	if n == 0 {
+		return 0, 0
 	}
-	limit = int(m.limit.Load())
-	return limit, min(limit, room)
+	return -2, n - 1
 }
 
 // Changed signals an observed change to the cached MTU.
 func (m *DatagramMTU) Changed() <-chan struct{} { return m.size.Changed() }
 
-// Send forwards a datagram and corrects the cached limit on a size rejection.
+// Send corrects the cached room on a size rejection.
 func (m *DatagramMTU) Send(send func([]byte) error, overhead int, payload []byte) error {
 	err := send(payload)
-	if n, ok := datagramLimit(err, overhead); ok {
+	if n, ok := datagramRoom(err, overhead); ok {
 		m.size.Set(n)
 	}
 	return err
@@ -131,10 +131,28 @@ type DatagramChannel struct {
 
 // Capacity returns the endpoint's declared capacity and current room.
 func (c *DatagramChannel) Capacity() (limit, room int) {
-	return c.mtu.Capacity(c.endpoint.SendDatagram, c.overhead, c.enabled)
+	limit, room = c.mtu.Capacity(c.endpoint.SendDatagram, c.overhead, c.enabled)
+	if limit == 0 {
+		return 0, 0
+	}
+	// quic-go caps packets at MaxPacketBufferSize. Its payload estimate
+	// reserves the type byte, maximum connection ID and authentication tag.
+	const maxPayload = 1452 - 1 - 20 - 16
+	bound := maxPayload - c.overhead
+	switch ep := c.endpoint.(type) {
+	case *quic.Conn:
+	case interface{ QUICDatagramOverhead() int }:
+		bound -= ep.QUICDatagramOverhead()
+	default:
+		return limit, room
+	}
+	if room > bound {
+		return limit, room
+	}
+	return bound, room
 }
 
-// Changed signals an observed change to the endpoint's payload limit.
+// Changed signals an observed change to the endpoint's room.
 func (c *DatagramChannel) Changed() <-chan struct{} { return c.mtu.Changed() }
 
 // Send sends a datagram through the shared endpoint.

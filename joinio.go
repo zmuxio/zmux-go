@@ -58,9 +58,8 @@ func (m RecordMode) String() string {
 // errRefusalSent is a join refused with a Reply that was written: its
 // carrier is closed gracefully so that the joiner reads the refusal.
 var (
-	errRefusalSent      = fmt.Errorf("%w: %w: refusal sent", errRefused, ErrJoinRefused)
-	errJoinDenied       = fmt.Errorf("%w: join denied by policy", errRejected)
-	errPeerJoinCapacity = fmt.Errorf("%w: pending peer Join capacity", errRefused)
+	errRefusalSent = fmt.Errorf("%w: %w: refusal sent", errRefused, ErrJoinRefused)
+	errJoinDenied  = fmt.Errorf("%w: join denied by policy", errRejected)
 )
 
 // RecordPolicyInput describes a carrier to RecordPolicy and AllowRecordMode.
@@ -506,7 +505,7 @@ func (c *Conn) joinPlan(ctx context.Context, p PipeIO, msg string) (core.JoinWri
 	if p.Carrier != 0 {
 		kind = p.Carrier.String()
 	}
-	planned, ok := shaping.Ask(hook, &shaping.HandshakeView{Kind: kind, Handshake: "join", Message: msg, Charges: names}, &plan.UnitPlan)
+	planned, ok := shaping.Ask(hook, &shaping.HandshakeView{Kind: kind, Variant: p.Variant, Handshake: "join", Message: msg, Charges: names}, &plan.UnitPlan)
 	var wait *core.HandshakeWait
 	c.locked(func() {
 		c.s.SetNow(c.clk.now())
@@ -666,8 +665,22 @@ func (c *Conn) acceptHello(ctx context.Context, p PipeIO, h join.Hello, admitted
 			return errRejected
 		}
 	}
-	if !authorizedWork {
-		return errPeerJoinCapacity
+	for !authorizedWork {
+		var ended <-chan struct{}
+		c.locked(func() {
+			if authorizedWork = c.s.BeginPeerAuthorization(pj); authorizedWork {
+				authorize = c.authorizeJoin
+			} else {
+				ended = c.s.WatchCapacity()
+			}
+		})
+		if !authorizedWork {
+			select {
+			case <-ended:
+			case <-ctx.Done():
+				return check(nil)
+			}
+		}
 	}
 	defer c.locked(func() { c.s.EndPeerAuthorization(pj) })
 	authInput := JoinAuthorization{
@@ -855,7 +868,7 @@ func (c *Conn) confirmHello(ctx context.Context, p PipeIO, pj *core.PeerJoin, ad
 	}
 	id := pj.Pipe.ID
 	confirmed, hold := false, c.cfg.BeforeActive != nil
-	attachment, err := c.preparePipe(id, q, p, multiLowWater)
+	attachment, err := c.preparePipe(id, q, p, c.joinLowWater())
 	if err != nil {
 		return err
 	}

@@ -363,15 +363,15 @@ func TestHoldArrivalsProcessed(t *testing.T) {
 	}
 }
 
-// H-9: suspended at the attachment cap, a held attachment is displaced
-// for a rejoin like one that serves no missing direction.
-func TestHoldDisplacedAtCap(t *testing.T) {
+// A hold is not consent to give up the attachment.
+func TestHoldPreservedAtCap(t *testing.T) {
 	s, a, p := heldPipes(t)
 	p.mp.joinerLocal = true
 	hold(t, s, p, true)
 	a.mp.out, a.mp.in = OutFailed, InEnded
-	if c := s.roomCandidate(true, true, true); c != p {
-		t.Fatalf("room candidate %v, want the held pipe", c)
+	p.mp.out = OutSuspect
+	if c, _ := s.replacementSlots(true, DirectionBoth); c == p {
+		t.Fatal("held attachment selected for replacement")
 	}
 }
 
@@ -384,7 +384,7 @@ func TestHoldHello(t *testing.T) {
 	}{{"empty", false, true}, {"first batch", true, false}} {
 		s, _ := statsMP()
 		s.role, s.roleKnown = RoleInitiator, true
-		s.exchange, s.mp.cap = exchanged, 16
+		s.exchange = exchanged
 		s.feat.Multipath = true
 		su, _ := join.LookupSuite(join.SuiteAES)
 		psk := make([]byte, 32)
@@ -498,7 +498,7 @@ func TestHoldJoinEventFollowsActivation(t *testing.T) {
 	for _, release := range []bool{true, false} {
 		s, _ := statsMP()
 		s.role, s.roleKnown = RoleInitiator, true
-		s.exchange, s.mp.cap = exchanged, 16
+		s.exchange = exchanged
 		s.feat.Multipath = true
 		su, _ := join.LookupSuite(join.SuiteAES)
 		psk := make([]byte, 32)

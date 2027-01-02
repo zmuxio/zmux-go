@@ -31,11 +31,18 @@ type ConnectionMember struct {
 
 // ConnectionDecision sets desired physical pool capacity and retirements.
 type ConnectionDecision struct {
-	RetireConnections  []uint64
-	Liveness           zmux.PipeLiveness
-	Count              int
-	DialAfter, Recheck time.Duration
+	RetireConnections []uint64
+	Liveness          zmux.PipeLiveness
+	Count             int
+	DialAfter         time.Duration
+	// Recheck is the time to the next look when nothing else causes one.
+	// Zero is 100 ms; a shorter time than MinRecheck is MinRecheck, which
+	// keeps a policy from spinning.
+	Recheck time.Duration
 }
+
+// MinRecheck is the shortest ConnectionDecision.Recheck in effect.
+const MinRecheck = 10 * time.Millisecond
 
 // Validate checks the physical pool decision.
 func (d *ConnectionDecision) Validate() error {
@@ -59,9 +66,8 @@ func (d *ConnectionDecision) ask(pol ConnectionPolicy, v *ConnectionView) (err e
 }
 
 func (d *ConnectionDecision) recheckAfter() time.Duration {
-	const review = 100 * time.Millisecond
 	if d.Recheck <= 0 {
-		return review
+		return 100 * time.Millisecond
 	}
-	return min(max(d.Recheck, 10*time.Millisecond), review)
+	return max(d.Recheck, MinRecheck)
 }

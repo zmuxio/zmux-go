@@ -52,24 +52,28 @@ func newSeededPrefixReplay(t *testing.T, seeds [2]uint64) prefixReplay {
 		}
 	}
 	s := m.end[0]
+	s.workProbe = &workProbe{uncertainty: 1}
 	st, err := s.TryOpen(true, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range s.pipes {
 		p.mp.rtt = rttEst{}
-		*p.mp.quality = pathQuality{}
+		*p.mp.quality = pathQuality{pathSignals: &p.path().signals, path: p.path()}
+		p.path().signals = pathSignals{}
 		rtt := 277 * Millisecond
 		if p.id == alt {
 			rtt = 300 * Millisecond
 		}
-		observePath(s, p, rtt, 2e6)
+		routingReading(s, p, 2e6, rtt, 0)
+		p.mp.rtt.rttvar = 0
 		s.healthProof(p, DirOut)
 		p.mp.measuredGen = p.mp.health.send.generation
 		// Complete setup records already delivered to the peer.
 		if e := s.mpAckEntry(wire.AckEntry{PipeID: p.id, Position: p.out.lanes[0].pos}, s.now, p); e != nil {
 			t.Fatal(e)
 		}
+		routingReading(s, p, 2e6, rtt, 0)
 	}
 	return prefixReplay{t: t, sim: m, st: st, source: s.pipe(0), alt: s.pipe(alt)}
 }
@@ -102,9 +106,10 @@ func (x prefixReplay) proveAlternative() {
 	s, p := x.sim.end[0], x.alt
 	s.SetNow(x.sim.now)
 	s.enablePathQuality(p)
-	p.mp.rtt = rttEst{has: true, min: 100 * Millisecond, smoothed: 100 * Millisecond}
-	*p.mp.quality = pathQuality{}
-	observePath(s, p, 100*Millisecond, 2e6)
+	p.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, min: 100 * Millisecond, smoothed: 100 * Millisecond}
+	*p.mp.quality = pathQuality{pathSignals: &p.path().signals, path: p.path()}
+	p.path().signals = pathSignals{}
+	routingReading(s, p, 2e6, 100*Millisecond, 0)
 	p.mp.measuredGen = p.mp.health.send.generation
 	p.mp.deliveryAt, p.mp.deliveryGen, p.mp.deliveryCost = s.now, p.mp.measuredGen, s.provenCost(p)
 	s.pathRTTChanged(p, true)
@@ -146,7 +151,7 @@ func TestSpreadETAPrefixRepairAfterCollapse(t *testing.T) {
 	s, peer := x.sim.end[0], x.sim.end[1]
 	want := bytes.Repeat([]byte{7}, 256)
 	original := x.put(x.source, want)
-	deadline := s.mp.prefixAt
+	deadline := s.mp.prefixNext()
 	s.HandleTimeout(deadline - 1)
 	if s.mp.prefixBytes != 0 {
 		t.Fatal("repair queued before the cap")
@@ -188,7 +193,7 @@ func TestPrefixRepairOriginalACKCancels(t *testing.T) {
 			x := newPrefixReplay(t)
 			s := x.sim.end[0]
 			x.put(x.source, bytes.Repeat([]byte{7}, 256))
-			deadline := s.mp.prefixAt
+			deadline := s.mp.prefixNext()
 			if when != "before deadline" {
 				x.sim.now = deadline
 			}
@@ -213,7 +218,7 @@ func TestPrefixRepairNativeLossTakesPendingRange(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{7}, 256))
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	if s.mp.prefixBytes == 0 {
 		t.Fatal("deadline did not reserve a pending repair")
@@ -239,8 +244,8 @@ func TestPrefixRepairSharesSessionCopyBound(t *testing.T) {
 	// Another stream already reserved most of the existing redundant
 	// copy budget. The timer may only use the remaining bytes.
 	disjoint := &Stream{hasS: true}
-	s.mp.copies = append(s.mp.copies, &copyRec{st: disjoint, end: bound - 128})
-	x.sim.now = s.mp.prefixAt
+	s.queueCopy(&x.alt.mp.copyQ, &copyRec{st: disjoint, end: bound - 128})
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	if live := s.mp.prefixBytes; live != 128 || s.copiesOutstanding() != bound {
 		t.Fatalf("prefix reservation %d, all copies %d, shared limit %d", live, s.copiesOutstanding(), bound)
@@ -252,7 +257,7 @@ func TestPrefixRepairRequiresTrustedAlternative(t *testing.T) {
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{7}, 256))
 	x.alt.mp.rtt.has = false
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	if s.mp.prefixBytes != 0 || x.st.snd.mps.resend.len() != 0 {
 		t.Fatal("an unmeasured alternative justified a speculative copy")
@@ -264,7 +269,7 @@ func TestPrefixRepairWaitsForPeerAttachment(t *testing.T) {
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{7}, 256))
 	x.alt.mp.peer = peerPending
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	if s.mp.prefixBytes != 0 || x.st.snd.mps.resend.len() != 0 {
 		t.Fatal("unconfirmed alternative reserved a speculative copy")
@@ -337,14 +342,14 @@ func TestPrefixRepairUsesTheCopyBudget(t *testing.T) {
 	bound := s.copyBound()
 	// Copies of other data own all of the budget.
 	other := &copyRec{st: x.st, off: 0, end: bound}
-	s.mp.copies = append(s.mp.copies, other)
-	x.sim.now = s.mp.prefixAt
+	s.queueCopy(&x.alt.mp.copyQ, other)
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	if s.mp.prefixPending != 0 || s.mp.prefixBytes != 0 {
 		t.Fatal("a repair was admitted beyond the copy budget")
 	}
 	// Those copies are done: the next event admits the repair.
-	other.dead = true
+	s.cancelCopy(other)
 	s.wakePrefix()
 	s.HandleTimeout(x.sim.now)
 	n := s.mp.prefixPending
@@ -355,6 +360,9 @@ func TestPrefixRepairUsesTheCopyBudget(t *testing.T) {
 		t.Fatal("outstanding copies exceed the budget")
 	}
 	x.ackOriginal()
+	if at := s.prefixTimers(s.now, false); at != Never {
+		s.prefixTimers(at, true) // the judgement noted before the ACK
+	}
 	if s.mp.prefixBytes != 0 || s.prefixTimers(s.now, false) != Never {
 		t.Fatal("ACK left repair bytes or a timer")
 	}
@@ -381,10 +389,10 @@ func TestPrefixRepairWaitsForInputInsteadOfPolling(t *testing.T) {
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{7}, 256))
 	x.alt.mp.rtt.has = false
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
-	if !s.mp.prefixWaiting || s.prefixTimers(s.now, false) != Never {
-		t.Fatal("an expired candidate without a target kept polling")
+	if !s.mp.prefixWaiting || s.prefixTimers(s.now, false) < s.mp.aff.judgeAt {
+		t.Fatalf("expired candidate waiting=%v next=%v now=%v judgment=%v", s.mp.prefixWaiting, s.prefixTimers(s.now, false), s.now, s.mp.aff.judgeAt)
 	}
 	x.proveAlternative()
 	s.HandleTimeout(x.sim.now)
@@ -397,7 +405,7 @@ func TestPrefixRepairResetCancelsPending(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{3}, 256))
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	if s.mp.prefixPending == 0 {
 		t.Fatal("no reservation to reset")
@@ -435,7 +443,7 @@ func TestPrefixRepairOriginalCanArriveBeforeCommittedCopy(t *testing.T) {
 		t.Fatalf("write plus FIN: %d, %v", n, err)
 	}
 	original := x.put(x.source, nil)
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	copyBatch := x.put(x.alt, nil)
 	if len(copyBatch) == 0 || s.stats.BytesOpportunistic == 0 {
@@ -462,7 +470,7 @@ func TestPrefixRepairClosingDoesNotArmTimer(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{3}, 256))
-	deadline := s.mp.prefixAt
+	deadline := s.mp.prefixNext()
 	s.Close(0, nil)
 	s.SetNow(deadline)
 	s.wakePrefix()
@@ -481,7 +489,7 @@ func TestPrefixRepairInvalidTargetDoesNotBlockNewData(t *testing.T) {
 			x := newPrefixReplay(t)
 			s := x.sim.end[0]
 			x.put(x.source, bytes.Repeat([]byte{3}, 256))
-			x.sim.now = s.mp.prefixAt
+			x.sim.now = s.mp.prefixNext()
 			s.HandleTimeout(x.sim.now)
 			if s.mp.prefixPending == 0 {
 				t.Fatal("fixture did not reserve the original")
@@ -515,7 +523,14 @@ func TestPrefixRepairInvalidTargetDoesNotBlockNewData(t *testing.T) {
 			if original == nil {
 				t.Fatal("second stream did not register its original")
 			}
+			// Account for the alternative's own queued placement.
 			x.sim.now = original.confirm
+			x.proveAlternative()
+			_, due, _ := s.prefixTarget(s.buildGate(&s.mp.gateBuf), other, x.source, original.sent, original.d.n)
+			if due == Never {
+				t.Fatal("no eligible target")
+			}
+			x.sim.now = max(x.sim.now, due)
 			s.HandleTimeout(x.sim.now)
 			if other.snd.mps.repair.source != x.source || s.mp.prefixPending == 0 {
 				t.Fatal("a different stream could not reserve the released credit")
@@ -530,7 +545,7 @@ func TestPrefixRepairChecksConstantEntriesPerACK(t *testing.T) {
 	st := x.st
 	x.put(x.source, bytes.Repeat([]byte{7}, 256))
 	ol := x.source.out.lanes[0]
-	expired := s.mp.prefixAt
+	expired := s.mp.prefixNext()
 
 	const count, size = 1000, 16
 	if n, err := s.Write(st, make([]byte, (count-1)*size), false); n != (count-1)*size || err != nil {
@@ -610,7 +625,7 @@ func TestPrefixRepairKeepsReservationWhileTargetWrites(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{1}, 256))
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	m := x.st.snd.mps
 	repair := m.repair
@@ -640,7 +655,7 @@ func TestPrefixRepairCanRetrySameRangeAfterLostEligibility(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{1}, 256))
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	m := x.st.snd.mps
 	old := m.repair
@@ -648,13 +663,14 @@ func TestPrefixRepairCanRetrySameRangeAfterLostEligibility(t *testing.T) {
 		t.Fatal("fixture did not queue a repair")
 	}
 	x.alt.mp.rtt.has = false
+	x.alt.path().re = rateEst{}
 	x.put(x.source, bytes.Repeat([]byte{2}, 32))
 	x.put(x.alt, nil)
 	if m.repair.source != nil || s.mp.prefixPending != 0 || m.oppSent.covered(old.sent, old.hi) != 0 {
 		t.Fatalf("lost eligibility left repair %+v, pending %d, copied %d", m.repair, s.mp.prefixPending, m.oppSent.covered(old.sent, old.hi))
 	}
 	s.HandleTimeout(x.sim.now)
-	if s.mp.prefixAt != 0 || s.mp.prefixPending != 0 {
+	if s.mp.prefixNext() <= s.now || s.mp.prefixPending != 0 {
 		t.Fatal("lost evidence kept polling the expired cap")
 	}
 	x.proveAlternative()
@@ -669,7 +685,7 @@ func TestPrefixRepairSuspectSourceWaitsForPipeState(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{1}, 256))
-	expired := s.mp.prefixAt
+	expired := s.mp.prefixNext()
 	x.source.mp.out = OutSuspect
 	s.SetNow(expired)
 	s.prefixTimers(expired, true)
@@ -684,7 +700,7 @@ func TestPrefixRepairSuspectSourceWaitsForPipeState(t *testing.T) {
 		now := expired.Add(Duration(i+1) * Millisecond)
 		s.WriteDone(b, b.Len(), nil, now)
 		var examined int
-		if s.prefixTimersExamined(now, true, &examined) != Never || examined != 0 {
+		if s.prefixTimersExamined(now, true, &examined) < s.mp.aff.judgeAt || examined != 0 {
 			t.Fatalf("write completion %d scanned %d dormant candidates", i, examined)
 		}
 	}
@@ -700,7 +716,7 @@ func TestPrefixRepairNativeLossAfterPartialSubmission(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{1}, 512))
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 
 	b := GetBatch()
@@ -736,11 +752,99 @@ func TestPrefixRepairNativeLossAfterPartialSubmission(t *testing.T) {
 	}
 }
 
+// The wait for a gap starts again when the prefix before it grows, and the
+// copy spends the replica allowance.
+func TestPrefixRepairClockAndAllowance(t *testing.T) {
+	x := newPrefixReplay(t)
+	s := x.sim.end[0]
+	x.put(x.source, bytes.Repeat([]byte{1}, 256))
+	split := x.source.out.lanes[0].pos
+	x.sim.now = x.sim.now.Add(Millisecond)
+	x.alt.mp.topologyOut = true
+	s.mp.invalidateCandidates()
+	x.put(x.source, bytes.Repeat([]byte{2}, 256))
+	x.alt.mp.topologyOut = false
+	s.mp.invalidateCandidates()
+	x.sim.now = x.sim.now.Add(100 * Millisecond)
+	s.SetNow(x.sim.now)
+	if e := s.mpAckEntry(wire.AckEntry{PipeID: x.source.id, Position: split}, s.now, x.source); e != nil {
+		t.Fatal(e)
+	}
+	_, r := s.prefixHead(x.st, x.st.snd.mps.acked.prefix(), nil)
+	if r == nil || r.d.off == 0 {
+		t.Fatal("no gap left")
+	}
+	routingReading(s, x.source, 2e6, 277*Millisecond, 0)
+	x.proveAlternative()
+	_, due, _ := s.prefixTarget(s.buildGate(&s.mp.gateBuf), x.st, x.source, r.sent, r.d.n)
+	if due == Never || due <= s.now.Add(100*Millisecond) {
+		t.Fatalf("due at %d, the prefix grew at %d; sent %d delivery %d until %d stall %d", due, s.now, r.sent, x.alt.mp.deliveryAt, s.deliveryUntil(x.alt), s.ackStallDeadline(x.alt))
+	}
+	room := s.replicaRoom()
+	s.replicaBytes(room, true)
+	x.sim.now = due
+	x.proveAlternative()
+	s.checkPrefixAt(s.now)
+	s.prefixTimers(s.now, true)
+	if s.mp.prefixPending != 0 {
+		t.Fatal("copied without an allowance")
+	}
+	s.replicaBytes(5*256, false)
+	s.checkPrefixAt(s.now)
+	s.prefixTimers(s.now, true)
+	before := s.replicaRoom()
+	if x.put(x.alt, nil); s.stats.BytesOpportunistic != 256 || before-s.replicaRoom() != 256 {
+		t.Fatalf("copied %d, charged %d", s.stats.BytesOpportunistic, before-s.replicaRoom())
+	}
+}
+
+// A byte sent twice stays where it is when both pipes get slow. Once the pipe
+// of its copy has failed, that copy no longer counts.
+func TestLeaveSlowNoThirdCopy(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		x := newPrefixReplay(t)
+		s := x.sim.end[0]
+		x.put(x.source, bytes.Repeat([]byte{7}, 4<<10))
+		third := nonNil(s.pipe(x.sim.join()))
+		s.healthProof(third, DirOut)
+		third.mp.awaitingProof, third.mp.prob.on, third.mp.health.snapshot.Send.Settled = false, false, true
+		x.proveAlternative()
+		m, end := x.st.snd.mps, x.st.snd.sent
+		routingReading(s, x.source, 1e3, 277*Millisecond, 0)
+		leave := func(q *Pipe) uint64 {
+			m.bind = binding{pipe: q.id, set: true}
+			s.cfg.Policy = PolicyAffinity
+			s.mp.invalidateCandidates()
+			if s.copyTarget(s.buildGate(&s.mp.gateBuf), x.st) != q {
+				t.Fatal("not a target")
+			}
+			s.leaveSlow(s.buildGate(&s.mp.gateBuf), x.st)
+			return m.resend.covered(0, end)
+		}
+		s.reinjectPipe(x.source)
+		x.transmit(0, x.alt.id)
+		if got := m.oppSent.covered(0, end); got != end || m.resend.len() != 0 {
+			t.Fatalf("copied %d of %d", got, end)
+		}
+		want := uint64(0)
+		if fail {
+			s.failPipe(x.alt, wire.PipeFailed, nil)
+			want = end
+		} else {
+			routingReading(s, x.alt, 1e3, 100*Millisecond, 0)
+		}
+		routingReading(s, third, 8e6, 20*Millisecond, 0)
+		if got := leave(third); got != want {
+			t.Errorf("failed %v: %d bytes go to the third pipe, want %d", fail, got, want)
+		}
+	}
+}
+
 func TestPrefixRepairDestinationFailureKeepsOriginal(t *testing.T) {
 	x := newPrefixReplay(t)
 	s := x.sim.end[0]
 	x.put(x.source, bytes.Repeat([]byte{7}, 256))
-	x.sim.now = s.mp.prefixAt
+	x.sim.now = s.mp.prefixNext()
 	s.HandleTimeout(x.sim.now)
 	x.put(x.alt, nil)
 	m := x.st.snd.mps

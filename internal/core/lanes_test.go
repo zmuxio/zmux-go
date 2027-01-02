@@ -14,29 +14,24 @@ import (
 // Data lanes take the paced room in turns; lane 0
 // and the copy lane are never held back.
 func TestDataLaneTurns(t *testing.T) {
-	s := &Session{}
-	l0, l1, l2, l3 := &outLane{lane: 0}, &outLane{lane: 1}, &outLane{lane: 2}, &outLane{lane: 3}
-	p := &Pipe{out: &outDir{lanes: []*outLane{l0, l1, l2, l3}}}
-	p.out.offerLanes(true)
-	p.out.lo.copyLane = l3
+	s, p := laneSession(t, 3)
+	s.peer.MaxLanes = 4
+	l0, l1, l2, l3 := p.out.lanes[0], p.out.lanes[1], p.out.lanes[2], p.out.lanes[3]
+	p.out.lo.copies.lane = l3
 	take := func(l *outLane) bool {
-		if !s.dataTurn(p, l) {
+		if s.turnLane(p, l, nil) != l {
 			return false
 		}
-		s.tookTurn(p, l)
+		s.tookTurn(p, l, !p.out.isCopy(l))
 		return true
 	}
-	if !take(l1) {
-		t.Fatal("first turn refused")
-	}
-	if !take(l1) { // nobody else asked: a new round
+	a := laneStream(t, s, 48<<10)
+	defer s.Release(a)
+	if produce(s, p, l1, true) == 0 || !take(l1) || !take(l1) {
 		t.Fatal("lone lane refused")
 	}
-	if !take(l2) {
-		t.Fatal("unserved lane refused")
-	}
-	l2.served = false
-	l2.waiting = true // lane 2 asked and waits
+	b := laneStream(t, s, 48<<10)
+	defer s.Release(b)
 	if take(l1) {
 		t.Fatal("served lane took the turn of a waiting one")
 	}
@@ -45,6 +40,12 @@ func TestDataLaneTurns(t *testing.T) {
 	}
 	if !take(l2) || !take(l1) {
 		t.Fatal("turns did not advance")
+	}
+	// The copy lane is an ordinary data lane again once its queue is empty.
+	p.out.lo.copies.lane = nil
+	s.tookTurn(p, l3, false)
+	if !take(l2) {
+		t.Fatal("a batch of copies took a data turn")
 	}
 }
 
@@ -227,21 +228,21 @@ func TestReboundLaneEndFollowsNewLane(t *testing.T) {
 	s.Release(st)
 }
 
-// wantsDataLane asks for a lane only for an unbound direction that finds
+// Placement asks for a lane only for an unbound direction that finds
 // every data lane taken; at the peer's limit the request is not made.
 func TestWantsDataLaneAtTheLimit(t *testing.T) {
 	s, p := laneSession(t, 1)
 	p.out.lanes[0].acked = 1
 	a := laneStream(t, s, 1)
-	if s.wantsDataLane(p, a) {
+	if _, _, want := s.lanePlace(p, nil, a); want {
 		t.Fatal("lane wanted while lane 1 is free")
 	}
 	produce(s, p, p.out.lanes[1], true)
-	if s.wantsDataLane(p, a) {
+	if _, _, want := s.lanePlace(p, nil, a); want {
 		t.Fatal("lane wanted for a bound direction")
 	}
 	b := laneStream(t, s, 1)
-	if !s.wantsDataLane(p, b) {
+	if _, _, want := s.lanePlace(p, nil, b); !want {
 		t.Fatal("no lane wanted with every data lane taken")
 	}
 	produce(s, p, p.out.lanes[1], true)
@@ -253,7 +254,7 @@ func TestWantsDataLaneAtTheLimit(t *testing.T) {
 	c := laneStream(t, s, 1)
 	produce(s, p, p.out.lanes[2], true)
 	d := laneStream(t, s, 1)
-	if !s.wantsDataLane(p, d) {
+	if _, _, want := s.lanePlace(p, nil, d); !want {
 		t.Fatal("no lane wanted with every data lane taken")
 	}
 	s.wantLane(p)
@@ -523,7 +524,9 @@ func TestLanesCappedScenario(t *testing.T) {
 			t.Fatalf("side %d: stream content", r.i)
 		}
 	}
-	m.run(200*Millisecond, func() bool { return false })
+	m.run(200*Millisecond, func() bool {
+		return len(m.end[0].pipes[0].out.lo.laneOf) == 0 && len(m.end[1].pipes[0].out.lo.laneOf) == 0
+	})
 	for i := range 2 {
 		p := m.end[i].pipes[0]
 		if len(p.out.lanes) != 3 {
@@ -635,10 +638,9 @@ func TestLaneDeliveryRate(t *testing.T) {
 		data.acked = data.pos
 		s.ack.advanced(p, data, wire.AckEntry{Lane: data.lane, Position: data.pos}, s.now)
 	}
-	// The first ACK clears the initial bubble. The next round must
-	// supply a bottleneck sample even though lane 2 had no work.
-	if !p.out.snd.re.measured {
-		t.Fatal("idle lane suppressed the busy pipe's delivery-rate sample")
+	// Demand on a sibling lane leaves the delivery of the busy one.
+	if _, m := lowerReading(p.path(), s.now); !m.known || m.bytes == 0 {
+		t.Fatal("idle lane lost the busy lane's delivery bound")
 	}
 }
 
@@ -648,8 +650,8 @@ func TestDeliveryRateSeparatesPipes(t *testing.T) {
 	s, a, b := quietWriterPipes()
 	s.feat.Multipath = true
 	s.cfg.Policy = PolicySessionAffinity
-	a.mp.rtt = rttEst{has: true, min: 10 * Millisecond}
-	b.mp.rtt = rttEst{has: true, min: Millisecond}
+	a.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, min: 10 * Millisecond}
+	b.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, min: Millisecond}
 	s.loc[0].limit, s.peer.MaxStreamDataBidiRem, s.conn.sendMax = 1, 1<<20, 1<<20
 	st := laneStream(t, s, 64<<10)
 	defer s.Release(st)
@@ -661,20 +663,19 @@ func TestDeliveryRateSeparatesPipes(t *testing.T) {
 	// sample must not become a bottleneck observation on B's account.
 	ps := &a.out.snd
 	ps.cum, ps.so = 100, 120
-	bubble, epoch := ps.re.sendFlags(ps.cum)
 	batch := GetBatch()
 	defer PutBatch(batch)
 	if s.PollTransmit(a.id, 0, batch, DefaultBatch, s.now) {
 		t.Fatal("idle pipe sent a batch")
 	}
-	if ps.re.recordRate(s, 5000, bubble, false, epoch, s.now, nil) != 0 || ps.re.bubble != ps.so {
+	if a.path().re.measured || ps.appBubble != ps.so {
 		t.Fatal("pipe B's backlog made idle pipe A a bottleneck")
 	}
 
 	// The limiter holds B, but the waiting stream still belongs to it.
 	b.out.snd.gated = true
 	s.rateMoment(b)
-	if b.out.snd.re.blockEpoch == 0 || s.open(b) {
+	if !s.dataForPipe(b) || s.open(b) {
 		t.Fatal("rate observation lost the backlog or released pipe B")
 	}
 }

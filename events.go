@@ -63,14 +63,20 @@ const (
 	// AddPipe can react to EventSessionSuspended. An unread event leaves
 	// the queue when EventSessionResumed occurs.
 	EventResumeUnattended
-	// EventPipeQualityChanged reports that an outbound pipe left its
-	// QualityBand (Pipe, SmoothedRTT, DeliveryRate).
+	// EventPipeQualityChanged reports that a pipe (PipeID) has new
+	// measurements. It means only: read the pipe's statistics again. The first
+	// measurement is reported too, and a new subscriber is told once about
+	// every pipe that already has some. Unread events merge into one per pipe.
+	// There is at most one per pipe per second unless its quality band says
+	// otherwise. One also follows when a change of the network has discarded
+	// the measurements. Nothing tells that a measurement expired: an
+	// application that shows readings also reads them from time to time.
 	EventPipeQualityChanged
 	// EventCapacityBelow reports that the outbound capacity fell below the
-	// CapacityFloor (DeliveryRate: the capacity).
+	// CapacityFloor (Capacity).
 	EventCapacityBelow
 	// EventCapacityRestored reports that the outbound capacity is back above
-	// the CapacityFloor (DeliveryRate: the capacity).
+	// the CapacityFloor (Capacity).
 	EventCapacityRestored
 	// EventCarrierCandidate reports a carrier candidate observation
 	// (Carrier, Outcome).
@@ -131,7 +137,7 @@ const (
 	// AffinityCause and, for a failover, Blocker).
 	EventQuotaCarrierChanged
 	// EventPipeHoldSettled reports that this endpoint's hold of a pipe
-	// settled (Pipe.WaitHeld, PipeStats.HoldSettled). A release is
+	// settled (Pipe.WaitHeld, PipeDiagnostics.HoldSettled). A release is
 	// EventPipeHold.
 	EventPipeHoldSettled
 )
@@ -215,16 +221,13 @@ type Event struct {
 	// Priority is the tier (EventPipePriorityChanged,
 	// EventTierSaturation); Weight the pipe's weight
 	// (EventPipePriorityChanged); Source where the priority comes from, as
-	// PipeStats.SendPrioritySource says: "local" (a setting of this
+	// PipeDiagnostics.PrioritySource says: "local" (a setting of this
 	// endpoint), "peer" (the peer's request) or "default".
 	Priority uint64
 	Weight   uint64
-	// SmoothedRTT and DeliveryRate (bytes per second) of
-	// EventPipeQualityChanged;
-	// DeliveryRate is also the capacity of EventCapacityBelow and
-	// EventCapacityRestored.
-	SmoothedRTT  time.Duration
-	DeliveryRate uint64
+	// Capacity is how many bytes per second all usable pipes can carry
+	// together (EventCapacityBelow, EventCapacityRestored).
+	Capacity uint64
 	// Retired counts the pipes retired since EventPipesRetired was last
 	// read; Failed and Closed, of those, the ones whose failure or end
 	// without failure had not been read; Last the IDs of the last retired
@@ -238,12 +241,12 @@ type Event struct {
 	DatagramPayload int
 	// NativeDatagramPayload is the event's carrier-channel limit.
 	NativeDatagramPayload int
-	// FateGroup and QueuedBytes are set for EventPipePathQuality,
-	// together with the recent SmoothedRTT and DeliveryRate estimates.
-	// RetryAfter is a replacement delay suggestion; zero means no redial.
-	FateGroup, QueuedBytes uint64
-	RetryAfter             time.Duration
-	Kind                   EventKind
+	// FateGroup and RetryAfter are set for EventPipePathQuality. The pipe's
+	// statistics have the measurements. RetryAfter is a replacement delay
+	// suggestion; zero means no redial.
+	FateGroup  uint64
+	RetryAfter time.Duration
+	Kind       EventKind
 	// Direction of a pipe event, from the local endpoint.
 	Direction Direction
 	// Standby (EventPipePriorityChanged) and Saturated
@@ -682,36 +685,44 @@ func pipeGone(cause error) error {
 	return fmt.Errorf("%w: %w", ErrPipeGone, cause)
 }
 
-// endPipeLocked records how pipe id ended and releases its waiters.
-func (c *Conn) endPipeLocked(id uint64, failed bool, cause error) {
-	pd := c.pipes.get(id)
-	if pd == nil {
-		return
-	}
+// endLocked fixes the result before publishing completion. Failure can
+// precede protocol retirement by the entire suspension.
+func (pd *pipeDrv) endLocked(cause error) {
 	e := pd.end
-	if e.retired {
+	if e.terminal {
 		return
 	}
-	if failed {
-		e.err = ErrPipeGone
-	}
-	if cause != nil {
-		e.err = cause
-	}
+	e.terminal, e.err = true, cause
 	if e.join != nil {
 		_ = e.join.settleLocked(pipeGone(cause))
 	}
-	e.firstRTT.end(cause)
 	pd.accountSegment.retire()
-	e.retired = true
-	// A writer either sees retirement before parking or receives
+	// A writer either sees the terminal state before parking or receives
 	// this token. Both transitions hold the session lock.
 	pd.writer.wake.FireLocked()
 	for _, lo := range pd.lanes {
 		lo.writer.wake.FireLocked()
 	}
 	// Pipe.Done also waits for physical close and the last worker.
-	e.drv.Load().gs.whenFinished(e.end)
+	pd.gs.whenFinished(e.end)
+}
+
+// carrierFailedLocked keeps the error of a carrier that failed before this
+// endpoint closed it, if the pipe ended without a cause meanwhile: the peer's
+// PIPE_ABANDON can overtake the error that it follows from. Done is still
+// open, since it waits for the caller.
+func (pd *pipeDrv) carrierFailedLocked(err error) {
+	e := pd.end
+	//goland:noinspection GoDirectComparisonOfErrors // a wrapped one has a cause
+	if !e.terminal || e.err != ErrPipeGone { //nolint:errorlint // no cause at all
+		return
+	}
+	e.err = err
+	if f := e.final; f != nil {
+		f.stats.Failure = err
+	} else {
+		pd.c.s.SetPipeFailure(pd.id, err)
+	}
 }
 
 // drainEventsLocked moves the core's events into the queue and reports
@@ -739,9 +750,9 @@ func (c *Conn) drainEventsLocked() bool {
 			c.traceStream(e, EventStreamGapStarted, DirectionReceiveOnly)
 		case core.EvStreamGapFilled:
 			c.traceStream(e, EventStreamGapFilled, DirectionReceiveOnly)
-		case core.EvFirstRTT:
+		case core.EvPipeEnd:
 			if pd := c.pipes.get(e.Pipe); pd != nil {
-				pd.end.firstRTT.resolve(e.Cause)
+				pd.endLocked(e.Cause)
 			}
 		case core.EvPipeState:
 			if pd := c.pipes.get(e.Pipe); pd != nil && pd.end.join != nil && !pd.end.join.settled {
@@ -753,11 +764,6 @@ func (c *Conn) drainEventsLocked() bool {
 				case e.Dir == core.DirOut && (e.OutState == core.OutFailed || e.OutState == core.OutClosed || e.OutState == core.OutDraining),
 					e.Dir == core.DirIn && e.InState == core.InEnded && pd.end.options().Direction == DirectionReceiveOnly:
 					_ = pd.end.join.settleLocked(pipeGone(e.Cause))
-				}
-			}
-			if e.Dir == core.DirOut && (e.OutState == core.OutFailed || e.OutState == core.OutClosed) {
-				if pd := c.pipes.get(e.Pipe); pd != nil {
-					pd.end.firstRTT.end(e.Cause)
 				}
 			}
 			c.pipeStateEvent(e)
@@ -803,15 +809,14 @@ func (c *Conn) drainEventsLocked() bool {
 			q.push(Event{Kind: EventTierSaturation, Priority: e.Code, Saturated: e.Saturated})
 		case core.EvPipePathQuality:
 			q.push(Event{Kind: EventPipePathQuality, PipeID: PipeID(e.Pipe), Direction: DirectionSendOnly,
-				PathQuality: PipePathQualityReason(e.PathQuality), FateGroup: e.Code, QueuedBytes: e.Count,
-				SmoothedRTT: time.Duration(e.RTT), DeliveryRate: rateBytes(e.Rate), RetryAfter: time.Duration(e.Wait)})
+				PathQuality: PipePathQualityReason(e.PathQuality), FateGroup: e.Code, RetryAfter: time.Duration(e.Wait)})
 		case core.EvPipeQuality:
-			q.push(Event{Kind: EventPipeQualityChanged, PipeID: PipeID(e.Pipe), SmoothedRTT: time.Duration(e.RTT),
-				DeliveryRate: rateBytes(e.Rate), Carrier: CarrierKind(c.s.PipeKind(e.Pipe))})
+			q.push(Event{Kind: EventPipeQualityChanged, PipeID: PipeID(e.Pipe),
+				Carrier: CarrierKind(c.s.PipeKind(e.Pipe))})
 		case core.EvCapacityBelow:
-			q.push(Event{Kind: EventCapacityBelow, DeliveryRate: rateBytes(e.Rate)})
+			q.push(Event{Kind: EventCapacityBelow, Capacity: rateBytes(e.Rate)})
 		case core.EvCapacityRestored:
-			q.push(Event{Kind: EventCapacityRestored, DeliveryRate: rateBytes(e.Rate)})
+			q.push(Event{Kind: EventCapacityRestored, Capacity: rateBytes(e.Rate)})
 		case core.EvDatagramPath:
 			q.push(Event{Kind: EventDatagramPathChanged, DatagramPayload: int(e.Count), NativeDatagramPayload: int(e.Code), NativeDatagramAvailable: e.Native})
 		case core.EvPipePriority:
@@ -852,9 +857,8 @@ func (c *Conn) drainEventsLocked() bool {
 			if c.suspGeneration > 0 {
 				c.s.Config().Budget.TrackSuspension(suspension{c, c.suspGeneration}, false)
 			}
-			c.endFirstRTTLocked()
 		case core.EvDatagramDropped:
-			// Drops surface through the statistics.
+			// Both surface through the statistics.
 		}
 	}
 	if c.control != nil {
@@ -893,7 +897,6 @@ func (c *Conn) pipeStateEvent(e core.Event) {
 	if e.Dir != core.DirOut {
 		switch e.InState {
 		case core.InRetired:
-			c.endPipeLocked(e.Pipe, e.Failed, e.Cause)
 			if e.Pipe != 0 {
 				// Forgotten at the next critical section, once the
 				// carrier commands of this one have run.

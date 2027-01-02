@@ -27,7 +27,7 @@ func TestEpochAdvanceThenJoin(t *testing.T) {
 		if got := e.client.Security().Epoch(); got != 1 {
 			t.Fatalf("initiator joins use epoch %d after commit, want 1", got)
 		}
-		before := e.server.Stats().JoinAuthFailures
+		before := e.server.Diagnostics().Joins.NotAuthentic
 		// A Join in the new epoch is evidence that the responder can use it.
 		second := e.addPipe(t, PipeOptions{})
 		if got := e.server.Security().Epoch(); got != 1 {
@@ -42,13 +42,13 @@ func TestEpochAdvanceThenJoin(t *testing.T) {
 				if !ok {
 					t.Fatalf("missing pipe %d", tc.id)
 				}
-				st, ok := p.Stats()
-				if !ok || !st.EpochKnown || st.Epoch != tc.epoch || st.ReplaceBy.IsZero() != (c == e.server) {
-					t.Fatalf("pipe %d: epoch %d (known %t), replace by %v", tc.id, st.Epoch, st.EpochKnown, st.ReplaceBy)
+				d := pipeDetails(t, p)
+				if d.Epoch == nil || *d.Epoch != tc.epoch || d.ReplaceBy.IsZero() != (c == e.server) {
+					t.Fatalf("pipe %d: %+v", tc.id, d)
 				}
 			}
 		}
-		if got := e.server.Stats().JoinAuthFailures; got != before {
+		if got := e.server.Diagnostics().Joins.NotAuthentic; got != before {
 			t.Fatalf("%d join authentication failures after the exchange", got-before)
 		}
 		// The next exchange waits for the retention of epoch 0 (three maximum

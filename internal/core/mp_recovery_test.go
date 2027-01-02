@@ -122,7 +122,8 @@ func checkRetainedFailure(t *testing.T, partial bool) {
 		t.Fatal("probe not acknowledged")
 	}
 	x.arrive(x.alt.id, copied, x.sim.now)
-	if p.mp.out != OutActive || m.resend.len() != 0 || m.finResend {
+	// The ACK covers none of the stream, so the proven pipe still repeats it.
+	if p.mp.out != OutActive || !m.finResend || m.resend.total()+s.SessionStats().BytesReinjected != x.st.snd.sent {
 		t.Fatalf("pending after recovery: %d FIN %t", m.resend.total(), m.finResend)
 	}
 	if partial {

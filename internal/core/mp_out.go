@@ -54,39 +54,6 @@ func (a *attach) standbySource() string {
 	return SourceDefault
 }
 
-// owdBase is the smallest min_rtt of the live outbound pipes with an RTT
-// sample (the reference of every OWD_p; noRTT when there is none),
-// worked out once by a caller that needs the OWD of many pipes.
-func (s *Session) owdBase() Duration {
-	if s.mp != nil && s.mp.owdFloorValid {
-		return s.mp.owdFloor
-	}
-	m := noRTT
-	for _, q := range s.pipes {
-		if q.mp != nil && q.out != nil && q.mp.liveOut() && q.mp.rtt.has && q.mp.rtt.min < m {
-			m = q.mp.rtt.min
-		}
-	}
-	if s.mp != nil {
-		s.mp.owdFloor, s.mp.owdFloorValid = m, true
-	}
-	return m
-}
-
-// noRTT is owdBase without a sample.
-const noRTT = Duration(1<<63 - 1)
-
-// owd is OWD_p.
-func (s *Session) owd(p *Pipe) Duration { return owdFrom(p.mp, s.owdBase()) }
-
-// owdFrom is OWD_p given owdBase.
-func owdFrom(a *attach, base Duration) Duration {
-	if !a.rtt.has {
-		return a.rtt.smoothed / 2
-	}
-	return a.rtt.min - min(a.rtt.min, base)/2
-}
-
 func (a *attach) liveOut() bool {
 	return a.out == OutJoining || a.out == OutActive || a.out == OutSuspect || a.out == OutDraining
 }
@@ -117,13 +84,13 @@ func (k controlKey) less(o controlKey) bool {
 }
 
 // controlKeyOf is p's control order key given owdBase.
-func controlKeyOf(p *Pipe, base Duration) controlKey {
+func controlKeyOf(p *Pipe, base delayBase) controlKey {
 	a := p.mp
 	var r int
 	switch {
-	case a.out == OutActive:
+	case a.out == OutActive && !a.awaitingProof:
 		r = 0
-	case a.out == OutJoining:
+	case a.out == OutJoining || a.awaitingProof:
 		r = 1
 	case a.out == OutSuspect:
 		r = 2
@@ -182,54 +149,77 @@ func (s *Session) controlRoutes() (*Pipe, *Pipe) {
 
 // ---- PIPE_PING rate limit ----
 
-func (m *multiPath) pingAllowed(now Time) bool {
-	return int(m.pingCount) < len(m.pingTimes) || now >= m.pingTimes[m.pingIdx].Add(Second)
-}
+// pingWindow holds when each PIPE_PING of an allowance may be sent again.
+type pingWindow []Time
 
-// pingSlots returns how many PIPE_PING frames the rate limit admits now.
-func (m *multiPath) pingSlots(now Time) int {
-	n := len(m.pingTimes) - int(m.pingCount)
-	for _, t := range m.pingTimes[:m.pingCount] {
-		if now >= t.Add(Second) {
+// free returns how many PIPE_PING frames the allowance admits now.
+func (w pingWindow) free(now Time) int {
+	n := 0
+	for _, t := range w {
+		if now >= t {
 			n++
 		}
 	}
 	return n
 }
 
-func (m *multiPath) pingSent(now Time) {
-	m.pingTimes[m.pingIdx] = now
-	m.pingIdx = (m.pingIdx + 1) % uint8(len(m.pingTimes))
-	if int(m.pingCount) < len(m.pingTimes) {
-		m.pingCount++
+// take uses one free place.
+func (w pingWindow) take(now Time) {
+	for i, t := range w {
+		if now >= t {
+			w[i] = now.Add(Second)
+			return
+		}
 	}
 }
 
-// pingNext returns when the next PIPE_PING may be sent.
-func (m *multiPath) pingNext() Time {
-	if int(m.pingCount) < len(m.pingTimes) {
-		return 0
+// firstPing reports whether p is joined and has sent no PIPE_PING yet. That
+// one shows a new pipe to work and has an allowance of its own, so it does
+// not wait behind the probes of lost pipes.
+func (p *Pipe) firstPing() bool { return p.id != 0 && p.mp.pingsSent == 0 }
+
+// pingSent counts the PIPE_PING that p sends now.
+func (s *Session) pingSent(p *Pipe) {
+	w := pingWindow(s.mp.pings[:])
+	if j := pingWindow(s.mp.joinPings[:]); p.firstPing() && j.free(s.now) > 0 {
+		w = j
 	}
-	return m.pingTimes[m.pingIdx].Add(Second)
+	w.take(s.now)
+}
+
+// pingNext returns when the rate limit admits a PIPE_PING of a waiting pipe.
+func (s *Session) pingNext() Time {
+	next := slices.Min(s.mp.pings[:])
+	if slices.ContainsFunc(s.mp.clock.ping, (*Pipe).firstPing) {
+		next = min(next, slices.Min(s.mp.joinPings[:]))
+	}
+	return next
 }
 
 // pingTurn reports whether the rate limit has a PIPE_PING for p: pipes that
 // have waited longer go first, except those that cannot write now.
 func (s *Session) pingTurn(p *Pipe) bool {
-	slots := s.mp.pingSlots(s.now)
+	first := p.firstPing()
+	free, joinFree := pingWindow(s.mp.pings[:]).free(s.now), 0
+	if first {
+		joinFree = pingWindow(s.mp.joinPings[:]).free(s.now)
+	}
 	for _, q := range s.mp.clock.ping {
 		if q != p && (q.mp.pingSince < p.mp.pingSince || q.mp.pingSince == p.mp.pingSince && q.id < p.id) &&
 			!q.out.lanes[0].stalled() && !s.shapeDelayed(q) {
-			slots--
+			free--
+			if first && q.firstPing() {
+				joinFree--
+			}
 		}
 	}
-	return slots > 0
+	return free > 0 || joinFree > 0
 }
 
 // wakePingWaiters lets the pipes behind one that sent its PIPE_PING, or that
 // cannot write any more, take their turn.
 func (s *Session) wakePingWaiters() {
-	if !s.mp.pingAllowed(s.now) {
+	if s.pingNext() > s.now {
 		return // the rate limit's timer wakes them
 	}
 	for _, q := range s.mp.clock.ping {
@@ -246,14 +236,28 @@ func (m *multiPath) writerDecision() *decision {
 	return m.dec
 }
 
+// Bound serialization on an unknown byte stream, then budget one feedback
+// interval per batch once the pipe has shown a delivery rate.
+func (s *Session) boundMPWrite(w *recWriter, p *Pipe) {
+	bound := float64(4 << 10)
+	if rate, ok := s.rateOf(p); ok {
+		wait, _ := p.path().confirmation(s.now, 0)
+		bound = max(bound, rate*float64(wait)/1e9)
+	} else if info := &p.out.lanes[0].info; info.BatchBound && info.Lanes {
+		// The carrier bounds its queue and schedules lanes independently.
+		// Short writes would force partial packets on every lane.
+		return
+	}
+	w.streamBound = int(min(bound, 1<<30))
+	w.recBound = min(w.recBound, w.streamBound)
+}
+
 // mpWrite builds a batch for one outbound lane of a multipath session.
 func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 	w.retain = true
 	w.history, w.funding = &ol.log, s.history
 	w.pipe = p
-	// A multipath write call holds max(4 KiB, R_p x 50 ms), so that
-	// a pipe's queue stays within what its failure detection assumes.
-	w.recBound = int(min(max(s.rateOf(p)/20, 4<<10), float64(w.recBound)))
+	s.boundMPWrite(w, p)
 	if !s.Established() {
 		// A held first flight may already have peer credit. Only the
 		// bootstrap lane can carry it. Retain its frames for later ACKs
@@ -301,9 +305,15 @@ func (s *Session) mpWrite(w *recWriter, p *Pipe, ol *outLane) {
 	if ol.lane == 0 {
 		s.writeCopies(d, w, &a.copyQ)
 	} else if p.out.isCopy(ol) {
-		s.writeCopies(d, w, &a.selfCopyQ)
+		// A copy lane can have room even when the pipe is full.
+		// Recheck ordinary data on the next write opportunity.
+		s.writeCopies(d, w, &p.out.lo.copies)
+		if ol.info.LowWater {
+			return
+		}
 	}
 	s.writeData(w, p, ol)
+	s.writeTrial(d, w)
 	if d.blockedBy != nil && s.sched.mask != 0 && w.dataSpent == 0 {
 		s.waitForTier(p, ol, d.blockedBy)
 	}
@@ -357,11 +367,12 @@ func (s *Session) mpPipeFrames(w *recWriter, p, prim, second *Pipe) {
 	if a.needPing && a.out != OutFailed && s.pingTurn(p) {
 		if w.frame(varint.SizeVarint(wire.TypePipePing), true, wire.AppendPipePing) {
 			a.needPing = false
+			s.pingSent(p)
 			a.pingsSent++
 			w.pingWritten = true
+			w.flags |= flagPipePing
 			w.suspPing, a.suspPing = a.suspPing, false
 			s.drawProbe(a, p, false)
-			m.pingSent(s.now)
 			s.wakePingWaiters()
 			if a.revalPing {
 				w.revalPing = true
@@ -446,8 +457,34 @@ func (s *Session) writePathAck(w *recWriter, p, prim, second *Pipe, first bool) 
 	if !first && !pair && !primary && !copyDue {
 		return true
 	}
-	if !s.ack.writeSnapshot(w, first || pairOnly || isPrim || copyDue) {
-		return false
+	a := s.ack
+	switch {
+	case first || pair && (!primary || a.pending == nil):
+		// The reply belongs to this pipe, even if the primary changes.
+		reply := p.mp.replyAck
+		if !a.writeSnapshot(w, &p.mp.replyAck, a.pending == nil && (first || pairOnly || isPrim)) {
+			return false
+		}
+		if reply != nil && reply.again {
+			s.wakePipe(p)
+			pair = false
+		}
+		copyDue = copyDue && reply == nil && m.backupAck == nil
+	case primary:
+		pair = false // A new probe needs the positions of the next round.
+		if !a.writeSnapshot(w, &a.pending, true) {
+			return false
+		}
+		copyDue = copyDue && m.backupAck == nil
+	case copyDue:
+		backup := m.backupAck
+		if !a.writeSnapshot(w, &m.backupAck, false) {
+			return false
+		}
+		if backup != nil && backup.again {
+			s.wakePipe(p)
+			return true
+		}
 	}
 	if pair {
 		s.answerPing(p)
@@ -478,7 +515,7 @@ func (s *Session) quiet() bool { return s.now >= s.mp.busyUntil }
 // outbound direction: the answers then go on those pairs alone, neither on
 // the primary pipe nor as a redundant copy.
 func (s *Session) ackPairOnly() bool {
-	if s.ack.other || s.ack.pairless || !s.quiet() {
+	if s.ack.pending != nil || s.ack.other || s.ack.pairless || !s.quiet() {
 		return false
 	}
 	return slices.ContainsFunc(s.mp.pairAcks, s.answersOnPair)
@@ -497,6 +534,9 @@ func (s *Session) answersOnPair(p *Pipe) bool {
 func (s *Session) primaryAckSent(p *Pipe) {
 	// Later snapshots update what the copy carries without postponing it.
 	s.mp.ackSource = p.id
+	if s.mp.backupAck != nil {
+		s.mp.backupAck.again = true
+	}
 	if _, backup := s.primary(); backup != nil && !s.mp.ackChanged {
 		s.mp.ackChanged, s.mp.redundantPending = true, true
 		s.mp.redundantAt = s.now.Add(50 * Millisecond)
@@ -563,13 +603,13 @@ func (s *Session) mpWantsWrite(p *Pipe, ol *outLane) bool {
 			return true
 		}
 	}
-	if ol.lane == 0 && len(a.copyQ) > 0 && s.lane0Open(p) {
+	if ol.lane == 0 && a.copyQ.first != nil && s.lane0Open(p) {
 		return true
 	}
-	if p.out.isCopy(ol) && len(a.selfCopyQ) > 0 && s.laneOpen(p, ol) {
+	if p.out.isCopy(ol) && s.laneOpen(p, ol) {
 		return true
 	}
-	return s.anyStreamOn(p, ol) && (s.shp == nil || !s.shapeHeld(p))
+	return (s.trialReady(p) && s.laneOpen(p, ol) && (ol.lane == 0 || p.out.dataLane(ol)) || s.anyStreamOn(p, ol)) && (s.shp == nil || !s.shapeHeld(p, ol))
 }
 
 // waitsFor reports whether records or stream data wait for lane ol of p:
@@ -578,6 +618,12 @@ func (s *Session) mpWantsWrite(p *Pipe, ol *outLane) bool {
 // for the carrier, nor does data the scheduler would place on another
 // pipe.
 func (s *Session) waitsFor(p *Pipe, ol *outLane) bool {
+	if ol.frozen != nil {
+		return ol.frozen.ready() <= s.now
+	}
+	if s.shp != nil && s.shapeDelayed(p) {
+		return false
+	}
 	s.mp.openAs = p
 	defer func() { s.mp.openAs = nil }()
 	return s.mpWantsWrite(p, ol)
@@ -591,7 +637,7 @@ func (s *Session) dataForPipe(p *Pipe) bool {
 	}
 	s.mp.unpaced = p
 	defer func() { s.mp.unpaced = nil }()
-	return s.anyStreamOn(p, nil)
+	return s.trialReady(p) || s.anyStreamOn(p, nil)
 }
 
 // anyStreamOn probes the scheduler without consuming a turn or waking
@@ -613,7 +659,7 @@ func (s *Session) anyStreamOn(p *Pipe, ol *outLane) bool {
 func (s *Session) mpAfterBatch(w *recWriter, p *Pipe, ol *outLane, start, ahead uint64) {
 	a := p.mp
 	s.retainBatch(w, ol, start, ahead)
-	if w.anyElic {
+	if w.anyElic && ol.inSendOrder() {
 		if !a.unacked {
 			a.unacked, a.oldestAt = true, s.now
 		}
@@ -623,15 +669,20 @@ func (s *Session) mpAfterBatch(w *recWriter, p *Pipe, ol *outLane, start, ahead 
 		s.abandonHanded(q)
 	}
 	w.abandonsSent = w.abandonsSent[:0]
-	if w.revalPing {
-		s.revalPingWritten(p)
-	}
 	if w.pingWritten {
-		// Answered once the batch's end is acknowledged (pingsAcked).
-		w.pingWritten, w.suspPing = false, false
-		s.recordPing(a, p.out.snd.so)
-		if d := &a.health.receive; d.running && d.proof == HealthProofNone && d.probeEnd == 0 {
-			d.probeLane, d.probeEnd = ol.lane, ol.pos
+		// PIPE_PING always uses lane zero. Use the final record layout,
+		// including padding and the canonical size on message carriers.
+		end := start
+		for _, r := range w.b.recs {
+			end += uint64(recordPositionBytes(r.size))
+			if r.flags&flagPipePing != 0 {
+				break
+			}
+		}
+		s.recordPing(a, end)
+		a.ping.sent(end, s.now)
+		if w.revalPing {
+			s.revalPingWritten(p, p.out.snd.so-(ol.pos-end))
 		}
 	}
 	if w.traffic {

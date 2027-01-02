@@ -350,7 +350,7 @@ func TestBootstrapEarlyHandleReportsOnlyCommittedFeatures(t *testing.T) {
 		}
 		defer func() { s.Abort(0, ""); _ = s.Wait() }()
 		synctest.Wait()
-		if st := c.Info(); st.Established || st.Multipath || st.Resume || st.JoinPending || st.PeerIsZmux || c.Security().SessionBinding() != nil || c.Stats().PipesActive != 0 {
+		if st := c.Info(); st.Established || st.Multipath || st.Resume || st.JoinPending || st.PeerIsZmux || c.Security().SessionBinding() != nil || c.Stats().Pipes.Active != 0 {
 			t.Fatalf("premature negotiation results: %+v", st)
 		}
 		if path := c.DatagramPath(); path != (DatagramPath{}) {
@@ -385,7 +385,7 @@ func TestBootstrapEarlyHandleReportsOnlyCommittedFeatures(t *testing.T) {
 		if c.DatagramPath().MaxPayload == 0 || testPinID(t, st) == 0 {
 			t.Fatal("missing datagram limits or stream ID")
 		}
-		if st := c.Info(); !st.Established || !st.Multipath || !st.PeerIsZmux || len(c.Security().SessionBinding()) != 32 || !bytes.Equal(c.Security().SessionBinding(), s.Security().SessionBinding()) || c.Stats().PipesActive != 1 {
+		if st := c.Info(); !st.Established || !st.Multipath || !st.PeerIsZmux || len(c.Security().SessionBinding()) != 32 || !bytes.Equal(c.Security().SessionBinding(), s.Security().SessionBinding()) || c.Stats().Pipes.Active != 1 {
 			t.Fatalf("missing negotiation results: %+v", st)
 		}
 	})

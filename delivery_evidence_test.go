@@ -36,9 +36,10 @@ func (firstPipe) Pick(reqs []PickRequest, _ []PickPipe, out []PickAnswer) {
 // carrier that reports its unsent bytes, with both endpoints on a 5 ms
 // clock. The sender's published delivery rates and the receiver's peer
 // reports stay within 15% of the link rate, whether or not the sender can
-// prove its backlog. With the default receive windows the bulk transfer is
-// proven backlogged after its start-up unless a custom scheduler places the
-// stream.
+// prove its backlog. A probe of the limiter sends less for a moment, and its
+// windows say that this end held back. With the default receive windows the
+// bulk transfer is proven backlogged after its start-up unless a custom
+// scheduler places the stream.
 func TestDeliveryEvidenceCoarseClockBulk(t *testing.T) {
 	t.Run("proven", func(t *testing.T) { testDeliveryEvidenceBulk(t, nil) })
 	t.Run("custom-scheduler", func(t *testing.T) { testDeliveryEvidenceBulk(t, SchedulerCustom(firstPipe{})) })
@@ -109,7 +110,7 @@ func testDeliveryEvidenceBulk(t *testing.T, scheduler Scheduler) {
 		}
 		t.Logf("bulk took %v (%.0f B/s)", time.Since(start), float64(bulk)/time.Since(start).Seconds())
 
-		check := func(name string, c *Conn, cursor DirectionCursor, source QualitySource) {
+		check := func(name string, c *Conn, cursor DirectionCursor, dir Directions) {
 			t.Helper()
 			dst := make([]DirectionObservation, 4096)
 			read, err := c.Observation().ReadDirectionObservations(cursor, dst)
@@ -119,37 +120,39 @@ func testDeliveryEvidenceBulk(t *testing.T, scheduler Scheduler) {
 			// Every observation of the transfer, ordered by its end At:
 			// Interval may be timed on the peer's clock, so At less
 			// Interval need not be the previous observation's At.
-			var count, backlogged, startup int
+			var count, backlogged, startup, locals int
+			var held time.Duration
 			lo, hi := 0.0, 0.0
 			steady := false
 			var provenAt time.Duration
 			for _, o := range dst[:read.Count] {
-				if o.Source != source || o.Delivery == nil || o.Delivery.At.Sub(start) > 5*time.Second {
+				if o.Direction != dir || !o.Throughput.has || o.Throughput.At().Sub(start) > 5*time.Second {
 					continue
 				}
-				v := o.Delivery.Value / rate
-				load := LoadUnknown
-				if o.Load != nil {
-					load = o.Load.Value
-				}
+				v := float64(o.Throughput.value) / rate
+				limit, _ := o.Limit.Last()
 				if testing.Verbose() {
-					t.Logf("%s: at %v interval %v bytes %d rate/link %.3f load %v", name, o.Delivery.At.Sub(start), o.Delivery.Interval, o.DeliveredBytes, v, load)
+					t.Logf("%s: at %v interval %v bytes %d rate/link %.3f limit %v", name, o.Throughput.At().Sub(start), o.Throughput.Interval(), o.DeliveredBytes, v, limit)
 				}
 				count++
-				if load == LoadBacklogged {
+				switch {
+				case limit == SendLimitNone:
 					backlogged++
 					if !steady {
-						provenAt = o.Delivery.At.Sub(start)
+						provenAt = o.Throughput.At().Sub(start)
 					}
 					steady = true
-				} else if proven && steady {
-					t.Errorf("%s: observation at %v is %v after the backlog was proven", name, o.Delivery.At.Sub(start), load)
+				case proven && steady && limit == SendLimitLocal:
+					locals++
+					held += o.Throughput.Interval()
+				case proven && steady:
+					t.Errorf("%s: observation at %v is %v after the backlog was proven", name, o.Throughput.At().Sub(start), limit)
 				}
 				if !steady {
 					startup++
 				}
 				// The rate holds once the start-up has passed.
-				if o.Delivery.At.Sub(start) < time.Second {
+				if o.Throughput.At().Sub(start) < time.Second || limit == SendLimitLocal {
 					continue
 				}
 				if lo == 0 || v < lo {
@@ -161,13 +164,19 @@ func testDeliveryEvidenceBulk(t *testing.T, scheduler Scheduler) {
 			if lo < 0.85 || hi > 1.15 {
 				t.Errorf("%s: rate/link in [%.3f, %.3f] over %d observations, want within 15%%", name, lo, hi, count)
 			}
+			// The probe takes 200 ms and the round trip before it, which the
+			// queue makes as long again. It falls into one long window or two,
+			// or into the short ones of that time.
+			if held > time.Second && locals > 2 {
+				t.Errorf("%s: held back in %d windows, %v in all, after the backlog was proven", name, locals, held)
+			}
 			// The start-up is not proven backlogged; a proven transfer is
 			// by 2.5 s, a report's span after the start-up, and stays so.
 			if proven && (startup == 0 || backlogged == 0 || provenAt > 2500*time.Millisecond) || !proven && backlogged != 0 {
 				t.Errorf("%s: %d of %d observations backlogged from %v, %d in the start-up, proven %v", name, backlogged, count, provenAt, startup, proven)
 			}
 		}
-		check("sender delivery", client, sent.Cursor, QualityLocal)
-		check("peer reports", server, received.Cursor, QualityPeer)
+		check("sender delivery", client, sent.Cursor, Send)
+		check("peer reports", server, received.Cursor, Receive)
 	})
 }

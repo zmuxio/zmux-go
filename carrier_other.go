@@ -3,11 +3,12 @@
 package zmux
 
 import (
-	"errors"
 	"time"
 )
 
-func setNotsentLowat(uintptr, int) error { return errors.ErrUnsupported }
+const hasLowWater = false
+
+func (*tcpQuery) setMark(uintptr) {}
 
 func tcpMinRTT(_ uintptr) (time.Duration, bool) { return 0, false }
 

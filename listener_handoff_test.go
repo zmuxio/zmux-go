@@ -252,10 +252,10 @@ func TestSharedWriteFailureAccounting(t *testing.T) {
 					t.Fatal(err)
 				}
 				ticket := bp.driver.pd.end.accounting
-				if st := bp.driver.c.Stats(); st.RecordsSent != 0 || st.BytesSent != 0 {
-					t.Errorf("pending write counted %d records and %d bytes", st.RecordsSent, st.BytesSent)
+				if records, sent := bp.driver.c.Diagnostics().RecordsSent, bp.driver.c.Stats().Send.BytesSent; records != 0 || sent != 0 {
+					t.Errorf("pending write counted %d records and %d bytes", records, sent)
 				}
-				if st := bp.driver.c.Observation().PipeStats(); len(st) != 1 || st[0].RecordsSent != 0 || st[0].BytesSent != 0 {
+				if st := allPipes(bp.driver.c); len(st) != 1 || st[0].Send.BytesSent != 0 {
 					t.Error("pending position visible in pipe totals")
 				}
 				close(p.proceed)
@@ -280,11 +280,11 @@ func TestSharedWriteFailureAccounting(t *testing.T) {
 				case "unknown":
 					unresolved = pad
 				}
-				if st := bp.driver.c.Stats(); st.RecordsSent != want.Records || st.BytesSent != want.Bytes+want.PartialBytes {
-					t.Errorf("terminal write counted %d records and %d bytes, want %+v", st.RecordsSent, st.BytesSent, want)
+				if records, sent := bp.driver.c.Diagnostics().RecordsSent, bp.driver.c.Stats().Send.BytesSent; records != want.Records || sent != want.Bytes+want.PartialBytes {
+					t.Errorf("terminal write counted %d records and %d bytes, want %+v", records, sent, want)
 				}
-				if st := bp.driver.c.Observation().PipeStats(); len(st) != 0 && (st[0].RecordsSent != want.Records || st[0].BytesSent != want.Bytes+want.PartialBytes) {
-					t.Errorf("terminal pipe counted %d records and %d bytes, want %+v", st[0].RecordsSent, st[0].BytesSent, want)
+				if st := allPipes(bp.driver.c); len(st) != 0 && st[0].Send.BytesSent != want.Bytes+want.PartialBytes {
+					t.Errorf("terminal pipe counted %d bytes, want %+v", st[0].Send.BytesSent, want)
 				}
 				r := bp.driver.c.Shaping().Readings().Accounts["ongoing"]
 				if r.ReservedBytes != 0 || r.BaselineBytes != base || r.ConsumedBytes != paid || r.UnresolvedBytes != unresolved {

@@ -99,12 +99,12 @@ func TestClientConnTransportSamples(t *testing.T) {
 			carrierstats.Prime(sampler)
 			checkQUICCarrierSamples(t, ep.session)
 			want := carrierstats.Cached(sampler).ID
-			if got := ep.session.Observation().PipeStats()[0].CarrierSample.CarrierID; got != zmux.CarrierID(want) {
+			if got := ep.session.Pipes()[0].Stats().Send.CarrierID; got != zmux.CarrierID(want) {
 				t.Fatalf("carrier ID %v, want %v", got, want)
 			}
 		}
 		echo(t, c, s)
-		return c.Observation().PipeStats()[0].CarrierSample.CarrierID
+		return c.Pipes()[0].Stats().Send.CarrierID
 	}
 
 	id1 := open(client1, first, true)
@@ -305,8 +305,9 @@ func TestClientConnTransportWithoutBinding(t *testing.T) {
 	qc := dial(ctx, false)
 	tr := &http3.Transport{}
 	c, s := boundClientSession(t, ctx, lst, &http.Client{Transport: tr.NewClientConn(qc)}, authority, pskCfg())
-	if sample := c.Observation().PipeStats()[0].CarrierSample; sample != nil {
-		t.Fatalf("HTTP/3 client without a provider reported a sample: %+v", sample)
+	var now zmux.ConnSnapshot
+	if c.Snapshot(&now); len(now.Carriers) != 0 {
+		t.Fatalf("HTTP/3 client without a provider reported a sample: %+v", now.Carriers)
 	}
 	checkQUICCarrierSamples(t, s)
 }

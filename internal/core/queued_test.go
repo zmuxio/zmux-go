@@ -47,8 +47,8 @@ func TestQueuedOnSlowCarrier(t *testing.T) {
 	if unsent != 3500 {
 		t.Fatalf("PickPipe.Unsent %d, want 3500", unsent)
 	}
-	if pi, _ := s.PipeInfo(p.id); pi.QueuedBytes != 500 {
-		t.Fatalf("QueuedBytes %d, want the carrier's 500", pi.QueuedBytes)
+	if q := snapshotOf(t, s, p.id).Queued; !q.Current(s.now) || q.Value != 500 {
+		t.Fatalf("Queued %+v, want the carrier's 500", q)
 	}
 	s.WriteDone(b, b.Len(), nil, s.now) // the carrier took the batch
 	if q := s.queuedOn(p); q != 500 {
@@ -58,9 +58,7 @@ func TestQueuedOnSlowCarrier(t *testing.T) {
 
 // etaOf is ETA_p(1000) worked out alone.
 func etaOf(s *Session, p *Pipe) float64 {
-	pr, _ := p.mp.effPrio()
-	tops := s.fastestOf(pr)
-	return s.estimate(p, &tops, s.queued(p)).eta(1000)
+	return s.estimate(p, s.owdBase(), s.queued(p)).eta(1000)
 }
 
 // The refusal floor affects placement only. A local gate can overlap the
@@ -93,6 +91,7 @@ func TestExplicitWriteRefusal(t *testing.T) {
 
 	b := GetBatch()
 	defer PutBatch(b)
+	p.out.snd.gated = true // the count above, below the mark, opened the gate
 	b.Pipe, b.pos, b.owner = p.id, 3000, lane
 	lane.writing, lane.handed = true, b.pos
 	check(3500)

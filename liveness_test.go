@@ -176,7 +176,7 @@ func TestPipeSetLiveness(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitTestSignal(t, p.Done(), "pipe retirement")
+	waitPipeRetirement(t, p)
 	if err := p.Update(PipeUpdate{Liveness: Set(PipeLiveness{})}); !errors.Is(err, ErrPipeGone) {
 		t.Fatalf("retired pipe: %v", err)
 	}

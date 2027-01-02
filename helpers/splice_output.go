@@ -277,13 +277,18 @@ func (d *spliceRelay) readDatagram(ctx context.Context) bool {
 		}
 	})
 	if !ok {
-		return false
+		// The budget refused a datagram that holds the FIN: let it go.
+		blocked := d.tailMarked && !d.finished && !d.tailBlocked && d.tailQueued()
+		d.tailBlocked = d.tailBlocked || blocked
+		return blocked
 	}
+	d.tailBlocked = false
 	if in.TooLarge {
 		d.result.countDrop(SpliceDropTooLarge)
 		return true
 	}
 	p, cx, expires := in.Data, in.Context, in.Expires
+	late := d.tailMarked && in.Order > d.tailMark
 	d.result.InputBytes += uint64(len(p))
 	d.result.PayloadCopyBytes += uint64(in.Copied)
 	ch := spliceChunk{Data: p, buf: in.Backing, lease: in.Lease}
@@ -293,6 +298,7 @@ func (d *spliceRelay) readDatagram(ctx context.Context) bool {
 	if d.limit == nil && len(d.hooks.Datagram) == 0 && d.mirror == nil && len(d.pendingDG) == 0 {
 		g := &d.directDG
 		d.initGroup(g, SpliceDatagram, SpliceReceived, 0, 0, cx)
+		g.late = late
 		d.receiveDeadline(g, expires)
 		d.directDGPart[0] = ch
 		d.directDGMember[0] = spliceMember{parts: d.directDGPart[:], n: len(p)}
@@ -302,6 +308,7 @@ func (d *spliceRelay) readDatagram(ctx context.Context) bool {
 		return true
 	}
 	g := d.admit(SpliceDatagram, SpliceReceived, 0, 0, cx)
+	g.late = late
 	d.receiveDeadline(g, expires)
 	g.parts = []spliceMember{{parts: []spliceChunk{ch}, n: len(p)}}
 	if !d.decide(ctx, g) {
@@ -356,7 +363,7 @@ func (d *spliceRelay) sendDatagramGroup(ctx context.Context, g *spliceGroup) {
 		o.DeadlineMode = core.DatagramDeadlineNever
 	}
 	req := core.DatagramRequest{Stream: streamref.Get(h).Stream(), Context: g.meta.ContextID, Options: o, At: g.targetAt, Owned: true}
-	if d.packet && !d.fin {
+	if d.packet && !d.fallbackSealed(g) {
 		req.Representation = streamref.Get(d.target).Representation(d.packetPolicy)
 	}
 	if d.packet {
@@ -460,7 +467,7 @@ func (d *spliceRelay) refundDatagramGrant(amount int64) {
 
 //goland:noinspection GoMaybeNil // g is never nil; the directDG comparison is an identity check
 func (d *spliceRelay) queueDatagramCapsules(ctx context.Context, g *spliceGroup) {
-	if d.fin || d.preferSource && d.source.Ready != 0 {
+	if d.fallbackSealed(g) || d.preferSource && d.source.Ready != 0 {
 		d.dropGroup(g, SpliceDropBlocked)
 		return
 	}

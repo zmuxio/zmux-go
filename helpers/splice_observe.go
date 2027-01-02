@@ -29,7 +29,7 @@ func spliceDropFor(err error) SpliceDropReason {
 		switch e.Reason {
 		case zmux.DatagramDropDeadline:
 			return SpliceDropExpired
-		case zmux.DatagramDropNoNativePath, zmux.DatagramDropNoEligiblePath:
+		case zmux.DatagramDropNoNativePath, zmux.DatagramDropNoEligiblePath, zmux.DatagramDropNotNegotiated:
 			return SpliceDropNoPath
 		case zmux.DatagramDropLimiter:
 			return SpliceDropLimiter
@@ -41,6 +41,10 @@ func spliceDropFor(err error) SpliceDropReason {
 			return SpliceDropFlowClosed
 		case zmux.DatagramDropCoDel:
 			return SpliceDropCoDel
+		case zmux.DatagramDropTooLarge:
+			return SpliceDropTooLarge
+		case zmux.DatagramDropMemory, zmux.DatagramDropCarrier:
+			return SpliceDropBlocked
 		}
 	}
 	if _, ok := errors.AsType[*zmux.DatagramTooLargeError](err); ok {

@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// SinceLastTraffic grows while only probes and their answers flow and
-// restarts with stream data, on both endpoints.
-func TestSinceLastTraffic(t *testing.T) {
+// LastTrafficAt stays while only probes and their answers flow and moves
+// with stream data, on both endpoints.
+func TestLastTrafficAt(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		cfg := func() *Config {
@@ -24,16 +24,16 @@ func TestSinceLastTraffic(t *testing.T) {
 		sp, _ := e.server.Pipe(0)
 		time.Sleep(2500 * time.Millisecond)
 		synctest.Wait()
-		if a, b := pipeStat(t, cp).PingsSent, pipeStat(t, sp).PingsSent; a+b < 2 {
+		if a, b := pipeDetails(t, cp).PingsSent, pipeDetails(t, sp).PingsSent; a+b < 2 {
 			t.Fatalf("%d and %d probes in 2.5 s at a 1 s interval", a, b)
 		}
 		for _, p := range []*Pipe{cp, sp} {
 			st := pipeStat(t, p)
-			if st.SinceLastTraffic < 2*time.Second {
-				t.Fatalf("idle pipe: since last traffic %v", st.SinceLastTraffic)
+			if !st.LastTrafficAt.IsZero() && st.At.Sub(st.LastTrafficAt) < 2*time.Second {
+				t.Fatalf("idle pipe: last traffic %v ago", st.At.Sub(st.LastTrafficAt))
 			}
-			if st.SinceLastTraffic <= st.SinceLastReceive {
-				t.Fatalf("since last traffic %v not beyond since last receive %v", st.SinceLastTraffic, st.SinceLastReceive)
+			if !st.LastTrafficAt.Before(st.Receive.LastReceivedAt) {
+				t.Fatalf("last traffic at %v not before the last receipt at %v", st.LastTrafficAt, st.Receive.LastReceivedAt)
 			}
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -57,8 +57,8 @@ func TestSinceLastTraffic(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, p := range []*Pipe{cp, sp} {
-			if st := pipeStat(t, p); st.SinceLastTraffic != 0 {
-				t.Fatalf("after stream data: since last traffic %v", st.SinceLastTraffic)
+			if st := pipeStat(t, p); !st.LastTrafficAt.Equal(st.At) {
+				t.Fatalf("after stream data: last traffic %v ago", st.At.Sub(st.LastTrafficAt))
 			}
 		}
 		_ = s.Close()

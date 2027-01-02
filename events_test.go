@@ -229,14 +229,14 @@ func TestEventQueueKeyTable(t *testing.T) {
 			Event{Kind: EventPipePriorityChanged, PipeID: 2, Priority: 3, Weight: 7, Standby: true},
 			Event{Kind: EventPipePriorityChanged, PipeID: 4},
 			Event{Kind: EventPipePriorityChanged, PipeID: 2, Priority: 3, Weight: 7, Standby: true}, 1},
-		{"PipeQualityChanged latest", Event{Kind: EventPipeQualityChanged, PipeID: 2, DeliveryRate: 1},
-			Event{Kind: EventPipeQualityChanged, PipeID: 2, DeliveryRate: 9, SmoothedRTT: time.Second},
+		{"PipeQualityChanged latest", Event{Kind: EventPipeQualityChanged, PipeID: 2, Carrier: CarrierWebSocket},
+			Event{Kind: EventPipeQualityChanged, PipeID: 2, Carrier: CarrierQUIC},
 			Event{Kind: EventPipeQualityChanged, PipeID: 4},
-			Event{Kind: EventPipeQualityChanged, PipeID: 2, DeliveryRate: 9, SmoothedRTT: time.Second}, 1},
-		{"CapacityBelow latest", Event{Kind: EventCapacityBelow, DeliveryRate: 5}, Event{Kind: EventCapacityBelow, DeliveryRate: 3},
-			Event{Kind: EventCapacityRestored}, Event{Kind: EventCapacityBelow, DeliveryRate: 3}, 1},
-		{"CapacityRestored latest", Event{Kind: EventCapacityRestored, DeliveryRate: 5}, Event{Kind: EventCapacityRestored, DeliveryRate: 8},
-			Event{Kind: EventCapacityBelow}, Event{Kind: EventCapacityRestored, DeliveryRate: 8}, 1},
+			Event{Kind: EventPipeQualityChanged, PipeID: 2, Carrier: CarrierQUIC}, 1},
+		{"CapacityBelow latest", Event{Kind: EventCapacityBelow, Capacity: 5}, Event{Kind: EventCapacityBelow, Capacity: 3},
+			Event{Kind: EventCapacityRestored}, Event{Kind: EventCapacityBelow, Capacity: 3}, 1},
+		{"CapacityRestored latest", Event{Kind: EventCapacityRestored, Capacity: 5}, Event{Kind: EventCapacityRestored, Capacity: 8},
+			Event{Kind: EventCapacityBelow}, Event{Kind: EventCapacityRestored, Capacity: 8}, 1},
 		{"TierSaturation latest", Event{Kind: EventTierSaturation, Priority: 1, Saturated: true},
 			Event{Kind: EventTierSaturation, Priority: 1},
 			Event{Kind: EventTierSaturation, Priority: 2, Saturated: true}, Event{Kind: EventTierSaturation, Priority: 1}, 1},
@@ -451,8 +451,12 @@ func TestJoinAuthFailedHostilePeer(t *testing.T) {
 	e := newMPEnv(t, deferredConfig(), scfg)
 	mustSet(t, e.client, joinSecret)
 	mustSet(t, e.server, bytes.Repeat([]byte{8}, 32))
-	var before []EventKind
-	e.server.locked(func() { before = kindsOf(e.server.events.snapshot()) })
+	// The bootstrap pipe is measured meanwhile, which is not the point here.
+	unread := func() (evs []Event) {
+		e.server.locked(func() { evs = e.server.events.snapshot() })
+		return slices.DeleteFunc(evs, func(ev Event) bool { return ev.Kind == EventPipeQualityChanged })
+	}
+	before := kindsOf(unread())
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	for i := range attempts {
@@ -467,12 +471,11 @@ func TestJoinAuthFailedHostilePeer(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("tracer after join %d: %v", i+1, ctx.Err())
 		}
-		if n := e.server.Stats().JoinAuthFailures; n != uint64(i+1) {
+		if n := e.server.Diagnostics().Joins.NotAuthentic; n != uint64(i+1) {
 			t.Fatalf("auth failures %d after join %d", n, i+1)
 		}
 	}
-	var evs []Event
-	e.server.locked(func() { evs = e.server.events.snapshot() })
+	evs := unread()
 	if len(evs) != len(before)+1 || !slices.Equal(kindsOf(evs[:len(before)]), before) {
 		t.Fatalf("events before %v, after %v", before, kindsOf(evs))
 	}
@@ -481,13 +484,14 @@ func TestJoinAuthFailedHostilePeer(t *testing.T) {
 		t.Fatalf("last event %+v", last)
 	}
 	// What NextEvent reads is the same.
-	for range evs[:len(evs)-1] {
-		if _, err := e.server.NextEvent(ctx); err != nil {
-			t.Fatal(err)
+	for i := 0; i < len(evs); {
+		ev, err := e.server.NextEvent(ctx)
+		if err != nil || i == len(evs)-1 && ev.Count != attempts && ev.Kind != EventPipeQualityChanged {
+			t.Fatalf("%+v, %v", ev, err)
 		}
-	}
-	if ev, err := e.server.NextEvent(ctx); err != nil || ev.Count != attempts {
-		t.Fatalf("%+v, %v", ev, err)
+		if ev.Kind != EventPipeQualityChanged {
+			i++
+		}
 	}
 }
 

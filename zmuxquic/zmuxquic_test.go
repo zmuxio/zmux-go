@@ -164,12 +164,8 @@ func TestQUICPipeAndLanes(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	var lanes uint64
-	for _, p := range c.Observation().PipeStats() {
-		lanes += p.LanesOut
-	}
-	if lanes < 2 {
-		t.Fatalf("no lanes were opened: %+v", c.Observation().PipeStats())
+	if sendLanes(c) < 2 {
+		t.Fatalf("no lanes were opened: %+v", allPipes(c))
 	}
 }
 
@@ -207,7 +203,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 	defer cancel()
 	// A first session gets a session ticket and the parameters; it runs on
 	// a connection the test dials itself (Client).
-	qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
+	qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +260,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 		t.Fatalf("early stream %q %v", b, err)
 	}
 	if exporter {
-		jc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
+		jc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -281,7 +277,7 @@ func exerciseReplayableResumedDial(t *testing.T, allowSecond, useTicket, exporte
 			t.Fatal(err)
 		}
 		echo(t, c2, s2, 1<<10)
-		if n := len(s2.Observation().PipeStats()); n != 2 {
+		if n := len(allPipes(s2)); n != 2 {
 			t.Fatalf("server has %d pipes", n)
 		}
 	}
@@ -322,7 +318,7 @@ func TestQUICPool(t *testing.T) {
 	e := newEnv(t, mpConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p := NewConnPool(e.ln.Addr().String(), e.cli, nil, nil, carrier.PoolLimits{MaxPipesPerConnection: 2})
+	p := NewConnPool(e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, carrier.PoolLimits{MaxPipesPerConnection: 2})
 	defer p.Shutdown()
 	first, err := p.OpenPipe(ctx)
 	if err != nil {
@@ -362,18 +358,19 @@ func TestQUICPool(t *testing.T) {
 	}
 	echo(t, c, s, 1<<20)
 	for _, endpoint := range []*zmux.Conn{c, s} {
-		stats := endpoint.Observation().PipeStats()
-		if len(stats) != 3 {
-			t.Fatalf("%d pipes", len(stats))
+		var now zmux.ConnSnapshot
+		endpoint.Snapshot(&now)
+		if len(now.Pipes) != 3 || len(now.Carriers) != 2 {
+			t.Fatalf("%d pipes on %d connections", len(now.Pipes), len(now.Carriers))
 		}
-		for _, st := range stats {
-			sample := st.CarrierSample
-			if sample == nil || sample.Source != zmux.CarrierSourceQUICGo || sample.Counts.QUIC == nil ||
-				sample.Counts.QUIC.PacketsSent == 0 || sample.Generation != 0 {
-				t.Fatalf("pipe %d (out=%v, in=%v, failure=%v): unexpected carrier sample %+v", st.PipeID, st.Outbound, st.Inbound, st.Failure, sample)
+		for _, sample := range now.Carriers {
+			counters, _ := sample.Counters.Get()
+			if sample.Source != zmux.CarrierSourceQUICGo ||
+				counters.Unit != zmux.LossUnitQUICPackets || counters.Sent == 0 || sample.Restarts != 0 {
+				t.Fatalf("unexpected carrier sample %+v", sample)
 			}
 		}
-		a, b, replacement := stats[0].CarrierSample, stats[1].CarrierSample, stats[2].CarrierSample
+		a, b, replacement := now.Pipes[0].Send, now.Pipes[1].Send, now.Pipes[2].Send
 		if a.CarrierID != b.CarrierID || a.CarrierID == replacement.CarrierID {
 			t.Fatalf("pooled connection identities %v, %v, %v", a.CarrierID, b.CarrierID, replacement.CarrierID)
 		}
@@ -438,9 +435,9 @@ func (w *observedCopyLane) WriteBuffers(p [][]byte) (int, error) { return carrie
 func waitLaneAck(t *testing.T, ctx context.Context, pipe *zmux.Pipe, progress <-chan struct{}, lane uint64) {
 	t.Helper()
 	for {
-		stats, _ := pipe.Stats()
-		for _, got := range stats.Lanes {
-			if got.Lane == lane && got.PositionAcked > 0 {
+		lanes := pipe.Lanes()
+		for _, got := range lanes.Send {
+			if acked, _ := got.BytesAcked.Get(); got.Lane == lane && acked > 0 {
 				return
 			}
 		}
@@ -461,7 +458,7 @@ func TestQUICCopyLane(t *testing.T) {
 	e := newEnv(t, conf)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
+	qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,8 +513,8 @@ func TestQUICCopyLane(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatalf("copy lane did not carry redundant data: %v", ctx.Err())
 	}
-	session := c.Stats().BytesRedundant
-	stats, _ := pipe.Stats()
+	session := c.Diagnostics().BytesRedundant
+	stats := pipe.Diagnostics()
 	if session == 0 || stats.BytesRedundant < session {
 		t.Fatalf("redundant bytes: session %d, pipe %d", session, stats.BytesRedundant)
 	}
@@ -537,7 +534,7 @@ func testQUIC(base *quic.Config) *quic.Config {
 func checkKind(t *testing.T, k zmux.CarrierKind, cs ...*zmux.Conn) {
 	t.Helper()
 	for _, c := range cs {
-		st := c.Observation().PipeStats()
+		st := allPipes(c)
 		if len(st) == 0 {
 			t.Fatal("no pipes")
 		}
@@ -595,7 +592,7 @@ func TestQUICHandshakeFailureCounted(t *testing.T) {
 	dialDone := make(chan struct{})
 	go func() {
 		defer close(dialDone)
-		if qc, _, err := dialAddr(ctx, ln.Addr().String(), cli, testQUIC(nil), false); err == nil {
+		if qc, _, err := dialAddr(ctx, ln.Addr().String(), cli, testQUIC(nil), false, nil); err == nil {
 			select {
 			case <-qc.Context().Done():
 			case <-ctx.Done():
@@ -630,7 +627,7 @@ func TestQUICLanesHonourMaxRecord(t *testing.T) {
 	e := newEnv(t, mpConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	qc, _, err := dialAddr(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
+	qc, _, err := dialAddr(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,15 +656,23 @@ func TestQUICLanesHonourMaxRecord(t *testing.T) {
 		wg.Go(func() { echo(t, c, s, 2<<20) })
 	}
 	wg.Wait()
-	var lanes uint64
-	for _, ps := range c.Observation().PipeStats() {
-		lanes += ps.LanesOut
+	for _, p := range c.Pipes() {
+		st := p.Stats()
+		d := p.Diagnostics()
 		// A record is its Size field and at most capRec bytes.
-		if ps.RecordsSent == 0 || ps.BytesSent > ps.RecordsSent*(capRec+2) {
-			t.Fatalf("pipe: %d bytes in %d records", ps.BytesSent, ps.RecordsSent)
+		if d.RecordsSent == 0 || st.Send.BytesSent > d.RecordsSent*(capRec+2) {
+			t.Fatalf("pipe: %d bytes in %d records", st.Send.BytesSent, d.RecordsSent)
 		}
 	}
-	if lanes < 2 {
-		t.Fatalf("no lanes were opened: %+v", c.Observation().PipeStats())
+	if sendLanes(c) < 2 {
+		t.Fatalf("no lanes were opened: %+v", allPipes(c))
 	}
+}
+
+// sendLanes is the lanes c sends on, over all pipes.
+func sendLanes(c *zmux.Conn) (n int) {
+	for _, p := range c.Pipes() {
+		n += len(p.Lanes().Send)
+	}
+	return n
 }

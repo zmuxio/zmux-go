@@ -34,12 +34,12 @@ type PacketPolicy uint8
 const (
 	// PacketPreferDatagram sends a packet as a datagram when the stream
 	// can, and as a capsule in the stream when the session or next hop has
-	// no datagrams or the packet exceeds the structural datagram limit
-	// negotiated with the peer. A packet that exceeds only the current
-	// path or record limit (a TLS record, say) is refused with
-	// *DatagramTooLargeError and counted in DroppedTooLarge. A datagram
-	// that the send queue, a limiter or its deadline drops is lost; it is
-	// never resent as a capsule.
+	// no datagrams or the packet exceeds what a datagram can carry now on
+	// any path (the peer's limit, a TLS record). TrySendPacket reports the
+	// form taken. With DatagramRequireNative such a packet is refused
+	// with *DatagramTooLargeError instead. A datagram that the send queue,
+	// a limiter or its deadline drops is lost; it is never resent as a
+	// capsule.
 	PacketPreferDatagram PacketPolicy = iota
 	// PacketStreamOnly sends every packet as a capsule: in order and
 	// reliably.
@@ -220,7 +220,7 @@ func WrapPacketStream(st *Stream, opts *PacketOptions) (*PacketStream, error) {
 		o = *opts
 	}
 	if o.MaxPacket < 0 {
-		return nil, fmt.Errorf("%w: negative PacketOptions.MaxPacket", ErrInvalidConfig)
+		return nil, configNonnegative("PacketOptions.MaxPacket", o.MaxPacket)
 	}
 	if o.Policy > PacketDatagramOnly {
 		return nil, fmt.Errorf("%w: unknown PacketOptions.Policy %d", ErrInvalidConfig, o.Policy)

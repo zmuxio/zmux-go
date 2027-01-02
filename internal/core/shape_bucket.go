@@ -53,6 +53,10 @@ func shapeBurstFloor(burst uint64, recordMax int64) (int64, bool) {
 
 func (b *tokenBucket) held() bool { return b.tokens < b.quantum() }
 
+// take charges n bytes. The debt is at most a burst, so that an overload is
+// not held against the traffic that follows it.
+func (b *tokenBucket) take(n int64) { b.tokens = max(b.tokens-n, -b.burst) }
+
 // release is the microsecond at which a held bucket reaches its quantum; ok
 // false when it lies beyond any clock.
 func (b *tokenBucket) release() (us uint64, ok bool) {

@@ -66,6 +66,18 @@ func TestPoolPolicyDialAfter(t *testing.T) {
 	}
 }
 
+// The pool waits as long as the policy asks, and never less than MinRecheck.
+func TestRecheckAfter(t *testing.T) {
+	for asked, want := range map[time.Duration]time.Duration{
+		0: 100 * time.Millisecond, time.Nanosecond: MinRecheck, 5 * time.Second: 5 * time.Second,
+	} {
+		d := ConnectionDecision{Recheck: asked}
+		if got := d.recheckAfter(); got != want {
+			t.Errorf("Recheck %v: %v, want %v", asked, got, want)
+		}
+	}
+}
+
 // A connection whose pipe stays in use retires by age when the policy's
 // Recheck elapses, with no pipe taken or released: the next pipe goes to a
 // new connection while the old one keeps its pipe, and the old one closes

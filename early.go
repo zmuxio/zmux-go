@@ -387,7 +387,6 @@ func (c *Conn) earlyVerdict(ec EarlyClientCarrier, boot PipeIO) {
 		old.dead = true // its goroutines no longer report to the core
 		old.accountSegment.retire()
 		pd.end = old.end // a handle of pipe 0 follows the restart
-		pd.end.drv.Store(pd)
 		if err := c.startBootstrapLocked(a, &flight); err != nil {
 			c.s.EndInternal(err.Error())
 		}

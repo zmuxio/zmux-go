@@ -230,9 +230,10 @@ func TestModesAndJoin(t *testing.T) {
 			defer func() { _ = s.Close() }()
 			if mode == zmux.RecordTrusted {
 				for _, endpoint := range []*zmux.Conn{c, s} {
-					stats := endpoint.Observation().PipeStats()
-					if len(stats) != 1 || stats[0].CarrierSample == nil || stats[0].CarrierSample.Source != zmux.CarrierSource(carrierstats.TCPSource) {
-						t.Fatalf("raw seal carrier stats = %+v", stats)
+					var now zmux.ConnSnapshot
+					endpoint.Snapshot(&now)
+					if len(now.Carriers) != 1 || now.Carriers[0].Source != zmux.CarrierSource(carrierstats.TCPSource) {
+						t.Fatalf("byte stream seal carrier samples = %+v", now.Carriers)
 					}
 				}
 			}
@@ -250,7 +251,7 @@ func TestModesAndJoin(t *testing.T) {
 			if calls.Load() != 1 || draws.Load() != 1 {
 				t.Errorf("after Join: %d config calls and %d draws", calls.Load(), draws.Load())
 			}
-			if n := len(c.Observation().PipeStats()); n != 2 {
+			if n := len(allPipes(c)); n != 2 {
 				t.Fatalf("%d pipes", n)
 			}
 		})
@@ -495,12 +496,14 @@ func TestLaneThroughWrapPipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	got := func() (out, in uint64) {
-		for _, ps := range c.Observation().PipeStats() {
-			out = max(out, ps.LanesOut)
+	got := func() (out, in int) {
+		for _, p := range c.Pipes() {
+			lanes := p.Lanes()
+			out = max(out, len(lanes.Send))
 		}
-		for _, ps := range s.Observation().PipeStats() {
-			in = max(in, ps.LanesIn)
+		for _, p := range s.Pipes() {
+			lanes := p.Lanes()
+			in = max(in, len(lanes.Receive))
 		}
 		return out, in
 	}

@@ -58,8 +58,7 @@ func pipe0Records(t *testing.T, c *Conn) uint64 {
 	if !ok {
 		t.Fatal("no pipe 0")
 	}
-	s, _ := p.Stats()
-	return s.RecordsSent
+	return pipeDetails(t, p).RecordsSent
 }
 
 func capped(c net.Conn) PipeIO {
@@ -177,9 +176,9 @@ func TestPipeMaxRecordAddedPipe(t *testing.T) {
 	if b, err := io.ReadAll(rs); err != nil || len(b) != n {
 		t.Fatalf("read %d, %v", len(b), err)
 	}
-	s, _ := p.Stats()
-	if s.RecordsSent == 0 || s.BytesSent > s.RecordsSent*(testRecordCap+2) {
-		t.Fatalf("added pipe: %d bytes in %d records", s.BytesSent, s.RecordsSent)
+	s, records := pipeStat(t, p), pipeDetails(t, p).RecordsSent
+	if records == 0 || s.Send.BytesSent > records*(testRecordCap+2) {
+		t.Fatalf("added pipe: %d bytes in %d records", s.Send.BytesSent, records)
 	}
 }
 

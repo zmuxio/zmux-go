@@ -23,7 +23,7 @@ func waitClockDeadline(t *testing.T, clk *timeshim.Fake, due time.Time) {
 
 func advancePresentationDrain(t *testing.T, clk *timeshim.Fake) {
 	t.Helper()
-	due := clk.Now().Add(carrierio.Linger(0))
+	due := clk.Now().Add(carrierio.Linger(carrierio.UnknownRTT))
 	waitClockDeadline(t, clk, due)
 	clk.AdvanceTo(due)
 }

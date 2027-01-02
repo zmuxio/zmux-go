@@ -42,8 +42,11 @@ func (c *Conn) HandleStreams(f func(*Stream), maxConcurrent int) error {
 	if !c.ok() {
 		return net.ErrClosed
 	}
-	if f == nil || maxConcurrent < 1 {
-		return ErrInvalidConfig
+	if f == nil {
+		return configError("HandleStreams needs a function")
+	}
+	if maxConcurrent < 1 {
+		return configError("maxConcurrent=%d: use at least 1", maxConcurrent)
 	}
 	return c.registerStreams(true, maxConcurrent, func(h *handle) {
 		st := newStream(h)
@@ -61,8 +64,11 @@ func (c *Conn) HandleUniStreams(f func(*ReceiveStream), maxConcurrent int) error
 	if !c.ok() {
 		return net.ErrClosed
 	}
-	if f == nil || maxConcurrent < 1 {
-		return ErrInvalidConfig
+	if f == nil {
+		return configError("HandleUniStreams needs a function")
+	}
+	if maxConcurrent < 1 {
+		return configError("maxConcurrent=%d: use at least 1", maxConcurrent)
 	}
 	return c.registerStreams(false, maxConcurrent, func(h *handle) {
 		st := newReceiveStream(h)
@@ -117,7 +123,7 @@ func (c *Conn) HandleEvents(f func(Event)) error {
 		return net.ErrClosed
 	}
 	if f == nil {
-		return ErrInvalidConfig
+		return configError("HandleEvents needs a function")
 	}
 	return lockedError(c, func() error {
 		if c.handlers != nil && c.handlers.eventsRegistered {

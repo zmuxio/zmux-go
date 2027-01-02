@@ -132,7 +132,9 @@ func TestStreamSettingGettersAll(t *testing.T) {
 	}
 
 	st.SetPriority(1, false)
-	st.SetScheduler(SchedulerSpreadRoundRobin())
+	if err := st.SetScheduler(SchedulerSpreadRoundRobin()); err != nil {
+		t.Fatal(err)
+	}
 	st.SetRedundant(true)
 	st.SetSendBuffer(100 << 10)
 	if err := st.SetReceiveWindow(64<<10, 128<<10); err != nil {
@@ -182,7 +184,9 @@ func TestStreamSettingGettersAll(t *testing.T) {
 	}
 
 	// The zero Scheduler follows the session again, the redundancy too.
-	st.SetScheduler(nil)
+	if err := st.SetScheduler(nil); err != nil {
+		t.Fatal(err)
+	}
 	st.ClearRedundant()
 	if st.Scheduler() != nil {
 		t.Fatalf("after SetScheduler(nil) %T", st.Scheduler())
@@ -191,7 +195,9 @@ func TestStreamSettingGettersAll(t *testing.T) {
 		t.Fatalf("after ClearRedundant %v %v", on, set)
 	}
 	// A stream that ended keeps its last values.
-	st.SetScheduler(SchedulerSpreadETA())
+	if err := st.SetScheduler(SchedulerSpreadETA()); err != nil {
+		t.Fatal(err)
+	}
 	st.Reset(1)
 	st.Stop(1)
 	if !isScheduler(st.Scheduler(), SchedulerSpreadETA()) || st.SendBuffer() != 100<<10 {
@@ -218,7 +224,9 @@ func TestPartSettingGetters(t *testing.T) {
 		t.Fatal(err)
 	}
 	us.SetPriority(6, true)
-	us.SetScheduler(SchedulerSessionAffinity())
+	if err := us.SetScheduler(SchedulerSessionAffinity()); err != nil {
+		t.Fatal(err)
+	}
 	us.SetRedundant(false)
 	us.SetSendBuffer(1) // raised to the 16 KiB floor
 	if u, inc := us.Priority(); u != 6 || !inc || !isScheduler(us.Scheduler(), SchedulerSessionAffinity()) || us.SendBuffer() != 16<<10 {
@@ -227,7 +235,9 @@ func TestPartSettingGetters(t *testing.T) {
 	if on, set := us.Redundant(); on || !set {
 		t.Fatalf("redundancy %v %v", on, set)
 	}
-	us.SetScheduler(nil)
+	if err := us.SetScheduler(nil); err != nil {
+		t.Fatal(err)
+	}
 	if us.Scheduler() != nil {
 		t.Fatalf("after SetScheduler(nil) %T", us.Scheduler())
 	}

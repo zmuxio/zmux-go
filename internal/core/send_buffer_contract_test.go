@@ -21,7 +21,7 @@ func TestSendBufferIndependentOfFlight(t *testing.T) {
 	s.cfg.Budget.TryCharge(1)
 	s.unsent = 32 << 20
 	s.mp.retained = 8 << 20
-	if n := s.capRetained(s.unsent); n != s.unsent || s.retransmitTarget() <= s.mp.retained+s.unsent {
+	if n := s.capRetained(s.pipes[0], s.unsent); n != s.unsent || s.retransmitTarget() <= s.mp.retained+s.unsent {
 		t.Fatalf("transfer at full budget: %d", n)
 	}
 }
@@ -91,10 +91,10 @@ func TestLeaseAdmission(t *testing.T) {
 			t.Fatal("lease exceeded the direction limit")
 		}
 	}
-	if s.Gauges().SendBuffered != 0 || s.conn.leased != 2*blockSize {
+	if s.Gauges().BytesUnsent != 0 || s.conn.leased != 2*blockSize {
 		t.Fatal("reservation counted as payload")
 	}
-	if s.CommitWrite(a, 17) != nil || s.CommitWrite(b, 0) != nil || s.conn.leased != 0 || s.Gauges().SendBuffered != 17 {
+	if s.CommitWrite(a, 17) != nil || s.CommitWrite(b, 0) != nil || s.conn.leased != 0 || s.Gauges().BytesUnsent != 17 {
 		t.Fatal("partial commit")
 	}
 	a.snd.q.drop()

@@ -103,7 +103,7 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 	receiver.mu.Lock()
 	receiver.enabled = false
 	receiver.mu.Unlock()
-	rtt := pipeStat(t, pipe).MinRTT
+	rtt := pipeStat(t, pipe).RTT.Latest.value
 	if rtt < controlDelay {
 		t.Fatalf("probe RTT %v, want at least %v", rtt, controlDelay)
 	}
@@ -158,8 +158,8 @@ func TestAutotuneGrowsWithIdleReverseOnLowWaterCarrier(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if w := as.Stats().RecvWindow; w <= 256<<10 {
-		t.Fatalf("receive window stayed at %d; pipes %+v", w, s.Observation().PipeStats())
+	if w := as.Stats().Receive.Window; w <= 256<<10 {
+		t.Fatalf("receive window stayed at %d; pipes %+v", w, allPipes(s))
 	}
 	if initial, limit := as.ReceiveWindow(); initial != 256<<10 || limit != 0 {
 		t.Fatalf("receive window setting %d %d after auto-tuning, want 262144 0", initial, limit)

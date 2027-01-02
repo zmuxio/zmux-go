@@ -300,7 +300,7 @@ func startSplice(ctx context.Context, a, b *zmux.Stream, opts *SpliceOptions, pa
 		return nil, err
 	}
 	if !validSpliceBurst(o.AtoB, limits.OutputBytes) || !validSpliceBurst(o.BtoA, limits.OutputBytes) {
-		return nil, zmux.ErrInvalidConfig
+		return nil, fmt.Errorf("%w: a splice limiter's burst must hold OutputBytes=%d", zmux.ErrInvalidConfig, limits.OutputBytes)
 	}
 	hooks := [2]SpliceHooks{o.HooksAtoB, o.HooksBtoA}
 	for i, h := range hooks {
@@ -385,7 +385,7 @@ func normalizeSplice(a, b *zmux.Stream, opts *SpliceOptions, packet bool) (Splic
 		return o, errSpliceSelf
 	}
 	if !streamref.Get(a).Stream().Bidi() || !streamref.Get(b).Stream().Bidi() {
-		return o, zmux.ErrInvalidConfig
+		return o, fmt.Errorf("%w: a splice needs bidirectional streams", zmux.ErrInvalidConfig)
 	}
 	if opts != nil {
 		o = *opts
@@ -471,6 +471,7 @@ type spliceGroup struct {
 	queued                            bool
 	encoded                           bool
 	downgraded                        bool
+	late                              bool // arrived after the datagrams that precede the source's FIN
 }
 
 func (g *spliceGroup) finish(end *SpliceEnd) {

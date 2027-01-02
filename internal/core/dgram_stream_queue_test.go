@@ -52,19 +52,19 @@ func TestDatagramCoDelExcludesShapingHold(t *testing.T) {
 	f := s.dg.flows[nil]
 	s.SetNow(s.now.Add(Second))
 	for i := range f.queue {
-		f.queue[i].delay.spent = Second // held by shaping the whole time
+		f.queue[i].wait.spent = Second // held by shaping the whole time
 	}
 	for range 2 {
 		s.SetNow(s.now.Add(200 * Millisecond))
 		for i := range f.queue {
-			f.queue[i].delay.spent += 200 * Millisecond
+			f.queue[i].wait.spent += 200 * Millisecond
 		}
 		if s.datagramCoDel(f) {
 			t.Fatal("CoDel dropped a datagram that only waited for shaping")
 		}
 	}
 	for i := range f.queue {
-		f.queue[i].delay.spent = 0
+		f.queue[i].wait.spent = 0
 	}
 	dropped := false
 	for range 3 {

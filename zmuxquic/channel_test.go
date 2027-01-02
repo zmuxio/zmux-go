@@ -71,7 +71,7 @@ func TestChannelNotHeadOfLineBlocked(t *testing.T) {
 			defer cancel()
 			qconf := testQUIC(nil)
 			qconf.EnableDatagrams = useChannel
-			qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, qconf, false)
+			qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, qconf)
 			if err != nil {
 				t.Fatalf("dial QUIC: %v", err)
 			}
@@ -103,7 +103,7 @@ func TestChannelNotHeadOfLineBlocked(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatalf("warm-up never reached the receive limiter: %v", ctx.Err())
 			}
-			warmStats := server.Stats()
+			warm := server.Diagnostics().Datagrams.ReceivedNatively
 
 			st, err := c.TryOpenBi()
 			if err != nil {
@@ -123,7 +123,7 @@ func TestChannelNotHeadOfLineBlocked(t *testing.T) {
 				t.Fatalf("queue probe: %v", err)
 			}
 			if !useChannel {
-				if got := server.Stats().DatagramsReceived; got != 1 {
+				if got := server.Stats().Datagrams.Received; got != 1 {
 					t.Fatalf("record probe passed a blocked writer: received %d, want only the warm-up", got)
 				}
 				release()
@@ -146,12 +146,13 @@ func TestChannelNotHeadOfLineBlocked(t *testing.T) {
 			if _, err := io.ReadFull(in, payload[:]); err != nil || string(payload[:]) != gatedStreamPayload {
 				t.Fatalf("receive application data: %q, %v", payload, err)
 			}
-			wantChannel := warmStats.DatagramsReceivedChannel
+			wantNative := warm
 			if useChannel {
-				wantChannel++
+				wantNative++
 			}
-			if stats := server.Stats(); stats.DatagramsReceived != 2 || stats.DatagramsReceivedChannel != wantChannel || stats.DatagramsDroppedLimit != 1 {
-				t.Fatalf("datagrams received %d, on channel %d, dropped by limiter %d; want 2, %d, 1", stats.DatagramsReceived, stats.DatagramsReceivedChannel, stats.DatagramsDroppedLimit, wantChannel)
+			total, native := server.Stats().Datagrams, server.Diagnostics().Datagrams
+			if total.Received != 2 || native.ReceivedNatively != wantNative || native.DroppedByReceiveLimiter != 1 {
+				t.Fatalf("datagrams received %d, natively %d, dropped by limiter %d; want 2, %d, 1", total.Received, native.ReceivedNatively, native.DroppedByReceiveLimiter, wantNative)
 			}
 		})
 	}
@@ -185,7 +186,7 @@ func TestChannelSessionsShareConnection(t *testing.T) {
 	e := newEnv(t, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil), false)
+	qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, testQUIC(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +216,7 @@ func TestChannelSessionsShareConnection(t *testing.T) {
 		}
 	}
 	for i, p := range ps {
-		if cs, ss := p.c.Stats(), p.s.Stats(); cs.DatagramsReceivedChannel != 20 || ss.DatagramsReceivedChannel != 20 {
+		if cs, ss := p.c.Diagnostics().Datagrams, p.s.Diagnostics().Datagrams; cs.ReceivedNatively != 20 || ss.ReceivedNatively != 20 {
 			t.Fatalf("session %d: client %+v server %+v", i, cs, ss)
 		}
 	}
@@ -233,22 +234,20 @@ func TestChannelFallback(t *testing.T) {
 	cfg := &zmux.Config{EnableDatagrams: true, Datagram: zmux.DatagramConfig{QueueDelay: -1}}
 	for name, qconf := range map[string]*quic.Config{
 		"too large":    testQUIC(nil),
+		"above MTU":    testQUIC(&quic.Config{InitialPacketSize: 1280, DisablePathMTUDiscovery: true}),
 		"no datagrams": {EnableDatagrams: false, HandshakeIdleTimeout: 30 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, cfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, qconf, false)
+			qc, err := dialLoopback(ctx, e.ln.Addr().String(), e.cli, qconf)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = qc.CloseWithError(0, "") })
 			c, s := dialClient(t, e, qc, cfg)
-			size := 4000
-			if name == "no datagrams" {
-				size = 100
-			}
+			size := map[string]int{"too large": 4000, "above MTU": 1280, "no datagrams": 100}[name]
 			for i := range 5 {
 				if err := c.SendDatagramWait(ctx, bytes.Repeat([]byte{byte(i)}, size), zmux.DatagramSendOptions{}); err != nil {
 					t.Fatal(err)
@@ -258,8 +257,8 @@ func TestChannelFallback(t *testing.T) {
 					t.Fatalf("datagram %d: %d bytes, %v", i, len(p), err)
 				}
 			}
-			if st := s.Stats(); st.DatagramsReceivedChannel != 0 || st.DatagramsReceived != 5 {
-				t.Fatalf("%+v", st)
+			if total, native := s.Stats().Datagrams.Received, s.Diagnostics().Datagrams.ReceivedNatively; total != 5 || native != 0 {
+				t.Fatalf("received %d datagrams, %d natively", total, native)
 			}
 		})
 	}

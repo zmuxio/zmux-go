@@ -52,7 +52,11 @@ func ApplyLimits(p *UnitPlan, l *Limits) {
 
 // HandshakeView names a handshake message about to be written.
 type HandshakeView struct {
-	Kind      string // the carrier's kind name; "": none
+	Kind string // the carrier's kind name; "": none
+	// Variant is the PipeIO.Variant the carrier has when the message is
+	// written; "" for none. In a handshake that a wrapper runs, such as
+	// seal's, the label that the wrapper's result will get is not there yet.
+	Variant   string
 	Handshake string // "establish" or "join"
 	Message   string // "hello", "hello_early", "reply", "finish" or "confirm"
 	// Charges resolves the names of the budget the message pays under, for

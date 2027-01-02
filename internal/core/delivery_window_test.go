@@ -29,7 +29,6 @@ func newWindowRig(t *testing.T) *windowRig {
 	s.enablePathQuality(p)
 	s.feat.PeerQuality = true
 	s.ack = newAckState(s)
-	p.out.lanes[0].info.LowWater = true // unpaced: a window may prove a backlog
 	return &windowRig{t: t, s: s, a: s.ack, p: p, ol: p.out.lanes[0], ps: &p.out.snd}
 }
 
@@ -43,7 +42,7 @@ func (r *windowRig) sendLimited(at Time, limits deliveryLimits) {
 	if ps.samples.n == 0 {
 		ps.delivery.discard() // as onSent does for an idle pipe
 	}
-	ps.samples.push(sample{end: ps.so + n, lead: n, sent: at, delivered: ps.cum, deliveredAt: at, firstSentAt: at, limits: limits, stream: true})
+	ps.samples.push(sample{end: ps.so + n, lead: n, sent: at, limits: limits, stream: true})
 	ps.so += n
 	ps.elicitEnd = ps.so
 	r.ol.pos = ps.so
@@ -56,7 +55,7 @@ func (r *windowRig) ack(pos uint64, at Time, delay Duration, peer uint64) {
 	r.a.ackTime, r.a.timed = peer, peer != 0
 	r.ol.acked = pos
 	r.a.advanced(r.p, r.ol, wire.AckEntry{Position: pos, Delay: uint64(delay / Microsecond)}, at)
-	if d := r.p.mp.quality.measured.Delivery; d.Interval > 0 && (len(r.windows) == 0 || r.windows[len(r.windows)-1] != d) {
+	if d := r.p.out.delivered; d.Interval > 0 && (len(r.windows) == 0 || r.windows[len(r.windows)-1] != d) {
 		r.windows = append(r.windows, d)
 	}
 }

@@ -15,12 +15,14 @@ type slotFlight struct {
 
 type slotLink struct {
 	pieceSizing
-	q                   [4]slotFlight
+	q                   [16]slotFlight
 	slots, limit, floor int
 	now, link           time.Time
 	seq                 uint32
 	fixed, down         bool
 	lastAck             time.Time
+	noise               slotNoise
+	reordered           int
 }
 
 // A response frees the earliest slot. Down Ack can advance only over
@@ -48,11 +50,20 @@ func (l *slotLink) next(ms, mb int, jitter, loss bool) int {
 		d += 3 * d * time.Duration(l.seq>>16) / 65536
 	}
 	serial := time.Duration(n) * 8000 / time.Duration(mb)
+	if l.noise != (slotNoise{}) {
+		d = l.noise.delay(d, l.seq)
+		if l.noise.compete {
+			serial = l.noise.service(l.link, serial)
+		}
+	}
 	l.link = l.link.Add(serial)
 	retry := loss && l.seq%100 == 0
 	ack := l.link.Add(d)
 	if retry {
 		ack = ack.Add(d + serial)
+	}
+	if ack.Before(l.lastAck) {
+		l.reordered++
 	}
 	if l.down && ack.Before(l.lastAck) {
 		ack = l.lastAck
@@ -85,7 +96,7 @@ func (l *slotLink) measure(ms, mb int, jitter, loss bool) (float64, int, time.Du
 func newSlotLink(floor, k, p, ms int, seed uint32) *slotLink {
 	now := time.Unix(1, 0)
 	l := &slotLink{floor: floor, slots: k, limit: p, now: now, link: now, seq: seed}
-	l.largestWrite = floor / 2
+	l.write = floor / 2
 	l.delivered(1, k, p, now.Add(-time.Duration(ms)*time.Millisecond), now)
 	return l
 }
@@ -196,8 +207,8 @@ func TestExchangeSlotRestart(t *testing.T) {
 			for range 40 * k {
 				l.next(20, 10, false, false)
 			}
-			l.now = l.link.Add(time.Duration(core.MinRTTWindow) + time.Second)
-			l.q = [4]slotFlight{}
+			l.now = l.link.Add(l.life + time.Second)
+			l.q = [16]slotFlight{}
 			if l.size(l.limit, l.now) != l.limit {
 				t.Fatal("idle rate did not expire")
 			}

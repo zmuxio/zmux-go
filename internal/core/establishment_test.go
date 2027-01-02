@@ -228,23 +228,23 @@ func TestBootstrapFirstFlightAcknowledgedBeforeCommit(t *testing.T) {
 		}
 		PutBatch(b)
 	}()
-	if !c.PollTransmit(0, 0, b, DefaultBatch, m.now) || c.Gauges().Retained != uint64(len(data)) {
+	if !c.PollTransmit(0, 0, b, DefaultBatch, m.now) || c.Gauges().BytesRetained != uint64(len(data)) {
 		t.Fatalf("did not retain the first flight: %+v", c.Gauges())
 	}
 	for _, msg := range b.Messages() {
 		receiveMessageTest(peer, 0, 0, msg, m.now)
 	}
-	if !peer.Established() || peer.Gauges().RecvBuffered != uint64(len(data)) {
+	if !peer.Established() || peer.Gauges().BytesUnread != uint64(len(data)) {
 		t.Fatalf("peer: %v, %+v", peer.Err(), peer.Gauges())
 	}
 	m.flush(1)
 	m.now = m.now.Add(m.delay)
 	m.deliver(0)
-	if c.state != StateEstablishing || c.Gauges().Retained != 0 || c.Gauges().PipesActive != 0 || c.JoinReady() {
+	if c.state != StateEstablishing || c.Gauges().BytesRetained != 0 || c.Gauges().PipesActive != 0 || c.JoinReady() {
 		t.Fatalf("before return: %v, %+v", c.state, c.Gauges())
 	}
 	c.WriteDone(b, b.Len(), nil, m.now)
-	if !c.Established() || c.Gauges().Retained != 0 || c.Gauges().PipesActive != 1 {
+	if !c.Established() || c.Gauges().BytesRetained != 0 || c.Gauges().PipesActive != 1 {
 		t.Fatalf("after return: %v, %+v", c.state, c.Gauges())
 	}
 }
@@ -299,7 +299,7 @@ func TestBootstrapPathControlsBeforeCommit(t *testing.T) {
 				if s.state != StateActive || s.SessionStats().Suspensions != 0 {
 					t.Fatalf("bootstrap: %v, %v", s.state, s.Err())
 				}
-				if pi, _ := s.PipeInfo(0); control == "priority" && (!pi.PeerStandby || pi.PeerPriority != 2) {
+				if pi := detailsOf(t, s, 0); control == "priority" && (!pi.PeerStandby || pi.PeerPriority != 2) {
 					t.Fatalf("lost status: %+v", pi)
 				}
 				if control == "unseen" && !s.mp.idRetired(2) {

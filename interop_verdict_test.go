@@ -77,7 +77,7 @@ func TestRecoveryConfirmedBeforeDeadlineSurvivesLateVerdict(t *testing.T) {
 		synctest.Wait()
 		seen := lateJoinVerdict(t, env.client, clk)
 		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: client.Runtime.ClockDomain,
-			Candidates: []Candidate{{ID: "c", CacheKey: "c", Kind: CarrierRaw, Layout: []AttachmentSpec{{Directions: Both}}, Opener: testMemberOpener(env)}}})
+			Candidates: []Candidate{{ID: "c", CacheKey: "c", Kind: CarrierByteStream, Layout: []AttachmentSpec{{Directions: Both}}, Opener: testMemberOpener(env)}}})
 		if _, err := ctl.Manage(env.client, SessionTarget{}, ManageOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -121,7 +121,7 @@ func TestBootstrapEstablishedBeforeDeadlineSurvivesLateCheck(t *testing.T) {
 		defer testHookBootstrapStarted.Store(nil)
 		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: domain,
 			Limits: ControllerLimits{AttemptTimeout: time.Second},
-			Candidates: []Candidate{{ID: id, CacheKey: string(id), Kind: CarrierRaw, CanStart: true,
+			Candidates: []Candidate{{ID: id, CacheKey: string(id), Kind: CarrierByteStream, CanStart: true,
 				Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 					at, _ := ctx.Deadline()
 					deadline.Store(&at)
@@ -281,7 +281,7 @@ func TestOpenTakesSessionEstablishedBeforeCallerDeadline(t *testing.T) {
 		testHookBootstrapStarted.Store(&hook)
 		defer testHookBootstrapStarted.Store(nil)
 		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: domain,
-			Candidates: []Candidate{{ID: id, CacheKey: string(id), Kind: CarrierRaw, CanStart: true,
+			Candidates: []Candidate{{ID: id, CacheKey: string(id), Kind: CarrierByteStream, CanStart: true,
 				Opener: func(ctx context.Context, _ OpenRequest) ([]PipeIO, error) {
 					c, err := ln.Dial(ctx, nil)
 					if err != nil {

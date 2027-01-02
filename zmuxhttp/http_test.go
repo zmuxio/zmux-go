@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -79,13 +80,15 @@ func TestServerTCPCarrierSample(t *testing.T) {
 				waitDone(t, s)
 			}()
 
-			stats := s.Observation().PipeStats()
-			if len(stats) != 1 {
-				t.Fatalf("server pipes = %d, want 1", len(stats))
+			pipe, ok := s.Pipe(0)
+			if !ok {
+				t.Fatal("no server pipe")
 			}
-			sample := stats[0].CarrierSample
-			if sample == nil || sample.Source != wantSource || sample.SampledAt.IsZero() {
-				t.Fatalf("server carrier sample = %+v, want source %s and an attachment timestamp", sample, wantSource)
+			var now zmux.ConnSnapshot
+			s.Snapshot(&now)
+			i := slices.IndexFunc(now.Carriers, func(x zmux.CarrierSample) bool { return x.CarrierID == pipe.Stats().Send.CarrierID })
+			if i < 0 || now.Carriers[i].Source != wantSource || now.Carriers[i].At.IsZero() {
+				t.Fatalf("server carrier samples = %+v, want source %s and an attachment timestamp", now.Carriers, wantSource)
 			}
 		})
 	}
@@ -322,10 +325,10 @@ func TestSplitJoinHandlerLifetime(t *testing.T) {
 	first, _ := c.Pipe(0)
 	_ = first.Abort()
 	echoOnce(t, ctx, c, s)
-	if st, ok := p.Stats(); !ok || st.FailureCount != 0 {
+	if st := p.Stats(); !st.EndedAt.IsZero() || st.Failure != nil {
 		t.Fatalf("the pipe died with the request's context: %+v", st)
 	}
-	if st, _ := p.Stats(); st.Carrier != zmux.CarrierSplit {
+	if st := p.Stats(); st.Carrier != zmux.CarrierSplit {
 		t.Fatalf("carrier %v", st.Carrier)
 	}
 }

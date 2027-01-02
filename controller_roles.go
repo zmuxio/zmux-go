@@ -42,10 +42,10 @@ func primaryCount(n, percent int) int {
 
 // passesUpgradeGate reports whether a candidate's score may displace an
 // incumbent whose upgrade score times the upgrade ratio is floor: at least
-// three settled handshakes and an upgrade score of at least floor. A
+// three recent successful handshakes and an upgrade score of at least floor. A
 // pending retry is the caller's check.
 func passesUpgradeGate(score CarrierScore, floor float64) bool {
-	return score.Attempts >= 3 && score.UpgradeScore >= floor
+	return score.upgradeReady && score.UpgradeScore >= floor
 }
 
 // rolePromotes reports whether challenger x, ranked strictly before the

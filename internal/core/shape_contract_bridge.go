@@ -21,7 +21,7 @@ func (s *ShapeContract) Install(b *shaping.Budget, limits shaping.Limits) bool {
 		if !new(Session).checkShape(limits, b) {
 			return false
 		}
-		s.Session = New(Config{DatagramCopyLimit: 1, ShapeBudget: b, ShapeLimits: limits}, 0)
+		s.Session = New(Config{ShapeBudget: b, ShapeLimits: limits}, 0)
 		if b != nil {
 			return true
 		}
@@ -95,7 +95,7 @@ func (s *ShapeContract) Record(id uint64, base, own int, plan shaping.UnitPlan) 
 	w.begin()
 	w.pad(base)
 	w.recordOwn = uint32(own)
-	w.sh = &pipeShape{s: s.Session, p: p, planned: true, heldSince: Never, plan: shaping.RecordPlan{UnitPlan: plan}}
+	w.sh = &pipeShape{s: s.Session, p: p, planned: true, plan: shaping.RecordPlan{UnitPlan: plan}}
 	w.end()
 	return b
 }

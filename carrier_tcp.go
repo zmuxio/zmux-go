@@ -10,16 +10,8 @@ import (
 	"github.com/zmuxio/zmux-go/internal/core"
 )
 
-// Low-water marks of TCP carriers: floors of 128 KiB on a single pipe and
-// 32 KiB per pipe of a multipath session, raised to R_p x RTT_min_p / 8
-// (core NotsentLowat) and never above the socket's send buffer.
-const (
-	singleLowWater = 128 << 10
-	multiLowWater  = 32 << 10
-	// lowWaterRetune: a pipe's mark changes at most this often, and only
-	// by more than 25 %.
-	lowWaterRetune = 20 * core.Millisecond
-)
+// A pipe's mark changes at most this often and only by more than 25 %.
+const lowWaterRetune = 20 * core.Millisecond
 
 // tcpInfo is the TCP socket under a carrier, when there is one: its
 // low-water mark and its minimum RTT are optional carrier capabilities.
@@ -42,6 +34,7 @@ type tcpQuery struct {
 	control func(uintptr)
 	n       uint64
 	d       time.Duration
+	lowSet  uint64 // last successful option value
 	low     int
 	mu      sync.Mutex
 	op      tcpOperation
@@ -57,7 +50,7 @@ func newTCPQuery() *tcpQuery {
 		case queryMinRTT:
 			q.d, q.ok = tcpMinRTT(fd)
 		case setLowWater:
-			q.ok = setNotsentLowat(fd, q.low) == nil
+			q.setMark(fd)
 		}
 	}
 	return q
@@ -75,6 +68,9 @@ func (t tcpInfo) run(op tcpOperation, low int) (uint64, time.Duration, bool) {
 	if t.rc.Control(q.control) != nil {
 		return 0, 0, false
 	}
+	if op == setLowWater && q.ok {
+		q.lowSet = q.n
+	}
 	return q.n, q.d, q.ok
 }
 
@@ -86,7 +82,7 @@ func lowWaterChange(set, want uint64) bool { return want*4 > set*5 || want*4 < s
 // socketShared reports a half whose socket also carries other traffic
 // (CarrierSocketShared, for internal use by zmux modules).
 func socketShared(x any) bool {
-	s, ok := unprefixed(x).(interface{ CarrierSocketShared() bool })
+	s, ok := queueOwner(x).(interface{ CarrierSocketShared() bool })
 	return ok && s.CarrierSocketShared()
 }
 
@@ -98,6 +94,34 @@ func tcpOf(x any) tcpInfo {
 		}
 	}
 	return tcpInfo{}
+}
+
+// Sample the mark under the session lock, before socket I/O.
+func (c *Conn) joinLowWater() (mark int) {
+	c.peek(func() { mark = c.s.InitialLowWater() })
+	return mark
+}
+
+func (pd *pipeDrv) initLowWater(low int) bool {
+	//goland:noinspection GoBoolExpressions // hasLowWater depends on the platform
+	if !hasLowWater || low <= 0 || pd.sharedSocket || pd.tcp.rc == nil {
+		return false
+	}
+	pd.tuneLowWater = true
+	return pd.tcp.setLowWater(low)
+}
+
+// Apply hysteresis to the bounded target. A smaller buffer is a hard cap.
+func (q *tcpQuery) applyMark(limit int, set func(int) error) {
+	if limit <= 0 {
+		return
+	}
+	mark := min(q.low, limit)
+	if q.lowSet <= uint64(limit) && !lowWaterChange(q.lowSet, uint64(mark)) {
+		q.n, q.ok = q.lowSet, true
+		return
+	}
+	q.n, q.ok = uint64(mark), set(mark) == nil
 }
 
 // setLowWater sets TCP_NOTSENT_LOWAT where the platform has it; true when

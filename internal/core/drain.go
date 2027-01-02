@@ -48,19 +48,28 @@ func (s *Session) hasFrozenWrites() bool {
 // Neither a receive half nor the terminal control frame is a local send.
 func (s *Session) prepareDrain() {
 	d := &s.drain
-	for _, st := range s.streams {
-		if st.sendOwed() {
-			d.outcome = DrainIncomplete
+	owed := false
+	d.unsent, d.discards = 0, false
+	note := func(st *Stream) {
+		if !st.sendOwed() {
 			return
 		}
+		owed = true
+		d.unsent += st.owedPayload()
+		sp := &st.snd
+		d.discards = d.discards || !sp.reset && sp.finWr
+	}
+	for _, st := range s.streams {
+		note(st)
 	}
 	for _, st := range s.provisionalStreams() {
-		if st.sendOwed() {
-			d.outcome = DrainIncomplete
-			return
-		}
+		note(st)
 	}
 	if s.hasFrozenWrites() {
+		owed, d.discards = true, true
+	}
+	d.discards = d.discards || d.unsent != 0
+	if owed {
 		d.outcome = DrainIncomplete
 		return
 	}
@@ -81,6 +90,35 @@ func (s *Session) prepareDrain() {
 	if d.outstanding == 0 {
 		d.outcome = DrainHandedOff
 	}
+}
+
+// Discarded reports what the end of the session left unsent: the payload no
+// carrier took, and whether any output was lost at all. That includes a
+// stream's end and payload that a carrier may have taken only in part.
+func (s *Session) Discarded() (payload uint64, lost bool) {
+	d := &s.drain
+	return d.unsent, d.discards || d.outcome == DrainUnknown
+}
+
+// owedPayload is the written payload that waits to be sent, for the first
+// time or again after its pipe failed.
+func (st *Stream) owedPayload() uint64 {
+	n := st.unsentPayload()
+	sp := &st.snd
+	m := sp.mps
+	if m == nil {
+		return n
+	}
+	q := &m.resend.q
+	for i := q.begin(); q.valid(i); i = q.next(i) {
+		r := *q.at(i)
+		for lo, end := max(r.lo, sp.q.base, sp.preLen), min(r.hi, sp.sendEnd()); lo < end; {
+			gap := m.acked.firstGap(lo, end)
+			n += gap.hi - gap.lo
+			lo = max(gap.hi, lo+1)
+		}
+	}
+	return n
 }
 
 func (st *Stream) sendOwed() bool {

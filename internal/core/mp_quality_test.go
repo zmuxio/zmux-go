@@ -4,9 +4,10 @@ import "testing"
 
 func observePath(s *Session, p *Pipe, rtt Duration, rate float64) {
 	s.enablePathQuality(p)
-	p.mp.rtt.update(rtt, 0, 0, s.now, false)
-	p.mp.quality.sampleRTT(rtt, 0, s.now, false)
-	p.out.snd.re.sample(rate, false, true, 0, s.now, p.mp.quality)
+	p.path().observeRTT(rtt, 0, s.now, false)
+	p.path().roundTrip(s.now, rtt, 0, false)
+	p.path().setRate(s.now, rate, true)
+	steady(p.path(), s.now)
 }
 
 func setPathTime(s *Session, at Duration) { s.SetNow(Time(at)) }
@@ -53,6 +54,7 @@ func TestPathQualityDegradesAndRecovers(t *testing.T) {
 		observePath(s, p, Second, 12)
 		p.out.snd.cum++ // the slow pipe continues to make progress
 		observePath(s, sibling, 160*Millisecond, 1e6)
+		p.mp.rtt.rttvar, sibling.mp.rtt.rttvar = 0, 0
 		s.mpHandleTimeout(s.now)
 		if p.mp.out != OutActive || bestQualityPipe(s) != sibling || s.SessionStats().Reinjections != 0 {
 			t.Fatal("performance deterioration entered native suspicion or retained placement preference")
@@ -87,6 +89,7 @@ func TestPathQualityDegradesAndRecovers(t *testing.T) {
 		setPathTime(s, at)
 		observePath(s, p, Second, 12)
 		observePath(s, sibling, 160*Millisecond, 1e6)
+		p.mp.rtt.rttvar, sibling.mp.rtt.rttvar = 0, 0
 		s.mpHandleTimeout(s.now)
 	}
 	if next, _, ok := s.ReplacementAdvice(p.id); !ok || next == episode {
@@ -124,6 +127,7 @@ func TestPathQualityIsolatedCarrierQueue(t *testing.T) {
 		setPathTime(s, at)
 		observePath(s, p, 100*Millisecond, 1e6)
 		observePath(s, sibling, 160*Millisecond, 1e6)
+		p.mp.rtt.rttvar, sibling.mp.rtt.rttvar = 0, 0
 		s.mpHandleTimeout(s.now)
 	}
 	e, ok := takePathQuality(s, p.id)
@@ -141,10 +145,10 @@ func TestPathQualityMeasurementExpiry(t *testing.T) {
 	if bestQualityPipe(s) != p {
 		t.Fatal("a pipe born slow won placement")
 	}
-	setPathTime(s, 32*Second)
+	setPathTime(s, 2*testLapse)
 	observePath(s, sibling, 160*Millisecond, 1e6)
-	if bestQualityPipe(s) != p || s.rateOf(p) != 20e6 || s.recentRate(p) != initialRate {
-		t.Fatal("an idle interval changed the scheduler rate or retained stale advice")
+	if c := s.serviceOf(p, s.now); c.known || c.rate != 0 {
+		t.Fatal("expired capacity is still current", c)
 	}
 	if rtt := bornSlow.mp.currentRTT(s.now); rtt != unobservedRTT {
 		t.Fatalf("expired slow RTT was retained: %v", rtt)
@@ -160,28 +164,38 @@ func TestPathQualityMeasurementExpiry(t *testing.T) {
 func TestPathQualityFloorSurvivesSustainedCongestion(t *testing.T) {
 	s, p, _ := qualityTestSession()
 	q := p.mp.quality
-	*q = pathQuality{}
-	q.sampleRTT(200*Millisecond, 25*Millisecond, s.now, false)
-	// Establish the floor just before the first bucket rotates.
-	setPathTime(s, 45*Second)
-	q.sampleRTT(125*Millisecond, 25*Millisecond, s.now, false)
-	if floor, ok := q.floor(s.now); !ok || floor != 100*Millisecond {
-		t.Fatalf("floor = %v, %v, want the sample net of peer ACK hold", floor, ok)
+	x := p.path()
+	*x = pathState{}
+	sample := func(raw Duration) {
+		d := x.observeRTT(raw, 25*Millisecond, s.now, false)
+		x.roundTrip(s.now, d, 0, false)
 	}
-	for i := 46; i <= 85; i++ {
-		setPathTime(s, Duration(i)*Second)
-		q.sampleRTT(825*Millisecond, 25*Millisecond, s.now, false)
+	sample(200 * Millisecond)
+	steady(x, s.now)
+	setPathTime(s, 2*Second)
+	sample(125 * Millisecond)
+	steady(x, s.now)
+	// The hold would take the sample below the minimum, so it stays in it.
+	if floor, ok := q.floor(s.now); !ok || floor != 125*Millisecond {
+		t.Fatalf("lower sample: %v %v", floor, ok)
 	}
-	if floor, ok := q.floor(s.now); !ok || floor != 100*Millisecond {
-		t.Fatalf("40 s of congestion raised the propagation floor to %v, %v", floor, ok)
+	for i := 1; i < 40; i++ {
+		setPathTime(s, 2*Second+Duration(i)*Second/4)
+		sample(825 * Millisecond)
 	}
-	if !s.qualityElevated(p) {
-		t.Fatal("persistent RTT inflation lost its baseline")
+	if floor, ok := q.floor(s.now); !ok || floor != 125*Millisecond || !s.qualityElevated(p) {
+		t.Fatalf("loaded samples changed the floor: %v %v", floor, ok)
 	}
-	setPathTime(s, 91*Second)
-	q.sampleRTT(825*Millisecond, 25*Millisecond, s.now, false)
-	if floor, ok := q.floor(s.now); !ok || floor != 800*Millisecond {
-		t.Fatalf("rotating both buckets did not age out the old floor: %v, %v", floor, ok)
+	s.SetNow(s.now.Add(testLapse))
+	if _, ok := q.floor(s.now); ok {
+		t.Fatal("expired quality floor")
+	}
+	// Only a probe of the limiter sets another reference. The receive minimum
+	// stands in for it, and it is still the same path.
+	epoch := x.epoch
+	sample(825 * Millisecond)
+	if floor, ok := q.floor(s.now); !ok || floor != 825*Millisecond || x.epoch != epoch {
+		t.Fatalf("isolated sample: %v %v", floor, ok)
 	}
 }
 
@@ -271,6 +285,7 @@ func TestPathQualityWithoutLoadCannotAuthorizeReplacement(t *testing.T) {
 		setPathTime(s, at)
 		observePath(s, p, Second, 12)
 		observePath(s, sibling, 160*Millisecond, 1e6)
+		p.mp.rtt.rttvar, sibling.mp.rtt.rttvar = 0, 0
 		s.mpHandleTimeout(s.now)
 	}
 	if _, _, ok := s.ReplacementAdvice(p.id); ok {
@@ -332,9 +347,10 @@ func TestPathAdviceUnsubscribeReleasesOnlyAdvisoryState(t *testing.T) {
 	extra := capacityExtra(s)
 	s.EnablePathAdvice()
 	q := bootstrap.mp.quality
-	q.rate, q.since, q.advice = 1000, 1, PathQualityLocalStall
+	q.path.setRate(s.now, 1000, true)
+	q.since, q.advice = 1, PathQualityLocalStall
 	s.DisablePathAdvice()
-	if bootstrap.mp.quality != q || q.rate != 1000 || q.since != 0 || q.advice != 0 || extra.mp.quality == nil {
+	if bootstrap.mp.quality != q || !matchesRate(q.path, s.now, 1000) || q.since != 0 || q.advice != 0 || extra.mp.quality == nil {
 		t.Fatal("unsubscription changed placement measurements or kept the advisory episode")
 	}
 }

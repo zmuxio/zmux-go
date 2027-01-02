@@ -65,7 +65,7 @@ func TestHoldSettlesOnStatusAck(t *testing.T) {
 	if n := settledEvents(s, p); n != 1 {
 		t.Fatalf("%d EvPipeHoldSettled, want 1", n)
 	}
-	if pi, _ := s.PipeInfo(p.id); !pi.HoldSettled {
+	if !detailsOf(t, s, p.id).HoldSettled {
 		t.Fatal("PipeInfo.HoldSettled false")
 	}
 	// Another acknowledgement changes nothing.

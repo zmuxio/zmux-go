@@ -134,8 +134,8 @@ func BenchmarkBulkQUICLanes(b *testing.B) {
 	readers.Wait()
 	b.StopTimer()
 	if b.N > 32 {
-		for _, p := range c.Observation().PipeStats() {
-			if p.LanesOut > 1 {
+		for _, p := range c.Pipes() {
+			if len(p.Lanes().Send) > 1 {
 				return
 			}
 		}

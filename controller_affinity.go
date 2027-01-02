@@ -175,7 +175,8 @@ type affinityChoice struct {
 	blocker   error
 	key       quotaKey
 	candidate CandidateID
-	cause     AffinityCause // zero: the anchor itself
+	cause     AffinityCause // zero: no automatic switch
+	retry     time.Time     // a skipped candidate becomes eligible again
 }
 
 func targetHasAffinity(t SessionTarget) bool {
@@ -301,6 +302,11 @@ func (sc *SessionControl) syncAffinityLocked(target SessionTarget, v CapacitySna
 					}
 				}
 			}
+			for id := range st.replacing {
+				if !intentsName(target.Replace, id) {
+					delete(st.replacing, id)
+				}
+			}
 			for _, r := range target.Replace {
 				for _, id := range r.Members {
 					if i := slices.IndexFunc(members, func(m MemberSnapshot) bool { return m.ID == id }); i >= 0 && !members[i].Draining {
@@ -412,24 +418,36 @@ func (sc *SessionControl) noteAffinityStartLocked(choice *affinityChoice, starte
 
 // growthChoice selects the one candidate every start of the quota uses in
 // this reconciliation. An empty candidate means none is available.
-func (ctl *SessionController) growthChoice(k quotaKey, v affinityView) *affinityChoice {
+func (ctl *SessionController) growthChoice(k quotaKey, v affinityView, r retirement) *affinityChoice {
 	ch := &affinityChoice{key: k}
-	if v.anchor != "" && v.blocks[v.anchor] == nil {
+	now := ctl.opts.ClockDomain.clockSource().Now()
+	available := func(id CandidateID) bool {
+		if until, avoid := r.avoidedUntil(id, now); avoid {
+			ch.retry = earliest(ch.retry, until)
+			return false
+		}
+		block, ok := v.blocks[id]
+		return ok && block == nil
+	}
+	if v.anchor != "" && available(v.anchor) {
 		ch.candidate = v.anchor
 		return ch
 	}
-	if v.pending != "" && v.pending != v.anchor && v.blocks[v.pending] == nil && v.pendCause != AffinityReturn {
+	if v.pending != "" && v.pending != v.anchor && available(v.pending) && v.pendCause != AffinityReturn {
 		ch.candidate, ch.cause = v.pending, v.pendCause
 	} else {
 		for _, c := range ctl.orderIn(v.reg, quotaIDs(v.quota), false) {
-			if c.ID != v.anchor && v.blocks[c.ID] == nil {
+			if c.ID != v.anchor && available(c.ID) {
 				ch.candidate, ch.cause = c.ID, AffinityInitial
 				break
 			}
 		}
 	}
 	if v.anchor != "" && ch.candidate != "" {
-		ch.cause, ch.blocker = AffinityFailover, v.blocks[v.anchor]
+		ch.cause = 0
+		if _, avoided := r.avoidedUntil(v.anchor, now); !avoided && v.blocks[v.anchor] != nil {
+			ch.cause, ch.blocker = AffinityFailover, v.blocks[v.anchor]
+		}
 	}
 	return ch
 }
@@ -442,9 +460,8 @@ func quotaIDs(q *MemberQuota) []CandidateID {
 	return ids
 }
 
-// returnTarget is the first available candidate ranked before the anchor
-// that passes the upgrade gate at the anchor's tier and standby status, the
-// owner time its hold ends (zero without a fault) and whether it is due.
+// returnTarget prefers the highest-ranked ready return. Otherwise it
+// reports the first hold to expire, breaking ties by rank.
 func (ctl *SessionController) returnTarget(v affinityView, now time.Time) (CandidateID, time.Time, bool) {
 	hold := v.quota.Affinity.hold()
 	if hold < 0 || v.anchor == "" {
@@ -452,30 +469,34 @@ func (ctl *SessionController) returnTarget(v affinityView, now time.Time) (Candi
 	}
 	a := v.reg.candidate(v.anchor)
 	anchorScore := ctl.cache.Score(a.CacheKey, a.Kind, a.Variant)
+	var future CandidateID
+	var earliestAt time.Time
 	for _, h := range ctl.orderIn(v.reg, quotaIDs(v.quota), false) {
 		if h.ID == v.anchor {
 			break
 		}
-		// The hold covers an ordinary cooldown; other blockers rule a candidate out.
-		if err := v.blocks[h.ID]; err != nil && !errors.Is(err, ErrCarrierCooling) {
+		if err := v.blocks[h.ID]; err != nil && !retryGate(err) {
 			continue
 		}
-		if ctl.opts.Choice == ChoiceD160 && h.Tier == a.Tier && h.Standby == a.Standby {
-			score := ctl.cache.Score(h.CacheKey, h.Kind, h.Variant)
-			if score.Attempts < 3 || score.UpgradeScore < anchorScore.UpgradeScore*ctl.opts.UpgradeRatio.v {
-				continue
-			}
+		score := ctl.cache.Score(h.CacheKey, h.Kind, h.Variant)
+		if ctl.opts.Choice == ChoiceD160 && h.Tier == a.Tier && h.Standby == a.Standby && !passesUpgradeGate(score, anchorScore.UpgradeScore*ctl.opts.UpgradeRatio.v) {
+			continue
 		}
-		var at time.Time
+		at := score.retryAt()
 		if since := v.retry[h.ID]; !since.IsZero() {
-			at = since.Add(hold)
+			at = latest(at, since.Add(hold))
 		}
-		return h.ID, at, v.blocks[h.ID] == nil && !now.Before(at)
+		if v.blocks[h.ID] == nil && !now.Before(at) {
+			return h.ID, at, true
+		}
+		if now.Before(at) && (future == "" || at.Before(earliestAt)) {
+			future, earliestAt = h.ID, at
+		}
 	}
-	return "", time.Time{}, false
+	return future, earliestAt, false
 }
 
-// planAffinity schedules one planned replacement for an affinity quota: a
+// planAffinity adds one replacement choice per eligible affinity quota: a
 // due return, otherwise a member off the anchor converges to it. A member
 // that converged first would have to move once more after the return. Both
 // wait until any member of the anchor has settled, a kept one included, and
@@ -488,7 +509,14 @@ func (sc *SessionControl) planAffinity(p *reconcilePlan, views map[quotaKey]affi
 		for qi := range g.Quotas {
 			k := quotaKey{g.ID, g.Quotas[qi].ID}
 			v, ok := views[k]
-			if !ok || v.anchor == "" || v.blocks[v.anchor] != nil {
+			if !ok || v.anchor == "" {
+				continue
+			}
+			if err := v.blocks[v.anchor]; err != nil {
+				if retryGate(err) {
+					a := v.reg.candidate(v.anchor)
+					p.next = earliest(p.next, sc.ctl.cache.Score(a.CacheKey, a.Kind, a.Variant).retryAt())
+				}
 				continue
 			}
 			anchored := false
@@ -531,15 +559,15 @@ func (sc *SessionControl) planAffinity(p *reconcilePlan, views map[quotaKey]affi
 				p.unsettled = append(p.unsettled, unsettled...)
 				continue
 			}
-			p.group, p.quota, p.replacement = v.group, v.quota, true
+			choice := groupChoice{group: v.group, quota: v.quota, affinity: &affinityChoice{key: k}}
 			if back != "" {
-				p.drain, p.upgrade = []MemberID{onAnchor.ID}, back
-				p.affinity = &affinityChoice{key: k, candidate: back, cause: AffinityReturn}
+				choice.drain, choice.upgrade = []MemberID{onAnchor.ID}, back
+				choice.affinity.cause = AffinityReturn
 			} else {
-				p.drain, p.upgrade = []MemberID{foreign.ID}, v.anchor
-				p.affinity = &affinityChoice{key: k, candidate: v.anchor}
+				choice.drain, choice.upgrade = []MemberID{foreign.ID}, v.anchor
 			}
-			return
+			choice.affinity.candidate = choice.upgrade
+			p.choices = append(p.choices, choice)
 		}
 	}
 }
@@ -584,7 +612,7 @@ func (sc *SessionControl) holdAffinityStarts(revision uint64, p reconcilePlan, c
 			sc.ctl.suppressWaitingStarts(&sc.demand, candKey(c.CacheKey, c), waiting, ErrCarrierInFlight)
 		}
 	})
-	sc.setProgress(revision, waiting+1, time.Time{}, ErrCarrierInFlight) // unfilled includes this attempt's slot
+	sc.setProgress(revision, p.deficit, time.Time{}, ErrCarrierInFlight)
 	return true
 }
 

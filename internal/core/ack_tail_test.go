@@ -134,7 +134,7 @@ func TestAckSteady(t *testing.T) {
 		ol.acked, il.pos, il.posAt = ol.pos, ol.pos, s.now
 		a.advanced(p, ol, wire.AckEntry{Position: ol.pos}, s.now)
 		w.init(&b, FramingRecords, blockSize, DefaultBatch)
-		if !a.writeSnapshot(&w, true) {
+		if !a.writeSnapshot(&w, &a.pending, true) {
 			t.Fatal("ACK did not fit")
 		}
 		w.end()
@@ -165,20 +165,30 @@ func TestDeliveryRateBeforeBatchEnd(t *testing.T) {
 			ol, ps := p.out.lanes[0], &p.out.snd
 			n := uint64(recordPositionBytes(8015))
 			ol.pos = 2 * n
-			w := recWriter{b: &Batch{recs: []recMark{{size: 8015, eliciting: true}, {size: 8015, eliciting: true}}}, anyElic: true, elicEnd: int(ol.pos)}
+			w := recWriter{b: &Batch{recs: []recMark{{size: 8015, eliciting: true}, {size: 8015, eliciting: true}}}, newData: true, anyElic: true, elicEnd: int(ol.pos)}
 			a.onSent(p, ol, 0, &w, 0, 0)
 			ack := func(pos uint64, at Duration) {
 				ol.acked = pos
 				a.advanced(p, ol, wire.AckEntry{Position: pos}, Time(at))
 			}
 			ack(n, 4*Millisecond)
-			want := float64(n) * 250
-			if ps.re.value() != want || ps.samples.n != 1 || p.rtt().has || ps.prevOK {
-				t.Fatalf("prefix rate %v, want %v, pending %d, RTT %v, previous %v", ps.re.value(), want, ps.samples.n, p.rtt().has, ps.prevOK)
+			want := float64(n) * 1e9 / float64(4*Millisecond)
+			checkPrefix := func(at Time) {
+				t.Helper()
+				v, bound := lowerReading(p.path(), at)
+				_, service := slopeReading(p.path(), at)
+				if !bound.known || bound.bytes != n || v != want || service.known || !matchesRate(p.path(), at, want) {
+					t.Fatalf("prefix lower bound %v (%+v), want %v, service %+v", v, bound, want, service)
+				}
+			}
+			checkPrefix(Time(4 * Millisecond))
+			if ps.samples.n != 1 || p.rtt().has || ps.prevOK {
+				t.Fatalf("prefix pending %d, RTT %v, previous %v", ps.samples.n, p.rtt().has, ps.prevOK)
 			}
 			ack(2*n, 30*Millisecond)
-			if ps.re.value() != want || ps.samples.n != 0 || !p.rtt().has {
-				t.Fatalf("final rate %v, pending %d, RTT %v", ps.re.value(), ps.samples.n, p.rtt().has)
+			checkPrefix(Time(30 * Millisecond))
+			if ps.samples.n != 0 || !p.rtt().has {
+				t.Fatalf("final pending %d, RTT %v", ps.samples.n, p.rtt().has)
 			}
 		})
 	}
@@ -196,11 +206,11 @@ func TestNoDeliveryFromUnqualifiedPrefix(t *testing.T) {
 		ol := p.out.lanes[0]
 		n := uint64(recordPositionBytes(8015))
 		ol.pos = 2 * n
-		w := recWriter{b: &Batch{recs: []recMark{{size: 8015, eliciting: tc.eliciting}, {size: 8015, eliciting: true}}}, anyElic: true, elicEnd: int(ol.pos)}
+		w := recWriter{b: &Batch{recs: []recMark{{size: 8015, eliciting: tc.eliciting}, {size: 8015, eliciting: true}}}, newData: true, anyElic: true, elicEnd: int(ol.pos)}
 		a.onSent(p, ol, 0, &w, 0, 0)
 		ol.acked = n
 		a.advanced(p, ol, wire.AckEntry{Position: n}, Time(tc.elapsed))
-		if p.out.snd.re.hasSample || p.out.snd.samples.n != 1 {
+		if _, m := lowerReading(p.path(), Time(tc.elapsed)); m.known || p.path().re.hasSample || p.out.snd.samples.n != 1 {
 			t.Fatalf("invalid sample for %+v", tc)
 		}
 	}

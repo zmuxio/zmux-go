@@ -15,10 +15,10 @@ func TestControllerGatedGroupPassesToNextShortGroup(t *testing.T) {
 		env := newMemMPEnv(t, client, server)
 		cleanupFakeMPEnv(t, env, clk)
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: env.client.clk.domain})
-		if err := cache.update(CarrierCacheKey{Key: "a", Kind: CarrierRaw}, CacheFailed, CarrierObservation{}); err != nil {
+		if err := cache.update(CarrierCacheKey{Key: "a", Kind: CarrierByteStream}, CacheFailed, CarrierObservation{}); err != nil {
 			t.Fatal(err)
 		}
-		if cache.Score("a", CarrierRaw, "").CoolingUntil.IsZero() {
+		if cache.Score("a", CarrierByteStream, "").CoolingUntil.IsZero() {
 			t.Fatal("a is not cooling")
 		}
 		seen := make(chan CandidateID, 8)
@@ -30,7 +30,7 @@ func TestControllerGatedGroupPassesToNextShortGroup(t *testing.T) {
 			}
 		}
 		candidate := func(id CandidateID) Candidate {
-			return Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw, CanStart: true,
+			return Candidate{ID: id, CacheKey: string(id), Kind: CarrierByteStream, CanStart: true,
 				Layout: []AttachmentSpec{{Directions: Both}}, Opener: opener(id)}
 		}
 		ctl := newRecoveryTestController(t, ControllerOptions{Domain: t.Name(), ClockDomain: env.client.clk.domain, Cache: cache,
@@ -40,7 +40,7 @@ func TestControllerGatedGroupPassesToNextShortGroup(t *testing.T) {
 		}
 		// ga comes first in the rotation and is cooling; gb is short too.
 		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "ga", Quotas: quota("a", 1)}, {ID: "gb", Quotas: quota("b", 2)}}}
-		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		env.client.peek(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		sc, err := ctl.Manage(env.client, target, ManageOptions{Claims: []MemberClaim{{Candidate: "b", Pipes: []PipeID{0}}}})
 		if err != nil {
 			t.Fatal(err)
@@ -68,7 +68,11 @@ func TestControllerGatedGroupPassesToNextShortGroup(t *testing.T) {
 			p = reconcilePlan{revision: sc.target.Revision, eligibility: sc.eligibility.stamp, group: &other, quota: &other.Quotas[0]}
 		})
 		capacity.PolicyRevision++
-		if _, err := sc.reconcile(p.revision, capacity, p); err == nil || firedAttempt(err) {
+		picked, _, err := sc.pickGroup(p.revision, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sc.reconcile(capacity, picked); err == nil || firedAttempt(err) {
 			t.Fatalf("reconcile with a stale policy: %v", err)
 		}
 		synctest.Wait()

@@ -192,6 +192,7 @@ type sendPart struct {
 	q               sendQ
 	pending         uint64 // outstanding bytes of the current write while blocked
 	unsentC         uint64 // the part's share of Session.unsent (syncUnsent)
+	waiting         waitShare
 	sent            uint64 // every byte below was sent at least once
 	maxData         uint64 // peer's limit
 	blocked         uint64 // limit+1 at which STREAM_DATA_BLOCKED was queued
@@ -229,13 +230,13 @@ type sendPart struct {
 
 type recvPart struct {
 	errState *StreamError
-	tune     *tuner
 	arrived  receivedRanges
 	buf      recvBuf
 	highest  uint64
 	final    uint64
 	readOff  uint64 // wire offset consumed (read, discarded or preamble)
 	window   uint64 // the advertised window: auto-tuning grows it
+	use      windowUse
 
 	adv uint64 // advertised limit L
 
@@ -584,6 +585,7 @@ func (s *Session) allocID(st *Stream) bool {
 	}
 	s.localWindowChanged(st, 0, st.rcv.window)
 	st.applyPeerParams()
+	s.syncWaiting(st) // no longer of an unopened stream
 	if len(preamble) != 0 {
 		st.snd.preLen = uint64(len(preamble))
 		st.snd.q.prepend(preamble, owner)
@@ -829,8 +831,13 @@ func (s *Session) SetPriority(st *Stream, urgency uint8, incr bool) {
 	if urgency > 7 {
 		urgency = 7
 	}
+	lane0 := s.onLane0(st)
 	st.urgency, st.incr = urgency, incr
+	s.datagramPriority(st)
 	s.sched.reprio(st)
+	if s.onLane0(st) != lane0 {
+		s.wakeAllWriters() // another lane may write it now
+	}
 }
 
 // Priority returns the local scheduling priority of st's sending part:

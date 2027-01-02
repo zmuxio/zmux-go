@@ -223,11 +223,8 @@ func TestPoolRejectsAndReportsInvalidDecision(t *testing.T) {
 			d.Count, d.Liveness.ProbeInterval = 3, 500*time.Millisecond
 		}),
 		DecisionRejected: func(err error) {
-			if !p.mu.TryLock() {
-				t.Error("reported under the pool's lock")
-			} else {
-				p.mu.Unlock()
-			}
+			// Reenter the pool. A concurrent dial can hold mu during a callback.
+			p.RetireConn(0)
 			reported = append(reported, err)
 		},
 	}

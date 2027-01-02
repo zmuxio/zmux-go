@@ -22,7 +22,7 @@ func TestCloseInterruptsCreditWait(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = ln.Close() }()
-			qc, err := dialLoopback(ctx, ln.Addr().String(), cli, testQUIC(nil), false)
+			qc, err := dialLoopback(ctx, ln.Addr().String(), cli, testQUIC(nil))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -145,9 +145,10 @@ type ServerConfig struct {
 	// charge, including the default. At attachment each policy account must
 	// fund its share, subject also to the session's local limits.
 	ShapingBudget shaping.Budget
-	// HandshakeLimits limits concurrent reply construction. Nil uses a limit
-	// for this configuration of max(GOMAXPROCS, 2). Half the total, rounded
-	// up, is available for anonymous Hellos, leaving at least one permit for PSK.
+	// HandshakeLimits bounds the replies computed at the same time; further
+	// ones wait within their handshake timeout. Nil uses a limit for this
+	// configuration of max(GOMAXPROCS, 2). Half the total, rounded up, is
+	// available for anonymous Hellos, leaving at least one permit for PSK.
 	HandshakeLimits *HandshakeLimits
 	// MaxAppData bounds the application data of a received message; zero is
 	// proto.DefaultMaxAppData, negative no bound beyond the message.
@@ -460,8 +461,7 @@ func checkStaticKey(k *ecdh.PrivateKey) error {
 	return nil
 }
 
-// buildReply holds one execution permit through the last host callback and
-// the completion of message 2. Sending it and waiting for message 3 hold none.
+// buildReply asks the host for the parts of message 2 and then computes it.
 //
 // Return the offer only when its whole record fits. It is committed
 // by the caller after the successful write of message 2.
@@ -470,12 +470,6 @@ func (c *ServerConfig) buildReply(ctx context.Context, setup *zmux.SetupControl,
 	if err := ctx.Err(); err != nil {
 		return nil, writes, nil, err
 	}
-	limits := c.handshakeLimits()
-	anon := !h.Profile.HasPSK()
-	if !limits.acquire(anon) {
-		return nil, writes, nil, errHandshakeCapacity
-	}
-	defer limits.release(anon)
 	cred, err := c.Gate.Credential(ctx, CredentialRequest{Handle: h.Handle, Profile: h.Profile, Source: src,
 		LocalContext: c.LocalContext, StaticKeyID: keyID})
 	if err != nil {
@@ -516,7 +510,7 @@ func (c *ServerConfig) buildReply(ctx context.Context, setup *zmux.SetupControl,
 	if err := shape(ctx, clk, c.Shaper, c.ShapingLimits, c.ShapingBudget, p, msgReply, hs, proto.FrameHeaderLen(f), &second, &writes, new(zmux.HandshakePayer), 0); err != nil {
 		return nil, writes, nil, err
 	}
-	msg, err = writeProof(ctx, hs, second, c.Signer)
+	msg, err = c.computeReply(ctx, hs, second, !h.Profile.HasPSK())
 	if err != nil {
 		return nil, writes, nil, err
 	}
@@ -524,14 +518,49 @@ func (c *ServerConfig) buildReply(ctx context.Context, setup *zmux.SetupControl,
 	return msg, writes, offer, err
 }
 
+// computeReply computes message 2 under a permit of HandshakeLimits, given
+// up while a Signer of the host's own signs.
+func (c *ServerConfig) computeReply(ctx context.Context, hs *proto.Handshake, pl proto.Payload, anonymous bool) ([]byte, error) {
+	limits := c.handshakeLimits()
+	if err := limits.acquire(ctx, anonymous); err != nil {
+		return nil, err
+	}
+	held := true
+	defer func() {
+		if held {
+			limits.release(anonymous)
+		}
+	}()
+	signer := c.Signer
+	if _, local := signer.(keySigner); signer != nil && !local {
+		signer = signerFunc{signer, func(ctx context.Context, m []byte) ([]byte, error) {
+			limits.release(anonymous)
+			held = false
+			sig, err := c.Signer.SignProof(ctx, m)
+			if err == nil {
+				err = limits.acquire(ctx, anonymous)
+				held = err == nil
+			}
+			return sig, err
+		}}
+	}
+	return writeProof(ctx, hs, pl, signer)
+}
+
+// signerFunc is a Signer that signs through sign.
+type signerFunc struct {
+	Signer
+	sign func(context.Context, []byte) ([]byte, error)
+}
+
+func (s signerFunc) SignProof(ctx context.Context, m []byte) ([]byte, error) { return s.sign(ctx, m) }
+
 // Reasons of a refusal that has no error class in the protocol.
 var (
 	errProfile = errors.New("profile_disabled")
 	errMode    = errors.New("record_mode")
 	errBinding = errors.New("binding_unavailable")
 	errGate    = errors.New("gate_error")
-
-	errHandshakeCapacity = errors.New("handshake_capacity")
 )
 
 func supported(p proto.Profile) bool { return p.Supported() }
@@ -620,7 +649,7 @@ func reasonOf(err error) string {
 	}{
 		{errProfile, "profile_disabled"}, {errMode, "record_mode"},
 		{errBinding, "binding_unavailable"},
-		{errGate, "gate_error"}, {errHandshakeCapacity, "handshake_capacity"},
+		{errGate, "gate_error"},
 	} {
 		if errors.Is(err, c.err) {
 			return c.name

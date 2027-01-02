@@ -55,12 +55,9 @@ type pipeShape struct {
 	delayUntil     Time
 	delayStart     Time
 	delayLane      *outLane
-	gateGen        uint64 // bumped by each Gate
-	rateAsked      uint64 // as answered; the bucket holds the rate in force
-	waitHistory    recordWait
-	heldUntil      Time
-	heldSince      Time // the rate gate holds data since then; Never: not held
-	heldLane       *outLane
+	gateGen        uint64            // bumped by each Gate
+	rateAsked      uint64            // as answered; the bucket holds the rate in force
+	stalledTo      Time              // the stall of the pipe is counted until then
 	req            shaping.Injection // the published cover intent; ID 0: none
 	injReservation shapeacct.Payment // what a len intent not yet due holds
 	deferredCover  *deferredCover
@@ -68,7 +65,6 @@ type pipeShape struct {
 	feedbackQueued int // its entries in the session's feedback queue
 	windowBuf      []uint64
 	accountBuf     []shaping.AccountReading
-	pauseAsked     Time // the latest PauseUntil taken
 	// How the current record's wire lengths convert to frame bytes (with
 	// sizeField below).
 	over int
@@ -175,7 +171,7 @@ func (s *Session) setShapeLimits(l shaping.Limits, b *shaping.Budget) bool {
 		}
 		ps.checkCoverLimits()
 		if s.noPause() {
-			ps.settleHeld(s.now)
+			ps.settleGate()
 			ps.hold, ps.rateAsked, ps.bucket = 0, 0, tokenBucket{}
 			ps.gateGen++
 		} else if ps.rateAsked != 0 {
@@ -185,7 +181,7 @@ func (s *Session) setShapeLimits(l shaping.Limits, b *shaping.Budget) bool {
 		if ps.delayActive && s.now < ps.delayUntil {
 			prior := Duration(0)
 			if !ps.delayDatagram {
-				prior = ps.priorWait(s.now)
+				prior = ps.delayLane.priorWait(ps, s.now)
 			}
 			ps.delayUntil = s.now.Add(s.boundedShapeDelay(ps.delayUntil.Sub(s.now), prior))
 			ps.armDeadline(shapeDelayUntil, ps.delayUntil)
@@ -197,7 +193,7 @@ func (s *Session) setShapeLimits(l shaping.Limits, b *shaping.Budget) bool {
 				s.refreshFlowDelay(n.flow)
 			} else {
 				ps.settleNativeCopyDelay()
-				c := &p.datagramCopies[0]
+				c := p.datagramCopies.at(0)
 				n.ready = s.now.Add(s.boundedShapeDelay(n.ready.Sub(s.now), c.delay.spent))
 				ps.armDeadline(shapeNativeAt, n.ready)
 				ps.startNativeCopyDelay(s.channelOf(p))
@@ -248,25 +244,23 @@ func (s *Session) maxShapeDelay() time.Duration {
 	maxDelay := s.shp.stats.MaxAddedDelay
 	for _, p := range s.pipes {
 		if ps := p.sh; ps != nil && ps.sh != nil {
-			maxDelay = max(maxDelay, time.Duration(ps.priorWait(s.now)))
-			if ps.native.replica && len(p.datagramCopies) != 0 {
-				c := &p.datagramCopies[0]
+			for _, l := range ps.lanes() {
+				maxDelay = max(maxDelay, time.Duration(l.priorWait(ps, s.now)))
+			}
+			if ps.native.replica && p.datagramCopies.n != 0 {
+				c := p.datagramCopies.at(0)
 				maxDelay = max(maxDelay, time.Duration(c.delay.spent+c.delay.elapsed(min(ps.native.ready, c.deadline), s.now)))
 			}
 			if ps.delayCopy {
-				c := &p.datagramCopies[0]
+				c := p.datagramCopies.at(0)
 				maxDelay = max(maxDelay, time.Duration(c.delay.spent+c.delay.elapsed(min(ps.recordDelayEnd(), c.deadline), s.now)))
 			}
 		}
 	}
 	if s.dg != nil {
 		for _, f := range s.dg.active {
-			if f.delay.pipe != nil {
-				end := f.delay.end()
-				for i := range f.queue {
-					o := &f.queue[i]
-					maxDelay = max(maxDelay, time.Duration(o.delay.spent+o.delay.elapsed(min(end, o.deadline), s.now)))
-				}
+			if f.delay.pipe != nil && f.waiting != 0 {
+				maxDelay = max(maxDelay, time.Duration(f.clock-f.waits().base+f.holding(s.now)))
 			}
 		}
 	}
@@ -459,18 +453,19 @@ func writeOverhead(p *Pipe) int {
 }
 
 func (s *Session) shapeInstall(p *Pipe, x shaping.Shaper) *pipeShape {
-	var history recordWait
 	if old := p.sh; old != nil && old.sh != nil {
 		old.cancelNative(shaping.ReasonStaleGeneration)
 		old.deferredCover.finish(shaping.ReasonStaleGeneration)
 		old.finishRecordDelay()
-		old.settleHeld(s.now)
-		history = old.waitHistory
+		old.settleGate()
 		old.event(shaping.EventReplaced)
 		old.clearInjection()
 		old.cancelDeadlines()
+		if x == nil {
+			old.clearGate()
+		}
 	}
-	ps := &pipeShape{s: s, p: p, sh: x, gen: s.shp.gen, heldSince: Never, waitHistory: history}
+	ps := &pipeShape{s: s, p: p, sh: x, gen: s.shp.gen}
 	p.sh = ps
 	if x == nil {
 		return ps
@@ -510,13 +505,18 @@ func (ps *pipeShape) stop(notify bool) {
 	ps.cancelNative(shaping.ReasonCancelled)
 	ps.deferredCover.finish(shaping.ReasonCancelled)
 	ps.finishRecordDelay()
-	ps.settleHeld(ps.s.now)
+	ps.settleGate()
+	ps.clearGate()
 	if notify {
 		ps.event(shaping.EventStopped)
 	}
 	ps.clearInjection()
+	waiting := ps.deadlines[shapeGateUntil].index != 0 || ps.deadlines[shapeDelayUntil].index != 0
 	ps.cancelDeadlines()
-	*ps = pipeShape{s: ps.s, p: ps.p, gen: ps.gen, heldSince: Never, feedbackQueued: ps.feedbackQueued}
+	*ps = pipeShape{s: ps.s, p: ps.p, gen: ps.gen, feedbackQueued: ps.feedbackQueued}
+	if waiting && ps.p.out != nil {
+		ps.s.wakePipe(ps.p) // nothing else releases what shaping held
+	}
 }
 
 // event delivers a notification and applies the reply.
@@ -589,19 +589,16 @@ func (ps *pipeShape) applyEffects(r *shaping.Effects, origin shaping.EventKind, 
 
 func (ps *pipeShape) applyGate(r *shaping.Effects) {
 	s := ps.s
-	// Only what extends the pauses asked for so far counts: an Effects answer
-	// repeats its PauseUntil, and a limit may have shortened that pause.
-	if d := Time(r.PauseUntil); d > max(ps.hold, s.now, ps.pauseAsked) {
-		from := max(ps.hold, s.now)
-		ps.hold = from.Add(s.shapePause(d.Sub(max(from, ps.pauseAsked)), 0))
-		ps.pauseAsked = d
+	if d := Time(r.PauseUntil); d > max(ps.hold, s.now) {
+		s.shapePause(d.Sub(max(ps.hold, s.now)), 0) // reports a pause beyond what a lane may wait
+		ps.hold = d
 	}
 	burst, clamped := shapeBurstFloor(r.Burst, int64(min64(s.peerMaxRecord, wire.MaxRecordSize)))
 	if rate := min(r.Rate, shaping.MaxAccountRate); rate != ps.rateAsked || burst != ps.bucket.burst {
 		if clamped && rate != 0 {
 			s.shp.clip(shaping.ReasonClippedRoom)
 		}
-		ps.settleHeld(s.now)
+		ps.settleGate()
 		if Duration(shaping.GateWait(rate, uint64(burst), 0)) > s.delayLimit() {
 			s.shp.clip(shaping.ReasonPolicyDeadline)
 			rate = 0
@@ -620,12 +617,12 @@ func (ps *pipeShape) setRate() {
 	if r != ps.bucket.rate {
 		// What has passed earns at the old rate and is held under the old rate.
 		ps.bucket.fill(usOf(ps.s.now))
-		ps.settleHeld(ps.s.now)
+		ps.settleGate()
 	}
 	ps.bucket.rate = r
 }
 
-// recordWait keeps the accumulated union for the pending ordinary record.
+// recordWait keeps the accumulated union for the data that a lane sends next.
 // The last interval can overlap a gate which was already running when the
 // interval was closed. Earlier disjoint intervals are contained in total.
 type recordWait struct {
@@ -633,9 +630,9 @@ type recordWait struct {
 	total      Duration
 }
 
-func (h *recordWait) add(start, end Time) Duration {
+func (h *recordWait) add(start, end Time) {
 	if end <= start {
-		return 0
+		return
 	}
 	d := end.Sub(start)
 	if h.total != 0 && end >= h.start && start <= h.end {
@@ -646,33 +643,6 @@ func (h *recordWait) add(start, end Time) Duration {
 		h.start, h.end = start, end
 	}
 	h.total += d
-	return d
-}
-
-func (ps *pipeShape) accountWait(start, end Time) {
-	d := ps.waitHistory.add(start, end)
-	ps.s.shp.addStall(time.Duration(d))
-	ps.s.shp.noteDelay(time.Duration(ps.waitHistory.total))
-}
-
-// priorWait is the union already incurred before a proposed interval begins.
-func (ps *pipeShape) priorWait(at Time) Duration {
-	h := ps.waitHistory
-	if ps.heldSince != Never {
-		h.add(ps.heldSince, min(at, ps.heldUntil))
-	}
-	if ps.delayCounting {
-		h.add(ps.delayStart, min(at, ps.recordDelayEnd()))
-	}
-	return h.total - max(h.end.Sub(max(at, h.start)), 0)
-}
-
-func (ps *pipeShape) settleHeld(now Time) {
-	if ps.heldSince != Never {
-		ps.accountWait(ps.heldSince, min(now, ps.heldUntil))
-		ps.heldSince = Never
-		ps.heldLane = nil
-	}
 }
 
 // framesOf is the smallest frame byte count whose record reaches the wire
@@ -751,9 +721,19 @@ func (ps *pipeShape) recordDelayEnd() Time {
 	return min(ps.delayUntil, ps.s.ackRelease(ps.p))
 }
 
+// yieldRecordDelay ends the delay of the planned record, which holds the whole
+// pipe, for a lane that has waited as long as shaping may hold it.
+func (ps *pipeShape) yieldRecordDelay() {
+	ps.s.shp.clip(shaping.ReasonPolicyDeadline)
+	ps.pauseRecordWait(ps.delayLane)
+	ps.delayUntil = ps.s.now
+	ps.armDeadline(shapeDelayUntil, ps.delayUntil)
+	ps.refreshRecordFlows()
+}
+
 func (ps *pipeShape) pauseRecordWait(lane *outLane) {
 	if ps.delayCounting && ps.delayLane == lane {
-		ps.accountWait(ps.delayStart, min(ps.recordDelayEnd(), ps.s.now))
+		ps.accountWaits(lane)
 		ps.delayCounting = false
 	}
 }
@@ -761,15 +741,8 @@ func (ps *pipeShape) pauseRecordWait(lane *outLane) {
 func (ps *pipeShape) resumeRecordWait(lane *outLane) {
 	if ps.delayActive && !ps.delayDatagram && !ps.delayCounting && ps.delayLane == lane &&
 		lane != nil && !lane.stalled() && ps.s.now < ps.recordDelayEnd() {
+		ps.beginStall()
 		ps.delayStart, ps.delayCounting = ps.s.now, true
-	}
-}
-
-func (ps *pipeShape) laneBlocked(lane *outLane) {
-	ps.pauseRecordWait(lane)
-	if ps.heldLane == lane {
-		ps.settleHeld(ps.s.now)
-		ps.armDeadline(shapeGateUntil, Never)
 	}
 }
 
@@ -779,84 +752,6 @@ func (sh *shapeSess) addStall(d time.Duration) {
 		return
 	}
 	sh.stats.StallSpent += d
-}
-
-// held reports whether the gate holds stream data now.
-func (ps *pipeShape) held(now Time) bool {
-	ps.bucket.fill(usOf(now))
-	closed := now < ps.hold || ps.bucket.rate > 0 && ps.bucket.held()
-	if !closed {
-		ps.settleHeld(now)
-		return false
-	}
-	if ps.heldSince == Never {
-		ps.heldSince = now
-	}
-	ps.heldUntil = ps.gateRelease()
-	return now < ps.heldUntil
-}
-
-// gateRoom returns the stream data the shaping gate lets through for the
-// rest of the batch (-1: no limit). A gate set in the middle of the batch
-// takes effect for the data written from then on.
-func (w *recWriter) gateRoom() int64 {
-	ps := w.gate
-	if ps == nil || ps.sh == nil {
-		return -1
-	}
-	if !w.gateOn || w.gateGen != ps.gateGen {
-		w.gateOn, w.gateGen, w.gateBase = true, ps.gateGen, w.dataSpent
-		w.gateShut = ps.held(ps.s.now)
-		if w.gateShut && ps.heldLane == nil {
-			ps.heldLane = w.b.owner
-		}
-	}
-	if w.gateShut {
-		w.gateWaiting = true
-		return 0
-	}
-	if ps.bucket.rate == 0 || ps.heldSince != Never && !ps.held(ps.s.now) {
-		return -1
-	}
-	r := ps.bucket.tokens - int64(w.dataSpent-w.gateBase)
-	if r <= 0 {
-		w.gateWaiting = true
-		return 0
-	}
-	return r
-}
-
-// chargeGate takes the batch's stream data written under the current gate
-// from its bucket.
-func (w *recWriter) chargeGate() {
-	ps := w.gate
-	if ps == nil || ps.sh == nil || !w.gateOn && w.dataSpent == 0 {
-		return
-	}
-	w.gateRoom() // follows a gate set by the batch's last plan
-	if ps.bucket.rate > 0 {
-		ps.bucket.tokens -= int64(w.dataSpent - w.gateBase)
-	}
-	if w.gateWaiting || ps.bucket.rate > 0 && ps.bucket.held() && ps.hasGateWork() {
-		ps.armGateDeadline()
-	}
-	if w.dataSpent > w.gateBase {
-		ps.settleHeld(ps.s.now)
-	}
-	w.gateBase = w.dataSpent
-}
-
-func (s *Session) shapeHeld(p *Pipe) bool {
-	ps := p.sh
-	if ps == nil || ps.sh == nil {
-		return false
-	}
-	b := ps.bucket
-	b.fill(usOf(s.now))
-	if s.now >= ps.hold && (b.rate == 0 || !b.held()) {
-		return false
-	}
-	return s.boundedShapeDelay(1, ps.priorWait(s.now)) != 0
 }
 
 // delayed reports whether the planned record may not go yet: its delay
@@ -944,7 +839,7 @@ func (ps *pipeShape) prep(w *recWriter) {
 		}
 		var prior Duration
 		if !w.datagramPlanning {
-			prior = ps.priorWait(s.now)
+			prior = w.b.owner.priorWait(ps, s.now)
 		}
 		if d := s.shapePause(Duration(pl.Delay), prior); d > 0 {
 			ps.delayActive, ps.delayDatagram, ps.delayLane = true, w.datagramPlanning, w.b.owner
@@ -1099,9 +994,14 @@ func (w *recWriter) endShaped() {
 		w.mergeInjection(base)
 		w.flushPend(false)
 	}
-	if w.dataOut || !ps.hasGateWork() {
-		ps.settleHeld(ps.s.now)
-		ps.waitHistory = recordWait{}
+	if l := w.b.owner; l != nil && w.dataSpent > 0 {
+		// Held stream data went; a datagram leaves its wait as it is.
+		ps.settleLane(l)
+		l.gate.spent = recordWait{}
+	}
+	if w.dataSpent == 0 && !ps.hasGateWork() {
+		ps.settleGate()
+		ps.clearGate()
 	}
 	ps.planned = false
 	ps.seq++

@@ -45,6 +45,7 @@ func TestBindingLeavesSlowPipe(t *testing.T) {
 					name := strconv.Itoa(int(c.rate)/kib) + "K" + order + strconv.Itoa(int(delay/Millisecond)) + "ms/" + strconv.Itoa(n)
 					t.Run(name, func(t *testing.T) {
 						x := newSlowSim(t, delay, PolicyAffinity, rates...)
+						x.measureService()
 						last, moves := x.many(n, total/n)
 						limit := 2400 * Millisecond
 						if n == 1 && first {
@@ -57,6 +58,21 @@ func TestBindingLeavesSlowPipe(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The first data goes on every unmeasured pipe. The pipe that delivers it
+// first takes the direction before the slow one has shown its service.
+func TestBindingFollowsFirstCopy(t *testing.T) {
+	x := newSlowSim(t, 43*Millisecond, PolicyAffinity, steadyRate(170e3), steadyRate(25e6))
+	x.send(1, 10*Second)
+	x.until(2*Second, func() bool { return false })
+	x.pending = cwPayload(256<<10, 1)
+	x.turn()
+	slow, st := x.pipes[0], x.stream
+	x.until(90*Millisecond, func() bool { return false })
+	if p := x.end[0].boundPipe(st); p == nil || p == slow || slow.mp.judged.rate != 0 {
+		t.Fatalf("bound to %v, slow pipe at %.0f", p, slow.mp.judged.rate)
 	}
 }
 
@@ -79,13 +95,30 @@ func TestBindingCopies(t *testing.T) {
 		{"5M/5ms/1", 5 * mib, 5 * Millisecond, 1, 2500 * Millisecond, false, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			x := newSlowSim(t, c.delay, PolicyAffinity, dropRate(300*Millisecond, 8*mib, c.after), steadyRate(8*mib))
+			var x *slowSim
+			var drops *Pipe // the pipe in use by then
+			rate := func(k int) func(Duration) float64 {
+				return func(at Duration) float64 {
+					if at < 300*Millisecond {
+						return 8 * mib
+					}
+					if drops == nil {
+						drops = x.end[0].boundPipe(x.stream)
+					}
+					if x.pipes[k] == drops {
+						return c.after
+					}
+					return 8 * mib
+				}
+			}
+			x = newSlowSim(t, c.delay, PolicyAffinity, rate(0), rate(1))
+			x.measureService()
 			s := x.end[0]
 			s.cfg.TraceStreams = true
 			sent := map[[2]uint64]int{}
 			x.placed = func() {
 				for e, ok := s.PollEvent(); ok; e, ok = s.PollEvent() {
-					if e.Kind != EvStreamPlaced {
+					if e.Kind != EvStreamPlaced || e.Measurement {
 						continue
 					}
 					for b := (e.Offset + kib - 1) / kib; b*kib < e.Offset+e.Count; b++ {
@@ -123,7 +156,7 @@ func TestReceiverKeepsSlowPipes(t *testing.T) {
 }
 
 // Arriving data postpones the failure of a suspect pipe, never its
-// suspicion, and not beyond T_dead.
+// suspicion. The recovery cap does not bound inbound progress.
 func TestStallWhileDataArrives(t *testing.T) {
 	s, _ := mpBenchSession(2)
 	p := s.pipes[0]
@@ -137,13 +170,14 @@ func TestStallWhileDataArrives(t *testing.T) {
 		t.Fatal("data moved the suspicion", at.Sub(from))
 	}
 	a.out = OutSuspect
+	a.stallStart, a.altSince, a.hasAlternative = from, from, true
 	if s.suspectFail(p) >= s.tDead(p) {
 		t.Fatal("fixture has no room between the limits")
 	}
 	for _, c := range []struct{ data, want Duration }{
 		{0, s.suspectFail(p)},
 		{Second, Second + s.suspectFail(p)},
-		{s.tDead(p), s.tDead(p)},
+		{s.tDead(p), s.tDead(p) + s.suspectFail(p)},
 	} {
 		a.dataAt = from.Add(c.data)
 		if at := s.pathDeadlineAt(p, pathStall); at != from.Add(c.want) {
@@ -152,19 +186,34 @@ func TestStallWhileDataArrives(t *testing.T) {
 	}
 }
 
-// Similar pipes share the streams, and noise does not make them wander.
+// linkTime is how long a link of that rate takes for n bytes when the sender
+// starts with initialFlight and doubles it every round trip.
+func linkTime(rate func(Duration) float64, delay Duration, n float64) Duration {
+	const step = Millisecond
+	flight := float64(initialFlight)
+	var at Duration
+	for next := 2 * delay; n > 0; at += step {
+		if at >= next {
+			flight, next = 2*flight, next+2*delay
+		}
+		n -= min(rate(at), flight*1e9/float64(2*delay)) * float64(step) / 1e9
+	}
+	return at + delay
+}
+
+// Similar pipes share the streams, which do not wander between them.
 func TestBindingBalance(t *testing.T) {
 	const mib = 1 << 20
 	for _, c := range []struct {
 		name  string
 		rates []func(Duration) float64
-		moves int // of each stream
+		moves int // of each stream: no back and forth, while a few follow the rates
 	}{
-		{"equal", []func(Duration) float64{steadyRate(8 * mib), steadyRate(8 * mib)}, 4},
+		{"equal", []func(Duration) float64{steadyRate(8 * mib), steadyRate(8 * mib)}, 6},
 		{"close", []func(Duration) float64{steadyRate(8 * mib), steadyRate(7 * mib)}, 4},
-		// A pipe that holds up the session window takes no new data for a
-		// while, which moves all of its streams.
-		{"noisy", []func(Duration) float64{noisyRate(1, 8*mib, 0.6), noisyRate(99, 8*mib, 0.6)}, 5},
+		// The service really changes every 100 ms. A direction need not
+		// follow more than every other change, of some 12 in this time.
+		{"noisy", []func(Duration) float64{noisyRate(1, 8*mib, 0.6), noisyRate(99, 8*mib, 0.6)}, 9},
 	} {
 		for _, delay := range []Duration{5 * Millisecond, 25 * Millisecond} {
 			for _, n := range []int{1, 4, 16} {
@@ -173,7 +222,14 @@ func TestBindingBalance(t *testing.T) {
 					last, moves := x.many(n, 16*mib/n)
 					limit := 1700 * Millisecond
 					if n == 1 {
-						limit = 2400 * Millisecond
+						// One direction does no better than a pipe of its own.
+						var single, link Duration
+						for _, rate := range c.rates {
+							took, _ := newSlowSim(t, delay, PolicyAffinity, rate).many(1, 16*mib)
+							single, link = max(single, took), max(link, linkTime(rate, delay, 16*mib))
+						}
+						// It also uses 80 % of the link, whatever a pipe of its own does.
+						limit = min(single*9/8, link*5/4)
 					}
 					t.Logf("%d ms, %d moves", last/Millisecond, moves)
 					if last > limit || moves > c.moves*n {
@@ -214,22 +270,22 @@ func TestRateRebinding(t *testing.T) {
 		moves bool
 	}{
 		{"bulk", bulk, nil, true},
-		{"small", small, nil, false},
+		{"small", small, nil, true},
 		{"tail of a bulk transfer", 1 << 20, func(s *Session, st *Stream) {
 			s.advanceFlight(st, 1<<20-200<<10)
 			s.syncUnsent(st)
 		}, true},
 		{"similar rate", bulk, func(s *Session, _ *Stream) {
-			s.pipes[1].out.snd.re = s.pipes[0].out.snd.re
+			s.pipes[1].path().re = s.pipes[0].path().re
 		}, false},
 		{"behind the bytes of others", 32 << 10, func(s *Session, _ *Stream) {
-			s.pipes[1].out.snd.re = rateEst{}
+			s.pipes[1].path().re = rateEst{}
 			measuredRate(s.pipes[1], 1.5e6)
 			s.pipes[0].out.snd.so += 1 << 20
 		}, true},
-		{"less than a round trip sooner", 32 << 10, func(s *Session, _ *Stream) {
+		{"positive gain below one round trip", 32 << 10, func(s *Session, _ *Stream) {
 			s.pipes[0].mp.rtt.smoothed = 100 * Millisecond
-		}, false},
+		}, true},
 		{"unusable pipe", small, func(s *Session, _ *Stream) {
 			s.pipes[0].mp.out = OutDraining
 			s.mp.invalidateCandidates()
@@ -254,37 +310,11 @@ func TestRateRebinding(t *testing.T) {
 	}
 }
 
-// A pipe of unknown rate gets a direction that has much to send.
 func TestTryUnknownPipe(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		size  uint64
-		ago   Duration // since the first measurement; 0: none
-		idle  Duration // since the last
-		moves bool
-	}{
-		{"never measured", 4 << 20, 0, 0, true},
-		{"just measured", 4 << 20, 1, 0, true},
-		{"known", 4 << 20, 15 * Second, 0, false},
-		{"long unused", 4 << 20, 15 * Second, rateWindow, true},
-		{"little to send", 16 << 10, 0, 0, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			s, st := bindingFixture(t, c.size)
-			s.now = s.now.Add(20 * Second)
-			p, q := &s.pipes[0].out.snd.re, &s.pipes[1].out.snd.re
-			*p, *q = rateEst{}, rateEst{}
-			measuredRate(s.pipes[0], 1e6)
-			p.measuredAt, p.samples[0].at = s.now.Add(-10*Second), s.now
-			if c.ago != 0 {
-				measuredRate(s.pipes[1], 1e6)
-				q.measuredAt, q.samples[0].at = s.now.Add(-c.ago), s.now.Add(-c.idle)
-			}
-			s.refreshBindings(s.buildGate(&s.mp.gateBuf))
-			if to := s.boundPipe(st).id; (to == s.pipes[1].id) != c.moves {
-				t.Fatalf("bound for pipe %d, moves %v", to, c.moves)
-			}
-		})
+	x := trialReplay(t)
+	s := x.sim.end[0]
+	if tr := s.mp.trial; tr == nil || tr.from != 0 || tr.to != x.alt.id || s.boundPipe(x.st) != x.source {
+		t.Fatalf("trial %+v", tr)
 	}
 }
 
@@ -307,7 +337,9 @@ func TestMoveWakesPipe(t *testing.T) {
 func TestRoomOfBetterTier(t *testing.T) {
 	s, st := bindingFixture(t, 1<<20)
 	s.now = s.now.Add(20 * Second)
-	measuredRate(s.pipes[0], 100e6)
+	for _, p := range s.pipes {
+		routingReading(s, p, 100e6, 10*Millisecond, 0)
+	}
 	prio := uint64(200)
 	s.pipes[0].mp.sendPrio = &prio
 	s.mp.invalidateCandidates()
@@ -327,7 +359,7 @@ func TestRoomOfBetterTier(t *testing.T) {
 		t.Fatal("moved to a full tier")
 	}
 	load.snd.mpState().bind = binding{}
-	if s.now = s.now.Add(judgeEvery - 1); look() != s.pipes[0].id {
+	if s.now = s.mp.aff.judgeAt - 1; look() != s.pipes[0].id {
 		t.Fatal("judged again too soon")
 	}
 	if s.now = s.now.Add(1); look() != s.pipes[1].id {
@@ -386,10 +418,10 @@ func TestLeaveSlowPipe(t *testing.T) {
 			q.mp.out = OutSuspect
 		}
 		s.mp.invalidateCandidates()
-		p.mp.service = service{pace: gap{16 << 10, 10 * Second}}
-		q.mp.rtt.min = c.rtt
+		routingReading(s, p, 1638.4, 277*Millisecond, 0)
+		routingReading(s, q, 2e6, c.rtt, 0)
 		s.leaveSlow(s.buildGate(&s.mp.gateBuf), st)
-		if n := s.planChunk(st); n.resend != c.leave || c.leave && (n.off != m.acked.prefix() || n.off+n.n != st.snd.q.end || !n.fin) {
+		if n := s.planChunk(st, nil); n.resend != c.leave || c.leave && (n.off != m.acked.prefix() || n.off+n.n != st.snd.q.end || !n.fin) {
 			t.Errorf("%+v: next chunk %+v, want a copy of all with the FIN", c, n)
 		}
 		if !c.leave {

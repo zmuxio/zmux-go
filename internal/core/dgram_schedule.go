@@ -5,13 +5,13 @@ import (
 	"slices"
 
 	"github.com/zmuxio/zmux-go/internal/wire"
-	"github.com/zmuxio/zmux-go/shaping"
 )
 
 type datagramPath struct {
 	pipe    *Pipe
 	tier    uint64
 	eta     float64
+	unknown bool
 	channel bool
 	late    bool
 }
@@ -49,6 +49,7 @@ func (s *Session) datagramPathFor(o *outDgram, shaped bool) datagramPath {
 		s.channelOf(ps.p).takes(n) {
 		return datagramPath{pipe: ps.p, channel: true}
 	}
+	base := s.owdBase()
 	var best datagramPath
 	var leastTier, greatestTier uint64 = ^uint64(0), 0
 	late, mayImprove, waitingNative := false, false, false
@@ -57,13 +58,13 @@ func (s *Session) datagramPathFor(o *outDgram, shaped bool) datagramPath {
 		if !s.datagramUsable(p, opening, constrained, class, usable) {
 			continue
 		}
-		path, writable := s.datagramPlacement(p, nil, n, carrier, o.deadline, shaped)
+		path, writable := s.datagramPlacement(p, nil, n, carrier, o.deadline, shaped, base)
 		if path.pipe == nil {
 			continue
 		}
 		if path.channel && carrier != DatagramRequireNative {
-			// A structurally eligible native path owns the representation
-			// even while its room is temporarily too small.
+			// A native path that takes this size owns the representation
+			// even while its channel takes none for the moment.
 			carrier = DatagramRequireNative
 			best, late, mayImprove = datagramPath{}, false, false
 			leastTier, greatestTier = ^uint64(0), 0
@@ -90,7 +91,7 @@ func (s *Session) datagramPathFor(o *outDgram, shaped bool) datagramPath {
 				if !s.takes(g, p) {
 					continue
 				}
-				path, writable := s.datagramPlacement(p, nil, n, carrier, o.deadline, shaped)
+				path, writable := s.datagramPlacement(p, nil, n, carrier, o.deadline, shaped, base)
 				if !writable || path.late {
 					late = late || writable && path.late
 					mayImprove = mayImprove || !writable && !path.late
@@ -122,32 +123,73 @@ func (s *Session) datagramUsable(p, opening *Pipe, constrained bool, c class, us
 
 func betterDatagramPath(path, best datagramPath) bool {
 	return best.pipe == nil || path.channel && !best.channel ||
-		path.channel == best.channel && path.eta < best.eta
+		path.channel == best.channel && (best.unknown && !path.unknown || path.unknown == best.unknown && path.eta < best.eta)
+}
+
+// datagramDataNow is the largest Datagram Data that some outgoing pipe takes
+// in the form carrier allows, and why a larger one cannot leave. Health and
+// preference change by themselves and are left out. The size is open while
+// there is no pipe or one is still being set up.
+func (s *Session) datagramDataNow(carrier uint8) (int, DatagramDropReason) {
+	most, native, pipes := -1, false, false
+	for _, p := range s.pipes {
+		if p.out == nil || p.out.failed || p.mp != nil && p.mp.retired {
+			continue
+		}
+		pipes = true
+		if c := s.channelOf(p); c.Limit != 0 && carrier != datagramRecordOnly {
+			native = true
+			if c.Limit < 0 {
+				return math.MaxInt, ""
+			}
+			most = max(most, min(c.size()-wire.ChannelDatagramLen(c.HasID, c.ID, 0), int(s.peerMaxDgram)-1))
+		}
+		if carrier == DatagramRequireNative {
+			continue
+		}
+		if l := p.out.lane(0); l != nil && !l.shut {
+			if !l.confirmed {
+				return math.MaxInt, ""
+			}
+			most = max(most, datagramDataMax(min(s.peerMaxDgram, uint64(s.recMax(l))), false))
+		}
+	}
+	switch {
+	case !pipes:
+		return math.MaxInt, ""
+	case carrier == DatagramRequireNative && !native:
+		return -1, DatagramDropNoNativePath
+	}
+	return most, DatagramDropTooLarge
 }
 
 func (s *Session) datagramFitsCarrier(p *Pipe, n int, carrier uint8) bool {
-	return s.channelOf(p).takes(n) || carrier != DatagramRequireNative && s.recordDatagramFits(p, n)
+	return carrier != datagramRecordOnly && s.channelOf(p).takes(n) || carrier != DatagramRequireNative && s.recordDatagramFits(p, n)
 }
 
-func (s *Session) datagramPlacement(p, writer *Pipe, n int, carrier uint8, deadline Time, shaped bool) (datagramPath, bool) {
+func (s *Session) datagramPlacement(p, writer *Pipe, n int, carrier uint8, deadline Time, shaped bool, base delayBase) (datagramPath, bool) {
 	use := s.channelOf(p)
-	ch := use.supports(n)
+	ch := carrier != datagramRecordOnly && use.supports(n)
 	if !ch && (carrier == DatagramRequireNative || !s.recordDatagramFits(p, n)) {
 		return datagramPath{}, false
 	}
-	return s.datagramPlacementFor(p, writer, n, ch, deadline, shaped)
+	return s.datagramPlacementFor(p, writer, n, ch, deadline, shaped, base)
 }
 
-func (s *Session) datagramPlacementFor(p, writer *Pipe, n int, ch bool, deadline Time, shaped bool) (datagramPath, bool) {
+func (s *Session) datagramPlacementFor(p, writer *Pipe, n int, ch bool, deadline Time, shaped bool, base delayBase) (datagramPath, bool) {
 	path := datagramPath{pipe: p, channel: ch}
 	if ch && !s.channelOf(p).takes(n) {
 		return path, false
 	}
 	if p.mp != nil {
 		path.tier, _ = p.mp.effPrio()
-		path.eta = float64(owdFrom(p.mp, s.owdBase())) / 1e9
+		path.eta = float64(owdFrom(p.mp, base)) / 1e9
 		if !ch {
-			path.eta += (s.queued(p) + float64(n)) / s.recentRate(p)
+			if r, ok := s.rateOf(p); ok {
+				path.eta += (s.queued(p) + float64(n)) / r
+			} else {
+				path.unknown = true
+			}
 		}
 	}
 	if shaped && ch && p.sh != nil && p.sh.native.ready > s.now {
@@ -186,11 +228,14 @@ func (s *Session) datagramCapacity(st *Stream) (record, limit, room int) {
 }
 
 type datagramFlow struct {
-	stream                   *Stream
-	queue                    []outDgram
-	expiry                   Deadline[datagramExpiry]
-	route                    datagramPath
-	delay                    flowDelay
+	stream *Stream
+	queue  []outDgram
+	expiry Deadline[datagramExpiry]
+	route  datagramPath
+	delay  flowDelay
+	datagramWaits
+	flowLinks
+	pass                     int // the member route belongs to, while it passes a held-up head
 	codel                    codel
 	bytes                    int // queued payload bytes (DgramStreamSize)
 	nativeCount, nativeBytes int // native in-flight entries and payload
@@ -198,16 +243,19 @@ type datagramFlow struct {
 
 // A flow or replica path owns its queued datagrams and its earliest
 // expiry. Only that owner revisits its queue when its first expiry moves.
+// Without either the entry is the session's turn to trim its evidence.
 type datagramExpiry struct {
 	flow *datagramFlow
 	pipe *Pipe
 }
 
-func (f *datagramFlow) urgency(s *Session) uint8 {
-	if f.stream == nil {
-		return s.cfg.DatagramUrgency
+// datagramUrgency is the urgency of st's datagrams, or of the session's
+// own for nil.
+func (s *Session) datagramUrgency(st *Stream) uint8 {
+	if st == nil {
+		return min(s.cfg.DatagramUrgency, 7)
 	}
-	return f.stream.urgency
+	return st.urgency
 }
 
 func (s *Session) enqueueDatagram(o outDgram) {
@@ -221,16 +269,20 @@ func (s *Session) enqueueDatagram(o outDgram) {
 func (d *dgramState) appendDatagram(o outDgram) *datagramFlow {
 	f := d.flows[o.st]
 	if f == nil {
-		f = &datagramFlow{stream: o.st}
+		f, d.idleFlow = d.idleFlow, nil
+		if f == nil {
+			f = new(datagramFlow)
+		}
+		f.stream = o.st
 		if d.flows == nil {
 			d.flows = make(map[*Stream]*datagramFlow)
 		}
 		d.flows[o.st] = f
 	}
-	if len(f.queue) == 0 {
-		d.active = append(d.active, f)
+	f.push(o)
+	if f.active == 0 {
+		d.activate(f)
 	}
-	f.queue = append(f.queue, o)
 	f.bytes += o.n
 	d.sendCount++
 	d.armDatagramExpiry(&f.expiry, datagramExpiry{flow: f}, o.deadline)
@@ -239,17 +291,19 @@ func (d *dgramState) appendDatagram(o outDgram) *datagramFlow {
 }
 
 func (s *Session) routeEnqueuedDatagrams(f *datagramFlow, first int) {
-	if first == 0 {
-		s.routeDatagram(f)
-		s.checkNativeCapacity(f)
-	} else if s.shp != nil {
+	switch {
+	case first != 0 && s.shp != nil:
 		s.refreshFlowDelay(f)
+	case first == 0 || s.mayPass(f, first):
+		s.routeDatagram(f)
+	}
+	if first == 0 || f.route.pipe == nil {
+		s.checkNativeCapacity(f)
 	}
 }
 
 // A carrier that only exposes a capacity query can gain room without
-// notifying us. A new head without a native route can request a channel
-// observation even when it has a record fallback.
+// notifying us. New demand also refreshes a blocked head.
 func (s *Session) checkNativeCapacity(f *datagramFlow) {
 	if f.route.channel || !s.Established() || !s.feat.CarrierDatagrams || len(f.queue) == 0 {
 		return
@@ -276,14 +330,21 @@ func (s *Session) routeDatagram(f *datagramFlow) {
 			next = s.datagramPathFor(o, true)
 		}
 	}
+	f.pass = 0
+	if next.pipe == nil && !next.late {
+		f.pass, next = s.passHead(f)
+	}
 	old := f.route
 	f.route = next
+	s.dg.checkHead(f)
+	s.dg.await(f, s.routeWaits(f))
 	if s.shp != nil {
 		s.refreshFlowDelay(f)
 	}
 	if old.pipe == next.pipe && old.channel == next.channel {
 		return
 	}
+	s.listFlow(f)
 	if old.pipe != nil && !old.channel {
 		old.pipe.datagramRecords--
 	}
@@ -314,6 +375,35 @@ func (s *Session) routeDatagrams() {
 	}
 }
 
+// routeWaits reports a head that waits for the writer's progress, or whose
+// prospects on its path change with it.
+func (s *Session) routeWaits(f *datagramFlow) bool {
+	if len(f.queue) == 0 {
+		return false
+	}
+	o := &f.queue[0]
+	if f.pass != 0 {
+		return true // its head still waits
+	}
+	if f.route.pipe == nil {
+		ready, _ := o.ready()
+		return ready
+	}
+	return o.egress.Guarded() || o.deadline != Never && f.route.pipe.mp != nil
+}
+
+// routeWaitingDatagrams follows progress that leaves the paths as they
+// are. With one unshaped path only the waiting heads depend on it.
+func (s *Session) routeWaitingDatagrams() {
+	if len(s.pipes) > 1 || s.shp != nil {
+		s.routeDatagrams()
+	} else if d := s.dg; d != nil {
+		for _, f := range slices.Backward(d.waiting) { // a routed head gives its slot to the last one
+			s.routeDatagram(f)
+		}
+	}
+}
+
 func (s *Session) recordDatagrams(p *Pipe) bool {
 	return p.datagramRecords != 0 || s.datagramCopyDue(p, false)
 }
@@ -329,29 +419,29 @@ func (s *Session) streamSendRoom(st *Stream) int {
 	return int(min(limit, math.MaxInt>>1)) - s.streamSendCharge(st)
 }
 
-// streamSendCharge is the payload a stream holds on the send side: its
-// queued and native in-flight datagrams, and for a packet stream its
-// queued and committed unsent capsules.
+// streamSendCharge is what a stream holds on the send side: the payload of
+// its queued and native in-flight datagrams and, for a packet stream, its
+// queued and committed unsent capsules, plus sendEntryCost for each.
 func (s *Session) streamSendCharge(st *Stream) int {
 	n := 0
 	if pq := st.optional().pkt; pq != nil {
-		n += pq.queued + pq.committedUnsent()
+		n += pq.queued + pq.unsent
 	}
 	if s.dg != nil {
 		if f := s.dg.flows[st]; f != nil {
 			n += f.bytes + f.nativeBytes
 		}
 	}
-	return n
+	return n + s.streamSendEntries(st)*sendEntryCost
 }
 
 // streamSendEntries counts the entries of st's send charge: its queued and
 // native in-flight datagrams and its queued and committed unsent capsules,
-// one each. DgramStreamQ bounds it.
+// one each. DgramStreamQ can bound it.
 func (s *Session) streamSendEntries(st *Stream) int {
 	n := 0
 	if pq := st.optional().pkt; pq != nil {
-		n += len(pq.q) + len(pq.committed)
+		n += pq.q.n + len(pq.committed)
 	}
 	if s.dg != nil {
 		if f := s.dg.flows[st]; f != nil {
@@ -362,10 +452,10 @@ func (s *Session) streamSendEntries(st *Stream) int {
 }
 
 // streamSendSlots is the room left in st's entry bound (DgramStreamQ):
-// negative when over, maxInt for session datagrams (st nil) or with no
-// per-stream count (DgramStreamQ negative).
+// negative when over, maxInt for session datagrams (st nil) or without a
+// per-stream count.
 func (s *Session) streamSendSlots(st *Stream) int {
-	if st == nil || s.cfg.DgramStreamQ < 0 {
+	if st == nil || s.cfg.DgramStreamQ <= 0 {
 		return math.MaxInt
 	}
 	return s.cfg.DgramStreamQ - s.streamSendEntries(st)
@@ -374,105 +464,45 @@ func (s *Session) streamSendSlots(st *Stream) int {
 // dropDatagram drops f's head, counted under reason ("" counts only the
 // total).
 func (s *Session) dropDatagram(f *datagramFlow, reason DatagramDropReason) {
-	s.dropDatagramAt(f, 0, reason)
-}
-
-func (s *Session) dropDatagramAt(f *datagramFlow, i int, reason DatagramDropReason) {
-	if i == 0 {
-		s.removeDatagram(f, false)
-	} else {
-		s.removeDatagramAt(f, i)
-	}
+	s.removeDatagram(f, false)
 	s.countSendDrop(reason)
 }
 
+// removeDatagram takes out f's head. A dispatch also takes f's turn.
 func (s *Session) removeDatagram(f *datagramFlow, rotate bool) {
 	d := s.dg
-	s.removeDatagramAt(f, 0)
-
-	if len(f.queue) != 0 && !rotate {
-		return
+	s.settleFlowDelay(f)
+	s.releaseDatagram(f, &f.queue[0])
+	f.pop()
+	if rotate {
+		d.takeTurn(f)
 	}
-	for i, q := range d.active {
-		if q != f {
-			continue
-		}
-		copy(d.active[i:], d.active[i+1:])
-		last := len(d.active) - 1
-		if len(f.queue) != 0 {
-			d.active[last] = f
-		} else {
-			d.active[last] = nil
-			d.active = d.active[:last]
-			d.releaseDatagramFlow(f)
-		}
-		return
+	s.routeDatagram(f)
+	s.checkNativeCapacity(f)
+	s.finishDatagramRemoval(f, 1)
+	if len(f.queue) == 0 {
+		d.deactivate(f)
 	}
 }
 
+func (s *Session) finishDatagramRemoval(f *datagramFlow, n int) {
+	// A timer armed for a departed member fires once and then rearms, which
+	// spares most departures a move in the timer queue.
+	if len(f.queue) == 0 {
+		s.dg.expiry.Cancel(&f.expiry)
+	}
+	s.wakeSendRoom(n)
+}
+
+// releaseDatagramFlow forgets a flow that holds nothing. Under light load
+// each datagram starts a flow, so one is kept for the next.
 func (d *dgramState) releaseDatagramFlow(f *datagramFlow) {
-	if len(f.queue) == 0 && f.nativeCount == 0 {
+	if len(f.queue) == 0 && f.nativeCount == 0 && d.flows[f.stream] == f {
 		delete(d.flows, f.stream)
-	}
-}
-
-// nextDatagram arbitrates between eligible Flow heads by urgency. Rotating
-// the winning flow after dispatch gives peers at the same level equal turns.
-func (s *Session) nextDatagram(p *Pipe, channel bool, urgency uint8) *datagramFlow {
-	d := s.dg
-	if d == nil || d.sendCount == 0 || !s.Established() || s.state >= StateClosing {
-		return nil
-	}
-	var best *datagramFlow
-	for _, f := range d.active {
-		u := f.urgency(s)
-		if u > urgency || best != nil && u >= best.urgency(s) {
-			continue
-		}
-		path := f.route
-		o := &f.queue[0]
-		if o.egress.Guarded() && path.pipe == p && path.channel == channel {
-			path = s.guardedDatagramPath(o, p, true)
-		}
-		if path.pipe != nil && (p == nil || path.pipe == p) && path.channel == channel &&
-			(o.reserved == nil || path.pipe != o.reserved.p || !channel) {
-			best = f
-		}
-	}
-	return best
-}
-
-func (s *Session) pruneDatagramHeads() {
-	d := s.dg
-	if d == nil {
-		return
-	}
-	for i := 0; i < len(d.active); {
-		f := d.active[i]
-		o := &f.queue[0]
-		_, dead := o.ready()
-		if o.deadline <= s.now || f.route.late {
-			s.dropDatagram(f, DatagramDropDeadline)
-			continue
-		}
-		if g := o.egress; g.Guarded() && g.pathMax(s, o.st, s.datagramDataLen(o)-o.n) < o.n {
-			s.dropDatagram(f, DatagramDropNoEligiblePath)
-			continue
-		}
-		switch {
-		case dead:
-			s.dropDatagram(f, DatagramDropFlowClosed)
-			continue
-		case !s.Established() || o.st != nil && !o.st.idSet:
-			// The provisional header is still reserved at its maximum width.
-		case s.datagramExhausted():
-			s.dropDatagram(f, DatagramDropSequenceExhausted)
-			continue
-		case uint64(1+s.datagramDataLen(o)) > s.peerMaxDgram:
-			s.dropDatagram(f, "")
-			continue
-		}
-		i++
+		checking := f.checking
+		*f = datagramFlow{}
+		f.checking = checking
+		d.idleFlow = f
 	}
 }
 
@@ -481,54 +511,11 @@ func (s *Session) pruneDatagramHeads() {
 // it on purpose.
 func (s *Session) datagramCoDel(f *datagramFlow) bool {
 	o := &f.queue[0]
-	held := o.delay.spent
-	if f.delay.pipe != nil {
-		held += o.delay.elapsed(f.delay.end(), s.now)
-	}
-	if !f.codel.drop(o.at.Add(held), s.now, s.cfg.DgramTarget, len(f.queue) == 1) {
+	if !f.codel.drop(o.at.Add(f.waited(o, s.now)), s.now, s.cfg.DgramTarget, len(f.queue) == 1) {
 		return false
 	}
 	s.dropDatagram(f, DatagramDropCoDel)
 	return true
-}
-
-func (s *Session) removeDatagramAt(f *datagramFlow, index int) {
-	d := s.dg
-	s.settleFlowDelay(f)
-	old := &f.queue[index]
-	if old.reserved != nil {
-		r := shaping.ReasonCancelled
-		if old.deadline <= s.now {
-			r = shaping.ReasonApplicationExpired
-		}
-		old.reserved.cancelNative(r)
-	}
-	size, deadline := old.n, old.deadline
-	old.data.unref()
-	old.handoff.datagramDone(false)
-	f.bytes -= old.n
-	d.sendBytes -= size
-	d.sendCount--
-	if index == 0 {
-		*old = outDgram{}
-		f.queue = f.queue[1:]
-		s.routeDatagram(f)
-		s.checkNativeCapacity(f)
-	} else {
-		copy(f.queue[index:], f.queue[index+1:])
-		last := len(f.queue) - 1
-		f.queue[last] = outDgram{}
-		f.queue = f.queue[:last]
-		if s.shp != nil {
-			s.refreshFlowDelay(f)
-		}
-	}
-	if f.expiry.index != 0 && deadline == f.expiry.at {
-		s.refreshDatagramFlowExpiry(f)
-	}
-	if !s.DatagramQueueFull() {
-		s.wakeSendRoom(1)
-	}
 }
 
 func (d *dgramState) armDatagramExpiry(node *Deadline[datagramExpiry], owner datagramExpiry, at Time) {
@@ -538,14 +525,6 @@ func (d *dgramState) armDatagramExpiry(node *Deadline[datagramExpiry], owner dat
 	}
 }
 
-func (s *Session) refreshDatagramFlowExpiry(f *datagramFlow) {
-	at := Never
-	for i := range f.queue {
-		at = min(at, f.queue[i].deadline)
-	}
-	s.dg.expiry.Set(&f.expiry, at)
-}
-
 func (s *Session) expireDatagramSends(now Time) {
 	d := s.dg
 	if d == nil {
@@ -553,21 +532,20 @@ func (s *Session) expireDatagramSends(now Time) {
 	}
 	for timer := d.expiry.PopDue(now); timer != nil; timer = d.expiry.PopDue(now) {
 		if f := timer.Value.flow; f != nil {
-			for j, datagram := range slices.Backward(f.queue) {
-				if datagram.deadline <= now {
-					s.dropDatagramAt(f, j, DatagramDropDeadline)
-				}
+			// Lifetimes usually end in queue order.
+			for len(f.queue) != 0 && f.queue[0].deadline <= now {
+				s.dropDatagram(f, DatagramDropDeadline)
 			}
-			s.refreshDatagramFlowExpiry(f)
-			continue
-		}
-		p := timer.Value.pipe
-		for i, replica := range slices.Backward(p.datagramCopies) {
-			if replica.deadline <= now {
-				s.removeDatagramCopy(p, i)
-				s.stats.DatagramCopyPathDropped++
+			if f.waits().deadline <= now {
+				s.dropDatagrams(f, func(o *outDgram) (DatagramDropReason, bool) {
+					return DatagramDropDeadline, o.deadline <= now
+				})
 			}
+			d.expiry.Set(&f.expiry, f.waits().deadline)
+		} else if p := timer.Value.pipe; p != nil {
+			s.expireDatagramCopies(p, now)
+		} else if s.conn.rx.pressure {
+			s.trimDatagramState()
 		}
-		s.refreshDatagramCopyExpiry(p)
 	}
 }

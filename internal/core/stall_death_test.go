@@ -56,7 +56,7 @@ func TestStallDeathOff(t *testing.T) {
 				c.cfg(&cfg)
 			}
 			s, p := stallSession(cfg, c.ownFail, c.live)
-			s.feat.Resume = true // T_dead not stretched to half the idle timeout
+			s.feat.Resume = true
 			runTo(s, Time(Second).Add(500*Millisecond))
 			if p.mp.out != OutSuspect {
 				t.Fatalf("not suspect after 500 ms of stall: %v", p.mp.out)
@@ -111,6 +111,8 @@ func TestCutPathTimers(t *testing.T) {
 		start := p.mp.tref()
 		suspect, death := start.Add(s.tSuspect(p)), start.Add(s.tDead(p))
 		if spare {
+			// A spare shortens this deadline only after delivery progress.
+			s.pipes[1].mp.ackedSent = start.Add(Millisecond)
 			death = start.Add(s.tFail(p))
 		}
 		for _, step := range []struct {

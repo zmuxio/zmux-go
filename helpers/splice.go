@@ -242,7 +242,7 @@ var errSpliceSelf = errors.New("zmux: cannot splice a stream into itself")
 // what arrives on b is sent on a. It shares eligible backing and copies
 // bounded ranges otherwise. Peer credit carries backpressure across the
 // relay hop by hop. Ends travel across: FIN finishes the
-// other side, a reset resets it with its code after the bytes below its
+// other side after the data and the datagrams received before it, a reset resets it with its code after the bytes below its
 // Reliable Size, a stop stops the upstream, a lost session fails the other
 // side with the session's nonzero application close code (ZMUX_CARRIER_FAILED
 // when it ended without one), and cancelling ctx ends both with the code

@@ -35,7 +35,7 @@ func (s *Session) StageSpliceCapsules(r DatagramRequest, g PacketEgressSelection
 	for _, m := range members {
 		header := wire.CapsuleHeaderLen(wire.CapsuleDatagram, r.Context, len(m.Payload))
 		if math.MaxInt64-need-capsuleCost-int64(header) < int64(len(m.Payload)) {
-			return ErrMemoryBudget
+			return s.refuseForMemory(r, len(members))
 		}
 		need += int64(header) + int64(len(m.Payload)) + capsuleCost
 		total += len(m.Payload)
@@ -50,7 +50,8 @@ func (s *Session) StageSpliceCapsules(r DatagramRequest, g PacketEgressSelection
 	}
 	s.EnablePacketStream(st, r.PacketMax)
 	pq := st.optional().pkt
-	if !s.capsuleQueueFits(pq, len(members), total) {
+	s.dgState()
+	if !s.sendFits(st, len(members), total) {
 		return s.rejectCapsule(st, DatagramDropQueueOverflow)
 	}
 	d := s.dgState()
@@ -59,8 +60,9 @@ func (s *Session) StageSpliceCapsules(r DatagramRequest, g PacketEgressSelection
 	meta := int64(len(members)) * capsuleCost
 	a, ok := s.fundCapsules(r, need-meta, meta)
 	if !ok {
-		return ErrMemoryBudget
+		return s.refuseForMemory(r, len(members))
 	}
+	s.evictCopiesFor(len(members), total)
 	for i := range members {
 		m := &members[i]
 		h := wire.CapsuleHeaderLen(wire.CapsuleDatagram, r.Context, len(m.Payload))
@@ -68,12 +70,10 @@ func (s *Session) StageSpliceCapsules(r DatagramRequest, g PacketEgressSelection
 		buf.capsule, buf.descriptor = true, uint16(capsuleCost)
 		encodeCapsule(buf, r.Context, m.Payload)
 		d.nextAdmission++
-		pq.q = append(pq.q, capsuleEntry{buf: buf, n: len(m.Payload), admission: d.nextAdmission, deadline: deadline,
+		d.queueCapsule(pq, capsuleEntry{buf: buf, n: len(m.Payload), admission: d.nextAdmission, deadline: deadline,
 			egress: g, report: m.Report, commit: m.Commit, wait: &m.Wait})
-		pq.queued += len(m.Payload)
-		d.capsuleCount++
-		d.capsuleBytes += len(m.Payload)
 	}
+	s.listPacketQueue(pq)
 	s.dispatchCapsules(pq)
 	for i := range members {
 		if !members[i].Wait.done {
@@ -87,10 +87,7 @@ func (s *Session) StageSpliceCapsules(r DatagramRequest, g PacketEgressSelection
 // capsule is waiting for the target send buffer.
 func (s *Session) ExpireSpliceCapsules(st *Stream) {
 	pq := st.optional().pkt
-	for i := len(pq.q) - 1; i >= 0; i-- {
-		e := &pq.q[i]
-		if e.wait != nil && !e.blocking && e.deadline <= s.now {
-			s.dropCapsule(pq, i, DatagramDropDeadline, nil)
-		}
-	}
+	s.dropCapsules(pq, DatagramDropDeadline, func(e *capsuleEntry) bool {
+		return e.wait != nil && !e.blocking && e.deadline <= s.now
+	})
 }

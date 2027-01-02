@@ -393,6 +393,14 @@ func genJoins(t testing.TB) []joinVector {
 	c = joinDefaults(join.SuiteAES, Sealed, "i", join.GroupX25519, 0)
 	c = c.withPayloads(join.HelloPayload{Pipe: joinPipe}, join.ReplyPayload{Decision: join.DecisionRefuse})
 	out = append(out, c.vector(t, "refused"))
+	for _, v := range []struct {
+		name   string
+		pipeID []byte
+	}{{"bootstrap", []byte{0}}, {"longest-id", bytes.Repeat([]byte{0xff}, 8)}} {
+		c = joinDefaults(join.SuiteAES, Sealed, "i", join.GroupX25519, 0)
+		c.HelloPayload = append(bytes.Clone(c.HelloPayload), item(10, len(v.pipeID), v.pipeID...)...)
+		out = append(out, c.vector(t, "replaces-"+v.name))
+	}
 	c = joinDefaults(join.SuiteAES, Sealed, "i", join.GroupX25519, 0)
 	c.Locator = bytes.Repeat(fixed("locator"), 8)[:255]
 	c = c.withPayloads(join.HelloPayload{Pipe: joinPipe}, join.ReplyPayload{})
@@ -669,6 +677,12 @@ func genJoinNegatives(t testing.TB) []joinNegative {
 	payload("payload-key-share-group-zero", "bad_field", append(bytes.Clone(pipeItem), ks(0, si)...))
 	nm := append([]byte{0x40, 1}, si...)
 	payload("payload-key-share-group-non-minimal", "tlv_non_minimal", append(bytes.Clone(pipeItem), item(9, len(nm), nm...)...))
+	replaces := func(v ...byte) []byte { return slices.Concat(pipeItem, share, item(10, len(v), v...)) }
+	payload("payload-replaces-empty", "tlv_truncated", replaces())
+	payload("payload-replaces-incomplete", "tlv_truncated", replaces(0x40))
+	payload("payload-replaces-excess", "tlv_truncated", replaces(2, 0))
+	payload("payload-replaces-non-minimal", "tlv_non_minimal", replaces(0x40, 2))
+	payload("payload-replaces-before-key-share", "tlv_order", slices.Concat(pipeItem, item(10, 1, 2), share))
 	only2 := c
 	only2.CryptoR = cryptoSet{Suites: []uint64{1, 2}, Groups: []uint64{2}}
 	only2.JoinPSK = jpskFor(1, c.EpochSecret, join.RoleInitiator, only2.CryptoI, only2.CryptoR, 32)

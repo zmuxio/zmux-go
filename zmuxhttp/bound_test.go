@@ -54,10 +54,7 @@ func boundPipeURLs(t *testing.T, client *http.Client, url, joinURL string, lst *
 		_ = q.W.Close()
 		return 0, err
 	}
-	st, ok := pp.Stats()
-	if !ok {
-		t.Fatal("no pipe stats")
-	}
+	st := pp.Stats()
 	echoOnce(t, ctx, c, s)
 	return st.RecordMode, nil
 }

@@ -1,8 +1,6 @@
 package core
 
 import (
-	"math"
-
 	"github.com/zmuxio/zmux-go/shaping"
 )
 
@@ -43,48 +41,6 @@ func (ps *pipeShape) cancelDeadlines() {
 	}
 }
 
-// armGateDeadline is called when actual data or a retained copy waits.
-// The release estimate changes only when its gate or token state changes.
-func (ps *pipeShape) gateRelease() Time {
-	at := ps.hold
-	if b := &ps.bucket; b.rate > 0 && b.held() {
-		release := Never
-		if us, ok := b.release(); ok && us <= math.MaxInt64/1000 {
-			release = Time(us * 1000)
-		}
-		at = max(at, release)
-	}
-	if ps.heldSince != Never {
-		at = min(at, ps.heldSince.Add(max(ps.s.delayLimit()-ps.priorWait(ps.heldSince), 0)))
-	}
-	return at
-}
-
-func (ps *pipeShape) armGateDeadline() {
-	at := ps.gateRelease()
-	if ps.heldSince != Never {
-		ps.heldUntil = at
-	}
-	if at <= ps.s.now {
-		at = Never
-	}
-	ps.armDeadline(shapeGateUntil, at)
-}
-
-func (ps *pipeShape) refreshGateDeadline() {
-	if ps.deadlines[shapeGateUntil].index != 0 {
-		ps.armGateDeadline()
-	}
-}
-
-func (ps *pipeShape) hasGateWork() bool {
-	if ps.s.sched.mask != 0 {
-		return true
-	}
-	a := ps.p.mp
-	return a != nil && (len(a.copyQ) != 0 || len(a.selfCopyQ) != 0)
-}
-
 // ShapingDeadline is the earliest shaping deadline. PIPE_ACK also has its
 // own deadline and can release a delayed record before this time.
 func (s *Session) ShapingDeadline() Time {
@@ -108,7 +64,7 @@ func (ps *pipeShape) shapeEventsDue(now Time) {
 		d := &ps.deadlines[reason]
 		if d.index != 0 && d.at <= now {
 			ps.s.shp.timers.Cancel(d)
-			ps.fireDeadline(reason, now)
+			ps.fireDeadline(reason)
 		}
 	}
 }
@@ -118,12 +74,12 @@ func (s *Session) shapeTimeout(now Time) bool {
 	fired := false
 	for d := q.PopDue(now); d != nil; d = q.PopDue(now) {
 		fired = true
-		d.Value.fireDeadline(shapeDeadlineReason(d.Order), now)
+		d.Value.fireDeadline(shapeDeadlineReason(d.Order))
 	}
 	return fired
 }
 
-func (ps *pipeShape) fireDeadline(reason shapeDeadlineReason, now Time) {
+func (ps *pipeShape) fireDeadline(reason shapeDeadlineReason) {
 	s := ps.s
 	switch reason {
 	case shapeWakeAt:
@@ -137,11 +93,7 @@ func (ps *pipeShape) fireDeadline(reason shapeDeadlineReason, now Time) {
 		s.shp.delayed--
 		s.wakePipe(ps.p)
 	case shapeGateUntil:
-		if ps.heldSince != Never && ps.held(now) {
-			ps.armGateDeadline()
-		} else {
-			s.wakePipe(ps.p)
-		}
+		ps.gateDue()
 	case shapeNativeAt:
 		s.wake(ps.p.chSig)
 	case shapeLayoutRelease:

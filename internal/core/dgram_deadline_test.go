@@ -81,14 +81,14 @@ func TestDatagramCopyWaitsForInFlightWrite(t *testing.T) {
 	if frames := drainRequested(t, s, first); !slices.Contains(frames, wire.KindDatagram) {
 		t.Fatalf("first pipe sent %v", frames)
 	}
-	if len(second.datagramCopies) != 1 {
-		t.Fatalf("the busy pipe retained %d copies, want 1", len(second.datagramCopies))
+	if second.datagramCopies.n != 1 {
+		t.Fatalf("the busy pipe retained %d copies, want 1", second.datagramCopies.n)
 	}
 	lane.writing = false
 	if frames := drainRequested(t, s, second); !slices.Contains(frames, wire.KindDatagram) {
 		t.Fatalf("second pipe sent %v after write completion", frames)
 	}
-	if len(second.datagramCopies) != 0 {
+	if second.datagramCopies.n != 0 {
 		t.Fatal("the copy did not leave after completion")
 	}
 }

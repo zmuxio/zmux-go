@@ -1,7 +1,5 @@
 package core
 
-import "container/heap"
-
 // Deadline is an indexed timer entry. Its owner reuses it for every update.
 // Queue operations and the associated protocol state share one lock.
 type Deadline[T any] struct {
@@ -40,22 +38,25 @@ func (q *DeadlineQueue[T]) Set(d *Deadline[T], at Time) {
 		if q.entries == nil {
 			q.entries = new(deadlineHeap[T])
 		}
-		heap.Push(q.entries, d)
+		*q.entries = append(*q.entries, d)
+		q.entries.up(len(*q.entries) - 1)
 	} else if d.at != at {
 		d.at = at
-		heap.Fix(q.entries, d.index-1)
+		q.entries.fix(d.index - 1)
 	}
 }
 
 func (q *DeadlineQueue[T]) Cancel(d *Deadline[T]) {
 	if d.index != 0 {
-		heap.Remove(q.entries, d.index-1)
+		*q.entries = q.entries.remove(d.index - 1)
 	}
 }
 
 func (q *DeadlineQueue[T]) PopDue(now Time) *Deadline[T] {
 	if q.entries != nil && len(*q.entries) > 0 && (*q.entries)[0].at <= now {
-		return heap.Pop(q.entries).(*Deadline[T])
+		d := (*q.entries)[0]
+		*q.entries = q.entries.remove(0)
+		return d
 	}
 	return nil
 }
@@ -70,31 +71,63 @@ func (q *DeadlineQueue[T]) Clear() {
 	q.entries = nil
 }
 
+// deadlineHeap is a binary heap whose entries know their index. An entry
+// moves through a hole, which writes each passed index once.
 type deadlineHeap[T any] []*Deadline[T]
 
-func (h *deadlineHeap[T]) Len() int { return len(*h) }
-func (h *deadlineHeap[T]) Less(i, j int) bool {
-	entries := *h
-	return entries[i].at < entries[j].at || entries[i].at == entries[j].at && entries[i].Order < entries[j].Order
+func (d *Deadline[T]) before(e *Deadline[T]) bool {
+	return d.at < e.at || d.at == e.at && d.Order < e.Order
 }
 
-func (h *deadlineHeap[T]) Swap(i, j int) {
-	entries := *h
-	entries[i], entries[j] = entries[j], entries[i]
-	entries[i].index, entries[j].index = i+1, j+1
+func (h deadlineHeap[T]) put(i int, d *Deadline[T]) {
+	h[i], d.index = d, i+1
 }
 
-func (h *deadlineHeap[T]) Push(x any) {
-	d := x.(*Deadline[T])
-	*h = append(*h, d)
-	d.index = len(*h)
+func (h deadlineHeap[T]) up(i int) {
+	d := h[i]
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !d.before(h[parent]) {
+			break
+		}
+		h.put(i, h[parent])
+		i = parent
+	}
+	h.put(i, d)
 }
 
-func (h *deadlineHeap[T]) Pop() any {
-	last := len(*h) - 1
-	d := (*h)[last]
-	(*h)[last] = nil
-	*h = shrinkSlice((*h)[:last])
+func (h deadlineHeap[T]) fix(i int) {
+	d, from := h[i], i
+	for {
+		child := 2*i + 1
+		if child >= len(h) {
+			break
+		}
+		if child+1 < len(h) && h[child+1].before(h[child]) {
+			child++
+		}
+		if !h[child].before(d) {
+			break
+		}
+		h.put(i, h[child])
+		i = child
+	}
+	h.put(i, d)
+	if i == from {
+		h.up(i)
+	}
+}
+
+// remove returns the heap without entry i.
+func (h deadlineHeap[T]) remove(i int) deadlineHeap[T] {
+	last := len(h) - 1
+	d, moved := h[i], h[last]
+	h[last] = nil
+	rest := h[:last]
+	if i != last {
+		rest[i] = moved
+		rest.fix(i)
+	}
 	d.index = 0
-	return d
+	return shrinkSlice(rest)
 }

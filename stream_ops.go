@@ -122,11 +122,11 @@ func (h *handle) receiveWindow() (initial, limit uint64) {
 	})
 }
 
-func (h *handle) setScheduler(p Scheduler) {
+func (h *handle) setScheduler(p Scheduler) error {
 	if !validScheduler(p) {
-		return
+		return errScheduler
 	}
-	_ = h.do(func(c *core.Session) error {
+	return h.do(func(c *core.Session) error {
 		if p == nil {
 			c.SetStreamPolicy(h.st, 0, true)
 		} else {
@@ -579,7 +579,8 @@ func (s *Stream) SetReceiveWindow(initial, limit uint64) error {
 	return streamref.Get(s).do(func(c *core.Session) error { return c.SetReceiveWindow(streamref.Get(s).st, initial, limit) })
 }
 
-// SetSendBuffer bounds the stream's unsent bytes.
+// SetSendBuffer bounds the stream's unsent bytes. The bound is at least
+// 16 KiB, so that a record can be filled; SendBuffer returns the one in force.
 func (s *Stream) SetSendBuffer(n uint64) {
 	if !s.ok() {
 		return
@@ -589,13 +590,14 @@ func (s *Stream) SetSendBuffer(n uint64) {
 }
 
 // SetScheduler sets the stream's own scheduling policy; nil, the zero
-// Scheduler, makes the stream follow the session's again.
-func (s *Stream) SetScheduler(p Scheduler) {
+// Scheduler, makes the stream follow the session's again. An invalid
+// scheduler is an ErrInvalidConfig error that changes nothing.
+func (s *Stream) SetScheduler(p Scheduler) error {
 	if !s.ok() {
-		return
+		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	streamref.Get(s).setScheduler(p)
+	return streamref.Get(s).setScheduler(p)
 }
 
 // Scheduler returns the stream's own scheduling policy, nil while it
@@ -889,7 +891,8 @@ func (s *SendStream) WaitSendCapacity(ctx context.Context, n uint64) (uint64, er
 	return s.h.observeWrite(ctx, max(n, 1))
 }
 
-// SetSendBuffer bounds the stream's unsent bytes.
+// SetSendBuffer bounds the stream's unsent bytes. The bound is at least
+// 16 KiB, so that a record can be filled; SendBuffer returns the one in force.
 func (s *SendStream) SetSendBuffer(n uint64) {
 	if !s.ok() {
 		return
@@ -899,13 +902,14 @@ func (s *SendStream) SetSendBuffer(n uint64) {
 }
 
 // SetScheduler sets the stream's own scheduling policy; nil makes it
-// follow the session's again.
-func (s *SendStream) SetScheduler(p Scheduler) {
+// follow the session's again. An invalid scheduler is an ErrInvalidConfig
+// error that changes nothing.
+func (s *SendStream) SetScheduler(p Scheduler) error {
 	if !s.ok() {
-		return
+		return net.ErrClosed
 	}
 	defer runtime.KeepAlive(s)
-	s.h.setScheduler(p)
+	return s.h.setScheduler(p)
 }
 
 // Scheduler returns the stream's own scheduling policy, as Stream.Scheduler.

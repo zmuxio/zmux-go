@@ -17,23 +17,23 @@ func (s *Session) resolveDatagrams() {
 	for i := 0; i < len(d.active); {
 		f := d.active[i]
 		st := f.stream
-		for j := len(f.queue) - 1; j >= 0; j-- {
-			o := &f.queue[j]
+		s.dropDatagrams(f, func(o *outDgram) (DatagramDropReason, bool) {
 			switch {
 			case o.deadline <= s.now:
-				s.dropDatagramAt(f, j, DatagramDropDeadline)
+				return DatagramDropDeadline, true
 			case st != nil && st.cancelled:
-				s.dropDatagramAt(f, j, DatagramDropFlowClosed)
+				return DatagramDropFlowClosed, true
 			case s.peerMaxDgram == 0 || st != nil && (!s.feat.Family || !st.bidi):
-				s.dropDatagramAt(f, j, "")
+				return DatagramDropNotNegotiated, true
 			case o.opts.Carrier == DatagramRequireNative && !s.feat.CarrierDatagrams:
-				s.dropDatagramAt(f, j, DatagramDropNoNativePath)
+				return DatagramDropNoNativePath, true
 			case !s.provisionalDatagramFits(o):
-				s.dropDatagramAt(f, j, "")
+				return DatagramDropTooLarge, true
 			case !s.feat.Family:
 				o.data.head = nil // opaque QMux payload
 			}
-		}
+			return "", false
+		})
 		if len(f.queue) == 0 {
 			continue
 		}
@@ -55,9 +55,7 @@ func (s *Session) activateDatagramStream(f *datagramFlow) bool {
 		st.openWant = true
 		s.becomeSend(st)
 	} else if err != nil {
-		for len(f.queue) != 0 {
-			s.dropDatagram(f, DatagramDropFlowClosed)
-		}
+		s.dropDatagrams(f, func(*outDgram) (DatagramDropReason, bool) { return DatagramDropFlowClosed, true })
 		return false
 	}
 	return true

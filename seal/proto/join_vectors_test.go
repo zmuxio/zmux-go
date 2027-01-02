@@ -305,6 +305,9 @@ func TestConfigVectorsFromFile(t *testing.T) {
 // Received types a message does not know, even ones: the receiver skips them. A
 // sender could not have written these through its API.
 
+// reservedType is an even item type that is never assigned (0x1f x N + 0x21).
+const reservedType = 64
+
 type receiverVectors struct {
 	Establish []negativeVector `json:"establish"`
 	Join      []joinNegative   `json:"join"`
@@ -320,24 +323,24 @@ func genReceivers(t testing.TB) receiverVectors {
 	add := func(name, side string, steps ...stepVector) {
 		out.Establish = append(out.Establish, negativeVector{Name: name, parties: p1, Side: side, Framing: "stream", Steps: steps})
 	}
-	ignorable := append(item(6, 3, 1, 2, 3), item(70, 0)...)
+	ignorable := append(item(6, 3, 1, 2, 3), item(reservedType, 0)...)
 	add("msg1-even-type-of-another-message", "responder", hello(crafted{v: p1, raw: [][]byte{item(6, 1, 0)}}.run(t)[0]))
 	add("msg1-ignorable-types", "responder", hello(crafted{v: p1, raw: [][]byte{ignorable}}.run(t)[0]))
 	add("msg2-ignorable-types", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, append(item(0, 1, 9), item(6, 0)...)}}.run(t)[1]))
 	// Unknown even types are skipped whatever their values.
-	add("msg2-unknown-even-types", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, slices.Concat(item(4, 3, 1, 2, 3), item(10, 1, 0))}}.run(t)[1]))
-	m3 := crafted{v: p1, raw: [][]byte{nil, nil, slices.Concat(item(4, 0), item(10, 1, 0), item(12, 1, 0))}}.run(t)
+	add("msg2-unknown-even-types", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, slices.Concat(item(10, 1, 0), item(reservedType, 3, 1, 2, 3))}}.run(t)[1]))
+	m3 := crafted{v: p1, raw: [][]byte{nil, nil, slices.Concat(item(6, 0), item(10, 1, 0), item(reservedType, 1, 0))}}.run(t)
 	add("msg3-even-types-of-other-messages", "responder", hello(m3[0]), write, read(m3[2]))
-	add("msg1-accepts-first-bytes-and-unassigned-type", "responder", hello(crafted{v: p1, raw: [][]byte{append(item(4, 0), item(10, 1, 0)...)}}.run(t)[0]))
-	add("msg2-unassigned-type-12", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, item(12, 1, 0)}}.run(t)[1]))
+	add("msg1-join-and-reserved-types", "responder", hello(crafted{v: p1, raw: [][]byte{append(item(10, 1, 0), item(reservedType, 0)...)}}.run(t)[0]))
+	add("msg2-reserved-type", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, item(reservedType, 1, 0)}}.run(t)[1]))
 	add("msg2-app-data-empty", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, item(2, 0)}}.run(t)[1]))
 	add("msg1-app-data-at-the-bound", "responder", hello(crafted{v: p1, raw: [][]byte{item(2, DefaultMaxAppData, make([]byte, DefaultMaxAppData)...)}}.run(t)[0]))
-	// A proof is unknown in message 1, and 12 is unassigned: both skipped.
-	add("msg1-proof-and-type-12", "responder", hello(crafted{v: p1, raw: [][]byte{append(item(8, 1, 0), item(12, 31, make([]byte, 31)...)...)}}.run(t)[0]))
-	add("msg2-type-12", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, item(12, 0)}}.run(t)[1]))
+	// A proof is unknown in message 1 and a reserved type everywhere: both skipped.
+	add("msg1-proof-and-reserved-type", "responder", hello(crafted{v: p1, raw: [][]byte{append(item(8, 1, 0), item(reservedType, 31, make([]byte, 31)...)...)}}.run(t)[0]))
+	add("msg2-reserved-type-empty", "initiator", write, read(crafted{v: p1, raw: [][]byte{nil, item(reservedType, 0)}}.run(t)[1]))
 	p4 := defaults(ProfileEstablish, Sealed)
-	out.Establish = append(out.Establish, negativeVector{Name: "msg1-no-psk-type-12", parties: p4, Side: "responder", Framing: "stream",
-		Steps: []stepVector{hello(crafted{v: p4, raw: [][]byte{item(12, 1, 0)}}.run(t)[0])}})
+	out.Establish = append(out.Establish, negativeVector{Name: "msg1-no-psk-reserved-type", parties: p4, Side: "responder", Framing: "stream",
+		Steps: []stepVector{hello(crafted{v: p4, raw: [][]byte{item(reservedType, 1, 0)}}.run(t)[0])}})
 
 	for _, g := range []uint64{join.GroupX25519, join.GroupX25519MLKEM768} {
 		c := joinDefaults(join.SuiteAES, Sealed, "i", g, 0)
@@ -347,13 +350,13 @@ func genReceivers(t testing.TB) receiverVectors {
 			v := append(varint.AppendVarint(nil, g), s...)
 			return item(9, len(v), v...)
 		}
-		// Type 8 is known in Establish messages only; 2 and 4 are unknown in Join, and 10 and 12 are unassigned.
+		// Types 2 and 8 are known in Establish messages only, and 10 is unknown in a Reply.
 		v := c
-		v.HelloPayload = slices.Concat(item(2, 1, 0), item(4, 2, 1, 2), item(5, len(pipe), pipe...), item(8, 3, 1, 2, 3), share(si), item(10, 0), item(12, 32, make([]byte, 32)...))
+		v.HelloPayload = slices.Concat(item(2, 1, 0), item(5, len(pipe), pipe...), item(8, 3, 1, 2, 3), share(si), item(reservedType, 32, make([]byte, 32)...))
 		w := v.helloOf(t, Stream, v.HelloPayload)
 		out.Join = append(out.Join, joinNegative{Name: fmt.Sprintf("hello-establish-types-group%d", g), joinCase: v, Side: "acceptor", Framing: "stream", Steps: []joinStep{{Op: "hello", Wire: w}, {Op: "write_reply"}}})
 		v = c
-		v.ReplyPayload = slices.Concat(item(2, 1, 0), item(4, 0), item(7, 1, 0), item(8, 1, 0), share(sr), item(10, 53, make([]byte, 53)...), item(12, 0))
+		v.ReplyPayload = slices.Concat(item(2, 1, 0), item(7, 1, 0), item(8, 1, 0), share(sr), item(10, 53, make([]byte, 53)...), item(reservedType, 0))
 		out.Join = append(out.Join, joinNegative{Name: fmt.Sprintf("reply-establish-types-group%d", g), joinCase: v, Side: "joiner", Framing: "stream",
 			Steps: []joinStep{{Op: "write_hello"}, {Op: "reply", Wire: v.replyOf(t, Stream, v.ReplyPayload)}}})
 	}

@@ -233,14 +233,14 @@ func TestWebTransportRejectsForwardedEarlyData(t *testing.T) {
 
 // wtDeferEnv serves WebTransport sessions whose head defers to their
 // first stream, which is then accepted, under admission adm.
-func wtDeferEnv(t *testing.T, timeout time.Duration, perSource int) (*zmux.Listener, *Transport, string, *timeshim.Fake, <-chan struct{}) {
+func wtDeferEnv(t *testing.T, timeout time.Duration, pending int) (*zmux.Listener, *Transport, string, *timeshim.Fake, <-chan struct{}) {
 	t.Helper()
 	clk := timeshim.NewFake(time.Now())
 	c := cfg()
 	c.Runtime.ClockDomain = zmux.NewClockDomain(clk)
 	finished := make(chan struct{})
 	end := sync.OnceFunc(func() { close(finished) })
-	l, tr, u := wtSetupConfig(t, wtDeferredConfig(c, timeout, perSource, nil), func(h http.Handler) http.Handler {
+	l, tr, u := wtSetupConfig(t, wtDeferredConfig(c, timeout, pending, nil), func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer end()
 			h.ServeHTTP(w, r)
@@ -249,8 +249,8 @@ func wtDeferEnv(t *testing.T, timeout time.Duration, perSource int) (*zmux.Liste
 	return l, tr, u, clk, finished
 }
 
-func wtDeferredConfig(cfg *zmux.Config, timeout time.Duration, perSource int, wrap zmux.PipeWrapper) *zmux.ListenerConfig {
-	return &zmux.ListenerConfig{Config: cfg, WrapPipe: wrap, Limits: zmux.ListenerLimits{MaxPendingPerSource: perSource},
+func wtDeferredConfig(cfg *zmux.Config, timeout time.Duration, pending int, wrap zmux.PipeWrapper) *zmux.ListenerConfig {
+	return &zmux.ListenerConfig{Config: cfg, WrapPipe: wrap, Limits: zmux.ListenerLimits{MaxPending: pending},
 		Admission: &zmux.Admission{Peek: 4, PeekTimeout: timeout, Decide: func(_ context.Context, info zmux.CarrierInfo, _ []byte) zmux.Decision {
 			if info.Stage == zmux.StageHead {
 				return zmux.Decision{Verdict: zmux.VerdictDefer}
@@ -303,7 +303,7 @@ func startWTFixture(t *testing.T, lst *zmux.Listener, middleware func(http.Handl
 }
 
 // A deferred session that opens no stream is closed at PeekTimeout,
-// counted PeekTimedOut, and gives its source slot back. Both slots are
+// counted PeekTimedOut, and gives its slot back. Both slots are
 // held initially, so a replacement requires that release.
 func TestWebTransportDeferredNoStream(t *testing.T) {
 	const peek = time.Second
@@ -596,7 +596,8 @@ func TestWebTransportUpgradeStopScope(t *testing.T) {
 					}
 					t.Cleanup(release)
 					for range slots {
-						a, err := l.Adapter().Arrive(netip.AddrPort{}, netip.AddrPort{})
+						client := netip.MustParseAddrPort("127.0.0.1:1") // another source would displace its carriers
+						a, err := l.Adapter().Arrive(client, client)
 						if err != nil {
 							t.Fatalf("pending slot: %v", err)
 						}

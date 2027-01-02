@@ -243,7 +243,7 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 		// its batches were cut. The unit is the fixed part; the ledger must
 		// still equal what the sessions hold.
 		fixed := func(c *Conn) int64 {
-			m := c.Stats().Memory
+			m := c.Diagnostics().Memory
 			return int64(m.Committed - (m.LiveUniqueBacking - m.CarrierBacking))
 		}
 		var unit int64
@@ -257,7 +257,7 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 			time.Sleep(25 * time.Millisecond)
 			synctest.Wait()
 			snap := b.Snapshot()
-			mem := c.Stats().Memory
+			mem := c.Diagnostics().Memory
 			if len(conns) == 0 {
 				unit = fixed(c)
 				t.Logf("core=%d reader=%d unit=%d", mem.CoreCommitted, mem.CarrierCommitted, unit)
@@ -282,7 +282,7 @@ func TestDefaultAdmission24MiB(t *testing.T) {
 				if got := fixed(x); got != unit {
 					t.Fatalf("session %d of %d: fixed commitments %d", i+1, len(conns), got)
 				}
-				held += x.Stats().Memory.Committed
+				held += x.Diagnostics().Memory.Committed
 			}
 			if b.Used() != int64(held) {
 				t.Fatalf("%d sessions hold %d, the budget %d", len(conns), held, b.Used())

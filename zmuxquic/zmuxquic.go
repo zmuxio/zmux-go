@@ -23,6 +23,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -43,10 +44,12 @@ const carrierFailed = quic.StreamErrorCode(zmux.StreamCarrierFailed)
 
 // QUICConfig returns a QUIC configuration sized for lanes: unidirectional
 // stream credit for the lanes the endpoint carries, and a connection window
-// above the stream windows of the lanes that can be blocked at once. It
-// enables QUIC datagrams, the datagram channel of the connection's pipes
-// that sessions with datagrams use (adapter.DatagramChannel); the datagrams of
-// a connection carrying pipes belong to zmux. base may be nil.
+// above the stream windows of the lanes that can be blocked at once. Both
+// maxima follow from the default memory budget; set them in base for
+// another. It enables QUIC datagrams, the datagram channel of the
+// connection's pipes that sessions with datagrams use
+// (adapter.DatagramChannel); the datagrams of a connection carrying pipes
+// belong to zmux. base may be nil.
 func QUICConfig(base *quic.Config) *quic.Config {
 	c := &quic.Config{}
 	if base != nil {
@@ -60,7 +63,10 @@ func QUICConfig(base *quic.Config) *quic.Config {
 		c.MaxIncomingStreams = 64
 	}
 	if c.MaxStreamReceiveWindow == 0 {
-		c.MaxStreamReceiveWindow = 16 << 20
+		// quic-go grows its windows while they are read. Together the
+		// lanes may take what a session may grow by, a quarter of the
+		// default memory budget.
+		c.MaxStreamReceiveWindow = uint64(new(zmux.MemoryBudget).Limit()) / 4 / 4
 	}
 	if c.MaxConnectionReceiveWindow == 0 {
 		c.MaxConnectionReceiveWindow = 4 * c.MaxStreamReceiveWindow
@@ -84,7 +90,7 @@ func Connect(ctx context.Context, addr string, tlsConf *tls.Config, qconf *quic.
 	if cfg != nil {
 		early = cfg.Security.EarlyData.Replayable && len(cfg.Security.EarlyData.Remembered) > 0 && cred == nil
 	}
-	qc, _, err := dialAddr(ctx, addr, tlsConf, QUICConfig(qconf), early)
+	qc, _, err := dialAddr(ctx, addr, tlsConf, QUICConfig(qconf), early, opts.Dialer)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +102,7 @@ func Connect(ctx context.Context, addr string, tlsConf *tls.Config, qconf *quic.
 	}
 	clientLanes(cur)
 	sp := &qStream{qc: cur, s: s, early: early}
-	if err := zmux.PresentPipe(ctx, sp.pipe(), cred); err != nil {
+	if err := present(ctx, sp.pipe(), cred); err != nil {
 		closeDialled(qc, sp, 0, "")
 		return nil, err
 	}
@@ -148,11 +154,27 @@ func OpenPipe(ctx context.Context, qc *quic.Conn, req zmux.OpenRequest) (zmux.Pi
 		return zmux.PipeIO{}, err
 	}
 	clientLanes(qc)
-	if err := zmux.PresentPipe(ctx, pio, req.Credential); err != nil {
-		pio.W.(*qStream).Abort(err)
+	if err := present(ctx, pio, req.Credential); err != nil {
 		return zmux.PipeIO{}, err
 	}
 	return pio, nil
+}
+
+// Interrupt a credential write stalled on flow control.
+func present(ctx context.Context, pio zmux.PipeIO, cred zmux.CarrierCredential) error {
+	if cred == nil {
+		return nil
+	}
+	q := pio.W.(*qStream)
+	stop := context.AfterFunc(ctx, func() { q.Abort(ctx.Err()) })
+	err := zmux.PresentPipe(ctx, pio, cred)
+	if !stop() || ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		q.Abort(err)
+	}
+	return err
 }
 
 // ConnListener is what Serve accepts connections from: a *quic.Listener,
@@ -164,22 +186,29 @@ type ConnListener interface {
 // Serve accepts connections from ln and hands their streams to l, as
 // zmux.Listener.Serve does for a net.Listener: each bidirectional stream
 // is a carrier (a bootstrap or a join), each unidirectional stream a lane;
-// Accept on l returns the sessions. A connection takes a slot of its
-// source as it is accepted (zmux.ListenerAdapter.Arrive). With an Admission on
+// Accept on l returns the sessions. A connection takes one of
+// l's slots as it is accepted (zmux.ListenerAdapter.Arrive). With an Admission on
 // l, the connection is admitted by its first bidirectional stream, once
-// its handshake completed (one that used 0-RTT is closed without
-// admission): only once that stream is accepted are the connection's
-// further streams and lanes handed to l. A connection whose first stream
+// its handshake completed, also when that stream was sent in 0-RTT: only
+// once that stream is accepted are the connection's further streams and
+// lanes handed to l. A connection whose first stream
 // is not accepted is closed once the decision has been acted on (on
 // VerdictFallback, once zmux.ListenerConfig.Fallback returned; it receives
 // that stream with its bytes replayed, and TakeoverConn gives its
 // connection, which stays open when the host detached the stream).
+//
+// A *quic.Listener returns a connection after its handshake, which proves
+// the client's address. A *quic.EarlyListener returns it after the client's
+// first flight, whose source address can be forged: set
+// quic.Transport.VerifySourceAddress so that connections prove their address
+// first once they arrive at an unusual rate.
+//
 // Run Serve once per listener. It returns when ln or l closes or ctx ends.
 // Leaving Serve closes accepted connections still waiting
 // for first-stream handoff. Handed-off connections and sessions continue.
 func Serve(ctx context.Context, l *zmux.Listener, ln ConnListener) error {
 	if l == nil || ln == nil {
-		return zmux.ErrInvalidConfig
+		return fmt.Errorf("%w: Serve needs a zmux listener and a QUIC listener", zmux.ErrInvalidConfig)
 	}
 	accept, stop := l.Adapter().AcceptContext(ctx)
 	defer stop()
@@ -294,12 +323,37 @@ func ConnectionSampler(qc *quic.Conn) *carrierstats.Sampler {
 	return carrierstats.ForQUIC(qc, func(c *quic.Conn) (sent, lost uint64) {
 		st := c.ConnectionStats()
 		return st.PacketsSent, st.PacketsLost
+	}, func(c *quic.Conn) carrierstats.Route {
+		return carrierstats.RouteOf(c.LocalAddr(), c.RemoteAddr(), c.ConnectionStats().SmoothedRTT)
 	})
 }
 
+// ConnectionError wraps an error of a stream of qc that ended the whole
+// connection in a zmux.CarrierFaultError naming that connection, and returns
+// any other error unchanged. Streams can see the terminal error before the
+// connection context is cancelled.
+func ConnectionError(qc *quic.Conn, err error) error {
+	if err == nil || qc == nil || !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	if hasCause[*quic.ApplicationError](err) || hasCause[*quic.TransportError](err) ||
+		hasCause[*quic.StatelessResetError](err) || hasCause[*quic.IdleTimeoutError](err) ||
+		hasCause[*quic.HandshakeTimeoutError](err) || hasCause[*quic.VersionNegotiationError](err) {
+		id := carrierstats.Cached(ConnectionSampler(qc)).ID
+		return &zmux.CarrierFaultError{Cause: err, CarrierID: zmux.CarrierID(id), Generation: 1}
+	}
+	return err
+}
+
+func hasCause[E error](err error) bool {
+	_, ok := errors.AsType[E](err)
+	return ok
+}
+
 func (q *qStream) Write(p []byte) (int, error) {
-	_, s := q.cur()
-	return q.send.Write(s, p)
+	qc, s := q.cur()
+	n, err := q.send.Write(s, p)
+	return n, ConnectionError(qc, err)
 }
 
 // PreferFlatWrite lets the driver reuse its batch's contiguous buffer.
@@ -435,8 +489,7 @@ type restarted struct{ q *qStream }
 func (r *restarted) CarrierSampler() *carrierstats.Sampler { return r.q.CarrierSampler() }
 
 func (r *restarted) Read(p []byte) (int, error) {
-	_, s := r.q.cur()
-	return s.Read(p)
+	return (*qReader)(r.q).Read(p)
 }
 func (r *restarted) Write(p []byte) (int, error) { return r.q.Write(p) }
 
@@ -454,19 +507,16 @@ type qReader qStream
 
 func (r *qReader) Read(p []byte) (int, error) {
 	q := (*qStream)(r)
+	qc, s := q.cur()
 	if q.in != nil {
 		n, ok, err := q.in.read(p)
 		q.lastEarly = ok
 		if ok || err != nil {
-			return n, err
+			return n, ConnectionError(qc, err)
 		}
 	}
-	_, s := q.cur()
 	n, err := s.Read(p)
-	if err != nil && errors.Is(err, io.EOF) {
-		return n, io.EOF
-	}
-	return n, err
+	return n, ConnectionError(qc, err)
 }
 
 // Close of the receiving half before its end stops it.
@@ -498,7 +548,10 @@ type laneWriter struct {
 	send streamio.Writer
 }
 
-func (l *laneWriter) Write(p []byte) (int, error) { return l.send.Write(l.s, p) }
+func (l *laneWriter) Write(p []byte) (int, error) {
+	n, err := l.send.Write(l.s, p)
+	return n, ConnectionError(l.qc, err)
+}
 
 func (l *laneWriter) PreferFlatWrite() {}
 
@@ -520,7 +573,10 @@ type laneReader struct {
 
 func (l *laneReader) HandshakeComplete() <-chan struct{} { return l.complete }
 func (l *laneReader) HandshakeFailed() <-chan struct{}   { return l.failed }
-func (l *laneReader) Read(p []byte) (int, error)         { return l.s.Read(p) }
+func (l *laneReader) Read(p []byte) (int, error) {
+	n, err := l.s.Read(p)
+	return n, ConnectionError(l.qc, err)
+}
 func (l *laneReader) Close() error {
 	l.once.Do(func() { l.s.CancelRead(carrierFailed) })
 	return nil
@@ -542,10 +598,16 @@ type pooled struct {
 	qc         *quic.Conn
 	socketDone <-chan struct{}
 	rec        streamio.CloseRecord // the close code of the last session it carried
-	mu         sync.Mutex           // held while the first stream is opened
-	presented  bool
-	failed     bool // the credential failed to go out (under mu)
+	mu         sync.Mutex
+	first      *credentialAttempt
 }
+
+type credentialAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+func (pc *pooled) Context() context.Context { return pc.qc.Context() }
 
 // errCredentialFailed reports a connection whose first stream failed to
 // carry the credential: the server rejects every later stream of it.
@@ -557,20 +619,18 @@ func (p *ConnPool) Shutdown() { p.pool.Shutdown() }
 
 // NewConnPool returns a pool that dials addr with tlsConf and qconf (may be
 // nil), within lim. The first stream of each connection starts with
-// cred's prefix (nil: none), as a server admission reads it.
-func NewConnPool(addr string, tlsConf *tls.Config, qconf *quic.Config, cred zmux.CarrierCredential, lim carrier.PoolLimits) *ConnPool {
-	p := &ConnPool{cred: cred}
+// opts.Credential's prefix (nil: none), as a server admission reads it.
+func NewConnPool(addr string, tlsConf *tls.Config, qconf *quic.Config, opts zmux.DialOptions, lim carrier.PoolLimits) *ConnPool {
+	p := &ConnPool{cred: opts.Credential}
 	p.pool = carrier.ConnPool[*pooled]{PoolLimits: lim, Close: closePooled,
 		Traffic: func(pc *pooled) (uint64, uint64) { return ConnectionTraffic(pc.qc) },
 		Dial: func(ctx context.Context) (*pooled, error) {
-			qc, socketDone, err := dialAddr(ctx, addr, tlsConf, QUICConfig(qconf), false)
+			qc, socketDone, err := dialAddr(ctx, addr, tlsConf, QUICConfig(qconf), false, opts.Dialer)
 			if err != nil {
 				return nil, err
 			}
 			clientLanes(qc)
-			pc := &pooled{qc: qc, socketDone: socketDone}
-			context.AfterFunc(qc.Context(), func() { p.pool.RetireConn(pc) })
-			return pc, nil
+			return &pooled{qc: qc, socketDone: socketDone}, nil
 		}}
 	return p
 }
@@ -615,6 +675,9 @@ func (p *ConnPool) lease(ctx context.Context) (*carrier.Lease[*pooled], zmux.Pip
 		if err == nil {
 			return l, pio, nil
 		}
+		if l.Conn.Context().Err() != nil {
+			l.Retire()
+		}
 		l.Release()
 		if !errors.Is(err, errCredentialFailed) {
 			return nil, zmux.PipeIO{}, err
@@ -622,35 +685,55 @@ func (p *ConnPool) lease(ctx context.Context) (*carrier.Lease[*pooled], zmux.Pip
 	}
 }
 
-// open opens a stream of pc. The first one (the lowest stream ID) starts
-// with the credential's prefix; streams are opened one at a time. When
-// the credential fails to go out, the connection is retired under pc.mu,
-// so the calls waiting for it fail with errCredentialFailed and no later
-// stream goes on it.
+// Only the lowest stream carries the credential. An open that never
+// obtained a stream leaves that job to the next caller.
 func (p *ConnPool) open(ctx context.Context, pc *pooled) (zmux.PipeIO, error) {
 	qc := pc.qc
 	if p.cred == nil {
 		return openPipe(ctx, &qc)
 	}
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
-	if pc.failed {
-		return zmux.PipeIO{}, errCredentialFailed
+	for {
+		pc.mu.Lock()
+		a := pc.first
+		if a == nil {
+			a = &credentialAttempt{done: make(chan struct{})}
+			pc.first = a
+			pc.mu.Unlock()
+			return p.openFirst(ctx, pc, a)
+		}
+		pc.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return zmux.PipeIO{}, ctx.Err()
+		case <-pc.Context().Done():
+			return zmux.PipeIO{}, context.Cause(pc.Context())
+		case <-a.done:
+			if a.err == nil {
+				return openPipe(ctx, &qc)
+			}
+			if errors.Is(a.err, errCredentialFailed) {
+				return zmux.PipeIO{}, a.err
+			}
+		}
 	}
-	if pc.presented {
-		return openPipe(ctx, &qc)
-	}
+}
+
+func (p *ConnPool) openFirst(ctx context.Context, pc *pooled, a *credentialAttempt) (zmux.PipeIO, error) {
+	defer close(a.done)
+	qc := pc.qc
 	pio, err := openPipe(ctx, &qc)
 	if err != nil {
-		return pio, err // nothing went out: the next first stream presents
+		pc.mu.Lock()
+		pc.first = nil
+		pc.mu.Unlock()
+		a.err = err
+		return pio, err
 	}
-	if err := zmux.PresentPipe(ctx, pio, p.cred); err != nil {
-		pio.W.(*qStream).Abort(err)
-		pc.failed = true
+	if err := present(ctx, pio, p.cred); err != nil {
+		a.err = errCredentialFailed
 		p.pool.RetireConn(pc)
 		return zmux.PipeIO{}, err
 	}
-	pc.presented = true
 	return pio, nil
 }
 
@@ -669,10 +752,10 @@ func (r *qReader) SetReadDeadline(t time.Time) error {
 // connection (dialed as NewConnPool does, without 0-RTT), which starts with
 // the request credential and is closed once the pipe has ended, with
 // the session's code.
-func Candidate(addr string, tlsConf *tls.Config, qconf *quic.Config) zmux.Candidate {
+func Candidate(addr string, tlsConf *tls.Config, qconf *quic.Config, dialer *net.Dialer) zmux.Candidate {
 	return zmux.Candidate{Kind: zmux.CarrierQUIC, CanStart: true, Layout: []zmux.AttachmentSpec{{Directions: zmux.Both}},
 		Opener: func(ctx context.Context, req zmux.OpenRequest) ([]zmux.PipeIO, error) {
-			p := NewConnPool(addr, tlsConf, qconf, req.Credential, carrier.PoolLimits{MaxPipesPerConnectionLifetime: 1})
+			p := NewConnPool(addr, tlsConf, qconf, zmux.DialOptions{Credential: req.Credential, Dialer: dialer}, carrier.PoolLimits{MaxPipesPerConnectionLifetime: 1})
 			pipe, err := p.OpenPipe(ctx)
 			return []zmux.PipeIO{pipe}, err
 		}}

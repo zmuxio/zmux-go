@@ -80,6 +80,7 @@ type Conn struct {
 	control           *SessionControl
 	directionLog      *directionObservationLog
 	pipes             pipeDrivers
+	snapshotWork      *snapshotWork // nil before the first Snapshot
 	done              <-chan struct{}
 	cancel            context.CancelCauseFunc
 	// exp is the late exporter of PipeAuth.Exporter, nil without it.
@@ -113,6 +114,7 @@ type Conn struct {
 
 	streamTimers core.DeadlineQueue[*handle]
 	writerIdle   core.DeadlineQueue[*laneWriter]
+	sampling     core.DeadlineQueue[*pipeDrv] // of carriers (sampleTurn)
 	// Wait only while a receive grant is short of backing (session lock).
 	receiveWait *receiveWatch
 	// The Locators lst knows the session by (at most two), under the session registry membership shard.
@@ -155,7 +157,8 @@ type Conn struct {
 	// closeCode and closeMsg are the first Close's, which an Abort during
 	// its flush sends instead of its own (the first call decides).
 	closeCode ApplicationErrorCode
-	chInMax   int // capacity of the datagram receive queue
+	chInMax   int    // optional count and
+	chInBytes uint64 // bytes of the channel hand-off
 	// doneOnce publishes the session's end.
 	doneOnce   sync.Once
 	unregister sync.Once
@@ -319,7 +322,7 @@ func (c *Conn) finishDrive(held *bool) {
 	}
 	closed := c.s.State() == core.StateClosed && !c.closing
 	if c.s.State() != core.StateClosed {
-		c.rearmLocked(c.writerIdle.Next())
+		c.rearmLocked(c.driverDeadlineLocked())
 	}
 	var timers [2]timeshim.Timer
 	if closed {
@@ -458,15 +461,15 @@ func (c *Conn) recordEndLocked() [2]timeshim.Timer {
 	}
 	c.events.freeze()
 	c.hk.trace(traceItem{closed: true, err: c.err})
-	c.endFirstRTTLocked()
 	for _, pd := range c.pipes.all {
 		if o := pd.end.join; o != nil && !o.settled {
 			o.publishLocked(c.err)
 		}
-		pd.end.end()
+		pd.endLocked(c.errLocked())
 	}
 	c.closing = true
 	c.streamTimers.Clear()
+	c.sampling.Clear()
 	c.timerVersion.Add(1)
 	c.timerAt = core.Never
 	timers := [2]timeshim.Timer{c.timer, c.firstTimer}
@@ -573,6 +576,11 @@ func (c *Conn) endDrive(p any) error {
 // code is contained (logged), so that the drive can finish.
 func (c *Conn) doActionContained(pa pendingAct) {
 	safeLog(c.cfg.Logger, "carrier", func() { c.doAction(pa) })
+}
+
+// driverDeadlineLocked is the next deadline of the driver's own.
+func (c *Conn) driverDeadlineLocked() core.Time {
+	return min(c.writerIdle.Next(), c.sampling.Next())
 }
 
 func (c *Conn) rearmLocked(idleAt core.Time) {
@@ -783,7 +791,7 @@ func (c *Conn) deferVerdictsLocked(checkSockets bool) bool {
 	if checkSockets {
 		var readers []*pipeDrv
 		for _, pd := range c.pipes.all {
-			if pd.dead || pd.retiring || pd.end.retired || !pd.reading.Load() {
+			if pd.dead || pd.retiring || pd.end.terminal || !pd.reading.Load() {
 				continue
 			}
 			if pd.wire == nil {
@@ -879,11 +887,11 @@ func (c *Conn) onTimer() {
 			c.sweepAt = 0 // the orphans are released in unlock; rearm moves it
 		}
 		c.expireWritersLocked(now)
-		if !sweep && now < min(c.coreTimerAt, c.streamTimers.Next()) {
+		if !c.sampleCarriersLocked(now) && !sweep && now < min(c.coreTimerAt, c.streamTimers.Next()) {
 			// Expiring a parked writer changes only driver state. Reuse the
 			// core deadline, which every session mutation republishes under
 			// this lock, and leave protocol timer work to that deadline.
-			c.rearmDriverLocked(c.writerIdle.Next())
+			c.rearmDriverLocked(c.driverDeadlineLocked())
 			if c.timerAt == core.Never {
 				// The last parked writer expired and there is no other
 				// timer work. Keep reusing the timer during active bursts.
@@ -1239,7 +1247,7 @@ func (c *Conn) bindBoot(p PipeIO) (preparedPipe, error) {
 	if protocols := p.protocols(); protocols.protocol != "" || protocols.writeTLS != nil || protocols.readTLS != nil {
 		c.bootProtocols = &protocols
 	}
-	a, err := c.preparePipe(0, p, p, singleLowWater)
+	a, err := c.preparePipe(0, p, p, c.s.InitialLowWater())
 	if err != nil {
 		return a, err
 	}
@@ -1338,7 +1346,20 @@ func (e *lateExporter) value() ([]byte, error) {
 
 // DialOptions controls carrier preparation before ownership passes to the caller.
 type DialOptions struct {
+	// Dialer opens each network connection. Nil uses a zero net.Dialer.
+	// Its timeout covers the network dial. Use ctx to bound the entire setup.
+	// QUIC uses only Resolver,
+	// LocalAddr (*net.UDPAddr), ControlContext or Control before bind,
+	// and Timeout and Deadline across resolution and all handshake attempts.
+	Dialer     *net.Dialer
 	Credential CarrierCredential
+}
+
+func (o DialOptions) dialer() *net.Dialer {
+	if o.Dialer != nil {
+		return o.Dialer
+	}
+	return &net.Dialer{}
 }
 
 func carrierIOError(err error) error {
@@ -1350,7 +1371,7 @@ func carrierIOError(err error) error {
 
 // Dial opens a network carrier. Pass the result to Start or AddPipe.
 func Dial(ctx context.Context, network, addr string, opts DialOptions) (PipeIO, error) {
-	nc, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	nc, err := opts.dialer().DialContext(ctx, network, addr)
 	if err != nil {
 		return PipeIO{}, carrierIOError(err)
 	}
@@ -1359,7 +1380,7 @@ func Dial(ctx context.Context, network, addr string, opts DialOptions) (PipeIO, 
 
 // DialTLS completes TLS and presents the credential on the negotiated connection.
 func DialTLS(ctx context.Context, network, addr string, tlsConf *tls.Config, opts DialOptions) (PipeIO, error) {
-	raw, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	raw, err := opts.dialer().DialContext(ctx, network, addr)
 	if err != nil {
 		return PipeIO{}, carrierIOError(err)
 	}
@@ -1395,7 +1416,8 @@ func newConn(cfg *Config, cc core.Config, clk clock) *Conn {
 		cc.ShapeFactory = c.coreFactory(cfg.Shaping.Shaper.Factory)
 	}
 	c.s = core.New(cc, c.clk.now())
-	c.chInMax = c.s.Config().DgramRecvQ
+	c.s.SetRetireObserver(c.keepFinalLocked)
+	c.chInMax, c.chInBytes = cc.DgramRecvQ, cc.DgramRecvSize
 	c.hk = newHooks(c, nil)
 	if cfg.Hooks.Tracer != nil {
 		c.events.fresh = []Event{}
@@ -1479,8 +1501,8 @@ const (
 	closeFlushLimit = closeLimit * 9 / 10
 )
 
-// Close is CloseWithError(0, ""): the graceful close without error. It
-// always returns nil, and makes Conn an io.Closer.
+// Close is CloseWithError(0, ""): the graceful close without error. Like
+// it, Close returns a DrainError when written data was not sent in time.
 func (c *Conn) Close() error {
 	return c.closeSession(0, "")
 }
@@ -1509,8 +1531,12 @@ func (c *Conn) Close() error {
 // returns no later than the first and sends nothing more, except that an
 // Abort while CloseWithError is still flushing discards what remains
 // unsent and ends the flush at once, still with the close's code and
-// reason. Either returns at once on an ended session. CloseWithError
-// always returns nil.
+// reason. Either returns at once on an ended session.
+//
+// When the close discarded data the streams had written, or the end of a
+// stream closed for writing, CloseWithError returns a *DrainError, which
+// counts the bytes and matches ErrDrainIncomplete; a later call returns the
+// same. Shutdown waits for as long as its context allows.
 func (c *Conn) CloseWithError(code ApplicationErrorCode, reason string) error {
 	return c.closeSession(code, reason)
 }
@@ -1541,14 +1567,24 @@ func (c *Conn) closeSession(code ApplicationErrorCode, reason string) error {
 			case <-c.done:
 			}
 		}
-		return nil
+		return c.discarded()
 	}
 	defer func() {
 		c.locked(func() { c.closeSig = nil })
 		close(c.ending)
 	}()
 	c.closeFlush(sig, code, reason)
-	return nil
+	return c.discarded()
+}
+
+// discarded is the error of a close that lost output; nil when it lost none.
+func (c *Conn) discarded() error {
+	return lockedError(c, func() error {
+		if unsent, lost := c.s.Discarded(); lost {
+			return &DrainError{UnsentBytes: unsent}
+		}
+		return nil
+	})
 }
 
 // closeFlush is CloseWithError after its start: the flush, CONNECTION_CLOSE
@@ -1634,7 +1670,6 @@ func (c *Conn) cancelSetup() { c.locked(c.cancelSetupLocked) }
 func (c *Conn) cancelSetupLocked() {
 	c.s.SetNow(c.clk.now())
 	c.s.CancelSetup()
-	c.endFirstRTTLocked()
 }
 
 func (c *Conn) detachSetupLocked() {
@@ -1667,7 +1702,6 @@ func (c *Conn) Abort(code ApplicationErrorCode, reason string) {
 		c.aborted = true
 		c.s.SetNow(c.clk.now())
 		c.s.Close(uint64(code), []byte(reason))
-		c.endFirstRTTLocked()
 	})
 }
 
@@ -1675,8 +1709,8 @@ func (c *Conn) Abort(code ApplicationErrorCode, reason string) {
 // it, so that the peer opens no new stream, waits until the open streams
 // have ended, then closes with code and msg. When ctx ends first
 // it falls back to the graceful close of Close, with code and msg, and
-// returns ctx's error: streams were still open and their output may be
-// lost. Check for context.DeadlineExceeded or context.Canceled there.
+// returns ctx's error, joined with a DrainError when written data was
+// discarded. Check for context.DeadlineExceeded or context.Canceled there.
 // A peer close with code zero also succeeds when all
 // local sends and finishes reached the carrier. A peer error or session
 // failure is preserved. Abandoned or unconfirmed output additionally
@@ -1700,7 +1734,8 @@ func (c *Conn) Shutdown(ctx context.Context, code ApplicationErrorCode, msg stri
 		}
 		return lockedError(c, func() error {
 			if c.s.DrainOutcome() != core.DrainHandedOff {
-				return errors.Join(ErrDrainIncomplete, c.err, c.s.DrainCause())
+				unsent, _ := c.s.Discarded()
+				return errors.Join(&DrainError{UnsentBytes: unsent}, c.err, c.s.DrainCause())
 			}
 			if c.s.CleanClose() {
 				return nil
@@ -1708,7 +1743,9 @@ func (c *Conn) Shutdown(ctx context.Context, code ApplicationErrorCode, msg stri
 			return c.err
 		})
 	case <-ctx.Done():
-		_ = c.closeSession(code, msg)
+		if err := c.closeSession(code, msg); err != nil {
+			return errors.Join(ctx.Err(), err)
+		}
 		return ctx.Err()
 	}
 }
@@ -1780,31 +1817,32 @@ func (view Observation) Ping(ctx context.Context) (time.Duration, error) {
 	if !c.ok() {
 		return 0, net.ErrClosed
 	}
+	return c.awaitPing(ctx, nil, c.s.Ping, c.s.PingDone, c.s.CancelPingWait)
+}
+
+// awaitPing waits for a ping of the core: of the session, or of a pipe, which
+// can end first. The functions run under the session lock.
+func (c *Conn) awaitPing(ctx context.Context, ended <-chan struct{}, ask func(*core.Signal) (uint64, error),
+	answer func(ticket uint64) (bool, core.Duration, error), cancel func(*core.Signal),
+) (time.Duration, error) {
 	sig := core.NewSignal()
-	var ticket uint64
-	var err error
-	c.locked(func() {
-		c.s.SetNow(c.clk.now())
-		ticket, err = c.s.Ping(sig)
-	})
+	ticket, err := c.askPing(sig, ask)
 	if err != nil {
-		return 0, apiErr(err)
+		return 0, err
 	}
-	defer func() {
-		c.locked(func() {
-			c.s.CancelPingWait(sig)
-		})
-	}()
+	defer c.locked(func() { cancel(sig) })
+	gone := false
 	for {
 		var done bool
 		var rtt core.Duration
-		var err error
 		c.locked(func() {
-			done, rtt, err = c.s.PingDone(ticket)
+			done, rtt, err = answer(ticket)
 			if !done && err == nil {
-				c.s.CancelPingWait(sig)
+				cancel(sig)
 				sig.Drain()
-				_, err = c.s.Ping(sig)
+				if _, err = ask(sig); err == nil && gone {
+					err = ErrPipeGone
+				}
 			}
 		})
 		if done {
@@ -1817,9 +1855,19 @@ func (view Observation) Ping(ctx context.Context) (time.Duration, error) {
 		case <-sig.C:
 		case <-ctx.Done():
 			return 0, ctx.Err()
+		case <-ended:
+			gone = true
 		case <-c.done:
 		}
 	}
+}
+
+func (c *Conn) askPing(sig *core.Signal, ask func(*core.Signal) (uint64, error)) (ticket uint64, err error) {
+	c.locked(func() {
+		c.s.SetNow(c.clk.now())
+		ticket, err = ask(sig)
+	})
+	return ticket, apiErr(err)
 }
 
 // QMuxVersion is the QMux version zmux implements, the one SessionInfo
@@ -1851,6 +1899,9 @@ type SessionInfo struct {
 	// ends' max_idle_timeout, this end's own before the peer's is known,
 	// 0 when neither end has one.
 	IdleTimeout time.Duration
+	// KeepAlivePeriod is the keep-alive period in force, 0 when off:
+	// Liveness.KeepAlivePeriod, but at most half of IdleTimeout.
+	KeepAlivePeriod time.Duration
 	// Suspended: the session has no pipe and waits for one (resume).
 	Suspended          bool
 	Multipath          bool
@@ -1957,7 +2008,7 @@ func (c *Conn) Info() SessionInfo {
 	if boot := c.bootProtocols; boot != nil {
 		if ts, ok := boot.tlsState(); ok {
 			st.TLS = &ts
-			if k := boot.kind; k == 0 || k == CarrierRaw || k == CarrierQUIC {
+			if k := boot.kind; k == 0 || k == CarrierByteStream || k == CarrierQUIC {
 				// Over HTTP the ALPN names the HTTP version.
 				st.ApplicationProtocol = ts.NegotiatedProtocol
 			}
@@ -1969,6 +2020,7 @@ func (c *Conn) Info() SessionInfo {
 	return lockedValue(c, func() SessionInfo {
 		st.Established = c.s.Established()
 		st.IdleTimeout = time.Duration(c.s.IdleTimeout())
+		st.KeepAlivePeriod = time.Duration(c.s.KeepAlive())
 		role := c.s.Config().Role
 		if st.Established {
 			role, _ = c.s.Role()
@@ -2005,170 +2057,6 @@ func (c *Conn) Info() SessionInfo {
 			st.PeerGoAway = &GoAway{MaxBidi: g.MaxBidi, MaxUni: g.MaxUni, ErrorCode: ApplicationErrorCode(g.Code)}
 		}
 		return st
-	})
-}
-
-// SessionStats is a snapshot of a session's statistics.
-// Each field holds a value it had during the call; relations between
-// counts (a subset, a sum) hold for their final values, not in every
-// snapshot. Counts only increase, from 0 when the session was made;
-// the fields marked gauge are current values. A duration or RTT that is
-// absent (before the first sample) is 0.
-type SessionStats struct {
-	// DrainOutcome records the final local handoff verdict.
-	DrainOutcome                                     DrainOutcome
-	Memory                                           SessionMemory
-	PacketResourceRefusals, DatagramsDroppedResource uint64
-
-	// BytesSent and BytesReceived count every byte of the records passed
-	// to and received from the carriers (framing, frames of every kind,
-	// copies and acknowledgements included), not what a carrier adds.
-	BytesSent, BytesReceived     uint64
-	RecordsSent, RecordsReceived uint64
-
-	// The application bytes: stream payload the application
-	// wrote and read, and datagram payload handed to a carrier and
-	// returned to the application.
-	BytesWritten, BytesRead                  uint64
-	DatagramBytesSent, DatagramBytesReceived uint64
-
-	// StreamsOpenedLocal counts a local stream when its first frame is
-	// emitted or it is pinned, StreamsOpenedRemote a peer stream when it is
-	// first seen.
-	StreamsOpenedLocal, StreamsOpenedRemote uint64
-	StreamsActive                           uint64 // gauge: streams the session holds
-	StreamCreditWaits                       uint64 // opens that waited for stream-count credit
-
-	// DatagramsSent counts session and stream datagrams handed to a
-	// carrier, DatagramsReceived those received and queued for the
-	// application; the Channel counts are those of them on a carrier
-	// datagram channel (adapter.DatagramChannel).
-	DatagramsSent, DatagramsReceived               uint64
-	DatagramsSentChannel, DatagramsReceivedChannel uint64
-	// DatagramsDroppedSend counts every datagram dropped on the send side,
-	// DatagramSendDrops those of them by reason; DatagramsDroppedRecv
-	// received ones dropped (a full queue, an unknown or closed stream, the
-	// byte limit), DatagramsDroppedLimit received ones the receive limiter
-	// dropped.
-	DatagramsDroppedSend, DatagramsDroppedRecv, DatagramsDroppedLimit uint64
-	DatagramSendDrops, DatagramReceiveDrops                           DatagramDrops
-	DatagramDuplicatesDropped, DatagramStaleDropped                   uint64
-	DatagramCopiesSent, DatagramCopyBytes                             uint64
-	// DatagramCopyBudgetDropped, DatagramCopyPathDropped and
-	// DatagramCopyIndependenceDropped count requested extra copies not
-	// dispatched, one each, by the first reason: the copy budget or
-	// Datagram.SendBytes; no eligible pipe (size, deadline, writability);
-	// no pipe independent of the original's (fate evidence).
-	DatagramCopyBudgetDropped, DatagramCopyPathDropped uint64
-	DatagramCopyIndependenceDropped                    uint64
-	// CapsulesSent counts the PacketStream capsules committed to their
-	// streams, CapsuleBytesSent their payload bytes, CapsulesDroppedSend
-	// those dropped before, by reason. A capsule drop is never in
-	// DatagramsDroppedSend.
-	CapsulesSent, CapsuleBytesSent uint64
-	CapsulesDroppedSend            CapsuleDrops
-
-	// LogLinesDropped counts the warnings not delivered to Config.Hooks.Logger
-	// because the session's queue of 256 lines was full (the Logger blocked
-	// or slow); it is not configurable.
-	LogLinesDropped uint64
-
-	NoEffectBudget uint64 // gauge: tokens of the no-effect budget
-
-	// The RTT of pipe 0 outside multipath, of the primary pipe in a
-	// multipath session; MeanDeviation is 0 where the source measures no
-	// variation.
-	SmoothedRTT, MinRTT, LatestRTT, MeanDeviation time.Duration
-	HasRTT                                        bool // the protocol completed an RTT measurement on that pipe
-	// Carrier is the selected bootstrap carrier kind, the
-	// latest after a switch; 0 for a session not dialed in a mode. The
-	// chosen candidate's Variant is its pipe's PipeStats.Variant.
-	Carrier CarrierKind
-
-	// BytesReinjected counts stream bytes sent again after a pipe failed
-	// or became suspect, or opportunistically; BytesOpportunistic those
-	// of them sent opportunistically.
-	BytesReinjected, BytesOpportunistic uint64
-	Penalties                           uint64 // pipes penalized for slowing down
-	Reinjections                        uint64 // reinjection episodes
-	BytesRedundant                      uint64 // stream bytes sent as redundant copies
-	BytesDuplicateReceived              uint64 // stream bytes received again (multipath)
-	// Stream gap counters and total completed wait, enabled by Tracer.StreamEvents.
-	StreamGapsStarted, StreamGapsFilled uint64
-	StreamGapWait                       time.Duration
-
-	SendBuffered uint64 // gauge: written stream bytes not yet sent
-	RecvBuffered uint64 // gauge: received stream bytes not yet read
-	Retained     uint64 // gauge: sent stream bytes not yet acknowledged (multipath)
-
-	PipesActive      uint64 // gauge: ACTIVE outbound pipes
-	PipesAdded       uint64 // attachments, the bootstrap pair included
-	PipeFailures     uint64
-	JoinAuthFailures uint64 // Hellos that did not verify
-	JoinReplays      uint64 // joins closed as replays or too late
-	// HeldArrivals counts frames other than PIPE_PING, PIPE_ACK, PADDING,
-	// CONNECTION_CLOSE and the attachment's own PIPE_STATUS and
-	// PIPE_ABANDON that arrived on a held attachment (sent before the hold
-	// took effect at the peer): diagnostic only, they are processed.
-	HeldArrivals uint64
-	// QualityDeliveryDiscarded counts PIPE_QUALITY entries beyond the cumulative
-	// delivery bound and frames ignored for a forbidden position.
-	QualityDeliveryDiscarded uint64
-	// JoinPending counts peer joins held for the join keys (not join auth failures).
-	JoinPending uint64
-	// JoinFailures is a gauge of own consecutive failed joins, reset by a Proven join.
-	JoinFailures uint64
-	// JoinBatchDropped counts first batch frames dropped without closing the session.
-	JoinBatchDropped uint64
-	JoinRefusals     uint64 // own joins refused with ZMUX_PIPE_RESOURCE_LIMIT, or answered with ZMUX_RESUME_FAILED
-	Suspensions      uint64
-	SuspendedTime    time.Duration // the current suspension included
-
-	SchedulerAnswers   uint64 // custom scheduler answers that named a pipe and were applied; Wait is not counted
-	SchedulerFallbacks uint64 // answers replaced by the affinity choice
-	// FirstFlightTimeouts is 1 when EarlyData.HoldFirstFlight was released
-	// by Config.Timeouts.HandshakeTimeout rather than ReleaseFirstFlight.
-	FirstFlightTimeouts uint64
-}
-
-// Stats returns a snapshot of the session's statistics.
-func (c *Conn) Stats() SessionStats {
-	if !c.ok() {
-		return SessionStats{}
-	}
-	return lockedValue(c, func() SessionStats {
-		c.s.SetNow(c.clk.now()) // SuspendedTime is current
-		s, g := c.s.SessionStats(), c.s.Gauges()
-		return SessionStats{DrainOutcome: DrainOutcome(c.s.DrainOutcome()), Carrier: c.carrier,
-			Memory: SessionMemory(c.s.Memory()), PacketResourceRefusals: s.PacketResourceRefusals, DatagramsDroppedResource: s.DatagramsDroppedResource,
-			BytesSent: s.BytesSent, BytesReceived: s.BytesReceived, RecordsSent: s.RecordsSent,
-			QualityDeliveryDiscarded: s.QualityDeliveryDiscarded,
-			RecordsReceived:          s.RecordsReceived, BytesWritten: s.AppBytesWritten, BytesRead: s.AppBytesRead,
-			DatagramBytesSent: s.DatagramBytesSent, DatagramBytesReceived: s.DatagramBytesReceived,
-			StreamsOpenedLocal: s.StreamsOpenedLocal, StreamsOpenedRemote: s.StreamsOpenedRemote,
-			StreamsActive: g.StreamsActive, StreamCreditWaits: s.StreamCreditWaits,
-			DatagramsSent: s.DatagramsSent, DatagramsReceived: s.DatagramsReceived,
-			DatagramsSentChannel: s.DatagramsSentChannel, DatagramsReceivedChannel: s.DatagramsReceivedChannel,
-			DatagramsDroppedSend: s.DatagramsDroppedSend, DatagramsDroppedRecv: s.DatagramsDroppedRecv,
-			DatagramDuplicatesDropped: s.DatagramDuplicatesDropped, DatagramStaleDropped: s.DatagramStaleDropped,
-			DatagramSendDrops: DatagramDrops(s.DatagramSendDrops), DatagramReceiveDrops: DatagramDrops(s.DatagramReceiveDrops),
-			DatagramCopiesSent: s.DatagramCopiesSent, DatagramCopyBytes: s.DatagramCopyBytes,
-			DatagramCopyBudgetDropped: s.DatagramCopyBudgetDropped, DatagramCopyPathDropped: s.DatagramCopyPathDropped,
-			DatagramCopyIndependenceDropped: s.DatagramCopyIndependenceDropped,
-			DatagramsDroppedLimit:           s.DatagramsDroppedLimit, NoEffectBudget: c.s.BudgetTokens(),
-			CapsulesSent: s.CapsulesSent, CapsuleBytesSent: s.CapsuleBytesSent, CapsulesDroppedSend: CapsuleDrops(s.CapsulesDroppedSend),
-			SmoothedRTT: time.Duration(g.SmoothedRTT), MinRTT: time.Duration(g.MinRTT),
-			LatestRTT: time.Duration(g.LatestRTT), MeanDeviation: time.Duration(g.MeanDeviation), HasRTT: g.HasRTT,
-			BytesReinjected: s.BytesReinjected, BytesOpportunistic: s.BytesOpportunistic, Penalties: s.Penalties,
-			Reinjections: s.Reinjections, BytesRedundant: s.BytesRedundant, BytesDuplicateReceived: s.BytesDuplicateReceived,
-			StreamGapsStarted: s.StreamGapsStarted, StreamGapsFilled: s.StreamGapsFilled,
-			StreamGapWait: time.Duration(s.StreamGapWait),
-			SendBuffered:  g.SendBuffered, RecvBuffered: g.RecvBuffered, Retained: g.Retained,
-			PipesActive: g.PipesActive, PipesAdded: s.PipesAdded, PipeFailures: s.PipeFailures,
-			JoinAuthFailures: s.JoinAuthFailures, JoinReplays: s.JoinReplays, HeldArrivals: s.HeldArrivals, JoinPending: s.JoinPending, JoinFailures: c.s.JoinFailures(), JoinBatchDropped: s.JoinBatchDropped, JoinRefusals: s.JoinRefusals,
-			Suspensions: s.Suspensions, SuspendedTime: time.Duration(s.SuspendedTime),
-			SchedulerAnswers: s.SchedulerAnswers, SchedulerFallbacks: s.SchedulerFallbacks,
-			FirstFlightTimeouts: c.firstTimeouts, LogLinesDropped: c.hk.logLinesDropped()}
 	})
 }
 

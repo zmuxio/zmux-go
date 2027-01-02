@@ -43,8 +43,7 @@ type ListenerConfig struct {
 	// secure-carrier server configuration, is validated by NewListener. Split carriers are wrapped once, after pairing,
 	// as one p.
 	//
-	// While it runs the carrier holds its slots (MaxPending,
-	// MaxPendingPerSource). An ordinary transform shares the
+	// While it runs the carrier holds its slot (MaxPending). An ordinary transform shares the
 	// FirstRecordTimeout of the first record. A handshake phase is bounded
 	// by HandshakeTimeout from carrier arrival instead: a transform's own
 	// handshake from SetupControl.BeginHandshake until it returns, and the handshake the listener runs on a
@@ -99,8 +98,7 @@ type ListenerConfig struct {
 	// an Establish refused before authentication (an unknown Handle, a
 	// wrong pre-shared key, a Profile or mode not accepted) stalls.
 	// All other refusals default to closing the carrier. A stalled
-	// carrier gets no byte and holds a stall slot of its source; when the
-	// source's slots are full it is closed at once, whatever the reason. A
+	// carrier gets no byte and keeps its slot until a new carrier needs it. A
 	// stalled join ends at Config's join timeout counted from the
 	// rejection, whether or not it named a session; a stalled Establish at
 	// Config's handshake timeout, at most the listener's stall bound
@@ -122,7 +120,7 @@ type ListenerConfig struct {
 	// whatever entry point took it (Serve, HandlePipe, the HTTP, exchange
 	// and upgrade handlers, the QUIC and WebTransport adapters), before
 	// anything is written on it. The order is the same on every entry:
-	// the carrier takes a slot of its source (MaxPendingPerSource), its
+	// the carrier takes a slot (MaxPending), its
 	// outer handshake completes (TLS, an HTTP upgrade, QUIC; bounded by
 	// HandshakeTimeout), the admission reads its prefix and
 	// decides (Admission.PeekTimeout), WrapPipe runs, and the carrier is
@@ -290,11 +288,11 @@ func (c *ListenerConfig) resolve(cc *core.Config) (ListenerConfig, error) {
 		r = *c
 	}
 	if len(r.InstanceID) > MaxInstanceIDLen {
-		return r, configRange("ListenerConfig.InstanceID length", len(r.InstanceID), 0, MaxInstanceIDLen)
+		return r, configRange("ListenerConfig.InstanceID length", len(r.InstanceID), MaxInstanceIDLen)
 	}
 	// A queue of Backlog pointers must have a representable byte size.
 	if r.Backlog < 0 || r.Backlog > math.MaxInt/(strconv.IntSize/8) {
-		return r, configRange("ListenerConfig.Backlog", r.Backlog, 0, math.MaxInt/(strconv.IntSize/8))
+		return r, configRange("ListenerConfig.Backlog", r.Backlog, math.MaxInt/(strconv.IntSize/8))
 	}
 	var err error
 	if r.Limits, err = r.Limits.resolve(); err != nil {
@@ -382,8 +380,7 @@ type PipeHint struct {
 	// Pair is the Zmux-Pipe-Pair header: the pairing token of split
 	// carriers; Uplink says which half this carrier is.
 	// A half waits for its partner within the handshake timeout, holding
-	// its slots (ListenerConfig.Limits.MaxPending, MaxPendingPerSource) until the
-	// pair is complete.
+	// its slot (ListenerConfig.Limits.MaxPending) until the pair is complete.
 	Pair   string
 	Uplink bool
 	// Setup is the listener's control of this carrier's setup, for a
@@ -533,7 +530,7 @@ type ListenerStats struct {
 	// verdicts count in Admission.
 	Rejected uint64
 	// Refused counts inputs refused at a limit: of the listener
-	// (MaxPending and MaxPendingPerSource, the memory budget), of the session (a join
+	// (MaxPending, the memory budget), of the session (a join
 	// refused with ZMUX_PIPE_RESOURCE_LIMIT, and an Unconfirmed carrier
 	// closed to make room for a newer join, which counts here and in
 	// Joins only if it was Confirmed), new sessions during
@@ -591,7 +588,7 @@ func (l *Listener) Stats() ListenerStats {
 
 // VariantStats returns the admission outcomes by Decision.Variant, a copy
 // sorted by Name. Their sums are AdmissionStats.Accepted,
-// Fallback, Takeover, Stalled + StallOverflow and Closed + TooLarge, respectively.
+// Fallback, Takeover, Stalled and Closed + TooLarge, respectively.
 // Takeover is recorded as the carrier enters the host callback. A nil l returns nil.
 func (l *Listener) VariantStats() []VariantStat {
 	if !l.ok() {
@@ -981,8 +978,9 @@ var errSessionSelection = errors.New("zmux: SessionConfig")
 // errRefused and errTimedOut are the rejections that ListenerStats counts
 // as refused and timed out.
 var (
-	errRefused  = fmt.Errorf("zmux: carrier refused: %w", errRejected)
-	errTimedOut = fmt.Errorf("zmux: first record timeout: %w", errRejected)
+	errRefused   = fmt.Errorf("zmux: carrier refused: %w", errRejected)
+	errDisplaced = fmt.Errorf("%w: displaced at the pending limit", errRefused)
+	errTimedOut  = fmt.Errorf("zmux: first record timeout: %w", errRejected)
 	// errUnknownSuite is a join whose Suite is outside its session's set.
 	errUnknownSuite = fmt.Errorf("zmux: join suite not usable in the session: %w", errRejected)
 )
@@ -999,10 +997,9 @@ var (
 // error return, and later carrier failures are reported by the session.
 //
 // Classification uses the first record or the hint. The carrier
-// takes a slot of its source first (hint.Source, or the remote address of
-// a half: Arrive) and passes the listener's admission (Arrival.HandlePipe).
-// A carrier that is not yet classified, or that joins a session and is
-// not yet verified, also holds a pending slot (ListenerConfig.Limits.MaxPending).
+// takes a pending slot first (ListenerLimits.MaxPending), counted for
+// hint.Source or the remote address of a half, and passes the listener's
+// admission (Arrival.HandlePipe).
 func (l *Listener) HandlePipe(ctx context.Context, p PipeIO, hint PipeHint) error {
 	p = owned(p)
 	if !l.ok() {
@@ -1312,7 +1309,7 @@ func (l *Listener) wrapPipe(setup context.Context, p PipeIO, hint PipeHint, wait
 // returns an error without deciding its outcome ends here.
 func (l *Listener) handleAdmitted(ctx context.Context, hint PipeHint, wait *attachment) error {
 	wait.ctx = ctx
-	setup, cancel := l.stopContext(ctx)
+	setup, cancel := wait.stopContext(ctx)
 	defer cancel()
 	bp := l.newBootstrap(wait)
 	err := hostCall(l.cfg.Logger, "carrier setup", func() error {
@@ -1323,6 +1320,9 @@ func (l *Listener) handleAdmitted(ctx context.Context, hint PipeHint, wait *atta
 		// A Join or lane that failed leaves its carrier to this close.
 		if wait.rollback() {
 			closePipe(wait.pipe)
+		}
+		if wait.displaced.Err() != nil {
+			err = errDisplaced
 		}
 	}
 	bp.dispose()
@@ -1853,7 +1853,7 @@ func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, 
 		jf = join.Message
 	}
 	reject := func(mode RecordMode, reason string, cause error) error {
-		l.rejectedBy(cause)
+		wait.rejectedBy(cause)
 		l.onReject(p, wait, RejectInfo{Profile: join.ProfileJoin, RecordMode: mode, Reason: reason, Src: hint.Source}, RejectClose)
 		return cause
 	}
@@ -1880,7 +1880,7 @@ func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, 
 	// Nothing of the Join can precede the provisional parameters.
 	if err := wait.joinReason(ctx, deadline, wait.boot.awaitWrite(ctx)); err != nil {
 		closePipe(p)
-		l.rejectedBy(err)
+		wait.rejectedBy(err)
 		return err
 	}
 	if errors.Is(err, join.ErrUnknownSuite) {
@@ -1894,14 +1894,14 @@ func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, 
 	}
 	if err := wait.joinReason(ctx, deadline, nil); err != nil {
 		closePipe(p)
-		l.rejectedBy(err)
+		wait.rejectedBy(err)
 		return err
 	}
 	switch tv.state {
 	case ticketPublished:
 	case ticketRefused:
 		closePipe(p)
-		l.rejectedBy(tv.err)
+		wait.rejectedBy(tv.err)
 		return tv.err
 	default:
 		return reject(RecordMode(h.Mode), "unknown_locator", errRejected)
@@ -1929,7 +1929,7 @@ func (l *Listener) join(ctx context.Context, p PipeIO, b []byte, hint PipeHint, 
 		} else {
 			closePipe(p)
 		}
-		l.rejectedBy(err)
+		wait.rejectedBy(err)
 		return err
 	}
 	l.st.joins.Add(1)
@@ -1976,9 +1976,7 @@ func (l *Listener) onReject(p PipeIO, wait *attachment, info RejectInfo, act Rej
 	}
 }
 
-// stall holds a rejected carrier, silent, in a stall slot of its source:
-// a source whose share of stalled carriers is full has it closed at once,
-// whatever the reason. A rejected join ends at the join timeout of the
+// stall holds a rejected carrier, silent, in its slot. A rejected join ends at the join timeout of the
 // listener's Config, whether or not it named a session, counted from the
 // rejection; a transform's rejection at the handshake timeout, at most the
 // listener's stall bound (Admission.StallMax; without one drawn when the
@@ -2074,7 +2072,7 @@ func (l *Listener) handlePair(ctx context.Context, p PipeIO, hint PipeHint, wait
 	// A half is paired only once its own handshake is complete; until then
 	// it holds no unpaired slot.
 	if wait.clock.current() < clockFirst {
-		setup, cancel := l.stopContext(ctx)
+		setup, cancel := wait.stopContext(ctx)
 		err := l.awaitHandshake(setup, wait, nil)
 		cancel()
 		if err != nil {
@@ -2114,6 +2112,7 @@ func (l *Listener) handlePair(ctx context.Context, p PipeIO, hint PipeHint, wait
 		case <-timer.C:
 		case <-ctx.Done():
 		case <-l.stopCtx.Done():
+		case <-wait.displaced.Done():
 		}
 		if !result.paired && result.err == nil {
 			l.mu.Lock()
@@ -2123,7 +2122,7 @@ func (l *Listener) handlePair(ctx context.Context, p PipeIO, hint PipeHint, wait
 		}
 		if !result.paired {
 			closePipe(p)
-			l.rejectedBy(result.err)
+			wait.rejectedBy(result.err)
 		}
 		return result.err
 	case core.PairDone:

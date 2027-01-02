@@ -30,74 +30,125 @@ func (s *Session) maxAckDelay() Duration {
 // no time of their own beyond the round trip the RTT estimate covers.
 const packetBytes = 1200
 
-// gap is a number of bytes and the time a pipe took to move them.
-type gap struct {
-	bytes uint64
-	time  Duration
+// stallTerm is the rate that judges one stall, read when the stall starts:
+// evidence expires during a stall and nothing renews it.
+type stallTerm struct {
+	start Time
+	epoch uint64
+	rate  float64 // 0: the path has shown none
+	most  bool    // the path serves at most rate, and has proven no less
+	taken bool
 }
 
-// scale is the time n bytes take at the pace of g.
-func (g gap) scale(n uint64) float64 { return float64(n) * float64(g.time) / float64(g.bytes) }
-
-// quicker reports whether g took less time for each byte than h.
-func (g gap) quicker(h gap) bool { return g.scale(h.bytes) < float64(h.time) }
-
-// service is the pace at which a pipe moves its bytes, from the gaps
-// between its acknowledgements.
-type service struct {
-	pace gap // no bytes: nothing shown yet
-	run  gap // the gaps since the pace was last compared, none of them slow
-	slow gap // the last gap if the pace does not explain it
-}
-
-// observe takes one gap of n bytes, which kept the pipe busy for between
-// least and most. One slow gap may be an outage: only a second one in a row
-// slows the pace, to the quicker of the two. The pace gets quicker when at
-// least as many bytes, over one gap or more, surely took less time.
-func (v *service) observe(n uint64, least, most, jitter Duration) {
-	switch {
-	case n <= packetBytes:
-		return
-	case v.pace.bytes == 0:
-		v.pace = gap{n, least}
-	case float64(least) > v.pace.scale(n)+float64(jitter):
-		g := gap{n, least}
-		if v.slow.bytes == 0 {
-			v.slow, v.run = g, gap{}
-			return
-		}
-		if v.slow.quicker(g) {
-			g = v.slow
-		}
-		v.pace, v.run = g, gap{}
-	default:
-		v.run.bytes += n
-		v.run.time += most
-		if v.run.bytes >= v.pace.bytes {
-			if v.run.quicker(v.pace) {
-				v.pace = v.run
-			}
-			v.run = gap{}
-		}
+// shownService is the service p had shown when the stall that began at
+// start was first judged by t: the least it proved last, or else the most.
+func (s *Session) shownService(p *Pipe, t *stallTerm, start Time) stallTerm {
+	x := p.path()
+	if t.taken && t.start == start && t.epoch == x.epoch {
+		return *t
 	}
-	v.slow = gap{}
+	c := x.service(s.now)
+	c.low = x.provenLow(s.now)
+	if u, ok := s.allowance(p); ok && !c.known && p.mp.busy.bytes > packetBytes {
+		c.bound(p.mp.busy.reading(x, u), s.now)
+	}
+	*t = stallTerm{start: start, epoch: x.epoch, rate: c.low, taken: true}
+	if c.low <= 0 && !math.IsInf(c.high, 1) {
+		t.rate, t.most = c.high, true
+	}
+	return *t
 }
 
-// proven is the time n bytes take at the pace, none while there is none.
-func (v *service) proven(n uint64) Duration {
-	if v.pace.bytes == 0 {
+// provenLow is the least rate the path proved last. Idle time ends a
+// reading, not the service, and the round trip alone explains the delivery
+// of a packet. Each acknowledgement calls it, so that no reading is missed.
+func (x *pathState) provenLow(now Time) float64 {
+	c, l := x.service(now), x.late.lowered
+	if c.low > 0 && (c.known || c.bytes > packetBytes) && (l == 0 || c.at > l) {
+		x.proven = c.low
+	}
+	return x.proven
+}
+
+// lateDelivery is the first delivery that ended the last stall, as long as
+// no other has shown the service since.
+type lateDelivery struct {
+	stall   uint64 // counts the suspicions of the pipe
+	rate    float64
+	lowered Time // when such deliveries last lowered the proven service, 0: never
+}
+
+// deliveredLate takes n bytes delivered at rate, all but a packet of them
+// sent before the suspicion stall. One such delivery may measure an outage. When the next stall ends in
+// the same way, the path has become slower: the faster of the two is proven.
+func (x *pathState) deliveredLate(now Time, stall, n uint64, rate float64) {
+	l := &x.late
+	if n <= packetBytes || l.stall == stall {
+		return
+	}
+	if r := max(l.rate, rate); l.rate > 0 && r < x.proven {
+		x.proven, l.lowered = r, now
+	}
+	l.stall, l.rate = stall, rate
+}
+
+// confirmCost is how long the acknowledgement of n bytes may take by the
+// service t. Until the path has proven a rate, that of more than a packet
+// may take as long as the initial estimate allows.
+func (s *Session) confirmCost(pto Duration, n uint64, t stallTerm) Duration {
+	d := pto + t.time(n)
+	if n > packetBytes && (t.most || t.rate <= 0) {
+		d = max(d, s.initialPTO())
+	}
+	return d
+}
+
+// time is how long n bytes take at the rate shown, 0 without one.
+func (t stallTerm) time(n uint64) Duration {
+	if t.rate <= 0 {
 		return 0
 	}
-	return Duration(v.pace.scale(n))
+	return timeAt(n, t.rate)
 }
 
-// transmit is the time n bytes may take: more than twice the bytes of the
-// pace may take as long as unproven.
-func (v *service) transmit(n uint64, unproven Duration) Duration {
-	if n > max(2*v.pace.bytes, packetBytes) {
-		return max(v.proven(n), unproven)
+// leftFlight is what p had shown when the host reported another network.
+// It judges the bytes sent before that, and nothing else.
+type leftFlight struct {
+	end   uint64 // send order behind the last of them; 0: none
+	pto   Duration
+	round Duration
+	term  stallTerm
+}
+
+// leaving is the leftFlight of a change of network now. Without a round trip
+// since the change before, what was under way then still goes by its own.
+func (s *Session) leaving(p *Pipe) leftFlight {
+	a := p.mp
+	if a == nil || p.out == nil || !a.unacked {
+		return leftFlight{}
 	}
-	return v.proven(n)
+	if !a.rtt.has {
+		return a.left
+	}
+	round, _ := s.ownRound(p)
+	return leftFlight{end: p.out.snd.elicitEnd, pto: s.pto(a), round: round, term: s.ackService(p)}
+}
+
+// leftBehind is the leftFlight that the next acknowledgement of p belongs to,
+// until the new path has shown a round trip.
+func (p *Pipe) leftBehind() *leftFlight {
+	if a := p.mp; a.left.end > p.out.snd.cum && !a.rtt.has {
+		return &a.left
+	}
+	return nil
+}
+
+// ackBasis is the PTO and the service that judge the ack stall of p.
+func (s *Session) ackBasis(p *Pipe) (Duration, stallTerm) {
+	if l := p.leftBehind(); l != nil {
+		return l.pto, l.term
+	}
+	return s.pto(p.mp), s.ackService(p)
 }
 
 // nextAckBytes counts the bytes whose arrival lets the peer advance p's
@@ -116,52 +167,34 @@ func nextAckBytes(p *Pipe) uint64 {
 	return end - min(end, max(ps.cum, x.end-x.lead))
 }
 
-// observeService records the gap that an advance of the cumulative point
-// from there ends, before it changes the stall clock or the RTT estimate.
-// The peer held the acknowledgement back for held. newest is the last write
-// the advance reaches, nil when the times of the writes are not known.
-//
-// The pipe moved nothing but these bytes since the previous advance or, had
-// it been idle by then, since they can have reached the bottleneck: no
-// earlier than the oldest and no later than the newest of them.
-func (s *Session) observeService(p *Pipe, from uint64, newest *sample, held Duration, now Time) {
-	a, ps := p.mp, &p.out.snd
-	arrived := now.Add(-held)
-	prev := a.arrivedAt
-	a.arrivedAt = arrived
-	if !a.unacked || newest == nil || !a.rtt.has {
-		return
-	}
-	x := ps.samples.at(0)
-	from = max(from, x.end-x.lead)
-	if ps.cum <= from {
-		return
-	}
-	least := arrived.Sub(max(prev, newest.sent.Add(a.rtt.min)))
-	most := arrived.Sub(max(prev, x.sent.Add(a.rtt.min)))
-	a.service.observe(ps.cum-from, max(least, 0), max(most, 0), s.maxAckDelay())
-}
-
 // initialPTO is the PTO before the first RTT sample.
 func (s *Session) initialPTO() Duration {
 	return s.ptoOf(unobservedRTT, unobservedRTT/2)
 }
 
-// transmitTime is how long n bytes may take on a. For many more than its
-// pace comes from the initial estimate still holds, whatever small frames measured.
-func (s *Session) transmitTime(a *attach, n uint64) Duration {
-	return a.service.transmit(n, max(s.initialPTO()-s.pto(a), 0))
+// ackService is the service that judges the ack stall of p.
+func (s *Session) ackService(p *Pipe) stallTerm {
+	return s.shownService(p, &p.mp.ackTerm, p.mp.tref())
 }
 
 // stallCost is the longest healthy ack stall of p.
 func (s *Session) stallCost(p *Pipe) Duration {
-	return s.pto(p.mp) + s.transmitTime(p.mp, nextAckBytes(p))
+	pto, t := s.ackBasis(p)
+	return s.confirmCost(pto, nextAckBytes(p), t)
+}
+
+// provenTime is the transmission time p has shown for the bytes its next
+// acknowledgement waits for.
+func (s *Session) provenTime(p *Pipe) Duration {
+	_, t := s.ackBasis(p)
+	return t.time(nextAckBytes(p))
 }
 
 // provenCost is stallCost with only the transmission time p has shown: the
 // measure for comparing pipes.
 func (s *Session) provenCost(p *Pipe) Duration {
-	return s.pto(p.mp) + p.mp.service.proven(nextAckBytes(p))
+	pto, t := s.ackBasis(p)
+	return pto + t.time(nextAckBytes(p))
 }
 
 func (s *Session) tSuspect(p *Pipe) Duration {
@@ -174,13 +207,17 @@ func (s *Session) tFail(p *Pipe) Duration {
 	return failLimit(s.stallCost(p), f)
 }
 
-func (s *Session) suspectFail(p *Pipe) Duration {
-	a := p.mp
-	f := a.suspFloor
-	if !a.suspHeld {
-		f, _ = s.deadParams(a)
+// heldFloor is the SuspectFloor that p turned suspect under.
+func (s *Session) heldFloor(p *Pipe) Duration {
+	if p.mp.suspHeld {
+		return p.mp.suspFloor
 	}
-	return failLimit(s.stallCost(p), f)
+	f, _ := s.deadParams(p.mp)
+	return f
+}
+
+func (s *Session) suspectFail(p *Pipe) Duration {
+	return failLimit(s.stallCost(p), s.heldFloor(p))
 }
 
 func failLimit(d, floor Duration) Duration {
@@ -235,20 +272,16 @@ func (s *Session) deadLimit(d, f, dt Duration) Duration {
 		return math.MaxInt64
 	}
 	if dt == 0 {
-		dt = failLimit(d, f)
-		if !s.feat.Resume {
-			idle := s.idleTimeout()
-			if idle == 0 {
-				idle = DefaultIdleTimeout
-			}
-			dt = maxD(dt, idle/2)
+		idle := s.idleTimeout()
+		if idle == 0 {
+			idle = DefaultIdleTimeout
 		}
+		dt = max(failLimit(d, f), idle/2)
 	}
 	return maxD(maxD(f, MulD(d, 2)), dt)
 }
 
-// lastInDead is the T_dead that bounds the silence of the last live
-// inbound pipe: that of the last pipe, with the
+// lastInDead bounds the silence of the last live inbound pipe: T_dead with the
 // largest PTO of the live outbound pipes, or the initial values when there
 // are none, under a's SuspectFloor and DeadTimeout (off: no limit).
 func (s *Session) lastInDead(a *attach) Duration {
@@ -380,10 +413,17 @@ func (s *Session) writeStall(p *Pipe) (t Time, n uint64, ok bool) {
 		return 0, 0, false
 	}
 	for _, ol := range p.out.lanes {
-		if !ol.stalled() || ol.shut {
+		if !ol.stalled() || ol.shut || !ol.inSendOrder() {
 			continue
 		}
-		if !ol.writing && !s.waitsFor(p, ol) {
+		if !ol.writing {
+			if !s.waitsFor(p, ol) {
+				ol.stallAt = Never
+			} else if ol.stallAt == Never {
+				ol.stallAt = s.now
+			}
+		}
+		if ol.stallAt == Never {
 			continue
 		}
 		if !ok || ol.stallAt < t {
@@ -420,7 +460,7 @@ func (s *Session) setMultipathDeadlines(d *deadlineSlots, withKeys bool) {
 		d.redundant = m.redundantAt
 	}
 	if len(m.clock.ping) != 0 {
-		if next := m.pingNext(); next > s.now {
+		if next := s.pingNext(); next > s.now {
 			d.ping = next
 		}
 	}
@@ -453,7 +493,7 @@ func (s *Session) mpHandleTimeout(now Time) {
 		m.redundantPending = false
 		s.wakeAllWriters()
 	}
-	if len(m.clock.ping) != 0 && m.pingAllowed(now) {
+	if len(m.clock.ping) != 0 && s.pingNext() <= now {
 		for _, p := range m.clock.ping {
 			s.wakePipe(p)
 		}
@@ -482,7 +522,7 @@ func (s *Session) srttMaxOut() Duration {
 	if at := s.mp.clock.rtts.Next(); at != Never {
 		return -Duration(at)
 	}
-	return 333 * Millisecond
+	return unobservedRTT
 }
 
 // ---- suspension ----
@@ -524,7 +564,7 @@ func (s *Session) graceDur() Duration {
 	return g
 }
 
-// checkResumed leaves SUSPENDED once an ACTIVE outbound and an OPEN
+// checkResumed leaves SUSPENDED once an effective outbound and an OPEN
 // inbound pipe exist.
 func (s *Session) checkResumed() {
 	if s.state != StateSuspended {
@@ -535,7 +575,7 @@ func (s *Session) checkResumed() {
 		if p.mp == nil || p.mp.retired || p.mp.keepaliveOnly() {
 			continue // a held pipe ends no suspension
 		}
-		if p.out != nil && p.mp.out == OutActive {
+		if !p.mp.awaitingProof && maySend(p, false) {
 			act = true
 		}
 		if p.in != nil && p.mp.in == InOpen {
@@ -546,9 +586,7 @@ func (s *Session) checkResumed() {
 		return
 	}
 	s.endSuspension()
-	// A replacement path cannot validate a sample from the lost one.
-	s.pathChange()
-	s.tn = tuneState{path: s.tn.path, asking: s.tn.asking, obsolete: s.tn.obsolete}
+	s.tn = tuneState{asking: s.tn.asking, obsolete: s.tn.obsolete}
 	for _, st := range s.streams {
 		st.snd.forgetDemand()
 	}
@@ -588,4 +626,35 @@ func (s *Session) LiveDirections() (out, in bool) {
 // those opened locally whose first frame is not sent yet included.
 func (s *Session) HasStreams() bool {
 	return len(s.streams) > 0 || s.loc[0].reserved > 0 || s.loc[1].reserved > 0
+}
+
+// ackLags are the longest acknowledgement lag and the longest measured
+// after it, which takes over when the first expires.
+type ackLags [2]ackLag
+
+type ackLag struct {
+	d  Duration
+	at Time // when it was measured
+}
+
+func (l *ackLags) longest() Duration { return l[0].d }
+
+func (l *ackLags) add(v ackLag) {
+	switch {
+	case v.d >= l[0].d:
+		*l = ackLags{v}
+	case v.d >= l[1].d:
+		l[1] = v
+	}
+}
+
+// expire drops the lags older, when a stall starts, than the wait they
+// would impose.
+func (l *ackLags) expire(start Time) {
+	for range l {
+		if v := l[0]; start.Sub(v.at) <= 2*v.d {
+			return
+		}
+		*l = ackLags{l[1]}
+	}
 }

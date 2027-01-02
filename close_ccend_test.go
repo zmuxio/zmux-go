@@ -94,11 +94,11 @@ func settledLinger(t *testing.T, c *Conn) time.Duration {
 	t.Helper()
 	time.Sleep(2 * 25 * time.Millisecond) // past the peer's zmux_max_ack_delay (bubble time)
 	synctest.Wait()
-	stats := c.Observation().PipeStats()
-	if len(stats) != 1 || !stats[0].HasRTT {
+	stats := allPipes(c)
+	if len(stats) != 1 || !stats[0].RTT.Latest.has {
 		t.Fatalf("no RTT sample after the handshake settled: %+v", stats)
 	}
-	return carrierio.Linger(stats[0].SmoothedRTT)
+	return carrierio.Linger(stats[0].RTT.Smoothed.value)
 }
 
 // The peer's CONNECTION_CLOSE read on a pipe ends that pipe's linger at

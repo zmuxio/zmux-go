@@ -1,12 +1,16 @@
 package core
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 // prefixScheduler is allocated on the first tracked STREAM handoff.
 type prefixScheduler struct {
 	prefixFirst, prefixLast           *Stream
 	prefixGate                        gate
-	prefixAt                          Time
+	prefixAt                          Time // the earliest later check
+	prefixDue                         Time // since when a check is due, 0 for none
 	prefixBytes, prefixPending        uint64
 	prefixWaiting, prefixStateWaiting bool
 }
@@ -195,13 +199,16 @@ func (s *Session) releasePrefixCopy(m *mpSend, lo, hi uint64) {
 
 // commitPrefixRepair charges actual encoded STREAM payload. ACKed holes
 // between this fragment and the handoff cursor have already freed credit.
-func (s *Session) commitPrefixRepair(m *mpSend, off, n uint64) {
+func (s *Session) commitPrefixRepair(st *Stream, off, n uint64) {
+	m := st.snd.mps
 	r := &m.repair
+	if r.source != nil {
+		s.replicaBytes(streamApplicationBytes(st, off, n), true)
+	}
 	end := off + n
 	s.mp.prefixPending -= n
 	r.sent = end
 	m.prefixCopies.add(off, end)
-	m.oppSent.add(off, end)
 	s.wakePrefix()
 }
 
@@ -241,29 +248,68 @@ func (s *Session) checkLeaving() {
 
 // checkPrefixAt keeps one timer for the earliest outstanding check. ACKs
 // remove their retained entries; a stale timer therefore does no repair.
+// A check due at once leaves the later one in place.
 func (s *Session) checkPrefixAt(at Time) {
-	if at != Never && (s.mp.prefixAt == 0 || at < s.mp.prefixAt) {
-		s.mp.prefixAt = at
+	m := s.mp.prefixScheduler
+	switch {
+	case at == Never:
+	case at <= max(1, s.now):
+		if m.prefixDue == 0 || at < m.prefixDue {
+			m.prefixDue = at
+		}
+	case m.prefixAt == 0 || at < m.prefixAt:
+		m.prefixAt = at
 	}
 }
 
-func (s *Session) prefixDeadline(p *Pipe, ahead, length uint64) Time {
-	pr, _ := p.mp.effPrio()
-	tops := s.fastestOf(pr)
-	e := s.estimate(p, &tops, float64(ahead))
+// prefixNext is when the next check is due.
+func (m *prefixScheduler) prefixNext() Time {
+	switch {
+	case m == nil:
+		return Never
+	case m.prefixDue != 0:
+		return m.prefixDue
+	case m.prefixAt != 0:
+		return m.prefixAt
+	}
+	return Never
+}
+
+func (s *Session) prefixDeadline(p *Pipe, base delayBase, ahead, length uint64) Time {
+	c := s.routeService(p)
+	if c.low <= 0 {
+		return Never
+	}
+	e := s.estimate(p, base, float64(ahead))
 	// One return flight and bounded variation beyond the data ETA. Keep
 	// the handover estimate even if this path slows or later loses ACKs.
-	seconds := e.eta(length) + float64(p.mp.rtt.smoothed/2+minD(e.deviation, p.mp.rtt.smoothed/2)+s.ack.peerDelay)/1e9
+	variation := minD(e.deviation, p.mp.rtt.smoothed/2)
+	if !c.known {
+		variation, _ = s.uncertainty(p)
+		e.arrival = e.delay + float64(ahead)/c.low
+		e.rate = c.low
+	}
+	seconds := e.eta(length) + (float64(p.mp.rtt.smoothed/2)+float64(variation)+float64(s.ack.peerDelay))/1e9
 	if seconds >= float64(Never)/1e9 {
 		return Never
 	}
 	return s.now.Add(Duration(math.Round(seconds * 1e9)))
 }
 
-// prefixTarget selects a ready destination for precisely n bytes, using the
-// scheduler's queue forecasts and the alternative's return-flight margin.
-// Evidence can survive a temporary writer or admission gate.
-func (s *Session) prefixTarget(g *gate, source *Pipe, anchor Time, n uint64) (*Pipe, Time, bool) {
+// A recovery byte displaces at least one byte of service on the target.
+// The original must also lose the race against the target's existing work.
+func copyWins(sourceTime, targetTime, bytes, arrival float64) bool {
+	return sourceTime-targetTime > targetTime && bytes*sourceTime > arrival
+}
+
+func (s *Session) copyArrival(q *Pipe, base delayBase, rate float64) float64 {
+	return max(s.queued(q)/rate, float64(s.placementFlight(q))/rate-float64(q.mp.rtt.min)/1e9) + float64(owdFrom(q.mp, base))/1e9
+}
+
+// prefixTarget compares ready destinations using their confirmed service.
+// They proved it since sent, when the missing range went out. A prefix that
+// still grows is not overdue: the wait counts from its last growth.
+func (s *Session) prefixTarget(g *gate, st *Stream, source *Pipe, sent Time, n uint64) (*Pipe, Time, bool) {
 	if source.mp.out != OutActive || !source.mp.peerAttached(source.id) || !maySend(source, false) {
 		return nil, Never, false
 	}
@@ -272,37 +318,41 @@ func (s *Session) prefixTarget(g *gate, source *Pipe, anchor Time, n uint64) (*P
 	repairAt := Never
 	eligible := false
 	if g != nil {
-		s.gateQuality(g)
-		var sourceETA float64
-		if g.usable(s, source) {
-			sourceETA = g.pipeQuality(source, g.tierOf(source)).eta(n)
-		} else {
-			pr, _ := source.mp.effPrio()
-			tops := s.fastestOf(pr)
-			sourceETA = s.estimate(source, &tops, s.queued(source)).eta(n)
-		}
-		original := sourceETA + float64(source.mp.rtt.smoothed/2)/1e9
+		sourceDelay := float64(owdFrom(source.mp, g.base)+max(0, source.mp.rtt.smoothed-source.mp.rtt.min)) / 1e9
 		for ti := 0; ti <= g.last; ti++ {
+			// Only a ready repair destination can block age overflow.
+			if ti > g.fed && best != nil {
+				break
+			}
 			t := g.tiers[ti]
 			for i := t.lo; i < t.hi; i++ {
 				p := g.pipes[i]
-				if p == source || !s.hasDelivery(p, anchor) {
+				if p == source {
 					continue
 				}
-				eta := g.quality[i].eta(n)
-				margin := maxD(50*Millisecond, p.mp.rtt.smoothed/2+s.ack.peerDelay)
+				if !s.hasDelivery(p, sent) {
+					continue
+				}
+				speed := s.routeService(p).low
+				if speed <= 0 || !p.mp.rtt.has || !source.mp.rtt.has {
+					continue
+				}
+				eta := s.copyArrival(p, g.base, speed) + float64(n)/speed + float64(max(0, p.mp.rtt.smoothed-p.mp.rtt.min))/1e9
+				// Both the original and the copy can incur ACK batching.
+				u, _ := s.uncertainty(p)
+				v, _ := s.uncertainty(source)
+				margin := max(u+v, s.ack.peerDelay+max(s.ack.peerDelay, p.mp.rtt.smoothed/2))
 				delay := eta + float64(margin)/1e9
-				if delay >= original || delay >= float64(Never)/1e9 {
+				if delay+float64(n)/speed >= sourceDelay || delay >= float64(Never)/1e9 {
 					continue
 				}
+				due := max(sent, st.snd.mps.advanced).Add(Duration(math.Round(delay * 1e9)))
 				eligible = true
-				a := p.mp
-				if !s.open(p) || !s.takes(g, p) || s.shp != nil && s.shapeHeld(p) ||
-					!s.reinjectRoom(p) || a.held1 && n > uint64(s.cfg.SpreadChunk)-a.holdSent {
+				if s.resendRoom(p, st) < n {
 					continue
 				}
 				if best == nil || eta < bestETA || eta == bestETA && p.id < best.id {
-					best, bestETA, repairAt = p, eta, anchor.Add(Duration(math.Round(delay*1e9)))
+					best, bestETA, repairAt = p, eta, due
 				}
 			}
 		}
@@ -317,15 +367,15 @@ func (s *Session) copyTarget(g *gate, st *Stream) *Pipe {
 	if g == nil {
 		return nil
 	}
-	if s.policyOf(st) != PolicyAffinity {
+	if s.policyOf(st) != PolicyAffinity || s.expectedBytes(st) == 0 {
 		var best *Pipe
+		var fast float64
 		for _, q := range g.pipes {
 			if g.tierOf(q) > g.last {
 				continue
 			}
-			if best == nil || s.bindingRate(q) > s.bindingRate(best) ||
-				s.bindingRate(q) == s.bindingRate(best) && q.id < best.id {
-				best = q
+			if v := s.lastLow(q); best == nil || v > fast || v == fast && q.id < best.id {
+				best, fast = q, v
 			}
 		}
 		return best
@@ -343,12 +393,97 @@ func (s *Session) repairTarget(d *decision, st *Stream, n uint64) (*Pipe, bool) 
 	r := &st.snd.mps.repair
 	if r.source == nil {
 		if q := r.target; q != nil && d.g != nil && d.g.usable(s, q) {
+			if q != d.p && (s.ackStalled(q, st) || s.laneBlockedFor(q, st)) {
+				return nil, true
+			}
 			return q, true
 		}
 		return nil, false
 	}
-	p, _, eligible := s.prefixTarget(d.g, r.source, r.anchor, n)
+	p, _, eligible := s.prefixTarget(d.g, st, r.source, r.anchor, n)
 	return p, eligible
+}
+
+// sentCopies are the copies of a direction one pipe carries.
+type sentCopies struct {
+	pipe uint64
+	sent rangeSet
+}
+
+func (m *mpSend) noteCopy(p *Pipe, off, n uint64) {
+	m.oppSent.add(off, off+n)
+	i := slices.IndexFunc(m.copies, func(c sentCopies) bool { return c.pipe == p.id })
+	if i < 0 {
+		i = len(m.copies)
+		m.copies = append(m.copies, sentCopies{pipe: p.id})
+	}
+	m.copies[i].sent.add(off, off+n)
+}
+
+func (m *mpSend) copiedOn(p *Pipe) bool {
+	return slices.ContainsFunc(m.copies, func(c sentCopies) bool { return c.pipe == p.id })
+}
+
+// forgetCopies stops counting the copies a pipe took with it when it ended.
+// On a pipe that only got slow they count until the peer has the bytes.
+func (s *Session) forgetCopies(p *Pipe) {
+	if p.out == nil {
+		return
+	}
+	for _, l := range p.out.lanes {
+		for i := range l.log.n {
+			d := &l.log.at(i).d
+			if d.kind != dStream {
+				continue
+			}
+			if st := s.sendOf(d); st != nil && st.snd.mps != nil {
+				st.snd.mps.forgetCopies(p)
+			}
+		}
+	}
+}
+
+func (m *mpSend) forgetCopies(p *Pipe) {
+	i := slices.IndexFunc(m.copies, func(c sentCopies) bool { return c.pipe == p.id })
+	if i < 0 {
+		return
+	}
+	m.copies = slices.Delete(m.copies, i, i+1)
+	m.oppSent = rangeSet{}
+	for i := range m.copies {
+		q := &m.copies[i].sent.q
+		for k := q.begin(); q.valid(k); k = q.next(k) {
+			m.oppSent.add(q.at(k).lo, q.at(k).hi)
+		}
+	}
+}
+
+// leaves reports whether p, serving no more than slow, delivers the bytes
+// up to order so much later than a copy arriving first that sending them
+// again at fast pays. When it does not yet, the silence of p can prove
+// it, at a time checked then.
+func (s *Session) leaves(p *Pipe, order uint64, slow, fast, first float64, base delayBase) bool {
+	ahead := float64(order - min(order, p.out.snd.cum))
+	// Discount the ACK return flight from the source's
+	// unacknowledged position.
+	first += float64(p.mp.rtt.min-owdFrom(p.mp, base)) / 1e9
+	// Per byte, the saving must exceed the service displaced by the copy,
+	// even on an idle target.
+	if copyWins(1/slow, 1/fast, ahead, first) {
+		return true
+	}
+	if at := s.overdueAt(p, min(fast/2, ahead/first)); at > s.now {
+		s.checkPrefixAt(at)
+	}
+	return false
+}
+
+// sendsNew reports whether the credit of a direction lets it send a whole chunk
+// of new data, or all it has.
+func (s *Session) sendsNew(st *Stream) bool {
+	credit := min(st.snd.maxData-min(st.snd.sent, st.snd.maxData), s.conn.sendMax-min(s.conn.sent, s.conn.sendMax))
+	n := min(st.unsent(), uint64(s.cfg.SpreadChunk))
+	return n != 0 && credit >= n
 }
 
 // leaveSlow lets a direction bound for q leave the pipes that q is much
@@ -363,23 +498,34 @@ func (s *Session) leaveSlow(g *gate, st *Stream) {
 	if q == nil || m.resend.len() != 0 {
 		return
 	}
-	if s.policyOf(st) != PolicyAffinity {
-		credit := min(st.snd.maxData-min(st.snd.sent, st.snd.maxData), s.conn.sendMax-min(s.conn.sent, s.conn.sendMax))
-		if n := min(st.unsent(), uint64(s.cfg.SpreadChunk)); n != 0 && credit >= n {
-			return
-		}
+	if s.policyOf(st) != PolicyAffinity && s.sendsNew(st) {
+		return
 	}
-	fast := s.bindingRate(q)
-	first := s.backlog(q)/fast + float64(q.mp.rtt.min)/2e9
+	// A copy risks no data, and its ACK renews the reading.
+	fast := s.lastLow(q)
+	if fast <= 0 {
+		return
+	}
+	first := s.copyArrival(q, g.base, fast)
 	var run rng // one run at a time of what was not sent twice yet
+	var slow float64
+	var last *Pipe
 	for r := m.prefix.first; r != nil; r = r.next {
 		p := r.source
-		if p.mp.out != OutActive && p.mp.out != OutDraining || s.replicated(st, r.d.off, r.d.off+r.d.n) {
+		if p == q || p.mp.out != OutActive && p.mp.out != OutDraining || m.copyQueued(q, r.d.off, r.d.off+r.d.n) {
 			continue
 		}
-		slow := s.bindingRate(p)
-		if fast <= 2*slow || float64(r.order-min(r.order, p.out.snd.cum))/slow <= first+float64(p.mp.rtt.min)/2e9 {
+		if p != last {
+			last, slow = p, s.routeService(p).high
+		}
+		if !s.leaves(p, r.order, slow, fast, first, g.base) {
+			if run.hi != 0 {
+				break
+			}
 			continue
+		}
+		if run.hi != 0 && run.hi != r.d.off {
+			break
 		}
 		m.acked.gaps(r.d.off, r.d.off+r.d.n, func(lo, hi uint64) {
 			m.oppSent.gaps(lo, hi, func(lo, hi uint64) {
@@ -400,6 +546,7 @@ func (s *Session) leaveSlow(g *gate, st *Stream) {
 		n := m.resend.add(run.lo, run.hi)
 		s.mp.prefixPending += n
 		s.mp.prefixBytes += n
+		s.mp.prefixWaiting = true // for the next run
 		s.sched.reinstate(st)
 		s.wakeAllWriters()
 	}
@@ -413,21 +560,27 @@ func (s *Session) prefixTimers(now Time, apply bool) Time {
 
 func (s *Session) prefixTimersExamined(now Time, apply bool, examined *int) Time {
 	m := s.mp
-	if m.prefixScheduler == nil || m.prefixAt == 0 || s.state >= StateClosing {
+	if s.state >= StateClosing {
 		return Never
 	}
-	if !apply || now < m.prefixAt {
-		return m.prefixAt
+	if at := m.prefixNext(); !apply || now < at {
+		return at
 	}
-	m.prefixAt = 0
+	m.prefixDue = 0
+	if m.prefixAt <= now {
+		m.prefixAt = 0
+	}
 	m.prefixWaiting = false
 	m.prefixStateWaiting = false
 	if s.state == StateSuspended {
 		return Never
 	}
-	var g *gate
-	built := false
-	var room uint64
+	g := s.buildGate(&m.prefixGate)
+	s.refreshBindings(g)
+	m.prefixDue = 0 // the loop below is that check
+	limit := s.copyBound()
+	allowance := s.replicaRoom()
+	room := min(limit-min(limit, s.copiesOutstanding()), allowance-min(allowance, m.prefixPending))
 	var next *Stream
 	for st := m.prefixFirst; st != nil; st = next {
 		next = st.snd.mps.prefix.next
@@ -436,13 +589,6 @@ func (s *Session) prefixTimersExamined(now Time, apply bool, examined *int) Time
 		p, r := s.prefixHead(st, lo, examined)
 		if r == nil {
 			continue
-		}
-		if !built {
-			g, built = s.buildGate(&m.prefixGate), true
-			s.refreshBindings(g)
-			m.prefixAt, m.prefixWaiting = 0, false
-			limit := s.copyBound()
-			room = limit - min64(limit, s.copiesOutstanding())
 		}
 		s.leaveSlow(g, st)
 		if p.mp.out != OutActive || !p.mp.peerAttached(p.id) {
@@ -475,20 +621,21 @@ func (s *Session) prefixTimersExamined(now Time, apply bool, examined *int) Time
 		if room != 0 {
 			n = min64(n, room)
 		}
-		target, repairAt, _ := s.prefixTarget(g, p, r.sent, n)
+		target, repairAt, _ := s.prefixTarget(g, st, p, r.sent, n)
 		r.confirm = minT(r.confirm, repairAt)
-		if r.confirm > now {
-			s.checkPrefixAt(r.confirm)
+		if repairAt > now {
+			if r.confirm > now {
+				s.checkPrefixAt(r.confirm)
+			} else {
+				s.checkPrefixAt(repairAt)
+			}
 		} else if target != nil && n <= room && s.queuePrefixRepair(p, r.sent, st, lo, n) {
 			room -= n
 			continue
 		}
 		m.prefixWaiting = true
 	}
-	if m.prefixAt == 0 {
-		return Never
-	}
-	return m.prefixAt
+	return m.prefixNext()
 }
 
 func (s *Session) queuePrefixRepair(source *Pipe, anchor Time, st *Stream, lo, n uint64) bool {

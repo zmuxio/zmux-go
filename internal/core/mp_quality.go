@@ -17,26 +17,60 @@ const pathQualityInterval = Second
 func (s *Session) qualityRTT(p *Pipe) (rtt, reference Duration, fresh, hasReference bool) {
 	q := p.mp.quality
 	if q != nil {
-		reference, hasReference = q.reference, q.hasReference
-		if !hasReference {
-			reference, hasReference = q.floor(s.now)
-		}
-		fresh = q.freshRTT(s.now)
+		reference, hasReference = q.floor(s.now)
+		rtt, fresh = q.path.latest(s.now)
 	}
-	return p.mp.currentRTT(s.now), reference, fresh, hasReference
+	return rtt, reference, fresh, hasReference
 }
 
+// ownQueue is the time the bytes of this end ahead of the latest sample
+// could have taken on p, and whether p has shown it.
+func (s *Session) ownQueue(p *Pipe) (Duration, bool) {
+	x := p.path()
+	if p.mp.quality.own <= packetBytes {
+		return 0, true
+	}
+	low := x.service(s.now).low
+	if low <= 0 {
+		return 0, false
+	}
+	return timeAt(p.mp.quality.own, low), true
+}
+
+// qualityElevated reports a round trip that neither the base nor the bytes
+// of this end explain.
 func (s *Session) qualityElevated(p *Pipe) bool {
 	rtt, ref, fresh, hasReference := s.qualityRTT(p)
-	return fresh && hasReference && rtt > 2*ref+50*Millisecond
+	if !fresh || !hasReference {
+		return false
+	}
+	own, known := s.ownQueue(p)
+	x := p.path()
+	return known && rtt > ref+own+x.reportDelay()+x.jitter+x.u
+}
+
+// qualityRestored reports a round trip that the base and the bytes of this
+// end explain.
+func (s *Session) qualityRestored(p *Pipe) bool {
+	rtt, ref, fresh, hasReference := s.qualityRTT(p)
+	own, _ := s.ownQueue(p)
+	return fresh && (!hasReference || rtt <= ref+own+p.path().u)
 }
 
 func (s *Session) qualityLocalStall(p *Pipe) bool {
 	if _, _, stalled := s.writeStall(p); stalled && s.now >= s.writeStallDeadline(p) {
 		return true
 	}
+	// Bytes the carrier keeps are a queue of this end while they leave.
 	n, known := s.carrierUnsent(p)
-	return known && n >= notsentLowat && float64(n) > s.recentRate(p)
+	if !known || n == 0 {
+		return false
+	}
+	x := p.path()
+	wait, _ := x.confirmation(s.now, 0)
+	wait += x.u
+	// A stall outlasts the reading of the service, which nothing renews.
+	return s.now.Sub(p.mp.lastAdvance) > wait && x.re.measured && timeAt(n, x.re.value()) > wait
 }
 
 func (s *Session) qualityBad(p *Pipe) bool {
@@ -44,13 +78,7 @@ func (s *Session) qualityBad(p *Pipe) bool {
 	if s.qualityElevated(p) || s.qualityLocalStall(p) {
 		return true
 	}
-	if a.unacked && s.hasLiveInbound() && s.now >= a.tref().Add(s.tSuspect(p)) {
-		return true
-	}
-	e := &p.out.snd.re
-	q := a.quality
-	return q != nil && q.freshRate(s.now) && 4*q.rate < e.value() &&
-		p.out.snd.so-p.out.snd.cum >= notsentLowat && 4*q.rate < e.freshPeak(s.now)
+	return a.unacked && s.hasLiveInbound() && s.now >= a.tref().Add(s.tSuspect(p))
 }
 
 func qualityPeer(p *Pipe) bool {
@@ -71,7 +99,7 @@ func (s *Session) qualityReason(p *Pipe) PathQualityReason {
 		siblings++
 		if s.qualityBad(q) {
 			bad++
-		} else if q.mp.quality != nil && q.mp.quality.freshRTT(s.now) && q.mp.quality.rttAt >= a.quality.since && q.mp.out == OutActive {
+		} else if q.mp.quality != nil && q.mp.quality.freshRTT(s.now) && q.mp.quality.rttAt >= a.quality.since && q.effectiveOut() {
 			healthy = true
 		}
 	}
@@ -80,7 +108,8 @@ func (s *Session) qualityReason(p *Pipe) PathQualityReason {
 		return PathQualityHealthySibling
 	case siblings > 0 && siblings == bad:
 		return PathQualityShared
-	case siblings == 0 && a.quality.freshRTT(s.now) && !s.qualityElevated(p) && s.qualityLocalStall(p):
+	// The last round trip is as old as the stall.
+	case siblings == 0 && a.rtt.has && !s.qualityElevated(p) && s.qualityLocalStall(p):
 		for _, q := range s.pipes {
 			if p != q && qualityPeer(q) && s.qualityElevated(q) {
 				return PathQualityUnknown
@@ -124,7 +153,11 @@ func (s *Session) ReplacementEpisode(id uint64, episode Time) bool {
 }
 
 func (s *Session) qualityBackoff(p *Pipe) Duration {
-	return minD(60*Second, MulD(maxD(Second, s.backoffBase(p)), 1<<min(p.mp.suspects, 6)))
+	k := p.mp.prob.streak
+	if p.mp.out == OutActive {
+		k = s.replacementStreak(p)
+	}
+	return minD(60*Second, MulD(maxD(Second, s.backoffBase(p)), 1<<k))
 }
 
 func (s *Session) reportPathQuality(p *Pipe, reason PathQualityReason) {
@@ -141,23 +174,32 @@ func (s *Session) reportPathQuality(p *Pipe, reason PathQualityReason) {
 	}
 	unsent, _ := s.carrierUnsent(p)
 	s.emit(Event{Kind: EvPipePathQuality, Pipe: p.id, Code: p.mp.fate, Count: unsent,
-		RTT: p.mp.currentRTT(s.now), Rate: s.recentRate(p), Wait: retry, PathQuality: reason})
+		RTT: p.mp.currentRTT(s.now), Rate: s.serviceOf(p, s.now).rate, Wait: retry, PathQuality: reason})
 }
 
-// observePathQuality confirms a new classification in two consecutive
-// timer observations. Once published, that reason is authoritative until
-// another classification is confirmed.
+// observePathQuality confirms a new classification in two timer
+// observations a round trip apart. Once published, that reason is
+// authoritative until another classification is confirmed.
 func (s *Session) observePathQuality(p *Pipe, reason PathQualityReason) {
 	q := p.mp.quality
 	switch reason {
 	case q.advice:
 		q.pending = 0
 	case q.pending:
-		q.pending = 0
-		s.reportPathQuality(p, reason)
+		if s.now >= q.pendingAt.Add(s.qualityHold(p)) {
+			q.pending = 0
+			s.reportPathQuality(p, reason)
+		}
 	default:
-		q.pending = reason
+		q.pending, q.pendingAt = reason, s.now
 	}
+}
+
+// qualityHold is the time between two observations of p that can differ.
+func (s *Session) qualityHold(p *Pipe) Duration {
+	x := p.path()
+	c, _ := x.confirmation(s.now, 0)
+	return max(pathQualityInterval, c+x.u)
 }
 
 // pathQualityTimers observes changes even when there are no placement calls.
@@ -192,17 +234,16 @@ func (s *Session) pathQualityTimers(now Time, apply bool) Time {
 		if !s.qualityBad(p) {
 			q.pending = 0
 			if q.advice == 0 {
-				q.since, q.hasReference = 0, false
+				q.since = 0
 				continue
 			}
-			rtt, ref, fresh, hasReference := s.qualityRTT(p)
-			if !fresh || hasReference && rtt > ref+ref/2+25*Millisecond {
+			if !s.qualityRestored(p) {
 				q.recoverAt = 0
 				continue
 			}
 			if q.recoverAt == 0 {
 				q.recoverAt = now
-			} else if now >= q.recoverAt.Add(pathQualityInterval) && q.rttAt > q.recoverAt {
+			} else if now >= q.recoverAt.Add(s.qualityHold(p)) && q.rttAt > q.recoverAt {
 				s.reportPathQuality(p, PathQualityRestored)
 				q.pathAdvice = pathAdvice{}
 			}
@@ -210,8 +251,7 @@ func (s *Session) pathQualityTimers(now Time, apply bool) Time {
 		}
 		q.recoverAt = 0
 		if q.since == 0 {
-			_, ref, _, known := s.qualityRTT(p)
-			q.since, q.reference, q.hasReference = now, ref, known
+			q.since = now
 		}
 		reason := s.qualityReason(p)
 		if (reason == PathQualityHealthySibling || reason == PathQualityLocalStall) && !s.qualityHasDemand(p) {

@@ -161,20 +161,20 @@ func TestProbeHoldAtWaitStart(t *testing.T) {
 // there is one; smoothed_rtt takes it. A busy sample does.
 func TestQuietSampleOutOfMinRTT(t *testing.T) {
 	var r rttEst
-	r.update(50*Millisecond, 0, 25*Millisecond, 0, true) // the first sample sets it, quiet or not
+	r.update(50*Millisecond, 0, 25*Millisecond, 0, true, 0, testLapse) // the first sample sets it, quiet or not
 	if r.min != 50*Millisecond {
 		t.Fatalf("first quiet sample: min %v", r.min)
 	}
-	r.update(20*Millisecond, 0, 25*Millisecond, Time(Second), true)
+	r.update(20*Millisecond, 0, 25*Millisecond, Time(Second), true, 0, testLapse)
 	if r.min != 50*Millisecond || r.smoothed >= 50*Millisecond {
 		t.Fatalf("quiet sample: min %v, smoothed %v", r.min, r.smoothed)
 	}
 	// After expiry a quiet sample keeps the recorded minimum.
-	r.update(90*Millisecond, 0, 25*Millisecond, Time(400*Second), true)
+	r.update(90*Millisecond, 0, 25*Millisecond, Time(400*Second), true, 0, testLapse)
 	if r.min != 50*Millisecond {
 		t.Fatalf("expired minimum replaced by a quiet sample: %v", r.min)
 	}
-	r.update(30*Millisecond, 0, 25*Millisecond, Time(401*Second), false)
+	r.update(30*Millisecond, 0, 25*Millisecond, Time(401*Second), false, 0, testLapse)
 	if r.min != 30*Millisecond {
 		t.Fatalf("busy sample: min %v", r.min)
 	}
@@ -338,7 +338,7 @@ func TestProbeAcceptedJoinFirstWait(t *testing.T) {
 		s.cfg.ProbeInterval, s.cfg.ProbeJitter = 10*Second, 0.5
 		s.rng = schedulingRand(uint64(i + 1))
 		s.role, s.roleKnown = RoleInitiator, true
-		s.exchange, s.mp.cap = exchanged, 16
+		s.exchange = exchanged
 		s.prepareAdditional()
 		if !acceptJoinForTest(t, s, 7) {
 			t.Fatal("join")
@@ -375,11 +375,15 @@ func TestInboundSilenceLastPipe(t *testing.T) {
 	if p.mp.in != InOpen {
 		t.Fatal("last inbound pipe failed at 30 s, past L_in but within T_dead")
 	}
-	// With another live inbound pipe the limit is L_in alone.
-	q := &Pipe{id: 1, in: p.in, mp: &attach{out: OutNone, in: InOpen}}
+	// Opening alone proves no progress. The first record starts an allowance.
+	q := &Pipe{id: 1, in: p.in, mp: &attach{out: OutNone, in: InOpen, lastRecord: s.now}}
 	s.pipes = append(s.pipes, q)
 	s.refreshPathTopology()
-	want := Time(15*Second + 2*Second/8 + 2*Second)
+	if next := s.mpNextTimeout(); next != Time(60*Second) {
+		t.Fatalf("OPEN without a record shortened the deadline to %v", next)
+	}
+	s.inboundRecord(q)
+	want := s.now.Add(8 * s.initialPTO())
 	if next := s.mpNextTimeout(); next != want {
 		t.Fatalf("two inbound pipes: deadline %v, want L_in %v", next, want)
 	}

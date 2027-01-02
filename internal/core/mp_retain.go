@@ -29,6 +29,7 @@ type frameDesc struct {
 	kind       descKind
 	bidi       bool
 	fin        bool
+	trial      bool
 	fresh      bool   // original STREAM range eligible for tracking
 	ackSlot    bool   // only the first part of a split STREAM can open an ACK interval
 	repair     bool   // an anticipatory prefix copy on a different pipe
@@ -53,15 +54,18 @@ type retained struct {
 
 // mpSend is the multipath side storage of a sending part.
 type mpSend struct {
-	demand      *demandEpisode
-	demandState demandEpisode
-	prefix      prefixTrack
-	rr          []rrVal // own round-robin values
-	gap         uint64  // acknowledged above the first hole, still pinned
+	firstCopy, lastCopy *copyRec
+	demand              *demandEpisode
+	demandState         demandEpisode
+	prefix              prefixTrack
+	rr                  []rrVal // own round-robin values
+	gap                 uint64  // acknowledged above the first hole, still pinned
 	ackStorage
 	acked        rangeSet // acknowledged byte ranges
 	resend       rangeSet // ranges to send again
+	advanced     Time     // when the contiguous prefix last grew
 	oppSent      rangeSet // bytes sent twice, before or after a suspicion
+	copies       []sentCopies
 	prefixCopies rangeSet // outstanding payload already handed to repair destinations
 	repair       prefixRepair
 	pick         pickAnswer // custom policy answer
@@ -114,6 +118,10 @@ func (s *Session) retainBatch(w *recWriter, ol *outLane, start, ahead uint64) {
 	// Descriptors follow wire order, including each rebased frozen part.
 	rec, pos := 0, start
 	var st *Stream
+	var base delayBase
+	if m != nil && m.dec != nil && m.dec.p == w.pipe && m.dec.g != nil && m.dec.g.base.now == s.now {
+		base = m.dec.g.base
+	}
 	for _, rd := range w.descs {
 		for rec <= rd.rec && rec < len(w.b.recs) {
 			pos += uint64(recordPositionBytes(w.b.recs[rec].size))
@@ -125,6 +133,7 @@ func (s *Session) retainBatch(w *recWriter, ol *outLane, start, ahead uint64) {
 				st = s.sendOf(&rd.d)
 			}
 			if st != nil {
+				//goland:noinspection GoMaybeNil // only a multipath session writes fresh frames
 				if m.prefixScheduler == nil {
 					// The scheduler has a separate, fixed share of the
 					// history floor. Neither lane growth nor scratch may use it.
@@ -133,7 +142,11 @@ func (s *Session) retainBatch(w *recWriter, ol *outLane, start, ahead uint64) {
 					}
 					m.prefixScheduler = &prefixScheduler{}
 				}
-				r.confirm = s.prefixDeadline(w.pipe, ahead, rd.d.n)
+				if base.rtt == 0 {
+					base = s.owdBase()
+				}
+				r.confirm = s.prefixDeadline(w.pipe, base, ahead, rd.d.n)
+				s.scheduleJudgment()
 				r.order = w.pipe.out.snd.so - (ol.pos - pos)
 				ol.prefixCount++
 				s.trackPrefix(st, w.pipe, r)
@@ -143,7 +156,7 @@ func (s *Session) retainBatch(w *recWriter, ol *outLane, start, ahead uint64) {
 	if s.cfg.TraceStreams {
 		for _, rd := range w.descs {
 			if d := rd.d; d.kind == dStream {
-				s.emit(Event{Kind: EvStreamPlaced, Pipe: w.b.Pipe, Stream: d.id,
+				s.emit(Event{Kind: EvStreamPlaced, Measurement: d.trial, Pipe: w.b.Pipe, Stream: d.id,
 					Offset: d.off, Count: d.n, At: s.now})
 			}
 		}
@@ -153,10 +166,11 @@ func (s *Session) retainBatch(w *recWriter, ol *outLane, start, ahead uint64) {
 
 // ackLog pops the entries a lane acknowledgement covers.
 func (s *Session) ackLog(ol *outLane, pos uint64) {
-	i := 0
+	i, trial := 0, uint64(0)
 	for i < ol.log.n && ol.log.at(i).end <= pos {
 		if ol.log.at(i).confirm != 0 {
-			s.unlinkOriginal(ol.log.at(i))
+			r := ol.log.at(i)
+			s.unlinkOriginal(r)
 			ol.log.at(i).confirm = 0
 			ol.prefixCount--
 		}
@@ -164,10 +178,14 @@ func (s *Session) ackLog(ol *outLane, pos uint64) {
 		if d.reinjected && d.kind != dStream {
 			s.cancelRepair(d)
 		}
+		if d.trial {
+			trial += d.n
+		}
 		s.acked(d)
 		i++
 	}
 	ol.log.drop(i)
+	ol.log.trial -= min(ol.log.trial, trial)
 	if ol.log.n == 0 && ol.frozen == nil && ol.log.optional() {
 		ol.log.release()
 	}
@@ -184,7 +202,7 @@ func (s *Session) reinjectPipe(p *Pipe) {
 	for _, ol := range p.out.lanes {
 		for i := range ol.log.n {
 			e := ol.log.at(i)
-			if e.d.reinjected && !e.d.deferred {
+			if e.d.trial || e.d.reinjected && !e.d.deferred {
 				continue
 			}
 			e.d.reinjected, e.d.deferred, episode = true, false, true
@@ -267,6 +285,9 @@ func (s *Session) acked(d *frameDesc) {
 		if d.fin {
 			m.finAcked, m.finResend = true, false
 		}
+		if m.firstCopy != nil {
+			s.refreshCopies(m, d.off, d.off+d.n, d.fin)
+		}
 		s.streamAckProgress(st)
 		if !st.sendable() {
 			s.sched.remove(st)
@@ -310,8 +331,12 @@ func (s *Session) streamAckProgress(st *Stream) {
 	pre := m.acked.prefix()
 	if m.oppSent.len() > 0 {
 		m.oppSent.remove(0, pre)
+		for i := range m.copies {
+			m.copies[i].sent.remove(0, pre)
+		}
 	}
 	if pre > sp.q.base {
+		m.advanced = s.now
 		s.schedulePrefix(st, pre)
 		rel := sp.q.base
 
@@ -334,6 +359,9 @@ func (s *Session) streamAckProgress(st *Stream) {
 
 // lost turns one frame's information into pending sending.
 func (s *Session) lost(d *frameDesc) {
+	if d.trial {
+		return
+	}
 	switch d.kind {
 	case dStream:
 		st := s.sendOf(d)
@@ -423,22 +451,55 @@ func (s *Session) lost(d *frameDesc) {
 // dropResend removes [lo, hi) from the resend set.
 func (s *Session) dropResend(m *mpSend, lo, hi uint64) { m.resend.remove(lo, hi) }
 
-// retransmitTarget bounds the retained unacknowledged stream data: four
-// times the summed delivery rate times (smoothed RTT + the peer's ack
-// delay) of the live outbound pipes. Already queued data needs no grant.
+// flightLimit is the space a pipe can use independently of old retention.
+func (s *Session) flightLimit(p *Pipe) uint64 {
+	l := s.limiterOf(p)
+	if l == nil {
+		flight := uint64(initialFlight)
+		if r, ok := s.rateOf(p); ok {
+			flight = 2 * bytesAt(r, p.mp.rtt.smoothed+s.maxAckDelay())
+		}
+		return max(uint64(s.cfg.SpreadChunk), flight)
+	}
+	pp := s.limParams(p)
+	return l.cap(&pp)
+}
+
 func (s *Session) retransmitTarget() uint64 {
 	var sum float64
+	var limits uint64
 	pd := s.maxAckDelay()
 	for _, p := range s.pipes {
 		a := p.mp
 		if a == nil || p.out == nil || !a.liveOut() {
 			continue
 		}
-		r := p.out.snd.re.value()
+		r, _ := s.rateOf(p)
 		sum += r * float64(a.rtt.smoothed+pd) / 1e9
+		limits = satAdd(limits, s.flightLimit(p))
 	}
-	b := uint64(4 * sum)
-	return max64(b, 1<<20)
+	return max(1<<20, uint64(4*sum), limits)
+}
+
+func (s *Session) pipeAllowance(p *Pipe) uint64 {
+	if p == nil || p.mp == nil || p.out == nil {
+		return 0
+	}
+	n := s.flightLimit(p)
+	f := s.placementFlight(p)
+	return n - min(n, f-min(f, trialFlight(p)))
+}
+
+// A batch shares one snapshot and spends both allowances as it sends.
+func (s *Session) retainedRoom(d *decision) uint64 {
+	if d == nil || s.mp == nil {
+		return ^uint64(0)
+	}
+	if d.budget == 0 {
+		d.budget = s.retransmitTarget()
+		d.pipeRoom = s.pipeAllowance(d.p)
+	}
+	return max(d.pipeRoom, d.budget-min(d.budget, s.mp.retained))
 }
 
 func (st *Stream) preFlight() uint64 {
@@ -485,6 +546,7 @@ func (s *Session) releaseRetention(st *Stream) {
 		return
 	}
 	s.mp.preFlight -= min(s.mp.preFlight, st.preFlight())
+	s.clearStreamTrial(st)
 	s.mp.release(st.retained())
 	if m := st.snd.mps; m != nil {
 		s.mp.gaps.release(&st.snd.q, ^uint64(0))
@@ -513,13 +575,13 @@ func (m *multiPath) release(n uint64) {
 
 // capRetained caps n new stream bytes to what the retransmit budget still
 // takes.
-func (s *Session) capRetained(n uint64) uint64 {
+func (s *Session) capRetained(p *Pipe, n uint64) uint64 {
 	if s.mp == nil {
 		return n
 	}
 	// All n bytes, including the preamble, already own their backing.
 	b := s.retransmitTarget()
-	return min64(n, b-min64(b, s.mp.retained))
+	return min(n, max(b-min(b, s.mp.retained), s.pipeAllowance(p)))
 }
 
 // On an ordered carrier a second copy cannot overtake the first. Re-arm
@@ -532,7 +594,7 @@ func (s *Session) restoreRetained(p *Pipe) {
 	for _, l := range p.out.lanes {
 		for i := range l.log.n {
 			d := &l.log.at(i).d
-			if d.reinjected {
+			if !d.trial && d.reinjected {
 				d.reinjected, d.deferred = false, false
 				s.cancelRepair(d)
 			}
@@ -553,7 +615,7 @@ func (s *Session) subtractLive(lost *Pipe) {
 		for _, l := range p.out.lanes {
 			for i := range l.log.n {
 				d := &l.log.at(i).d
-				if !d.reinjected {
+				if !d.trial && !d.reinjected {
 					s.cancelRepair(d)
 				}
 			}
@@ -595,6 +657,9 @@ func (s *Session) resumeControls() {
 // Cancel only the value already on the wire. A newer limit, request or
 // GOAWAY phase still has to go out.
 func (s *Session) cancelRepair(d *frameDesc) {
+	if d.trial {
+		return
+	}
 	st := s.streamOf(d)
 	switch d.kind {
 	case dStream:

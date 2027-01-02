@@ -110,20 +110,21 @@ func TestHoldSettledOnGateChange(t *testing.T) {
 		ps := mustShape(t, s, p)
 		ps.apply(&shaping.Effects{Set: shaping.EffectGate, Rate: 1000, Burst: 100}, 0)
 		ps.bucket.tokens = -1000
-		if !ps.held(s.now) {
+		l := p.out.lanes[0]
+		if ps.waitLane(l); !l.gate.counting {
 			t.Fatal("not held")
 		}
 		base := s.ShapingStats().StallSpent
 		s.SetNow(s.now.Add(10 * ms))
 		ps.apply(&next, 0)
-		if ps.heldSince != Never {
-			t.Fatalf("%+v: still held since %d", next, ps.heldSince)
+		if l.gate.counting {
+			t.Fatalf("%+v: still held since %d", next, l.gate.since)
 		}
 		if got := s.ShapingStats().StallSpent - base; got != 10*time.Millisecond {
 			t.Fatalf("%+v: stall %v", next, got)
 		}
 		s.SetNow(s.now.Add(10 * ms))
-		ps.held(s.now)
+		ps.settleGate()
 		if got := s.ShapingStats().StallSpent - base; got != 10*time.Millisecond {
 			t.Fatalf("%+v: stall %v after the change", next, got)
 		}

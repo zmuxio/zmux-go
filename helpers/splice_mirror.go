@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync"
 
@@ -54,8 +55,21 @@ type SpliceMirror struct {
 
 // NewSpliceMirror creates an independently bounded asynchronous sample queue.
 func NewSpliceMirror(opts SpliceMirrorOptions) (*SpliceMirror, error) {
-	if opts.Items <= 0 || opts.MaxPayload < 0 || opts.MaxPayload > zmux.MaxRecordSize || opts.BackingBytes <= 0 || opts.Every == 0 || opts.Phases & ^(SpliceMirrorInput|SpliceMirrorOutput|SpliceMirrorDrop) != 0 {
-		return nil, zmux.ErrInvalidConfig
+	problem := ""
+	switch {
+	case opts.Items <= 0:
+		problem = "Items must be at least 1"
+	case opts.MaxPayload < 0 || opts.MaxPayload > zmux.MaxRecordSize:
+		problem = fmt.Sprintf("MaxPayload=%d must be in [0, %d]", opts.MaxPayload, zmux.MaxRecordSize)
+	case opts.BackingBytes <= 0:
+		problem = "BackingBytes must be at least 1"
+	case opts.Every == 0:
+		problem = "Every must be at least 1"
+	case opts.Phases & ^(SpliceMirrorInput|SpliceMirrorOutput|SpliceMirrorDrop) != 0:
+		problem = "Phases has an unknown bit"
+	}
+	if problem != "" {
+		return nil, fmt.Errorf("%w: SpliceMirrorOptions: %s", zmux.ErrInvalidConfig, problem)
 	}
 	if opts.Phases == 0 {
 		opts.Phases = SpliceMirrorInput | SpliceMirrorOutput | SpliceMirrorDrop

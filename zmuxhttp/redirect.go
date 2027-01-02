@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync/atomic"
 
 	"github.com/zmuxio/zmux-go"
 )
@@ -141,40 +140,11 @@ func effectivePort(u *url.URL, secure bool) string {
 	return "80"
 }
 
-// Target is the URL of a carrier candidate and the URL that redirects
-// last led it to: later carriers of the candidate start from the final
-// URL during the lifetime of the candidate. It is
-// safe for concurrent use.
+// Target supplies the URL and upgrade callback for one exchange.
 type Target struct {
-	cur  atomic.Pointer[string]
-	base string
+	URL        func() string
+	Redirected func(string)
 }
-
-// NewTarget returns a target at rawURL.
-func NewTarget(rawURL string) *Target { return &Target{base: rawURL} }
-
-// URL is the URL the next carrier starts from.
-func (t *Target) URL() string {
-	if p := t.cur.Load(); p != nil {
-		return *p
-	}
-	return t.base
-}
-
-// Base is the URL the target was made with.
-func (t *Target) Base() string { return t.base }
-
-// Redirected records the final URL of a carrier that redirects led to.
-func (t *Target) Redirected(final string) {
-	if final == t.base {
-		t.cur.Store(nil)
-		return
-	}
-	t.cur.Store(&final)
-}
-
-// Reset starts the next carrier from the base URL again.
-func (t *Target) Reset() { t.cur.Store(nil) }
 
 // noRedirectClient is client (nil: http.DefaultClient) with redirects
 // returned to the carrier, which follows them itself.

@@ -22,7 +22,6 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
-	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -60,6 +59,9 @@ func (s quicState) CarrierSampleConn() any { return s.qc }
 func (s quicState) CarrierSampler() *carrierstats.Sampler {
 	return zmuxquic.ConnectionSampler(s.qc)
 }
+
+// CarrierError identifies an error that ended the QUIC connection.
+func (s quicState) CarrierError(err error) error { return zmuxquic.ConnectionError(s.qc, err) }
 
 // QUICConnContext makes the concrete connection available to HTTP/3 and
 // WebTransport carrier adapters. Use it as http3.Server.ConnContext for a
@@ -196,8 +198,8 @@ func (h *transportHandler) ServeUpgrade(w http.ResponseWriter, r *http.Request, 
 // carrier (a bootstrap or a join), each unidirectional stream a lane,
 // each passing l's admission on its own (zmux.Listener.HandlePipe).
 //
-// The HTTP/3 session is served request by request: a source slot that is
-// full, the admission, a refusal at a limit and a closed listener are
+// The HTTP/3 session is served request by request: the admission,
+// a refusal at a limit and a closed listener are
 // answered on the stream they concern (it is reset or closed), and never end
 // the call, unlike zmuxquic.ServeConn, which hands a whole connection over.
 // Serve reports only the end of the session: nil when it was closed (by
@@ -296,12 +298,6 @@ func Connect(ctx context.Context, t *Transport, url string, opts DialOptions, cf
 	return c, sess, nil
 }
 
-// lingerTimeout is the zmux linger timeout for a smoothed RTT:
-// min(2 s, max(250 ms, 3 x SRTT)).
-func lingerTimeout(srtt time.Duration) time.Duration {
-	return min(2*time.Second, max(250*time.Millisecond, 3*srtt))
-}
-
 // SessionCloseCode is the WebTransport session close code and message for
 // a zmux session that ended with err: its application error code and
 // reason, 0 and none after any other end or for a code beyond the 32 bits
@@ -349,6 +345,8 @@ type wtPooled struct {
 	rec  streamio.CloseRecord // the close code of the last zmux session it carried
 }
 
+func (wp *wtPooled) Context() context.Context { return wp.sess.Context() }
+
 // Shutdown retires every session: idle ones close now, the others once
 // their pipes end; OpenPipe fails afterwards.
 func (p *ConnPool) Shutdown() { p.pool.Shutdown() }
@@ -367,9 +365,7 @@ func NewConnPool(t *Transport, url string, h http.Header, cred zmux.CarrierCrede
 				return nil, err
 			}
 			labels.Go(context.Background(), "wt-client-lanes", func() { acceptLanes(sess) })
-			wp := &wtPooled{sess: sess}
-			context.AfterFunc(sess.Context(), func() { p.pool.RetireConn(wp) })
-			return wp, nil
+			return &wtPooled{sess: sess}, nil
 		}}
 	return p
 }
@@ -395,6 +391,9 @@ func (p *ConnPool) OpenPipe(ctx context.Context) (zmux.PipeIO, error) {
 	}
 	s, err := l.Conn.sess.OpenStreamSync(ctx)
 	if err != nil {
+		if l.Conn.Context().Err() != nil {
+			l.Retire()
+		}
 		l.Release()
 		return zmux.PipeIO{}, err
 	}
@@ -490,7 +489,10 @@ func (w *wtStream) OpenLane(ctx context.Context) (io.WriteCloser, error) {
 
 type wtReader wtStream
 
-func (r *wtReader) Read(p []byte) (int, error) { return r.s.Read(p) }
+func (r *wtReader) Read(p []byte) (int, error) {
+	n, err := r.s.Read(p)
+	return n, r.state.CarrierError(err)
+}
 
 func (r *wtReader) Close() error {
 	r.rOnce.Do(func() { r.s.CancelRead(carrierFailed); r.lease.HalfEnded() })
@@ -512,7 +514,13 @@ type laneReader struct {
 	once sync.Once
 }
 
-func (l *laneReader) Read(p []byte) (int, error) { return l.s.Read(p) }
+func (l *laneReader) Read(p []byte) (int, error) {
+	n, err := l.s.Read(p)
+	if err != nil {
+		err = quicInContext(l.sess.Context()).CarrierError(err)
+	}
+	return n, err
+}
 func (l *laneReader) Close() error {
 	l.once.Do(func() { l.s.CancelRead(carrierFailed) })
 	return nil

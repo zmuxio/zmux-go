@@ -98,6 +98,14 @@ func (s *Session) ReceiveTracked(pipe, lane uint64, input Input, now Time, valid
 			}
 		}
 	}
+	if p.mp != nil {
+		// The caller presents the unfinished suffix again on the next
+		// read. Only newly received bytes are evidence of life.
+		if total > consumed && total > il.partial {
+			s.receiveProgress(p)
+		}
+		il.partial = total - consumed
+	}
 	return consumed
 }
 
@@ -303,7 +311,7 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 			// Closing: acknowledgements and the peer's close still matter
 			// (the close waits for no more once the peer's arrives).
 			if f.Kind == wire.KindPipeAck {
-				_ = s.ack.onPipeAck(&f, s.now, p)
+				_ = s.onPipeAck(p, &f)
 			}
 			if f.Kind == wire.KindClose {
 				s.observeClosingPeer(&f)
@@ -345,21 +353,21 @@ func (s *Session) processRecord(p *Pipe, il *inLane, rec Input, posBytes uint64)
 	s.stats.BytesReceived += posBytes
 	s.memberBytes(p, false, posBytes)
 	s.stats.RecordsReceived++
+	s.recordArrived(p, posBytes)
 	if s.ack != nil {
 		s.ack.onRecord(p, posBytes, facts, s.now)
 	}
 	if facts.traffic {
-		p.lastTraffic = s.now
+		p.trafficIn = s.now
 	}
 	if a := p.mp; a != nil {
 		if facts.traffic {
-			a.dataAt = s.now
 			s.markBusy()
 		}
-		if g := s.now.Sub(a.lastRecord); il.recs > 1 && g > a.maxGap {
-			a.maxGap = g
+		s.inboundRecord(p)
+		if facts.elicit {
+			s.startRelief(p, il)
 		}
-		a.lastRecord = s.now
 		if p.out == nil {
 			a.statusHeld = false // a down attachment: its first record has arrived
 		}
@@ -466,7 +474,7 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 		if s.conn.blockSeen.repeated(f.Value) && !s.feat.Multipath {
 			s.charge()
 		}
-		s.conn.tune.outOfCredit(f.Value)
+		s.conn.use.until = Never
 		if f.Value == s.conn.adv {
 			s.conn.peerBlock = true
 			s.connCreditChanged()
@@ -490,7 +498,7 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 			st.rcv.state == recvRecv {
 			s.charge()
 		}
-		st.rcv.tune.outOfCredit(f.Value)
+		st.rcv.use.until = Never
 		s.streamCreditChanged(st)
 	case wire.KindStreamsBlocked:
 		t := typeIndex(f.Bidi)
@@ -518,7 +526,7 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 	case wire.KindPriorityUpdate:
 		return s.onPriorityUpdate(f)
 	case wire.KindPipeAck:
-		return s.ack.onPipeAck(f, s.now, p)
+		return s.onPipeAck(p, f)
 	case wire.KindPipeLane:
 		return wire.ErrProto("PIPE_LANE out of place")
 	case wire.KindPipePing, wire.KindPipeAbandon, wire.KindPipeStatus:
@@ -527,6 +535,21 @@ func (s *Session) dispatch(p *Pipe, f *wire.Frame, payload Input) *wire.Error {
 		return s.onSessionEpoch(p, f)
 	}
 	return nil
+}
+
+// onPipeAck processes a PIPE_ACK received on p. A session without multipath
+// has one pipe to note the progress of; mpAdvanced notes it otherwise.
+func (s *Session) onPipeAck(p *Pipe, f *wire.Frame) *wire.Error {
+	if p.mp != nil || p.out == nil {
+		return s.ack.onPipeAck(f, s.now, p)
+	}
+	before := p.out.snd.cum
+	err := s.ack.onPipeAck(f, s.now, p)
+	if p.out.snd.cum != before {
+		p.out.ackedAt = s.now
+		s.acknowledged(p)
+	}
+	return err
 }
 
 // onClose processes a received CONNECTION_CLOSE.
@@ -710,9 +733,6 @@ func (s *Session) PipeWriteFailed(pipe, lane uint64, err error, fault *PhysicalF
 	if s.state < StateClosing && lane == 0 && p != nil && s.canReadAfterWriteFailure(p, fault) {
 		if !p.out.failed {
 			p.out.failed = true
-			if !s.feat.Multipath {
-				s.emit(Event{Kind: EvFirstRTT, Pipe: p.id, Cause: pipeEndCause(err)})
-			}
 			s.writeLostErr = err
 			s.timers.writeLost = s.now.Add(s.lingerTimeout())
 		}

@@ -51,9 +51,6 @@ func (s *Session) holdChanged(p *Pipe, wasHeld, wasLocal, wasPeer bool) {
 		return
 	}
 	held := a.keepaliveOnly()
-	if held != wasHeld {
-		s.pathChange()
-	}
 	if held && !wasHeld {
 		s.dropCopies(p)
 	}
@@ -71,6 +68,7 @@ func (s *Session) holdChanged(p *Pipe, wasHeld, wasLocal, wasPeer bool) {
 		// pipe's health as it was, as on a receive-only pipe.
 		s.memberHealthChanged(p.member, false, false, nil)
 		s.capacityChanged()
+		s.joinHoldChanged()
 		s.checkTakeover()
 	}
 	if a.keepaliveLocal != wasLocal || a.keepalivePeer != wasPeer {
@@ -79,7 +77,6 @@ func (s *Session) holdChanged(p *Pipe, wasHeld, wasLocal, wasPeer bool) {
 	s.refreshPathDeadlines(p)
 	s.refreshProbeDeadlines()
 	s.checkLastPipe(nil)
-	s.checkResumed()
 	s.checkKeepaliveSettled(p)
 	s.wakeAllWriters()
 }

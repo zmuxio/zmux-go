@@ -2,6 +2,8 @@ package core
 
 import (
 	"bytes"
+	"math"
+	"os"
 	"strconv"
 	"testing"
 )
@@ -9,10 +11,13 @@ import (
 // slowSim serializes the forward direction of each pipe at a rate that may
 // change, and steps from event to event so that every delay is exact.
 type slowSim struct {
+	admit   func(k int, begin Time, rate float64) Time
+	transit func(side, k int, delay Duration) Duration
 	*cwSim
 	pipes   []*Pipe
 	rate    []func(Duration) float64 // bytes/s after start
 	busy    []Time
+	service map[*Pipe]*simService
 	bucket  []*allowance // limits the pipe as well
 	start   Time
 	far     []Duration // delay of each pipe; nil: the same
@@ -25,7 +30,9 @@ type slowSim struct {
 	stream  *Stream
 	pending []byte // still to write
 	write   func() // runs before each turn
-	placed  func() // runs after each turn
+	trace   func(*Pipe, uint64, Time)
+	placed  func()      // runs after each turn
+	hold    func() bool // the sender cannot write in this turn
 }
 
 // outage is a time in which a pipe carries nothing, and loses nothing.
@@ -64,8 +71,23 @@ func (b *allowance) take(now Time, n float64) Time {
 
 func newSlowSim(t *testing.T, delay Duration, policy Policy, rates ...func(Duration) float64) *slowSim {
 	t.Helper()
+	return newSlowSimWindow(t, 0, delay, policy, rates...)
+}
+
+// newSlowSimWindow gives the streams an initial window; 0: the default.
+func newSlowSimWindow(t *testing.T, window uint64, delay Duration, policy Policy, rates ...func(Duration) float64) *slowSim {
+	t.Helper()
 	cfg := cwMPConfigs()
 	cfg[0].Policy = policy
+	if window != 0 {
+		for i := range cfg {
+			l := &cfg[i].Local
+			l.InitialMaxData, l.MaxStreamDataBidiRem, l.MaxStreamDataBidiLoc = window, window, window
+			if err := cfg[i].ReserveReceive(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	m := newCWSim(t, cfg, CarrierInfo{Framing: FramingRecords}, delay)
 	m.seed([2]uint64{15, 23})
 	m.established()
@@ -89,6 +111,14 @@ func (x *slowSim) oneWay(k int) Duration {
 		return x.far[k]
 	}
 	return x.delay
+}
+
+func (x *slowSim) travel(side, k int) Duration {
+	d := x.oneWay(k)
+	if x.transit != nil {
+		return x.transit(side, k, d)
+	}
+	return d
 }
 
 func (x *slowSim) turn() {
@@ -120,7 +150,9 @@ func (x *slowSim) turn() {
 		for k, p := range x.pipes {
 			sizes[k] = len(x.link(i, p.id, 0).q)
 		}
-		x.flush(i)
+		if i != 0 || x.hold == nil || !x.hold() {
+			x.flush(i)
+		}
 		for k, p := range x.pipes {
 			l := x.link(i, p.id, 0)
 			if k == x.dead {
@@ -129,11 +161,16 @@ func (x *slowSim) turn() {
 			}
 			if i != 0 {
 				for j := sizes[k]; j < len(l.q); j++ {
-					l.q[j].at = x.now.Add(x.oneWay(k))
+					l.q[j].at = x.now.Add(x.travel(i, k))
 				}
 				continue
 			}
+			pos := p.out.lanes[0].pos
 			for j := sizes[k]; j < len(l.q); j++ {
+				pos -= uint64(recordPositionBytes(len(l.q[j].data)))
+			}
+			for j := sizes[k]; j < len(l.q); j++ {
+				pos += uint64(recordPositionBytes(len(l.q[j].data)))
 				begin := max(x.busy[k], x.now)
 				for _, o := range x.out {
 					if at := begin.Sub(x.start); o.pipe == k && at >= o.from && at < o.to {
@@ -141,11 +178,21 @@ func (x *slowSim) turn() {
 					}
 				}
 				r := x.rate[k](begin.Sub(x.start))
+				if x.admit != nil {
+					begin = x.admit(k, begin, r)
+				}
 				if b := x.bucket[k]; b != nil {
 					begin = b.take(begin, float64(len(l.q[j].data)))
 				}
+				prev := x.busy[k]
 				x.busy[k] = begin.Add(timeAt(uint64(len(l.q[j].data)), r))
-				l.q[j].at = x.busy[k].Add(x.oneWay(k))
+				if m := x.service[p]; m != nil {
+					m.offer(p, begin, prev, x.busy[k], r, x.now, x.oneWay(k), pos, uint64(len(l.q[j].data)))
+				}
+				l.q[j].at = x.busy[k].Add(x.travel(i, k))
+				if x.trace != nil {
+					x.trace(p, pos, l.q[j].at)
+				}
 			}
 		}
 		x.carrier(i)
@@ -215,7 +262,7 @@ func (x *slowSim) suspicions() int {
 
 // kill silences the pipe with the most bytes in flight, and reports how
 // long it took to turn suspect and to fail, from the failure on.
-func (x *slowSim) kill(limit Duration) (suspect, failed Duration) {
+func (x *slowSim) kill() (suspect, failed Duration) {
 	x.t.Helper()
 	var most uint64
 	for k, p := range x.pipes {
@@ -233,7 +280,7 @@ func (x *slowSim) kill(limit Duration) (suspect, failed Duration) {
 	if p.mp.out != OutActive {
 		x.t.Fatal("the pipe was suspect before it died")
 	}
-	x.until(limit, func() bool {
+	x.until(60*Second, func() bool {
 		if suspect == 0 && p.mp.out != OutActive {
 			suspect = x.now.Sub(at)
 		}
@@ -241,6 +288,12 @@ func (x *slowSim) kill(limit Duration) (suspect, failed Duration) {
 	})
 	return suspect, x.now.Sub(at)
 }
+
+// A large initial window leaves only the limiter to bound a slow pipe.
+var testWindows = []struct {
+	name  string
+	bytes uint64
+}{{"", 0}, {"/64M_window", 64 << 20}}
 
 var policyNames = map[Policy]string{PolicyAffinity: "affinity", PolicySpreadETA: "eta", PolicySpreadRoundRobin: "rr"}
 
@@ -273,13 +326,20 @@ func TestSlowPipeNotSuspect(t *testing.T) {
 		{"20K", 5 * Millisecond, []func(Duration) float64{steadyRate(20 * kib)}, bulk(256 * kib), 0},
 		// No evidence tells the first block from a dead pipe.
 		{"4K", 5 * Millisecond, []func(Duration) float64{steadyRate(4 * kib)}, bulk(64 * kib), 1},
+		// Deep buffers: the sender alone bounds the queue.
+		{"5K_far", 300 * Millisecond, []func(Duration) float64{steadyRate(5e3)}, bulk(128 * kib), 0},
+		{"10K_far", 300 * Millisecond, []func(Duration) float64{steadyRate(10e3)}, bulk(256 * kib), 0},
+		{"two_10K_far", 300 * Millisecond, []func(Duration) float64{steadyRate(10e3), steadyRate(10e3)}, bulk(256 * kib), 0},
+		{"10K_isolated", 300 * Millisecond, []func(Duration) float64{steadyRate(10e3)}, isolated(16 * kib), 0},
 		{"64K_isolated", 5 * Millisecond, []func(Duration) float64{slow}, isolated(16 * kib), 0},
 		{"64K_isolated_no_delay", 0, []func(Duration) float64{slow}, isolated(16 * kib), 0},
 		// A drop below what the shown pace allows looks like a failure, and
 		// the first slow gap like an outage.
 		{"drop_to_256K", 5 * Millisecond, []func(Duration) float64{dropRate(200*Millisecond, 8<<20, 256*kib)}, bulk(4 << 20), 0},
-		{"drop_to_64K", 5 * Millisecond, []func(Duration) float64{dropRate(200*Millisecond, 8<<20, 64*kib)}, bulk(3 << 20), 2},
-		{"drop_to_16K", 5 * Millisecond, []func(Duration) float64{dropRate(200*Millisecond, 8<<20, 16*kib)}, bulk(2 << 20), 2},
+		// Falls of 128 to 512 times are beyond what networks commonly do. They
+		// may look like a failure a few times, but the pipe never fails.
+		{"drop_to_64K", 5 * Millisecond, []func(Duration) float64{dropRate(200*Millisecond, 8<<20, 64*kib)}, bulk(3 << 20), 4},
+		{"drop_to_16K", 5 * Millisecond, []func(Duration) float64{dropRate(200*Millisecond, 8<<20, 16*kib)}, bulk(2 << 20), 4},
 		{"drop_64K_to_16K", 5 * Millisecond, []func(Duration) float64{dropRate(2*Second, 64*kib, 16*kib)}, bulk(256 * kib), 0},
 		{"drop_isolated", 5 * Millisecond, []func(Duration) float64{dropRate(2*Second, 8<<20, 32*kib)}, isolated(16 * kib), 2},
 		{"two_64K", 5 * Millisecond, []func(Duration) float64{slow, slow}, bulk(512 * kib), 0},
@@ -287,21 +347,28 @@ func TestSlowPipeNotSuspect(t *testing.T) {
 		{"two_64K_fast", 5 * Millisecond, []func(Duration) float64{slow, fast}, bulk(16 << 20), 0},
 		{"two_128K_fast", 5 * Millisecond, []func(Duration) float64{steadyRate(128 * kib), fast}, bulk(16 << 20), 0},
 		{"two_256K_fast", 5 * Millisecond, []func(Duration) float64{steadyRate(256 * kib), fast}, bulk(16 << 20), 0},
-		{"two_drop_to_64K", 5 * Millisecond, []func(Duration) float64{dropRate(300*Millisecond, 8<<20, 64*kib), fast}, bulk(16 << 20), 2},
+		{"two_drop_to_64K", 5 * Millisecond, []func(Duration) float64{dropRate(300*Millisecond, 8<<20, 64*kib), fast}, bulk(16 << 20), 4},
 	} {
 		for _, policy := range []Policy{PolicyAffinity, PolicySpreadETA, PolicySpreadRoundRobin} {
 			if len(c.rates) == 1 && policy != PolicyAffinity {
 				continue
 			}
-			t.Run(c.name+"/"+policyNames[policy], func(t *testing.T) {
-				x := newSlowSim(t, c.delay, policy, c.rates...)
-				c.run(x)
-				st := x.end[0].SessionStats()
-				t.Logf("suspicions %d reinjected %d ms %d", x.suspicions(), st.BytesReinjected, x.now.Sub(x.start)/Millisecond)
-				if n := x.suspicions(); n > c.most {
-					t.Errorf("suspicions %d, want at most %d", n, c.most)
-				}
-			})
+			for _, window := range testWindows {
+				t.Run(c.name+"/"+policyNames[policy]+window.name, func(t *testing.T) {
+					x := newSlowSimWindow(t, window.bytes, c.delay, policy, c.rates...)
+					c.run(x)
+					st := x.end[0].SessionStats()
+					t.Logf("suspicions %d reinjected %d ms %d", x.suspicions(), st.BytesReinjected, x.now.Sub(x.start)/Millisecond)
+					if n := x.suspicions(); n > c.most {
+						t.Errorf("suspicions %d, want at most %d", n, c.most)
+					}
+					for _, p := range x.pipes {
+						if p.mp.failures != 0 || p.mp.out == OutFailed || p.mp.retired {
+							t.Errorf("pipe %d failed", p.id)
+						}
+					}
+				})
+			}
 		}
 	}
 }
@@ -342,7 +409,10 @@ func TestDeadPipeDetection(t *testing.T) {
 		{"slow_known", []func(Duration) float64{slow}, 64 * kib, 6 * Second},
 		{"slow_unknown", []func(Duration) float64{slow}, 100, 2100 * Millisecond},
 		{"two_known", []func(Duration) float64{fast, mid}, 4 << 20, 400 * Millisecond},
-		{"two_unknown", []func(Duration) float64{fast, mid}, 100, 2100 * Millisecond},
+		// The failure waits 2 s from the last arrival at least, which comes up
+		// to a round trip after the break. The suspicion before it and the
+		// timer that finds it add the rest.
+		{"two_unknown", []func(Duration) float64{fast, mid}, 100, 2200 * Millisecond},
 		{"two_slow_known", []func(Duration) float64{slow, slow}, 256 * kib, 12 * Second},
 	} {
 		for _, policy := range []Policy{PolicyAffinity, PolicySpreadETA, PolicySpreadRoundRobin} {
@@ -354,94 +424,59 @@ func TestDeadPipeDetection(t *testing.T) {
 				if busy {
 					name += "/bulk"
 				}
-				t.Run(name, func(t *testing.T) {
-					x := newSlowSim(t, 5*Millisecond, policy, c.rates...)
-					x.send(c.first, 60*Second)
-					x.until(300*Millisecond, func() bool { return false })
-					size := 16 * kib
-					if busy {
-						size = 32 << 20
-					}
-					x.pending = cwPayload(size, 5)
-					x.turn()
-					if busy && c.first > 100 {
-						x.until(Second, func() bool { return false })
-					}
-					before := x.suspicions()
-					suspect, failed := x.kill(60 * Second)
-					t.Logf("suspect %d ms, failed %d ms, before %d", suspect/Millisecond, failed/Millisecond, before)
-					if failed >= 60*Second || suspect > c.most {
-						t.Errorf("suspect after %d ms, want at most %d", suspect/Millisecond, c.most/Millisecond)
-					}
-				})
+				for _, window := range testWindows {
+					t.Run(name+window.name, func(t *testing.T) {
+						x := newSlowSimWindow(t, window.bytes, 5*Millisecond, policy, c.rates...)
+						x.send(c.first, 60*Second)
+						x.until(300*Millisecond, func() bool { return false })
+						size := 16 * kib
+						if busy {
+							size = 32 << 20
+						}
+						x.pending = cwPayload(size, 5)
+						x.turn()
+						if busy && c.first > 100 {
+							x.until(Second, func() bool { return false })
+						}
+						before := x.suspicions()
+						suspect, failed := x.kill()
+						t.Logf("suspect %d ms, failed %d ms, before %d", suspect/Millisecond, failed/Millisecond, before)
+						if failed >= 60*Second || suspect > c.most {
+							t.Errorf("suspect after %d ms, want at most %d", suspect/Millisecond, c.most/Millisecond)
+						}
+					})
+				}
 			}
 		}
 	}
 }
 
-func TestServicePace(t *testing.T) {
-	const ms = Millisecond
-	// A gap whose bytes were all there from its start took what it took; of
-	// one with other times it is known only that it took between the two.
-	type seen struct {
-		n           uint64
-		least, most Duration
-	}
-	g := func(n uint64, d Duration) seen { return seen{n, d, d} }
-	first := g(16000, 250*ms)
-	for _, c := range []struct {
-		name string
-		gaps []seen
-		want gap
-	}{
-		{"packet", []seen{g(packetBytes, 100*ms)}, gap{}},
-		{"first", []seen{first}, gap{16000, 250 * ms}},
-		{"larger", []seen{first, g(32000, 10*ms)}, gap{32000, 10 * ms}},
-		{"within jitter", []seen{first, g(8000, 134*ms), g(8000, 134*ms)}, gap{16000, 250 * ms}},
-		{"one slow", []seen{first, g(8000, 136*ms)}, gap{16000, 250 * ms}},
-		{"two slow", []seen{first, g(8000, 900*ms), g(8000, 136*ms)}, gap{8000, 136 * ms}},
-		{"two slow, not in a row", []seen{first, g(8000, 900*ms), g(8000, 125*ms), g(8000, 136*ms)}, gap{16000, 250 * ms}},
-		{"slow perhaps", []seen{first, {8000, 0, 900 * ms}, {8000, 0, 900 * ms}}, gap{16000, 250 * ms}},
-		{"as many bytes faster", []seen{first, g(16000, ms)}, gap{16000, ms}},
-		{"faster perhaps", []seen{first, {16000, ms, 250 * ms}}, gap{16000, 250 * ms}},
-		{"fewer bytes faster", []seen{first, g(8000, ms)}, gap{16000, 250 * ms}},
-		{"as many over two gaps", []seen{first, g(8000, ms), g(8000, ms)}, gap{16000, 2 * ms}},
-		{"as many over two gaps, no faster", []seen{first, g(8000, 126*ms), g(8000, 126*ms)}, gap{16000, 250 * ms}},
-	} {
-		var v service
-		for _, x := range c.gaps {
-			v.observe(x.n, x.least, x.most, 10*ms)
-		}
-		if v.pace != c.want {
-			t.Errorf("%s: pace %+v, want %+v", c.name, v.pace, c.want)
-		}
-	}
-	// An advance that reaches writes of different times: the pipe was busy at
-	// least since the newest can have reached it, at most since the oldest.
+// A stall is judged by what the path had shown when it started.
+func TestStallTerm(t *testing.T) {
 	s, _ := mpBenchSession(1)
 	p := s.pipes[0]
-	a, ps := p.mp, &p.out.snd
-	ps.samples.push(sample{end: 8000, lead: 8000, sent: s.now})
-	a.unacked, a.rtt.has, a.rtt.min, ps.cum = true, true, 10*ms, 16000
-	s.observeService(p, 0, &sample{end: 16000, sent: s.now.Add(500 * ms)}, 0, s.now.Add(600*ms))
-	if want := (gap{16000, 90 * ms}); a.service.pace != want {
-		t.Errorf("pace %+v after an idle time, want %+v", a.service.pace, want)
-	}
-	v := service{pace: gap{16000, 250 * ms}}
-	for _, c := range []struct {
-		n                uint64
-		proven, transmit Duration
-	}{
-		{0, 0, 0}, {8000, 125 * ms, 125 * ms}, {32000, 500 * ms, 500 * ms}, {32001, 500*ms + 15625, 900 * ms}, {80000, 1250 * ms, 1250 * ms},
-	} {
-		if p, x := v.proven(c.n), v.transmit(c.n, 900*ms); p != c.proven || x != c.transmit {
-			t.Errorf("%d bytes: proven %v, transmit %v", c.n, p, x)
+	x := p.path()
+	x.restart(s.now)
+	var term stallTerm
+	check := func(what string, start Time, want float64) {
+		t.Helper()
+		if got := s.shownService(p, &term, start).rate; got != want {
+			t.Errorf("%s: %v B/s, want %v", what, got, want)
 		}
 	}
-	v = service{}
-	if a, b := v.transmit(packetBytes, 900*ms), v.transmit(packetBytes+1, 900*ms); a != 0 || b != 900*ms {
-		t.Errorf("nothing shown: %v, %v", a, b)
-	}
+	check("unknown", 1, 0)
+	x.showRate(100e3)
+	check("same stall", 1, 0)
+	check("next stall", 2, 100e3)
+	x.showRate(1e6)
+	check("same stall", 2, 100e3)
+	x.provenLow(s.now) // as its acknowledgement does
+	x.re = rateEst{}
+	check("expired", 3, 1e6)
+	x.delivered(s.now, 50, packetBytes)
+	check("after a packet", 4, 1e6)
+	x.restart(s.now)
+	check("new path", 4, 0)
 }
 
 // many sends size bytes on each of n streams, and reports when all of them
@@ -511,4 +546,121 @@ func (x *slowSim) many(n, size int) (took Duration, moves int) {
 		}
 	}
 	return x.now.Sub(begin), moves
+}
+
+// An idealized service interval for routing tests. Only back-to-back
+// transmissions can establish an upper bound, and only after their ACK.
+const simError = 2 * Millisecond
+
+type simService struct {
+	floor        serviceReading
+	start, first Time
+	bytes        uint64
+	rate         float64
+	pending      []simObservation
+	last         serviceReading
+}
+type simObservation struct {
+	end   uint64
+	sent  Time
+	span  Duration
+	rate  float64
+	floor float64
+}
+
+func (m *simService) offer(p *Pipe, begin, prev, end Time, r float64, sent Time, delay Duration, pos, n uint64) {
+	if begin > prev || m.rate != r {
+		m.start, m.rate, m.first, m.bytes = end, r, sent, 0
+		// When service changes under backlog the preceding departure
+		// is already a measured endpoint of the new interval.
+		if begin == prev {
+			m.start = prev
+		}
+	}
+	m.bytes += n
+	log := &p.out.lanes[0].log
+	data := false
+	for i := log.n - 1; i >= 0; i-- {
+		entry := log.at(i)
+		if entry.end < pos {
+			break
+		}
+		if entry.end == pos && entry.d.kind == dStream && entry.d.n > 0 {
+			data = true
+			break
+		}
+	}
+	if !data {
+		return
+	}
+	// A whole busy period provides a floor even if the last write
+	// was short. Publish the bound only after the ACK of this record.
+	lb := float64(m.bytes) * 1e9 / float64(end.Sub(m.first)+2*delay+simError)
+	m.pending = append(m.pending, simObservation{pos, sent, end.Sub(m.start), r, lb})
+}
+func (m *simService) read(p *Pipe, now Time) serviceReading {
+	const u = simError
+	for len(m.pending) > 0 && m.pending[0].end <= p.out.lanes[0].acked {
+		y := m.pending[0]
+		m.pending = m.pending[1:]
+		if m.last.low == 0 || now >= simExpiry(p, m.last.at) {
+			m.last = serviceReading{high: math.Inf(1)}
+		}
+		// Timed deliveries also bound service for spans shorter than
+		// the clock error, though they cannot prove an upper bound.
+		if y.span > 0 {
+			y.floor = max(y.floor, y.rate*float64(y.span)/float64(y.span+u))
+		}
+		// A weaker floor remains evidence when a stronger one
+		// expires. It cannot extend an earlier measurement.
+		m.floor = withBound(serviceReading{high: math.Inf(1)}, y.floor, now)
+		m.last = withBound(m.last, y.floor, now)
+		if y.span > u && now > y.sent {
+			since := now
+			if low := y.rate * float64(y.span) / float64(y.span+u); m.last.known && low <= m.last.high && y.rate*float64(y.span)/float64(y.span-u) >= m.last.low {
+				since = m.last.changed
+			}
+			m.last = serviceReading{at: now, changed: since, known: true, rate: y.rate, low: y.rate * float64(y.span) / float64(y.span+u), high: y.rate * float64(y.span) / float64(y.span-u), span: y.span - u}
+		}
+	}
+	c := m.last
+	if c.low == 0 || now >= simExpiry(p, c.at) {
+		c = serviceReading{high: math.Inf(1)}
+	}
+	if now < simExpiry(p, m.floor.at) {
+		c = withBound(c, m.floor.low, m.floor.at)
+	}
+	c.expires = simExpiry(p, c.at)
+	return c
+}
+
+// simExpiry keeps a reading for as long as it has held, and until one
+// more could come back.
+func simExpiry(p *Pipe, at Time) Time {
+	return at.Add(max(p.path().confirmationAt(at, 0, 0), p.path().re.slope.stable()))
+}
+
+func withBound(c serviceReading, lb float64, at Time) serviceReading {
+	if at < c.at || lb <= c.low {
+		return c
+	}
+	if lb > c.high || !c.known {
+		return serviceReading{at: at, changed: at, low: lb, high: math.Inf(1)}
+	}
+	c.low, c.rate = lb, max(c.rate, lb)
+	// A floor cannot extend the life of an older upper bound.
+	return c
+}
+
+func (x *slowSim) measureService() {
+	if os.Getenv("ZMUX_REAL_SERVICE") == "1" {
+		return
+	}
+	x.service = make(map[*Pipe]*simService)
+	for _, p := range x.pipes {
+		x.service[p] = new(simService)
+	}
+	x.end[0].workProbe = &workProbe{uncertainty: simError, service: func(p *Pipe, now Time) serviceReading {
+		return x.service[p].read(p, now)
+	}}
 }

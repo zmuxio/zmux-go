@@ -61,12 +61,12 @@ func (r *pendingChannel) receive(b []byte) {
 		return
 	}
 	defer r.mu.Unlock()
-	n := int64(cap(b))
-	if len(r.queue) >= r.limit || uint64(n) > r.room || !r.budget.AdjustCarrier(n) {
+	n, cost := int64(cap(b)), core.DatagramReceiveCost(cap(b))
+	if r.limit > 0 && len(r.queue) >= r.limit || cost > r.room || !r.budget.AdjustCarrier(n) {
 		r.dropped.merge(RecordTotals{ChannelBytes: uint64(len(b)), ChannelDatagrams: 1})
 		return
 	}
-	r.room -= uint64(n)
+	r.room -= cost
 	r.held += n
 	r.queue = append(r.queue, b)
 }
@@ -85,7 +85,7 @@ func (r *pendingChannel) stopReceiving() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.limit = 0
+	r.room = 0
 	r.active.Store(nil)
 	r.clearLocked()
 }
@@ -192,8 +192,11 @@ func (c *Conn) startChannel(pd *pipeDrv) {
 func (pd *pipeDrv) channelUse() core.ChannelUse {
 	limit, room := pd.channel.ch.ChannelDatagramCapacity()
 	u := core.ChannelUse{Limit: limit}
-	if limit > 0 {
-		u.Room = min(max(room, 0), limit)
+	if limit > 0 || limit == adapter.UnknownDatagramLimit {
+		u.Room = max(room, 0)
+		if limit > 0 {
+			u.Room = min(u.Room, limit)
+		}
 		u.ID, u.HasID = pd.channel.ch.ChannelStreamID()
 	}
 	return u
@@ -221,10 +224,13 @@ func (c *Conn) channelLoop(pd *pipeDrv) {
 		// The channel is host code: read outside the lock.
 		changed := carrierio.ChannelCapacityChanged(pd.channel.ch)
 		use := pd.channelUse()
+		pd.checkPath()
 		live := false
 		c.locked(func() {
 			if !pd.dead {
-				out, live = c.s.PollChannel(pd.id, use, out[:0], c.clk.now())
+				now := c.clk.now()
+				pd.watchCarrierLocked(now)
+				out, live = c.s.PollChannel(pd.id, use, out[:0], now)
 			}
 		})
 		if !live {
@@ -244,6 +250,10 @@ func (c *Conn) channelLoop(pd *pipeDrv) {
 				return err
 			}) != nil
 			out[i].Unknown = !out[i].Expired && !returned
+			if out[i].Failed && !out[i].Expired && returned {
+				now := pd.channelUse()
+				out[i].TooLarge = now.Room > 0 && len(out[i].Frame) > now.Room
+			}
 			if pd.accountWrite != nil && !out[i].Failed {
 				totals.ChannelBytes += uint64(len(out[i].Frame))
 				totals.ChannelDatagrams++
@@ -275,12 +285,13 @@ func (c *Conn) channelLoop(pd *pipeDrv) {
 // chIn is the hand-off of received channel datagrams to a session: a
 // connection's receive loop, which may serve the pipes of several
 // sessions, queues a datagram without waiting for the session's lock, and
-// one drainer at a time processes the queue under it. The queue holds at
-// most the session's datagram receive queue length; beyond it a datagram
+// one drainer at a time processes the queue under it. The queue takes the
+// bounds of the session's own receive queues; beyond them a datagram
 // is dropped and counted (DatagramsDroppedRecv).
 type chIn struct {
 	q        []chInDgram
 	spare    []chInDgram
+	bytes    uint64 // DatagramReceiveCost of q
 	dropped  uint64
 	mu       sync.Mutex
 	draining bool
@@ -299,12 +310,14 @@ func (c *Conn) receiveChannel(pd *pipeDrv, frame []byte) {
 	if pd.accountRead != nil && !pd.channel.accountingClosed {
 		pd.accountRead.add(RecordTotals{ChannelBytes: uint64(len(frame)), ChannelDatagrams: 1}, false)
 	}
-	if len(in.q) >= c.chInMax {
+	cost := core.DatagramReceiveCost(len(frame))
+	if c.chInMax > 0 && len(in.q) >= c.chInMax || in.bytes+cost > c.chInBytes && len(in.q) != 0 {
 		in.dropped++
 		in.mu.Unlock()
 		return
 	}
 	in.q = append(in.q, chInDgram{pd, frame})
+	in.bytes += cost
 	start := !in.draining
 	in.draining = true
 	in.mu.Unlock()
@@ -312,7 +325,7 @@ func (c *Conn) receiveChannel(pd *pipeDrv, frame []byte) {
 		// The session ended: nothing will take the queue.
 		in.mu.Lock()
 		clear(in.q)
-		in.q, in.dropped, in.draining = in.q[:0], 0, false
+		in.q, in.bytes, in.dropped, in.draining = in.q[:0], 0, 0, false
 		in.mu.Unlock()
 	}
 }
@@ -328,7 +341,7 @@ func (c *Conn) drainChannel() {
 			in.mu.Unlock()
 			return
 		}
-		in.q, in.spare, in.dropped = in.spare[:0], nil, 0
+		in.q, in.spare, in.bytes, in.dropped = in.spare[:0], nil, 0, 0
 		in.mu.Unlock()
 		now := c.clk.now()
 		c.locked(func() {

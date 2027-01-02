@@ -15,7 +15,7 @@ import (
 // proxies, load balancers, CDNs) whose report of a carrier's client
 // address is believed. The source of a carrier, which
 // the admission sees as CarrierInfo.Source and the Listener counts in its
-// per-source limits, is then the client address the intermediary reports;
+// share of MaxPending, is then the client address the intermediary reports;
 // the same report from any other peer is ignored, so that a client cannot
 // choose its own source.
 //

@@ -13,3 +13,13 @@ func (s *Session) PublishDeliveryForTest(id uint64, observation MeasuredDelivery
 		s.publishDelivery(p, observation, expires, false)
 	}
 }
+
+// MeasureRTTForTest sets the round trip of pipe id to rtt, as its first
+// acknowledgement at now does, and publishes it with the given validity.
+func (s *Session) MeasureRTTForTest(id uint64, rtt Duration, now, expires Time) {
+	if p := s.pipe(id); p != nil {
+		*p.rtt() = rttEst{}
+		p.path().observeRTT(rtt, 0, now, false)
+		s.RecordProtocolRTT(id, rtt, now, expires)
+	}
+}

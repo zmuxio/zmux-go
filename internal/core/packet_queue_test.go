@@ -39,7 +39,8 @@ func tryPacket(t *testing.T, s *Session, st *Stream, rep DatagramRepresentation,
 // the budget plus one packet and its unsent capsule bytes within one
 // largest capsule; a lone packet above the budget is kept.
 func TestPacketQueueBoundedWithoutWaiting(t *testing.T) {
-	s, st := packetSession(t, 10_000)
+	budget := sendCharge(10, 10_000)
+	s, st := packetSession(t, uint64(budget))
 	capCap := uint64(wire.MaxCapsuleLen(1000))
 	immediate := 0
 	for i := range 100 {
@@ -50,7 +51,7 @@ func TestPacketQueueBoundedWithoutWaiting(t *testing.T) {
 		default:
 			t.Fatalf("packet %d: form %d", i, f)
 		}
-		if c := s.streamSendCharge(st); c > 10_000+1000 {
+		if c := s.streamSendCharge(st); c > budget+sendCharge(1, 1000) {
 			t.Fatalf("packet %d: charge %d", i, c)
 		}
 		if u := st.unsent(); u > capCap {
@@ -81,7 +82,7 @@ func TestPacketQueueBoundedWithoutWaiting(t *testing.T) {
 // evicted datagram counts in the session's DatagramsDroppedSend and the
 // stream's DroppedOverflow, an evicted capsule only in CapsulesDroppedSend.
 func TestPacketQueueSharesBudgetWithDatagrams(t *testing.T) {
-	s, st := packetSession(t, 3000)
+	s, st := packetSession(t, uint64(sendCharge(4, 3000)))
 	tryPacket(t, s, st, CapsuleOnly, 1000) // committed, unsent: charged, never evicted
 	f, w, err := s.SendPacket(DatagramRequest{Stream: st, Payload: make([]byte, 1000), At: s.now, Representation: CapsuleOnly}, true)
 	if err != nil || f != PacketCapsuleQueued || w == nil {
@@ -90,8 +91,8 @@ func TestPacketQueueSharesBudgetWithDatagrams(t *testing.T) {
 	if err := s.TrySendDatagram(st, 0, make([]byte, 500), DatagramOptions{}, s.Now()); err != nil { // admission 3
 		t.Fatal(err)
 	}
-	tryPacket(t, s, st, CapsuleOnly, 500) // admission 4: charge 3000
-	if s.streamSendCharge(st) != 3000 {
+	tryPacket(t, s, st, CapsuleOnly, 500) // admission 4: the whole budget
+	if s.streamSendCharge(st) != sendCharge(4, 3000) {
 		t.Fatalf("charge %d", s.streamSendCharge(st))
 	}
 	tryPacket(t, s, st, DatagramOrCapsule, 400) // a datagram: evicts the older datagram first
@@ -104,11 +105,11 @@ func TestPacketQueueSharesBudgetWithDatagrams(t *testing.T) {
 	if ps.DroppedOverflow != 2 || s.stats.DatagramsDroppedSend != 1 || s.stats.CapsulesDroppedSend.QueueOverflow != 1 {
 		t.Fatalf("second eviction: %+v, %d, %+v", ps, s.stats.DatagramsDroppedSend, s.stats.CapsulesDroppedSend)
 	}
-	if done, _ := w.Done(); done || len(st.optional().pkt.q) != 2 || st.optional().pkt.q[0].wait != w {
-		t.Fatalf("blocking entry moved: %v, %d", done, len(st.optional().pkt.q))
+	if done, _ := w.Done(); done || st.optional().pkt.q.n != 2 || st.optional().pkt.q.at(0).wait != w {
+		t.Fatalf("blocking entry moved: %v, %d", done, st.optional().pkt.q.n)
 	}
 	// Z3-T10 (core): a cancelled blocking entry is removed and never sent.
-	if !s.CancelCapsule(st, w) || len(st.optional().pkt.q) != 1 || s.CancelCapsule(st, w) {
+	if !s.CancelCapsule(st, w) || st.optional().pkt.q.n != 1 || s.CancelCapsule(st, w) {
 		t.Fatal("cancel")
 	}
 }
@@ -142,7 +143,7 @@ func TestPacketQueueDeadlineAndClose(t *testing.T) {
 	if done, err := w.Done(); ps.DroppedClosed != 2 || !done || err == nil || s.stats.CapsulesDroppedSend.FlowClosed != 2 {
 		t.Fatalf("close: %+v, %v %v", ps, done, err)
 	}
-	if ps.PendingCapsuleBytes != 0 || len(st.optional().pkt.q) != 0 || s.stats.DatagramsDroppedSend != 0 {
+	if ps.PendingCapsuleBytes != 0 || st.optional().pkt.q.n != 0 || s.stats.DatagramsDroppedSend != 0 {
 		t.Fatalf("left: %+v", ps)
 	}
 	if u := s.sendMemory.charged(); u > before {
@@ -239,7 +240,7 @@ func TestSpliceCapsulesWaitForWholeGroup(t *testing.T) {
 		t.Fatal("reserve")
 	}
 	attempt := func() error { return s.StageSpliceCapsules(r, PacketEgressSelection{}, Never, members) }
-	if err := attempt(); !errors.Is(err, ErrMemoryBudget) || wait == nil || budgetReleased(wait.Done()) || b.Used() != start+4096-single || len(st.optional().pkt.q) != 0 {
+	if err := attempt(); !errors.Is(err, ErrMemoryBudget) || wait == nil || budgetReleased(wait.Done()) || b.Used() != start+4096-single || st.optional().pkt.q.n != 0 {
 		t.Fatal(err, b.Used(), wait)
 	}
 	b.Release(single - 1)

@@ -27,7 +27,7 @@ func (s *Session) ackStallDeadline(p *Pipe) Time {
 
 func (s *Session) writeStallDeadline(p *Pipe) Time {
 	if start, n, waiting := s.writeStall(p); waiting {
-		return start.Add(max(s.tSuspect(p), 2*(s.pto(p.mp)+s.transmitTime(p.mp, n))))
+		return start.Add(max(s.tSuspect(p), 2*s.confirmCost(s.pto(p.mp), n, s.shownService(p, &p.mp.writeTerm, start))))
 	}
 	return Never
 }
@@ -55,6 +55,21 @@ func (s *Session) deliveryUntil(p *Pipe) Time {
 		until = minT(until, a.writeDue)
 	}
 	return until
+}
+
+// ownRound is how long the round trip of p takes its acknowledgement. The
+// round trips since the least one was last seen count as well: the path may
+// have become longer.
+func (s *Session) ownRound(p *Pipe) (Duration, bool) {
+	if l := p.leftBehind(); l != nil {
+		return l.round, true
+	}
+	x := p.path()
+	own, ok := x.transitOf(s.now)
+	if !ok {
+		return 0, false
+	}
+	return x.reportTerm(max(own, x.rtt.candidate)), true
 }
 
 func (s *Session) hasDelivery(p *Pipe, anchor Time) bool {
@@ -120,8 +135,13 @@ func (s *Session) refreshRelativeStalls(now Time) {
 			if i < len(c.references) {
 				ref := c.references[i]
 				floor, _ := s.deadParams(a)
-				// However fast the reference is, p's bytes take their time.
-				delay := max(floor, MulD(s.provenCost(ref), relativePTOs), 2*a.service.proven(nextAckBytes(p)))
+				// However fast the reference is, p's round trip and bytes
+				// take their time. Its PTO can hold a queue that grows.
+				sent := s.provenTime(p)
+				delay := max(floor, MulD(s.provenCost(ref), relativePTOs), 2*sent)
+				if own, ok := s.ownRound(p); ok {
+					delay = max(delay, own+sent)
+				}
 				if delay < s.tSuspect(p) {
 					a.relativeDue = anchor.Add(delay)
 					c.relativeAt = minT(c.relativeCheck(), minT(a.relativeDue, s.deliveryUntil(ref)))

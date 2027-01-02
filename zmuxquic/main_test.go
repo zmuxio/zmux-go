@@ -23,11 +23,11 @@ func mustNewListener(cfg *zmux.ListenerConfig) *zmux.Listener {
 	return l
 }
 
-// dialLoopback is quic.DialAddr (quic.DialAddrEarly when early) through
+// dialLoopback is quic.DialAddr through
 // the package's own dial, whose socket is bound to the loopback address
 // for a loopback server (see carrierio.DialPacket).
-func dialLoopback(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config, early bool) (*quic.Conn, error) {
-	qc, _, err := dialNative(ctx, addr, tlsConf, conf, early)
+func dialLoopback(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+	qc, _, err := dialNative(ctx, addr, tlsConf, conf, false)
 	return qc, err
 }
 
@@ -37,5 +37,5 @@ func dialNative(ctx context.Context, addr string, tlsConf *tls.Config, conf *qui
 	if early {
 		dial = quic.DialEarly
 	}
-	return dialConnection(ctx, addr, tlsConf, conf, dial)
+	return dialConnection(ctx, addr, tlsConf, conf, nil, dial)
 }

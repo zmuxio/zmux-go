@@ -24,11 +24,11 @@ func TestQuotaAffinityManagedGrowth(t *testing.T) {
 		cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: cc.Runtime.ClockDomain})
 		var candidates []Candidate
 		for _, id := range []CandidateID{"x", "y"} {
-			candidates = append(candidates, Candidate{ID: id, CacheKey: string(id), Kind: CarrierRaw,
+			candidates = append(candidates, Candidate{ID: id, CacheKey: string(id), Kind: CarrierByteStream,
 				Layout: testMemberSpec(id, Both).Attachments, Opener: testMemberOpener(env)})
 		}
 		for range 3 {
-			_ = cache.update(CarrierCacheKey{Key: "y", Kind: CarrierRaw}, CacheUsable, CarrierObservation{})
+			_ = cache.update(CarrierCacheKey{Key: "y", Kind: CarrierByteStream}, CacheUsable, CarrierObservation{})
 		}
 		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: candidates, Choice: ChoiceD160})
 		if err != nil {
@@ -38,7 +38,7 @@ func TestQuotaAffinityManagedGrowth(t *testing.T) {
 		if ctl.order(nil, false)[0].ID != "y" {
 			t.Fatal("y does not lead")
 		}
-		env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		advanceClock(clk, time.Second) // settle the bootstrap member
 		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q", Count: 3, Directions: Both,
 			Candidates: []TargetCandidate{{ID: "x"}, {ID: "y"}}, Affinity: QuotaAffinity{Enabled: true}}}}}}
@@ -72,7 +72,7 @@ func TestQuotaAffinityFaultSurvivesHealthReset(t *testing.T) {
 	zero := Set(0.0)
 	cache := testCarrierCache(t, CarrierCacheOptions{ClockDomain: NewClockDomain(clk), HealthReset: 10 * time.Minute,
 		Backoff: Backoff{Min: time.Second, Max: time.Minute, Jitter: zero, JitterUp: zero}})
-	key := CarrierCacheKey{Key: "x", Kind: CarrierRaw}
+	key := CarrierCacheKey{Key: "x", Kind: CarrierByteStream}
 	if err := cache.update(key, CacheFailed, CarrierObservation{}); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestQuotaAffinityFaultSurvivesHealthReset(t *testing.T) {
 	if err := cache.update(key, CacheRecovered, CarrierObservation{At: clk.Now(), Duration: 10 * time.Minute}); err != nil {
 		t.Fatal(err)
 	}
-	if level := cache.Score("x", CarrierRaw, "").CooldownLevel; level != 0 {
+	if level := cache.Score("x", CarrierByteStream, "").CooldownLevel; level != 0 {
 		t.Fatalf("health reset kept level %d", level)
 	}
 	if got := cache.faultRetryAt(key); !got.Equal(retry) {
@@ -124,7 +124,7 @@ func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 		var xStarts, yStarts int
 		open := testMemberOpener(env)
 		candidates := []Candidate{
-			{ID: "x", CacheKey: "x", Kind: CarrierRaw, Layout: testMemberSpec("x", Both).Attachments, Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+			{ID: "x", CacheKey: "x", Kind: CarrierByteStream, Layout: testMemberSpec("x", Both).Attachments, Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 				xStarts++
 				select {
 				case <-gate:
@@ -133,20 +133,20 @@ func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 				}
 				return open(ctx, req)
 			}},
-			{ID: "y", CacheKey: "y", Kind: CarrierRaw, Layout: testMemberSpec("y", Both).Attachments, Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
+			{ID: "y", CacheKey: "y", Kind: CarrierByteStream, Layout: testMemberSpec("y", Both).Attachments, Opener: func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 				yStarts++
 				return open(ctx, req)
 			}},
 		}
 		for range 3 {
-			_ = cache.update(CarrierCacheKey{Key: "y", Kind: CarrierRaw}, CacheUsable, CarrierObservation{})
+			_ = cache.update(CarrierCacheKey{Key: "y", Kind: CarrierByteStream}, CacheUsable, CarrierObservation{})
 		}
 		ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), ClockDomain: cc.Runtime.ClockDomain, Cache: cache, Candidates: candidates, Choice: ChoiceD160})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { close(gate); _ = ctl.Close(); synctest.Wait() }()
-		env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierRaw })
+		env.client.locked(func() { env.client.pipes.get(0).hc.io.Carrier = CarrierByteStream })
 		advanceClock(clk, time.Second)
 		target := SessionTarget{Revision: 1, Groups: []GroupTarget{{ID: "g", Quotas: []MemberQuota{{ID: "q", Count: 4, Directions: Both,
 			Candidates: []TargetCandidate{{ID: "x"}, {ID: "y"}}, Affinity: QuotaAffinity{Enabled: true}}}}}}
@@ -159,7 +159,7 @@ func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := cache.RetryMetrics("x", CarrierRaw, "")
+		m := cache.RetryMetrics("x", CarrierByteStream, "")
 		if xStarts != 1 || yStarts != 0 {
 			t.Fatalf("starts x=%d y=%d, want one x and no y", xStarts, yStarts)
 		}
@@ -168,7 +168,7 @@ func TestQuotaAffinityRealInFlightWait(t *testing.T) {
 			t.Fatalf("block %v unfilled %d suppressions %v", snap.Block, snap.Unfilled, m.Suppressions)
 		}
 		advanceClock(clk, 5*time.Second) // rescans within the attempt count nothing more
-		if m := cache.RetryMetrics("x", CarrierRaw, ""); m.Suppressions[BlockInFlight] != 2 || len(m.Suppressions) != 1 {
+		if m := cache.RetryMetrics("x", CarrierByteStream, ""); m.Suppressions[BlockInFlight] != 2 || len(m.Suppressions) != 1 {
 			t.Fatalf("suppressions %v", m.Suppressions)
 		}
 	})

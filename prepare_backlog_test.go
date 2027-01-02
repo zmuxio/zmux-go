@@ -18,7 +18,7 @@ func TestPreparedQueuePreservesBounds(t *testing.T) {
 	c := &Conn{cfg: &defaultDriverConfig}
 	w := boundedQueue{unsentHalf{nopWriter{}}}
 	for _, writer := range []io.WriteCloser{w, &sealedWriter{lower: carrierHalves{W: w}}} {
-		a, err := c.preparePipe(0, PipeIO{W: writer}, PipeIO{W: w}, multiLowWater)
+		a, err := c.preparePipe(0, PipeIO{W: writer}, PipeIO{W: w}, 32<<10)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,7 +43,7 @@ func TestPairedQueueUsesWriter(t *testing.T) {
 			t.Fatal("view changed the writer's queue bound")
 		}
 		p := PairedPipe(PipeIO{W: w}, PipeIO{R: io.NopCloser(nil), W: tc.other})
-		a, err := c.preparePipe(0, p, p, multiLowWater)
+		a, err := c.preparePipe(0, p, p, 32<<10)
 		if err != nil {
 			t.Fatal(err)
 		}

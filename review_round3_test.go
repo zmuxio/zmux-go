@@ -105,12 +105,12 @@ func TestUnconfirmedPipeCloseAndTornSession(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if st, ok := p.Stats(); !ok || st.PeerAttached {
+				if st := p.Stats(); st.PeerAttached {
 					t.Fatalf("expected an unconfirmed pipe, got %+v", st)
 				}
 				var before uint64
 				c.peek(func() { before = c.s.JoinFailures() })
-				failures := c.Stats().PipeFailures
+				failures := c.Stats().Pipes.Failed
 
 				if torn {
 					synctest.Wait()
@@ -135,7 +135,7 @@ func TestUnconfirmedPipeCloseAndTornSession(t *testing.T) {
 							t.Errorf("join failures = %d, want %d", got, before)
 						}
 					})
-					if got := c.Stats().PipeFailures; got != failures {
+					if got := c.Stats().Pipes.Failed; got != failures {
 						t.Errorf("pipe failures = %d, want %d", got, failures)
 					}
 				}

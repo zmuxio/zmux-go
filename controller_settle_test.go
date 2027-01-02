@@ -52,7 +52,7 @@ func (e *claimEnv) addMutable(muted *atomic.Bool) *Pipe {
 		e.t.Fatal(err)
 	}
 	io := NetPipe(muteConn{nc, muted})
-	io.Carrier = CarrierRaw
+	io.Carrier = CarrierByteStream
 	p, err := e.client.AddPipe(e.t.Context(), io, PipeOptions{})
 	if err != nil {
 		e.t.Fatal(err)
@@ -140,7 +140,7 @@ func (e *claimEnv) upgradeController() *SessionController {
 	e.t.Helper()
 	cache := testCarrierCache(e.t, CarrierCacheOptions{ClockDomain: e.cfg.Runtime.ClockDomain})
 	for range 3 {
-		if err := cache.update(CarrierCacheKey{Key: "x", Kind: CarrierRaw}, CacheUsable, CarrierObservation{}); err != nil {
+		if err := cache.update(CarrierCacheKey{Key: "x", Kind: CarrierByteStream}, CacheUsable, CarrierObservation{}); err != nil {
 			e.t.Fatal(err)
 		}
 	}
@@ -206,7 +206,7 @@ func TestRepeatedPlanningKeepsOneEvidenceRequest(t *testing.T) {
 				e.wantUnsettled(p.ID())
 				muted.Store(true)
 				e.fail = true // the quota cannot replace the pipe once it is suspect
-				sent := func() uint64 { return pipeStat(t, p).PingsSent }
+				sent := func() uint64 { return pipeDetails(t, p).PingsSent }
 				before := sent()
 				sc := e.manage(e.upgradeController(), claimTarget(1, 1, "x", "y"), claimOf("y", p.ID()))
 				synctest.Wait()
@@ -226,7 +226,7 @@ func TestRepeatedPlanningKeepsOneEvidenceRequest(t *testing.T) {
 					}
 					advanceClock(e.clk, 10*time.Second)
 				}
-				if n := pipeStat(t, p).SuspectCount; (n != 0) != (name == "suspect") {
+				if n := pipeDetails(t, p).SuspectCount; (n != 0) != (name == "suspect") {
 					t.Fatalf("the pipe was suspect %d times", n)
 				}
 				if n := sent() - before; name == "active" && n != 1 {
@@ -234,5 +234,132 @@ func TestRepeatedPlanningKeepsOneEvidenceRequest(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestMaintenanceSkipsWideReplacement(t *testing.T) {
+	for _, mode := range []string{"return", "upgrade"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newQuietEnv(t)
+				other := e.add(PipeOptions{})
+				policy := e.cfg.Multipath.policy()
+				policy.Revision++
+				policy.Limits.SteadyAttachments = 2
+				policy.Limits.JoinHeadroom = new(1)
+				if mode == "upgrade" {
+					policy.Limits.JoinHeadroom = new(int)
+				}
+				if err := e.client.Membership().SetSessionPolicy(policy); err != nil {
+					t.Fatal(err)
+				}
+				e.client.locked(func() { e.client.s.ObserveStability(0); e.client.s.ObserveStability(uint64(other)) })
+				e.settle()
+				target := affinityTarget(1, time.Minute, "wide", "a")
+				q := affinityTarget(1, time.Minute, "small", "b").Groups[0].Quotas[0]
+				q.ID = "r"
+				target.Groups[0].Quotas = append(target.Groups[0].Quotas, q)
+				candidates := []Candidate{e.candidate("wide", Both, Both), e.candidate("small", Both), e.candidate("a", Both), e.candidate("b", Both)}
+				opts := ControllerOptions{Domain: t.Name(), ClockDomain: e.cfg.Runtime.ClockDomain, Candidates: candidates}
+				if mode == "upgrade" {
+					target.Groups[0].Quotas[0].Affinity = QuotaAffinity{}
+					opts.Choice = ChoiceD160
+					opts.Cache = testCarrierCache(t, CarrierCacheOptions{ClockDomain: opts.ClockDomain})
+					for _, key := range []string{"wide", "small"} {
+						for range 3 {
+							if err := opts.Cache.update(CarrierCacheKey{Key: key, Kind: CarrierByteStream}, CacheUsable, CarrierObservation{}); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				}
+				sc := e.manage(newRecoveryTestController(t, opts), target, claimOf("a", 0), claimOf("b", other))
+				if mode == "upgrade" {
+					e.settle()
+					e.wantOpens(0)
+					if err := sc.SetDialAfter("small", e.clk.Now().Add(2*time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					policy.Revision++
+					policy.Limits.JoinHeadroom = new(1)
+					if err := e.client.Membership().SetSessionPolicy(policy); err != nil {
+						t.Fatal(err)
+					}
+					e.settle()
+					e.wantOpens(0)
+					if snap, err := sc.Snapshot(); err != nil || snap.Reason != BlockNoJoinCapacity || !snap.NextRetry.IsZero() {
+						t.Fatalf("lower-priority timer replaced capacity wait: %+v, %v", snap, err)
+					}
+					advanceClock(e.clk, 2*time.Second)
+				}
+				e.settle()
+				e.wantOpens(1)
+				e.wantServing("a", 0)
+				if snap, err := sc.Snapshot(); err != nil || snap.Reason != BlockNoJoinCapacity || !snap.NextRetry.IsZero() {
+					t.Fatalf("waiting for wide return: %+v, %v", snap, err)
+				}
+				if len(e.serving("small")) != 1 {
+					t.Fatalf("small replacement skipped: %+v", e.members())
+				}
+				policy.Revision++
+				policy.Limits.SteadyAttachments = 3
+				if err := e.client.Membership().SetSessionPolicy(policy); err != nil {
+					t.Fatal(err)
+				}
+				e.settle()
+				e.wantOpens(2)
+				if len(e.serving("wide")) != 2 {
+					t.Fatalf("wide replacement skipped: %+v", e.members())
+				}
+			})
+		})
+	}
+}
+
+// With no Join headroom, the surplus member must leave before a replacement can start.
+func TestSurplusBeforeMaintenance(t *testing.T) {
+	for _, mode := range []string{"upgrade", "rotation"} {
+		for _, order := range []string{"first", "last"} {
+			t.Run(mode+"/"+order, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					e := newQuietEnv(t)
+					extra := e.add(PipeOptions{})
+					policy := e.cfg.Multipath.policy()
+					policy.Revision++
+					policy.Limits.SteadyAttachments = 2
+					policy.Limits.JoinHeadroom = new(int)
+					if err := e.client.Membership().SetSessionPolicy(policy); err != nil {
+						t.Fatal(err)
+					}
+					e.client.locked(func() { e.client.s.ObserveStability(0) })
+					e.settle()
+					target := claimTarget(1, 1, "x", "y")
+					candidates := []Candidate{e.candidate("x", Both), e.candidate("y", Both), e.candidate("extra", Both)}
+					if order == "first" {
+						candidates[1], candidates[2] = candidates[2], candidates[1]
+					}
+					opts := ControllerOptions{Domain: t.Name(), ClockDomain: e.cfg.Runtime.ClockDomain, Candidates: candidates}
+					if mode == "upgrade" {
+						opts.Choice = ChoiceD160
+						opts.Cache = testCarrierCache(t, CarrierCacheOptions{ClockDomain: opts.ClockDomain})
+						for range upgradeHandshakes {
+							if err := opts.Cache.update(CarrierCacheKey{Key: "x", Kind: CarrierByteStream}, CacheUsable, CarrierObservation{}); err != nil {
+								t.Fatal(err)
+							}
+						}
+					} else {
+						target.Groups[0].Rotation.MaxAge = time.Minute
+						advanceClock(e.clk, time.Minute)
+					}
+					e.manage(newRecoveryTestController(t, opts), target, claimOf("y", 0), claimOf("extra", extra))
+					e.settle()
+					e.wantServing("extra")
+					e.wantOpens(1)
+					if len(e.serving("x")) != 1 {
+						t.Fatalf("replacement did not take the freed slot: %+v", e.members())
+					}
+				})
+			})
+		}
 	}
 }

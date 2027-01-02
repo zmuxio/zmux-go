@@ -427,3 +427,41 @@ func TestRegisteredSuites(t *testing.T) {
 		}
 	}
 }
+
+func TestReplacesEncoding(t *testing.T) {
+	base, err := AppendHelloPayload(nil, HelloPayload{Pipe: Pipe{ID: 2}, KeyShare: KeyShare{Group: GroupX25519, Share: make([]byte, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range [][]byte{nil, {0, 0}, {0x40, 0}, {0xff}} {
+		if _, err := parseHelloPayload(appendItem(bytes.Clone(base), 10, v), anyGroup); err == nil {
+			t.Errorf("accepted malformed replaces %x", v)
+		}
+	}
+}
+
+func TestReplacesRoundTrip(t *testing.T) {
+	for _, id := range []uint64{0, 1, 63, 64, 16384, 1<<62 - 1} {
+		pl := HelloPayload{Pipe: Pipe{ID: 4}, KeyShare: KeyShare{Group: GroupX25519, Share: make([]byte, 32)}, Replaces: id + 1}
+		b, err := AppendHelloPayload(nil, pl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := parseHelloPayload(b, anyGroup)
+		if err != nil {
+			t.Fatalf("ID %d: %v", id, err)
+		}
+		if got.Replaces != id+1 {
+			t.Fatalf("ID %d: got %d", id, got.Replaces)
+		}
+		if err := ParseItems(b, func(typ uint64, _ []byte) (bool, error) { return typ == tlvPipe || typ == tlvKeyShare, nil }); err != nil {
+			t.Fatal("legacy reader:", err)
+		}
+		if id == 0 && !bytes.HasSuffix(b, []byte{10, 1, 0}) {
+			t.Fatal("incorrect zero ID")
+		}
+		if _, err := parseHelloPayload(appendItem(b, 10, []byte{0}), anyGroup); !errors.Is(err, ErrTLVOrder) {
+			t.Fatal(err)
+		}
+	}
+}

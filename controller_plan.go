@@ -16,48 +16,60 @@ type targetSlot struct {
 	quota *MemberQuota
 }
 
-// groupChoice is one short group a growth or replacement may fill, with
-// the quota's slot and its affinity choice.
+// One choice fills a quota for growth or for a specific retirement.
 type groupChoice struct {
+	upgrade  CandidateID
 	group    *GroupTarget
 	quota    *MemberQuota
 	affinity *affinityChoice
+	retirement
+}
+
+type retirement struct {
+	drain   []MemberID
+	intents []*ReplaceIntent
+}
+
+func (r retirement) minEpoch() uint64 {
+	var epoch uint64
+	for _, intent := range r.intents {
+		epoch = max(epoch, intent.MinEpoch)
+	}
+	return epoch
+}
+
+func (r retirement) avoidedUntil(id CandidateID, now time.Time) (time.Time, bool) {
+	var until time.Time
+	for _, intent := range r.intents {
+		for _, a := range intent.Avoid {
+			if a.Candidate != id {
+				continue
+			}
+			if a.Until.IsZero() {
+				return time.Time{}, true
+			}
+			until = latest(until, a.Until)
+		}
+	}
+	if !now.Before(until) {
+		return time.Time{}, false
+	}
+	return until, true
 }
 
 type reconcilePlan struct {
 	eligibility eligibilityStamp
 	next        time.Time
-	group       *GroupTarget
-	quota       *MemberQuota
-	// choices are the short groups in rotation order, the first one after
-	// the last started group first; group, quota and affinity hold the one
-	// being tried. Empty when the plan's group is fixed by a member.
+	groupChoice
+	// Short quotas in rotation order, or maintenance in priority order.
 	choices     []groupChoice
-	upgrade     CandidateID
-	affinity    *affinityChoice
 	anchors     map[CandidateID]bool
-	drain       []MemberID
 	preferences []matchedPreference
 	// unsettled lists the members a move only waits for to settle.
-	unsettled   []MemberID
-	epoch       uint64
-	revision    uint64
-	deficit     int
-	need        Directions
-	replacement bool
-	// avoid holds the candidates the replacement may not use, until when
-	// (zero: while the intent is pending).
-	avoid map[CandidateID]time.Time
-}
-
-// avoidedUntil reports whether the replacement may not use candidate id at
-// now, and until when (zero: no known end).
-func (p reconcilePlan) avoidedUntil(id CandidateID, now time.Time) (time.Time, bool) {
-	until, ok := p.avoid[id]
-	if !ok || !p.replacement || !until.IsZero() && !now.Before(until) {
-		return time.Time{}, false
-	}
-	return until, true
+	unsettled []MemberID
+	revision  uint64
+	deficit   int
+	need      Directions
 }
 
 type matchedPreference struct {
@@ -90,9 +102,9 @@ func slotsFor(target SessionTarget, limit int) []targetSlot {
 // matchMembers assigns as many members to slots as possible and, among them,
 // as many kept ones as possible: augmenting paths never unmatch a member, so
 // the kept ones go first. It returns each member's slot, -1 without one.
-func matchMembers(slots []targetSlot, members []MemberSnapshot, excluded map[MemberID]bool) []int {
+func matchMembers(slots []targetSlot, members []MemberSnapshot, excluded map[MemberID][]*ReplaceIntent) []int {
 	fits := func(q *MemberQuota, m MemberSnapshot) bool {
-		return !excluded[m.ID] && m.Complete && !m.Draining && m.Expected&q.Directions == q.Directions && hasCandidate(q, m.Candidate)
+		return len(excluded[m.ID]) == 0 && m.Complete && !m.Draining && m.Expected&q.Directions == q.Directions && hasCandidate(q, m.Candidate)
 	}
 	owner := make([]int, len(members))
 	for i := range owner {
@@ -161,45 +173,59 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views m
 		return cmp.Or(cmp.Compare(reg.position(a.Candidate), reg.position(b.Candidate)), cmp.Compare(a.ID, b.ID))
 	})
 	p := reconcilePlan{need: v.Required &^ v.Covered, revision: target.Revision}
-	excluded := make(map[MemberID]bool)
-	for _, r := range target.Replace {
-		active := false
+	intents := make(map[MemberID][]*ReplaceIntent)
+	var retiring []MemberSnapshot
+	for i := range target.Replace {
+		r := &target.Replace[i]
 		for _, id := range r.Members {
-			if slices.ContainsFunc(members, func(m MemberSnapshot) bool { return m.ID == id && !m.Draining }) && !excluded[id] {
-				excluded[id] = true
-				active = true
-				p.drain = append(p.drain, id)
-				p.epoch = max(p.epoch, r.MinEpoch)
+			if len(intents[id]) == 0 {
+				j := slices.IndexFunc(members, func(m MemberSnapshot) bool { return m.ID == id && !m.Draining })
+				if j < 0 {
+					continue
+				}
+				retiring = append(retiring, members[j])
 			}
-		}
-		for _, a := range r.Avoid {
-			if !active {
-				break
-			}
-			if p.avoid == nil {
-				p.avoid = make(map[CandidateID]time.Time)
-			}
-			if old, ok := p.avoid[a.Candidate]; !ok || !old.IsZero() && (a.Until.IsZero() || a.Until.After(old)) {
-				p.avoid[a.Candidate] = a.Until
-			}
+			intents[id] = append(intents[id], r)
 		}
 	}
-	p.replacement = len(p.drain) != 0
 	slots := slotsFor(target, len(members))
-	owners := matchMembers(slots, members, excluded)
+	owners := matchMembers(slots, members, intents)
 	filled := make([]bool, len(slots))
+	manage := !hostChange && len(retiring) == 0 && len(target.Groups) != 0
 	for member, i := range owners {
 		if i >= 0 {
 			filled[i] = true
 			p.preferences = append(p.preferences, matchedPreference{member: members[member], slot: slots[i]})
+		} else if m := members[member]; manage && p.need == 0 && !m.Draining && m.Candidate != "" && !m.Kept {
+			p.drain = append(p.drain, m.ID)
 		}
 	}
 	p.unsettled = sc.assignRoles(reg, p.preferences)
+	var free []targetSlot
 	for i, slot := range slots {
 		if !filled[i] {
-			p.deficit++
-			if !slices.ContainsFunc(p.choices, func(c groupChoice) bool { return c.group == slot.group }) {
-				p.choices = append(p.choices, groupChoice{group: slot.group, quota: slot.quota})
+			free = append(free, slot)
+		}
+	}
+	// Matching bounds interchangeable slots, but progress counts them all.
+	for _, group := range target.Groups {
+		for _, quota := range group.Quotas {
+			p.deficit += quota.Count
+		}
+	}
+	p.deficit -= len(p.preferences)
+	if p.need != 0 {
+		p.anchors = affinityAnchors(views)
+		return p
+	}
+	p.choices = quotaChoices(free, retiring, intents)
+	if len(free) == 0 && len(retiring) > 0 {
+		for _, m := range retiring {
+			if len(p.drain) == 0 {
+				p.intents = intents[m.ID]
+			}
+			if slices.Equal(p.intents, intents[m.ID]) {
+				p.drain = append(p.drain, m.ID)
 			}
 		}
 	}
@@ -217,85 +243,121 @@ func (sc *SessionControl) plan(target SessionTarget, v CapacitySnapshot, views m
 	if len(p.choices) != 0 {
 		p.group, p.quota = p.choices[0].group, p.choices[0].quota
 	}
-	if p.need != 0 {
-		// Recovery can use any registered member that supplies a missing
-		// direction. Quotas are considered again once coverage returns.
-		p.quota, p.group, p.choices, p.drain, p.epoch = nil, nil, nil, nil, 0
-		p.anchors = affinityAnchors(views)
-		return p
-	}
-	if !hostChange && len(p.drain) == 0 && len(target.Groups) != 0 {
-		for i, m := range members {
-			if m.Draining || m.Candidate == "" || m.Kept {
+	// Surplus drains need no Join slots and may free the room for maintenance.
+	// With a deficit the same drains still accompany the growth choices.
+	maintain := manage && p.quota == nil && len(p.drain) == 0
+	if manage && (maintain || p.quota != nil) {
+		for _, match := range p.preferences {
+			m, slot := match.member, match.slot
+			if m.Kept {
 				continue
 			}
-			if owners[i] < 0 {
-				p.drain = append(p.drain, m.ID)
-				continue
-			}
-			slot := slots[owners[i]]
-			if p.quota == nil && m.Held == 0 && !slot.quota.Affinity.Enabled {
+			if maintain && m.Held == 0 && !slot.quota.Affinity.Enabled {
 				candidate := sc.upgradeCandidate(reg, m.Candidate, slot.quota)
 				switch {
 				case candidate == "":
 				case m.Stable != m.Expected:
 					p.unsettled = append(p.unsettled, m.ID)
 				default:
-					p.group, p.quota = slot.group, slot.quota
-					p.drain, p.upgrade = []MemberID{m.ID}, candidate
-					p.replacement = true
-				}
-				if p.upgrade != "" {
-					break
+					p.choices = append(p.choices, groupChoice{group: slot.group, quota: slot.quota,
+						upgrade: candidate, drain: []MemberID{m.ID}})
+					continue
 				}
 			}
 			if deadline := sc.rotationDeadline(slot.group.Rotation, m); !deadline.IsZero() {
-				if !sc.c.clk.source().Now().Before(deadline) && p.quota == nil {
-					p.group, p.quota = slot.group, slot.quota
-					p.drain = []MemberID{m.ID}
-					p.replacement = true
-					break
+				if !sc.c.clk.source().Now().Before(deadline) && maintain {
+					p.choices = append(p.choices, groupChoice{group: slot.group, quota: slot.quota,
+						drain: []MemberID{m.ID}})
+					continue
 				}
 				p.next = earliest(p.next, deadline)
 			}
 		}
 	}
-	if !hostChange && p.quota == nil && len(p.drain) == 0 && len(views) != 0 {
+	if maintain && len(views) != 0 {
 		sc.planAffinity(&p, views, target)
 	}
-	for i := range p.choices {
-		// Growth starts the quota's one choice.
-		c := &p.choices[i]
-		if view, ok := views[quotaKey{c.group.ID, c.quota.ID}]; ok {
-			c.affinity = sc.ctl.growthChoice(quotaKey{c.group.ID, c.quota.ID}, view)
-		}
-	}
 	if len(p.choices) != 0 {
-		p.affinity = p.choices[0].affinity
-	} else if p.quota != nil && p.affinity == nil && p.upgrade == "" {
-		// A rotation replacement starts the quota's one choice.
-		if view, ok := views[quotaKey{p.group.ID, p.quota.ID}]; ok {
-			p.affinity = sc.ctl.growthChoice(quotaKey{p.group.ID, p.quota.ID}, view)
+		for i := range p.choices {
+			c := &p.choices[i]
+			if c.upgrade != "" {
+				continue
+			}
+			if len(retiring) == 0 && len(c.drain) == 0 {
+				c.retirement = p.retirement
+			}
+			sc.boundDrain(&c.retirement, members)
+			k := quotaKey{c.group.ID, c.quota.ID}
+			if view, ok := views[k]; ok {
+				c.affinity = sc.ctl.growthChoice(k, view, c.retirement)
+			}
+		}
+		p.groupChoice = p.choices[0]
+	} else {
+		sc.boundDrain(&p.retirement, members)
+	}
+	return p
+}
+
+// Match retiring members to their old quotas first. A migration can also
+// change the allowed candidates, so pair unmatched members with remaining
+// slots in target order. Only the remaining deficit is independent growth.
+func quotaChoices(free []targetSlot, retiring []MemberSnapshot, intents map[MemberID][]*ReplaceIntent) []groupChoice {
+	owners := matchMembers(free, retiring, nil)
+	assigned := make([]bool, len(free))
+	for _, i := range owners {
+		if i >= 0 {
+			assigned[i] = true
 		}
 	}
-	if len(p.drain) > 1 {
-		// The planned drain is atomic. Bound its layout by the same
-		// cleanup capacity that its commit will reserve.
-		available := sc.ctl.opts.Limits.CleanupAttachments
-		for i, id := range p.drain {
-			for _, member := range members {
-				if member.ID == id {
-					available -= len(member.Pipes)
-					break
-				}
+	var choices []groupChoice
+	next := 0
+	for j, i := range owners {
+		if i < 0 {
+			for next < len(free) && assigned[next] {
+				next++
 			}
-			if available < 0 {
-				p.drain = p.drain[:max(i, 1)]
+			if next == len(free) {
+				continue
+			}
+			i = next
+			assigned[i] = true
+		}
+		slot, id := free[i], retiring[j].ID
+		index := slices.IndexFunc(choices, func(c groupChoice) bool { return c.quota == slot.quota && slices.Equal(c.intents, intents[id]) })
+		if index < 0 {
+			index = len(choices)
+			choices = append(choices, groupChoice{group: slot.group, quota: slot.quota, intents: intents[id]})
+		}
+		choices[index].drain = append(choices[index].drain, id)
+	}
+	var last *MemberQuota
+	for i, slot := range free {
+		if !assigned[i] && last != slot.quota {
+			choices = append(choices, groupChoice{group: slot.group, quota: slot.quota})
+			last = slot.quota
+		}
+	}
+	return choices
+}
+
+func (sc *SessionControl) boundDrain(r *retirement, members []MemberSnapshot) {
+	if len(r.drain) < 2 {
+		return
+	}
+	available := sc.ctl.opts.Limits.CleanupAttachments
+	for i, id := range r.drain {
+		for _, m := range members {
+			if m.ID == id {
+				available -= len(m.Pipes)
 				break
 			}
 		}
+		if available < 0 {
+			r.drain = r.drain[:max(i, 1)]
+			return
+		}
 	}
-	return p
 }
 
 func (sc *SessionControl) rotationDeadline(policy RotationPolicy, m MemberSnapshot) time.Time {
@@ -343,11 +405,7 @@ func (p reconcilePlan) layouts() []CandidateID {
 	if p.quota == nil {
 		return nil
 	}
-	allowed := make([]CandidateID, 0, len(p.quota.Candidates))
-	for _, c := range p.quota.Candidates {
-		allowed = append(allowed, c.ID)
-	}
-	return allowed
+	return quotaIDs(p.quota)
 }
 
 func candidateDirections(c Candidate) Directions {
@@ -370,7 +428,7 @@ type blockedStart struct {
 // selection is a start choose found admissible, with what its
 // reservation needs.
 type selection struct {
-	cutoff     time.Time
+	grace      time.Time
 	candidate  Candidate
 	stamp      eligibilityStamp
 	intent     AttemptCause
@@ -391,9 +449,12 @@ func (sc *SessionControl) pick(p reconcilePlan, round *recoveryRound) (Candidate
 		sel, next, blocked, err := sc.choose(p, round, skip)
 		sc.applyBlocked(blocked)
 		wake = earliest(wake, next)
+		if err != nil && round != nil && round.beside != nil {
+			return Candidate{}, nil, wake, err // it takes only what is free
+		}
 		if err != nil {
 			if sharedControllerBlock(err) && sel.candidate.ID != "" {
-				if qerr := sc.ctl.awaitPermits(&sc.demand, len(sel.candidate.Layout)); qerr != nil {
+				if qerr := sc.ctl.awaitPermits(&sc.demand, sel.intent, len(sel.candidate.Layout)); qerr != nil {
 					err = qerr
 				}
 			}
@@ -417,9 +478,9 @@ func (sc *SessionControl) pick(p reconcilePlan, round *recoveryRound) (Candidate
 }
 
 func (sc *SessionControl) applyBlocked(blocked []blockedStart) {
-	var cutoff time.Time
+	var grace time.Time
 	if len(blocked) != 0 && sc.c != nil && sc.demand.starts.recovery() {
-		sc.c.peek(func() { cutoff = sc.recoveryCutoffLocked() })
+		sc.c.peek(func() { grace = sc.recoveryGraceLocked() })
 	}
 	for _, b := range blocked {
 		switch {
@@ -428,7 +489,7 @@ func (sc *SessionControl) applyBlocked(blocked []blockedStart) {
 		case b.wait && sc.c != nil:
 			sc.ctl.cache.joinWaiter(b.key, sc.c)
 		}
-		sc.ctl.suppressStart(&sc.demand, b.key, cutoff, b.err)
+		sc.ctl.suppressStart(&sc.demand, b.key, grace, b.err)
 	}
 }
 
@@ -443,7 +504,7 @@ func (sc *SessionControl) reserve(p reconcilePlan, round *recoveryRound, sel sel
 			err = errReplan
 		default:
 			c := sel.candidate
-			work, next, err = sc.ctl.acquire(c, sel.intent, &sc.demand, len(c.Layout), sel.cutoff)
+			work, next, err = sc.ctl.acquire(c, sel.intent, &sc.demand, len(c.Layout), sel.grace)
 			if work != nil {
 				work.round, work.affinity = round, p.affinity
 				work.eligibility, work.quotaDirections = sel.stamp, sel.directions
@@ -475,6 +536,9 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 	reg := sc.ctl.candidates()
 	candidates := sc.ctl.orderIn(reg, p.layouts(), false)
 	var wake time.Time
+	if p.affinity != nil && p.affinity.candidate != "" {
+		wake = p.affinity.retry
+	}
 	var waiting Candidate
 	reason := ErrNoEligibleCandidate
 	intent := AttemptGrowth
@@ -519,10 +583,24 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 
 	for _, c := range candidates {
 		dirs := candidateDirections(c)
-		if round != nil && round.tried[c.ID] || skip[c.ID] {
+		if round != nil {
+			if _, tried := round.tried[c.ID]; tried {
+				continue
+			}
+		}
+		if skip[c.ID] {
 			continue
 		}
 		key := candKey(c.CacheKey, c)
+		beside := round != nil && round.beside != nil
+		if beside && (c.Standby != round.beside.Standby || c.Tier != round.beside.Tier) {
+			continue
+		}
+		if beside && sc.ctl.cache.othersWait(key, sc.c) {
+			// The session has an attempt: the others go first.
+			blocked = append(blocked, blockedStart{key: key, err: ErrCarrierInFlight, withdraw: true})
+			continue
+		}
 		if p.need != 0 && dirs&p.need == 0 || p.quota != nil && dirs&p.quota.Directions != p.quota.Directions {
 			blocked = append(blocked, blockedStart{key: key, err: ErrNoDirectionCoverage})
 			continue
@@ -540,9 +618,9 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 				err = errReplan
 				return
 			}
-			var cutoff time.Time
+			var grace time.Time
 			if intent == AttemptRecovery {
-				cutoff = sc.recoveryCutoffLocked()
+				grace = sc.recoveryGraceLocked()
 			}
 			// The remaining gates in their fixed order: avoidance, retry
 			// (recovery wait, cooldown and degradation, peer retry, refusal
@@ -550,17 +628,26 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 			// then the key's admission (in flight, resources). The first
 			// failing gate names the reason; the next start is the latest
 			// time over every timed gate that fails.
-			var avoidUntil time.Time
-			avoided := avoidedNow(&p, c.ID, now, &avoidUntil)
+			avoidUntil, avoided := p.avoidedUntil(c.ID, now)
 			degraded := sc.degradationUntilLocked(c.ID, directions, now)
 			refusal := sc.joinRefusalUntilLocked()
 			var after time.Time
 			if at := sc.dialAfter[c.ID]; now.Before(at) {
 				after = at
 			}
-			admitNext, admitErr := sc.ctl.admissible(c, intent, &sc.demand, len(c.Layout), cutoff)
+			admitNext, admitErr := sc.ctl.admissible(c, intent, &sc.demand, len(c.Layout), grace)
 			admitRetry := retryGate(admitErr)
-			joinShort := round == nil && len(p.drain) != 0 && sc.c.s.ReplacementJoinRoom([]core.MemberID{core.MemberID(p.drain[0])}) < len(c.Layout)
+			var roomErr error
+			if round == nil {
+				switch {
+				case len(p.drain) != 0:
+					if sc.c.s.ReplacementJoinRoom([]core.MemberID{core.MemberID(p.drain[0])}) < len(c.Layout) {
+						roomErr = ErrNoJoinCapacity
+					}
+				case p.upgrade == "" && sc.c.s.ReplacementJoinRoom(nil) < len(c.Layout):
+					roomErr = ErrCapacityBlocked
+				}
+			}
 			next = latest(avoidUntil, degraded, refusal, after)
 			if admitRetry {
 				next = latest(next, admitNext)
@@ -588,19 +675,19 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 				err = ErrControllerDialAfter
 			case errors.Is(admitErr, ErrCarrierInFlight):
 				err, fromAdmission = admitErr, true
-			case joinShort:
-				err = ErrNoJoinCapacity
+			case roomErr != nil:
+				err = roomErr
 			case admitErr != nil:
 				err, next, fromAdmission = admitErr, admitNext, true
 			default:
-				sel = selection{candidate: c, intent: intent, cutoff: cutoff, stamp: stamp, directions: directions}
+				sel = selection{candidate: c, intent: intent, grace: grace, stamp: stamp, directions: directions}
 				return
 			}
 			if fromAdmission {
 				// Refused at admission, as acquire would refuse it: a
 				// recovery start keeps (or takes) its place in the key's
 				// queue.
-				blocked = append(blocked, blockedStart{key: key, err: err, wait: intent == AttemptRecovery})
+				blocked = append(blocked, blockedStart{key: key, err: err, wait: intent == AttemptRecovery && !beside})
 				return
 			}
 			blocked = append(blocked, blockedStart{key: key, err: err,
@@ -625,11 +712,11 @@ func (sc *SessionControl) choose(p reconcilePlan, round *recoveryRound, skip map
 		}
 	}
 	if p.affinity != nil && p.affinity.candidate == "" && !sharedControllerBlock(reason) &&
-		!errors.Is(reason, ErrControllerQueueFull) && !errors.Is(reason, ErrCandidateDegraded) {
+		!errors.Is(reason, ErrControllerQueueFull) && !errors.Is(reason, ErrCandidateDegraded) && !errors.Is(reason, ErrCandidateAvoided) {
 		// No candidate of the affinity quota is available: wait for the earliest retry.
 		reason = ErrNoEligibleCandidate
 	}
-	return selection{candidate: waiting}, wake, blocked, reason
+	return selection{candidate: waiting, intent: intent}, wake, blocked, reason
 }
 
 // Within one stage and tier a candidate with a degraded needed direction
@@ -714,15 +801,15 @@ func (sc *SessionControl) run() {
 	// when that pass went straight on to the next group.
 	var rotated *GroupID
 	for sc.ctx.Err() == nil {
-		domain := sc.ctl.watch()
-		cache := sc.ctl.cache.watch()
+		watch := sc.ctl.watchAdmission(nil)
 		var capacity CapacitySnapshot
+		var changed <-chan struct{}
 		var target SessionTarget
 		var stamp eligibilityStamp
 		var expiry time.Time
 		var hostChange bool
 		capture := func() {
-			capacity, target = sc.c.capacityLocked(), sc.target
+			capacity, changed, target = sc.c.capacityLocked(), sc.c.changedLocked(), sc.target
 			hostChange = sc.c.hostChangingLocked()
 			stamp = sc.eligibility.stamp
 			expiry = sc.eligibilityExpiryLocked(sc.c.clk.source().Now())
@@ -748,15 +835,47 @@ func (sc *SessionControl) run() {
 			sc.demand.starts.prepare(plan)
 			sc.dropDemand(target.Revision)
 			sc.setProgress(target.Revision, plan.deficit, plan.next, nil)
-			sc.wait(capacity.Changed, domain, cache, plan.next)
+			sc.wait(changed, watch, plan.next)
 			continue
 		}
-		var next time.Time
+		var next, otherRetry time.Time
 		var err error
 		if plan.need != 0 {
 			next, err = sc.recover(target.Revision, plan)
 		} else {
-			next, err = sc.reconcile(target.Revision, capacity, plan)
+			picked := groupPick{plan: plan}
+			if plan.quota != nil {
+				picked, next, err = sc.pickGroup(target.Revision, plan)
+				//goland:noinspection GoDfaErrorMayBeNotNil // a refusal carries it too
+				otherRetry = picked.otherRetry
+			}
+			if err == nil {
+				next, err = sc.reconcile(capacity, picked)
+				if err != nil {
+					// A refund ends this grant. Recheck timed admission against
+					// the current keys before parking on a retry.
+					//goland:noinspection GoDfaErrorMayBeNotNil // next is the retry of a refusal
+					if !next.IsZero() {
+						continue
+					}
+					watch = sc.ctl.watchAdmission(nil)
+					// A rolled-back change signalled its own capacity watch.
+					var after CapacitySnapshot
+					var next <-chan struct{}
+					var current bool
+					sc.c.peek(func() {
+						after, next = sc.c.capacityLocked(), sc.c.changedLocked()
+						current = sc.currentLocked(target.Revision) && sc.eligibility.stamp == stamp
+					})
+					if !current || after.PolicyRevision != capacity.PolicyRevision || after.Covered != capacity.Covered || after.Stable != capacity.Stable ||
+						after.OwnAttachments < capacity.OwnAttachments || after.LocalCarriers < capacity.LocalCarriers ||
+						errors.Is(err, ErrUnknownMember) && after.Observed != capacity.Observed ||
+						picked.work != nil && sc.ctl.candidate(picked.candidate.ID).CacheKey != picked.candidate.CacheKey {
+						continue
+					}
+					capacity, changed = after, next
+				}
+			}
 		}
 		if err != nil {
 			if errors.Is(err, errReplan) {
@@ -764,7 +883,7 @@ func (sc *SessionControl) run() {
 			}
 			// The snapshot reports the start gates' next retry; the pass
 			// also wakes when a degradation ends, to rank again.
-			wake := earliest(next, expiry)
+			wake := earliest(earliest(next, expiry), otherRetry)
 			// After a failed attempt the next group may try at once. When the
 			// plan comes back to the same group (no other one is short), the
 			// pass waits for the attempt's retry time like any other.
@@ -776,26 +895,9 @@ func (sc *SessionControl) run() {
 			rotated = nil
 			if !sharedControllerBlock(err) && !errors.Is(err, ErrControllerQueueFull) {
 				sc.blockDemand(target.Revision)
-				domain = sc.ctl.watch()
 			}
-			// The pass's own suppressions changed the cache: a wait on the
-			// pass's watch would end at once and repeat the pass.
-			cache = sc.ctl.cache.watch()
 			sc.setProgress(target.Revision, plan.deficit, next, err)
-			var after CapacitySnapshot
-			var current uint64
-			var latest eligibilityStamp
-			sc.c.peek(func() {
-				after, current = sc.c.capacityLocked(), sc.target.Revision
-				latest = sc.eligibility.stamp
-			})
-			if latest != stamp || errors.Is(err, ErrUnknownMember) && after.Observed != capacity.Observed ||
-				current != target.Revision || after.PolicyRevision != capacity.PolicyRevision ||
-				after.Covered != capacity.Covered || after.Stable != capacity.Stable ||
-				after.OwnAttachments < capacity.OwnAttachments || after.LocalCarriers < capacity.LocalCarriers {
-				continue
-			}
-			sc.wait(after.Changed, domain, cache, wake)
+			sc.wait(changed, watch, wake)
 		}
 	}
 }
@@ -875,29 +977,34 @@ func (sc *SessionControl) finish() {
 // groupPick is the start pickGroup picked: the plan of the chosen group
 // and how many members of it the change adds.
 type groupPick struct {
-	plan      reconcilePlan
-	candidate Candidate
-	work      *controllerWork
-	size      int
+	otherRetry time.Time // a later maintenance choice can wake the pass without changing the reported retry
+	plan       reconcilePlan
+	candidate  Candidate
+	work       *controllerWork
+	size       int
 }
 
-// pickGroup picks the start of the plan's group choices in rotation order.
+// pickGroup tries the plan's choices in priority order.
 // A choice whose starts are all gated (cooldown, in flight, avoidance,
 // degradation, retry, join room) passes on to the next short group in the
 // same pass; when every choice is gated, the pass waits for the earliest of
-// their retries.
-func (sc *SessionControl) pickGroup(revision uint64, p reconcilePlan, replace bool) (groupPick, time.Time, error) {
+// their retries. Maintenance reports the first choice's retry separately.
+func (sc *SessionControl) pickGroup(revision uint64, p reconcilePlan) (groupPick, time.Time, error) {
 	choices := p.choices
 	if len(choices) == 0 {
-		choices = []groupChoice{{group: p.group, quota: p.quota, affinity: p.affinity}}
+		choices = []groupChoice{p.groupChoice}
 	}
-	var wake time.Time
+	var wake, otherRetry time.Time
+	if p.deficit == 0 {
+		// A blocked replacement must not hide a later return hold or rotation.
+		otherRetry = p.next
+	}
 	var first error
 	for _, c := range choices {
-		p.group, p.quota, p.affinity = c.group, c.quota, c.affinity
+		p.groupChoice = c
 		candidate, work, next, err := sc.pick(p, nil)
 		size := 1
-		if err == nil && replace {
+		if err == nil && len(p.drain) > 0 {
 			size = sc.replaceBatch(p, candidate)
 			if size == 0 {
 				work.releaseKey()
@@ -911,14 +1018,18 @@ func (sc *SessionControl) pickGroup(revision uint64, p reconcilePlan, replace bo
 			return groupPick{plan: p, candidate: candidate, work: work, size: size}, time.Time{}, nil
 		}
 		if !groupGate(err) {
-			return groupPick{}, next, err
+			return groupPick{}, earliest(wake, next), err
 		}
-		wake = earliest(wake, next)
-		if first == nil {
-			first = err
+		switch {
+		case first == nil:
+			first, wake = err, next
+		case p.deficit == 0:
+			otherRetry = earliest(otherRetry, next)
+		default:
+			wake = earliest(wake, next)
 		}
 	}
-	return groupPick{}, wake, first
+	return groupPick{otherRetry: otherRetry}, wake, first
 }
 
 // groupGate reports whether err blocks only the group a start was picked
@@ -953,43 +1064,43 @@ func (sc *SessionControl) replaceBatch(p reconcilePlan, candidate Candidate) int
 	return size
 }
 
-func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, p reconcilePlan) (time.Time, error) {
-	req := ChangeRequest{PolicyRevision: capacity.PolicyRevision, Observed: capacity.Observed, Timeout: sc.ctl.opts.Limits.AttemptTimeout, Drain: p.drain, MinEpoch: p.epoch}
-	if p.epoch != 0 {
-		var pending bool
+func (sc *SessionControl) reconcile(capacity CapacitySnapshot, picked groupPick) (time.Time, error) {
+	p, candidate, work, size := picked.plan, picked.candidate, picked.work, picked.size
+	revision := p.revision
+	if p.quota != nil {
+		p.drain = p.drain[:min(size, len(p.drain))]
+	}
+	req := ChangeRequest{PolicyRevision: capacity.PolicyRevision, Observed: capacity.Observed, Timeout: sc.ctl.opts.Limits.AttemptTimeout, Drain: p.drain, MinEpoch: p.minEpoch()}
+	if req.MinEpoch != 0 {
 		var err error
 		sc.c.locked(func() {
 			if !sc.currentLocked(revision) {
 				err = ErrStaleBinding
 				return
 			}
-			if p.epoch > sc.c.s.Epoch() {
-				pending = true
+			if req.MinEpoch > sc.c.s.Epoch() {
 				sc.c.s.SetNow(sc.c.clk.now())
 				err = apiErr(sc.c.s.AdvanceEpoch())
+				if err == nil {
+					err = errEpochPending
+				}
 			}
 		})
 		if err != nil {
+			if work != nil {
+				work.releaseKey()
+				work.releaseWork()
+				work.releaseCleanup()
+			}
 			return time.Time{}, err
-		}
-		if pending {
-			return time.Time{}, errEpochPending
 		}
 	}
 	cause := AttemptGrowth
 	if len(p.drain) != 0 {
 		cause = AttemptReplace
 	}
-	var candidate Candidate
-	var work *controllerWork
 	if p.quota != nil {
-		picked, next, err := sc.pickGroup(revision, p, cause == AttemptReplace)
-		if err != nil {
-			return next, err
-		}
-		p, candidate, work = picked.plan, picked.candidate, picked.work
-		req.Drain = req.Drain[:min(picked.size, len(req.Drain))]
-		for range picked.size {
+		for range size {
 			spec := applyPreference(candidate, p.quota)
 			if p.quota.PrimaryPercent != 0 {
 				// A new member serves as standby until the ratio admits it.
@@ -1035,7 +1146,9 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		a, err := tx.startMember(i, func(ctx context.Context, req OpenRequest) ([]PipeIO, error) {
 			defer work.releaseWork()
 			return openCandidate(ctx, req, candidate)
-		}, func(expired bool) error { return sc.checkOpenerStart(revision, candidate, work, expired) }, work)
+		}, func(deadline time.Time, stop func()) (time.Time, error) {
+			return sc.checkOpenerStart(revision, candidate, work, deadline, stop)
+		}, work)
 		if err != nil {
 			work.releaseKey()
 			sc.suppressCurrentStart(revision, candidate, err)
@@ -1073,7 +1186,6 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 		sc.c.peek(func() { current = tx.targetRevision })
 		if !sharedControllerBlock(err) {
 			sc.dropDemand(current)
-			domain = sc.ctl.watch()
 		}
 		sc.setProgress(current, p.deficit, tx.deadline, err)
 		select {
@@ -1083,7 +1195,7 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 				return time.Time{}, nil
 			}
 			return time.Time{}, context.Cause(tx.ctx)
-		case <-result.Capacity.Changed:
+		case <-result.changed:
 		case <-domain:
 		}
 	}
@@ -1092,7 +1204,7 @@ func (sc *SessionControl) reconcile(revision uint64, capacity CapacitySnapshot, 
 func (sc *SessionControl) suppressCurrentStart(revision uint64, candidate Candidate, err error) {
 	sc.c.peek(func() {
 		if sc.currentLocked(revision) {
-			sc.ctl.suppressStart(&sc.demand, candKey(candidate.CacheKey, candidate), sc.recoveryCutoffLocked(), err)
+			sc.ctl.suppressStart(&sc.demand, candKey(candidate.CacheKey, candidate), sc.recoveryGraceLocked(), err)
 		}
 	})
 }
@@ -1138,16 +1250,6 @@ func (sc *SessionControl) reserveRetirementLocked(ids []uint64) error {
 // candidate (ReplaceIntent.Avoid).
 var ErrCandidateAvoided = errors.New("candidate_avoided")
 
-// avoidedNow reports whether p's replacement avoids candidate id at now; the
-// end of the avoidance, when known, goes to next.
-func avoidedNow(p *reconcilePlan, id CandidateID, now time.Time, next *time.Time) bool {
-	until, ok := p.avoidedUntil(id, now)
-	if ok {
-		*next = until
-	}
-	return ok
-}
-
 // ErrNoJoinCapacity means no complete replacement fits in Join headroom.
 var ErrNoJoinCapacity = errors.New("no_join_capacity")
 
@@ -1172,9 +1274,23 @@ func openCandidate(ctx context.Context, req OpenRequest, c Candidate) ([]PipeIO,
 }
 
 // checkOpenerStart runs with the session owner held after Join and opener
-// capacity have been reserved. expired reports that the attempt's
-// deadline has passed; it refuses only after every earlier gate passes.
-func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate, work *controllerWork, expired bool) error {
+// capacity have been reserved. The attempt's deadline refuses only after
+// every earlier gate passes. It reports when the answer is overdue.
+func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate, work *controllerWork, deadline time.Time, stop func()) (time.Time, error) {
+	if err := sc.checkStart(revision, candidate, work); err != nil {
+		return time.Time{}, err
+	}
+	overdue, err := work.key.start(deadline, stop)
+	if err != nil {
+		return time.Time{}, err
+	}
+	sc.ctl.startHappened(&sc.demand, work.key.cacheKey())
+	sc.noteAffinityStartLocked(work.affinity, candidate.ID)
+	sc.reservation = nil
+	return overdue, nil
+}
+
+func (sc *SessionControl) checkStart(revision uint64, candidate Candidate, work *controllerWork) error {
 	if !sc.currentLocked(revision) {
 		return ErrTargetConflict
 	}
@@ -1182,7 +1298,7 @@ func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate,
 		return ErrTopologyExcluded
 	}
 	now := sc.c.clk.source().Now()
-	if work.eligibility != sc.eligibility.stamp {
+	if work.eligibility != sc.eligibility.stamp || sc.ctl.candidate(candidate.ID).CacheKey != work.key.cacheKey().Key {
 		return errReplan
 	}
 	// The timed gates in the reservation's order: recovery wait or
@@ -1201,12 +1317,6 @@ func (sc *SessionControl) checkOpenerStart(revision uint64, candidate Candidate,
 	case now.Before(sc.dialAfter[candidate.ID]):
 		return ErrControllerDialAfter
 	}
-	if err := work.key.start(expired); err != nil {
-		return err
-	}
-	sc.ctl.startHappened(&sc.demand, work.key.cacheKey())
-	sc.noteAffinityStartLocked(work.affinity, candidate.ID)
-	sc.reservation = nil
 	return nil
 }
 
@@ -1219,8 +1329,8 @@ func (sc *SessionControl) joinRefusalUntilLocked() time.Time {
 	return time.Time{}
 }
 
-func (ctl *SessionController) reportAttemptFailure(key CarrierCacheKey, retry time.Duration) {
-	_ = ctl.cache.applyFeedback(key, CacheFailed, CarrierObservation{}, cacheFeedback{retry: retry})
+func (ctl *SessionController) reportAttemptFailure(key keyReservation, retry time.Duration) {
+	_ = ctl.cache.applyFeedback(key.cacheKey(), CacheFailed, CarrierObservation{}, cacheFeedback{retry: retry, attempt: key.attempt})
 }
 
 type installedPreference struct {
@@ -1239,7 +1349,7 @@ func (sc *SessionControl) applyPreferences(revision uint64, preferences []matche
 			sc.preferences = make(map[MemberID]installedPreference, len(preferences))
 		}
 		active := make(map[MemberID]bool, len(preferences))
-		// A role flip is a capacity change: hosts watching Capacity.Changed
+		// A role flip is a capacity change: hosts watching Membership.Changed
 		// see it without another event.
 		flipped := false
 		defer func() {

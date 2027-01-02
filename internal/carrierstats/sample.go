@@ -20,11 +20,28 @@ const (
 	SourceQUICGo                  Source = "quic_go"
 )
 
-type carrierIdentity struct{ _ [3]uintptr }
+// carrierIdentity is large enough to have an allocation of its own, which
+// cleanups and weak pointers need.
+type carrierIdentity struct {
+	serial uint64
+	_      [2]uintptr
+}
+
+var carrierSerial atomic.Uint64
 
 type CarrierID struct{ identity *carrierIdentity }
 
-func NewCarrierID() CarrierID { return CarrierID{identity: new(carrierIdentity)} }
+func NewCarrierID() CarrierID {
+	return CarrierID{identity: &carrierIdentity{serial: carrierSerial.Add(1)}}
+}
+
+// Serial numbers the identities of this process from 1. The zero ID has 0.
+func (id CarrierID) Serial() uint64 {
+	if id.identity == nil {
+		return 0
+	}
+	return id.identity.serial
+}
 
 type WeakCarrierID struct{ identity weak.Pointer[carrierIdentity] }
 
@@ -35,10 +52,6 @@ func Weaken(id CarrierID) WeakCarrierID {
 func OnCarrierRelease[T any](id CarrierID, cleanup func(T), arg T) {
 	runtime.AddCleanup(id.identity, cleanup, arg)
 }
-
-type Direction string
-
-const Outbound Direction = "outbound"
 
 type Readout struct {
 	Sent, Lost uint64
@@ -58,14 +71,22 @@ type Observation struct {
 
 // Sampler serializes native reads and publishes the pair with its metadata.
 type Sampler struct {
-	queriedAt time.Time
+	queriedAt time.Time // when the last query was asked for
+	since     time.Time // the last query that found the counters of last
 	read      func() Readout
 	firstDone chan struct{}
 	last      Observation
-	baseline  Readout
+	views     []weak.Pointer[Sampler]
+	view      *clockView
 	published atomic.Uint64 // counts the changes of last
-	mu        sync.Mutex
-	inFlight  bool
+	route     func() Route
+	path      Route         // what the last CheckPath found
+	paths     atomic.Uint64 // counts the moves to another network path
+	// When CheckPath compares the addresses next, as time since started.
+	// Zero: never.
+	routeDue atomic.Int64
+	mu       sync.Mutex
+	inFlight bool
 }
 
 var registry struct {
@@ -84,7 +105,7 @@ func cache(conn *byte, source Source, makeRead func() func() Readout) *Sampler {
 			sampler.mu.Lock()
 			sampler.read = makeRead()
 			sampler.last = Observation{ID: sampler.last.ID, Source: source}
-			sampler.queriedAt, sampler.baseline = time.Time{}, Readout{}
+			sampler.queriedAt = time.Time{}
 			sampler.published.Add(1)
 			sampler.mu.Unlock()
 		}
@@ -123,11 +144,21 @@ func For[T any](conn *T, source Source, read func(*T) Readout) *Sampler {
 // ForQUIC registers the shared packet counters for a native connection.
 //
 //goland:noinspection GoUnusedExportedFunction // used by the QUIC and HTTP/3 adapter modules
-func ForQUIC[T any](conn *T, packets func(*T) (sent, lost uint64)) *Sampler {
-	return For(conn, SourceQUICGo, func(c *T) Readout {
+func ForQUIC[T any](conn *T, packets func(*T) (sent, lost uint64), route func(*T) Route) *Sampler {
+	s := For(conn, SourceQUICGo, func(c *T) Readout {
 		sent, lost := packets(c)
 		return Readout{Sent: sent, Lost: lost, Known: true}
 	})
+	if s != nil && s.routeDue.Load() == 0 {
+		pointer := weak.Make(conn)
+		s.follow(func() Route {
+			if conn := pointer.Value(); conn != nil {
+				return route(conn)
+			}
+			return Route{}
+		})
+	}
+	return s
 }
 
 // Unknown tracks a concrete pointer identity with no native provider.
@@ -144,7 +175,7 @@ func Unknown(conn any) *Sampler {
 // Prime acquires the first sample at attachment. Concurrent attachments
 // wait for that same sample. Public readers never wait.
 func Prime(s *Sampler) {
-	s.prime(time.Now)
+	s.Native().prime(time.Now)
 }
 
 func (s *Sampler) prime(now func() time.Time) {
@@ -172,9 +203,11 @@ func (s *Sampler) prime(now func() time.Time) {
 
 // Cached returns the last publication without scheduling a query.
 func Cached(s *Sampler) Observation {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.last
+	native := s.Native()
+	native.mu.Lock()
+	o := native.last
+	native.mu.Unlock()
+	return s.Project(o)
 }
 
 func Sample(s *Sampler) Observation {
@@ -184,8 +217,8 @@ func Sample(s *Sampler) Observation {
 // SampleWith is Sample on the caller's clock, with start running the query
 // a refresh needs.
 func (s *Sampler) SampleWith(now func() time.Time, start func(func())) Observation {
-	last, _ := s.refresh(now, start)
-	return last
+	last, _ := s.Native().refresh(now, start)
+	return s.Project(last)
 }
 
 // Refresh requests a sample like Sample and returns how long to wait before
@@ -197,15 +230,31 @@ func Refresh(s *Sampler) time.Duration {
 
 // RefreshWith is Refresh with the arguments of SampleWith.
 func (s *Sampler) RefreshWith(now func() time.Time, start func(func())) time.Duration {
-	_, wait := s.refresh(now, start)
+	_, wait := s.Native().refresh(now, start)
 	return wait
+}
+
+// Mark samples the counters now, in the caller, unless that was done within the
+// last second: what is sent next starts an interval of its own.
+func Mark(s *Sampler) { s.RefreshWith(time.Now, func(query func()) { query() }) }
+
+// Live reports whether another sample can tell anything new.
+func Live(s *Sampler) bool {
+	if s == nil {
+		return false
+	}
+	s = s.Native()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.queriedAt.IsZero() || s.last.Source != SourceWindowsSIOTCPInfo && s.last.Source != SourceUnknown
 }
 
 // Published changes whenever the observation Cached returns does. Reading it
 // takes no lock.
-func (s *Sampler) Published() uint64 { return s.published.Load() }
+func (s *Sampler) Published() uint64 { return s.Native().published.Load() }
 
 func (s *Sampler) refresh(now func() time.Time, start func(func())) (last Observation, wait time.Duration) {
+	requested := now()
 	s.mu.Lock()
 	last = s.last
 	if s.inFlight || !s.queriedAt.IsZero() && (s.last.Source == SourceWindowsSIOTCPInfo || s.last.Source == SourceUnknown) {
@@ -213,12 +262,12 @@ func (s *Sampler) refresh(now func() time.Time, start func(func())) (last Observ
 		return last, time.Second
 	}
 	if !s.queriedAt.IsZero() {
-		if age := now().Sub(s.queriedAt); age < time.Second {
+		if age := requested.Sub(s.queriedAt); age < time.Second {
 			s.mu.Unlock()
 			return last, time.Second - max(age, 0)
 		}
 	}
-	s.inFlight = true
+	s.inFlight, s.queriedAt = true, requested
 	read, source := s.read, s.last.Source
 	s.mu.Unlock()
 	start(func() { s.query(now, read, source) })
@@ -235,51 +284,65 @@ func (s *Sampler) query(now func() time.Time, read func() Readout, source Source
 			s.firstDone = nil
 		}
 	}()
+	at, paths := now(), s.paths.Load()
 	next := read()
-	at := now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if source != s.last.Source {
 		return // The provider was superseded during the query.
 	}
-	s.queriedAt = at
-	previous := s.last
-	if next.Known {
-		raw := next
-		if s.baseline.Known {
-			switch s.last.Source {
-			case SourceLinuxTCPInfo:
-				var sentOK, lostOK bool
-				next.Sent, sentOK = extend(s.baseline.Sent, raw.Sent)
-				next.Lost, lostOK = extend(s.baseline.Lost, raw.Lost)
-				if !sentOK || !lostOK {
-					s.last.Generation++
-					next = raw
-				}
-			case SourceDarwinTCPConnectionInfo, SourceQUICGo:
-				if raw.Sent < s.baseline.Sent ||
-					s.last.Source == SourceDarwinTCPConnectionInfo && raw.Lost < s.baseline.Lost {
-					s.last.Generation++
-				}
-			case SourceUnknown, SourceWindowsSIOTCPInfo:
-				// These sources have no native pair.
-			}
-		}
-		s.baseline = next
+	if paths != s.paths.Load() && !s.last.At.IsZero() {
+		return // The path was: its first counts are known already.
 	}
-	if !previous.At.IsZero() && (!next.Known || previous.Generation == s.last.Generation && next.Sent == previous.Sent) {
-		return
+	if s.queriedAt.IsZero() {
+		s.queriedAt = at
+	}
+	previous := s.last
+	if !next.Known {
+		// A consumer may miss every publication inside the gap.
+		if previous.Known {
+			s.last.Generation++
+		}
+		next = Readout{}
+	} else if previous.Known {
+		switch source {
+		case SourceLinuxTCPInfo:
+			raw := next
+			var sentOK, lostOK bool
+			next.Sent, sentOK = extend(previous.Sent, raw.Sent)
+			next.Lost, lostOK = extend(previous.Lost, raw.Lost)
+			if !sentOK || !lostOK {
+				s.last.Generation++
+				next = raw
+			}
+		case SourceDarwinTCPConnectionInfo, SourceQUICGo:
+			if next.Sent < previous.Sent || source == SourceDarwinTCPConnectionInfo && next.Lost < previous.Lost {
+				s.last.Generation++
+			}
+		case SourceUnknown, SourceWindowsSIOTCPInfo:
+			// These sources have no native pair.
+		}
+		if previous.Generation == s.last.Generation && next.Sent == previous.Sent {
+			if next.Lost == previous.Lost {
+				s.since = at
+			}
+			if next.Lost >= previous.Lost {
+				return
+			}
+			// Withdraw the corrected interval without renewing its age.
+			at = previous.At
+		}
 	}
 	s.last.Interval, s.last.DeltaSent, s.last.DeltaLost = 0, 0, 0
 	if previous.Known && next.Known && previous.Generation == s.last.Generation &&
-		next.Sent > previous.Sent && next.Lost >= previous.Lost && at.After(previous.At) {
-		s.last.Interval = at.Sub(previous.At)
+		next.Sent > previous.Sent && next.Lost >= previous.Lost && at.After(s.since) {
+		s.last.Interval = at.Sub(s.since)
 		s.last.DeltaSent, s.last.DeltaLost = next.Sent-previous.Sent, next.Lost-previous.Lost
 	}
 	if previous.Interval > 0 && s.last.Interval == 0 {
 		s.last.LossVersion++
 	}
-	s.last.At, s.last.Readout = at, next
+	s.last.At, s.last.Readout, s.since = at, next, at
 	s.published.Add(1)
 }
 

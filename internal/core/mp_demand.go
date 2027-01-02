@@ -65,7 +65,7 @@ func (s *Session) noteWrite(st *Stream, taken int) {
 	base := s.owdBase()
 	for _, p := range s.pipes {
 		if s.classUsable(class, p) {
-			rate := s.rateOf(p)
+			rate := s.serviceOf(p, s.now).rate
 			if rate > 0 {
 				horizon = max(horizon, float64(owdFrom(p.mp, base))+1e9*float64(s.cfg.SpreadChunk)/rate)
 			}

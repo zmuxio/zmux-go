@@ -23,14 +23,14 @@ const (
 	BlockQueueFull
 	BlockNoJoinCapacity
 	BlockUnauthorized
-	BlockNoEligibleCandidate
+	BlockNoEligibleCandidate // no candidate of the target can be used
 	BlockCandidateAvoided
-	BlockRecoveryWait
-	BlockCooling
-	BlockPeerRetry
-	BlockRefusalBackoff
-	BlockDialAfter
-	BlockInFlight
+	BlockRecoveryWait   // the last attempts failed; the next one is spaced from them
+	BlockCooling        // the candidates failed lately and rest
+	BlockPeerRetry      // the peer asked to be tried later
+	BlockRefusalBackoff // the peer refused lately
+	BlockDialAfter      // the application set a later time (SetDialAfter)
+	BlockInFlight       // an attempt for the same candidate key is running
 	BlockConfirmation
 	BlockStability
 	BlockCoverage

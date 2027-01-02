@@ -70,7 +70,7 @@ func BenchmarkRRTCP(b *testing.B) {
 	b.StopTimer()
 	slices.Sort(lat)
 	b.ReportMetric(float64(lat[(len(lat)*99+99)/100-1])/1e3, "p99-us")
-	b.ReportMetric(float64(c.Stats().BytesReinjected), "reinjected-B")
+	b.ReportMetric(float64(c.Diagnostics().BytesReinjected), "reinjected-B")
 }
 
 // BenchmarkRRUnderBulk measures 64-byte request-response latency while a
@@ -133,7 +133,7 @@ func BenchmarkRRUnderBulk(b *testing.B) {
 	buf := make([]byte, 64)
 	lat := make([]time.Duration, 0, b.N)
 	b.ReportAllocs()
-	b0 := srv.Stats().BytesRead
+	b0 := srv.Stats().Receive.BytesRead
 	b.ResetTimer()
 	t0 := time.Now()
 	for range b.N {
@@ -146,14 +146,14 @@ func BenchmarkRRUnderBulk(b *testing.B) {
 	}
 	el := time.Since(t0)
 	b.StopTimer()
-	received := srv.Stats().BytesRead - b0
+	received := srv.Stats().Receive.BytesRead - b0
 	close(stop)
 	<-done
 	slices.Sort(lat)
 	b.ReportMetric(float64(lat[len(lat)/2].Nanoseconds())/1e3, "p50-us")
 	b.ReportMetric(float64(lat[len(lat)*99/100].Nanoseconds())/1e3, "p99-us")
 	b.ReportMetric(float64(received-min(received, uint64(b.N)*64))/el.Seconds()/1e6, "bulk-MB/s")
-	b.ReportMetric(float64(c.Stats().BytesReinjected), "reinjected-B")
+	b.ReportMetric(float64(c.Diagnostics().BytesReinjected), "reinjected-B")
 }
 
 // BenchmarkMultipathSpread measures one bulk stream spread over two TCP
@@ -238,14 +238,14 @@ func benchmarkBulkPair(b *testing.B, c, srv *Conn) {
 	<-got
 	b.StopTimer()
 	b.ReportMetric(float64(peak)/1e6, "peak-MB")
-	b.ReportMetric(float64(c.Stats().BytesReinjected), "reinjected-B")
+	b.ReportMetric(float64(c.Diagnostics().BytesReinjected), "reinjected-B")
 	var total float64
-	ps := c.Observation().PipeStats()
+	ps := allPipes(c)
 	for _, p := range ps {
-		total += float64(p.BytesSent)
+		total += float64(p.Send.BytesSent)
 	}
 	for _, p := range ps {
-		b.ReportMetric(float64(p.BytesSent)/total*100, fmt.Sprintf("pipe%d-%%", p.PipeID))
+		b.ReportMetric(float64(p.Send.BytesSent)/total*100, fmt.Sprintf("pipe%d-%%", p.PipeID))
 	}
 }
 
@@ -291,7 +291,7 @@ func BenchmarkMultipathRRTCP(b *testing.B) {
 	slices.Sort(lat)
 	b.ReportMetric(float64(lat[(len(lat)-1)/2])/1e3, "p50-us")
 	b.ReportMetric(float64(lat[(len(lat)*99+99)/100-1])/1e3, "p99-us")
-	b.ReportMetric(float64(c.Stats().BytesReinjected), "reinjected-B")
+	b.ReportMetric(float64(c.Diagnostics().BytesReinjected), "reinjected-B")
 }
 
 func multipathBenchPair(b *testing.B, sched Scheduler) (*Conn, *Conn) {

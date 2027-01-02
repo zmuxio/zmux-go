@@ -30,7 +30,7 @@ func TestSnapshotCommitment(t *testing.T) {
 		t.Fatal(err)
 	}
 	check()
-	t.Logf("commit=%d live=%d credit=%d metadata=%d workspace=%d send=%d", b.Used(), s.Memory().LiveUniqueBacking, s.Memory().UnfulfilledCreditReserve, s.Memory().MetadataReserve, s.Memory().UnspentProgressWorkspace, s.Memory().SendBuffered)
+	t.Logf("commit=%d live=%d credit=%d metadata=%d workspace=%d send=%d", b.Used(), s.Memory().LiveUniqueBacking, s.Memory().UnfulfilledCreditReserve, s.Memory().MetadataReserve, s.Memory().UnspentProgressWorkspace, s.Memory().BytesUnsent)
 	if !s.RaiseIncomingStreams(maxStreamCount, maxStreamCount) || !b.Snapshot().Overflow || s.Memory().Committed != math.MaxInt64 {
 		t.Fatal("wide grant")
 	}
@@ -61,7 +61,7 @@ func TestSnapshotAsyncBacking(t *testing.T) {
 	st.snd.preLen = 3
 	st.snd.q.prepend([]byte{1, 2, 3}, nil)
 	s.syncUnsent(st)
-	if a := cut(); a.PreambleUnsent != 3 || a.SendBuffered != 0 {
+	if a := cut(); a.PreambleUnsent != 3 || a.BytesUnsent != 0 {
 		t.Fatal(a)
 	}
 	s.advanceFlight(st, 3)
@@ -133,14 +133,14 @@ func TestSnapshotWaitsForLogicalCommit(t *testing.T) {
 			t.Fatal("observed physical backing before logical commit")
 		}
 		s.CommitMemory(nil)
-		if v := <-observed; v.SendBuffered != 1 || v.LiveUniqueBacking != sendBlockCharge || v.SessionMemory != s.Memory() {
+		if v := <-observed; v.BytesUnsent != 1 || v.LiveUniqueBacking != sendBlockCharge || v.SessionMemory != s.Memory() {
 			t.Fatal(v)
 		}
 		s.BeginMemory()
 		st.snd.q.drop()
 		s.finishClose()
 		s.CommitMemory(nil)
-		if v := c.Budget.Snapshot(); v.Committed != 0 || v.SendBuffered != 0 {
+		if v := c.Budget.Snapshot(); v.Committed != 0 || v.BytesUnsent != 0 {
 			t.Fatal(v)
 		}
 	})

@@ -61,12 +61,14 @@ func wssCheck(t *testing.T, ctx context.Context, c *zmux.Conn, p *testpeer.Proce
 		t.Fatalf("exporter values differ: peer %s, here %x", peer, got)
 	}
 	p.Expect(t, "ESTABLISHED")
-	for len(c.Observation().PipeStats()) < 2 {
+	for len(c.Pipes()) < 2 {
 		if _, err := c.NextEvent(ctx); err != nil {
 			t.Fatalf("the peer's joined pipe did not arrive: %v", err)
 		}
 	}
-	ps := c.Observation().PipeStats()
+	var now zmux.ConnSnapshot
+	c.Snapshot(&now)
+	ps := now.Pipes
 	if len(ps) < 2 {
 		t.Fatalf("%d pipes, want the joined one too", len(ps))
 	}

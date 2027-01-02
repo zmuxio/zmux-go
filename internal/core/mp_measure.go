@@ -1,41 +1,37 @@
 package core
 
-const (
-	measurementWindow = 30 * Second
-	unobservedRTT     = 333 * Millisecond
-	floorBucketWindow = 45 * Second
-)
+import "github.com/zmuxio/zmux-go/internal/carrierio"
 
-// pathQuality is attached only when the session has a placement or advice
-// consumer. The protocol observations used for liveness and pacing stay in
-// rttEst and rateEst.
+const unobservedRTT = Duration(carrierio.UnknownRTT)
+
+// Advice and placement controls are optional. They share the pipe's observations.
 type pathQuality struct {
-	generation          uint64
-	measured            MeasuredQuality
-	unsentAt            map[uint64]Time
-	rtt, hold, minRTT   Duration
-	rttAt, minAt        Time
-	olderMinRTT         Duration
-	rate                float64
-	rateAt              Time
-	placedFrom          uint64
-	placedAt            Time
-	hasRTT, hasOlderMin bool
-	placed              bool
-	refreshAt           Time
+	*pathSignals
+	path       *pathState
+	generation uint64
+	measured   MeasuredQuality
+	unsentAt   map[uint64]Time
+	refreshAt  Time
 	pathAdvice
+}
+
+type pathSignals struct {
+	rtt    Duration // asymmetric smoothing for placement
+	rttAt  Time
+	rttEnd Time
+	hasRTT bool
+	own    uint64 // bytes of this end ahead of the latest sample, and in it
 }
 
 type pathAdvice struct {
 	since, recoverAt Time
-	reference        Duration
-	hasReference     bool
+	pendingAt        Time
 	advice, pending  PathQualityReason
 }
 
 func (s *Session) enablePathQuality(p *Pipe) {
 	if p.mp.quality == nil {
-		p.mp.quality = new(pathQuality)
+		p.mp.quality = &pathQuality{pathSignals: &p.path().signals, path: p.path()}
 	}
 }
 
@@ -62,29 +58,7 @@ func (s *Session) EnablePathAdvice() {
 	}
 }
 
-func (q *pathQuality) sampleRTT(rtt, hold Duration, now Time, quiet bool) {
-	if rtt < 0 {
-		return
-	}
-	observed := maxD(0, rtt-hold)
-	// Keep the previous minimum while accumulating the current bucket.
-	// A floor stays available for at least one bucket, even across the
-	// boundary. Observations and the floor both exclude peer ACK hold.
-	if !q.hasRTT {
-		q.minRTT, q.minAt = observed, now
-	} else if !quiet {
-		age := now.Sub(q.minAt)
-		switch {
-		case age >= 2*floorBucketWindow:
-			q.hasOlderMin = false
-			q.minRTT, q.minAt = observed, now
-		case age >= floorBucketWindow:
-			q.olderMinRTT, q.hasOlderMin = q.minRTT, true
-			q.minRTT, q.minAt = observed, q.minAt.Add(floorBucketWindow)
-		default:
-			q.minRTT = minD(q.minRTT, observed)
-		}
-	}
+func (q *pathSignals) sampleRTT(observed Duration, now, end Time) {
 	if !q.freshRTT(now) {
 		q.rtt = observed
 	} else {
@@ -94,28 +68,24 @@ func (q *pathQuality) sampleRTT(rtt, hold Duration, now Time, quiet bool) {
 		}
 		q.rtt += (observed - q.rtt) / divisor
 	}
-	q.rttAt, q.hold, q.hasRTT = now, hold, true
+	q.rttAt, q.rttEnd, q.hasRTT = now, end, true
 }
 
 func (q *pathQuality) floor(now Time) (Duration, bool) {
 	if !q.freshRTT(now) {
 		return 0, false
 	}
-	age := now.Sub(q.minAt)
-	if age >= 2*floorBucketWindow {
-		return 0, false
+	if v, ok := q.path.base(now); ok {
+		return v, true
 	}
-	if q.hasOlderMin && age < floorBucketWindow {
-		return minD(q.minRTT, q.olderMinRTT), true
-	}
-	return q.minRTT, true
+	return q.path.recentMin(now)
 }
 
-func (q *pathQuality) freshRTT(now Time) bool {
-	return q.hasRTT && now.Sub(q.rttAt) < measurementWindow
+func (q *pathSignals) freshRTT(now Time) bool {
+	return q.hasRTT && now < q.rttEnd
 }
 
-func (q *pathQuality) currentRTT(now Time, fallback Duration) Duration {
+func (q *pathSignals) currentRTT(now Time, fallback Duration) Duration {
 	if !q.hasRTT {
 		return fallback
 	}
@@ -123,41 +93,6 @@ func (q *pathQuality) currentRTT(now Time, fallback Duration) Duration {
 		return unobservedRTT
 	}
 	return q.rtt
-}
-
-func (q *pathQuality) freshRate(now Time) bool {
-	return q.rate > 0 && now.Sub(q.rateAt) < rateWindow
-}
-
-func (q *pathQuality) currentRate(e *rateEst, now Time) float64 {
-	r := q.rate
-	if r <= 0 {
-		r = initialRate
-	} else if !q.freshRate(now) {
-		r = min(r, initialRate)
-	}
-	if e.lo > 0 {
-		r = min(r, e.lo)
-	}
-	return r
-}
-
-// An application-limited ACK can demonstrate more service. A sparse
-// write does not demonstrate diminished capacity.
-func (q *pathQuality) sampleRate(e *rateEst, r float64, bottleneck bool, now Time) {
-	if !bottleneck && r <= q.currentRate(e, now) {
-		return
-	}
-	if !q.freshRate(now) {
-		q.rate = r
-	} else {
-		gain := 0.125
-		if r < q.rate {
-			gain = 0.5
-		}
-		q.rate += (r - q.rate) * gain
-	}
-	q.rateAt = now
 }
 
 func (p *Pipe) pathQuality() *pathQuality {

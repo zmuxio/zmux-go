@@ -22,7 +22,7 @@ func TestQUICJoinModes(t *testing.T) {
 			e := newEnv(t, scfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			p := NewConnPool(e.ln.Addr().String(), e.cli, nil, nil, carrier.PoolLimits{MaxPipesPerConnection: 1})
+			p := NewConnPool(e.ln.Addr().String(), e.cli, nil, zmux.DialOptions{}, carrier.PoolLimits{MaxPipesPerConnection: 1})
 			defer p.Shutdown()
 			first, err := p.OpenPipe(ctx)
 			if err != nil {
@@ -58,13 +58,13 @@ func TestQUICJoinModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			echo(t, c, s, 1<<20)
-			if n := len(c.Observation().PipeStats()); n != 2 {
+			if n := len(allPipes(c)); n != 2 {
 				t.Fatalf("%d pipes", n)
 			}
-			lanes := func() (n uint64) {
-				for _, ps := range c.Observation().PipeStats() {
-					if ps.PipeID != 0 {
-						n = max(n, ps.LanesOut)
+			lanes := func() (n int) {
+				for _, p := range c.Pipes() {
+					if out := p.Lanes(); p.ID() != 0 {
+						n = max(n, len(out.Send))
 					}
 				}
 				return n

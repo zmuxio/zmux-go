@@ -24,7 +24,7 @@ func TestAdoptedALPN(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = ln.Close() }()
-			client, err := dialLoopback(ctx, ln.Addr().String(), clientTLS, QUICConfig(nil), false)
+			client, err := dialLoopback(ctx, ln.Addr().String(), clientTLS, QUICConfig(nil))
 			if err != nil {
 				t.Fatal(err)
 			}

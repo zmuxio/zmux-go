@@ -37,6 +37,12 @@ func TestSpreadETAInteractive(t *testing.T) {
 		ids = append(ids, m.join())
 	}
 	high, impaired := ids[0], ids[1]
+	for _, s := range m.end {
+		// The service is the same on every pipe and known throughout.
+		s.workProbe = &workProbe{service: func(_ *Pipe, now Time) serviceReading {
+			return exactService(now, 2e6, 1)
+		}}
+	}
 	m.run(500*Millisecond, func() bool { return false })
 
 	var arrivals []rrArrival
@@ -74,6 +80,7 @@ func TestSpreadETAInteractive(t *testing.T) {
 		return found, found.Kind != 0
 	}
 	seedEstimates := func(s *Session) {
+		s.SetNow(m.now)
 		for i, p := range s.pipes {
 			rtt := Duration(277+4*i) * Millisecond
 			minRTT := rtt
@@ -84,10 +91,12 @@ func TestSpreadETAInteractive(t *testing.T) {
 				// The impaired pipe remains in the same active tier.
 				rtt, minRTT = 2770*Millisecond, 295*Millisecond
 			}
-			p.mp.rtt = rttEst{has: true, min: minRTT, smoothed: rtt}
-			*p.mp.quality = pathQuality{minRTT: minRTT, minAt: s.now, rate: 2e6, rateAt: s.now}
-			p.out.snd.re.r, p.out.snd.re.measured = 2e6, true
-			p.out.snd.re.hasSample = true
+			p.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, min: minRTT, smoothed: rtt}
+			p.path().baseD, p.path().baseHas, p.path().fwdHas = minRTT, true, false
+			p.path().baseV.adopt(s.now, s.now, testLapse)
+			p.path().re.slope.adopt(s.now, s.now, testLapse)
+			p.path().re.r, p.path().re.measured = 2e6, true
+			p.path().re.hasSample = true
 		}
 		if !s.pipeUsable(s.pipe(impaired), false) {
 			t.Fatal("impaired pipe left the candidate set")
@@ -112,6 +121,7 @@ func TestSpreadETAInteractive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedEstimates(fast)
 	write(fast, st, []byte{1})
 	transmit(fast, peer, 0, 138500*Microsecond, 0)
 	for len(arrivals) != 0 {
@@ -225,8 +235,7 @@ func gapsAsDurations(gaps []Duration) []time.Duration {
 
 // Freeze the gate inputs independently of the estimator warmup.
 func setSpreadEstimates(s *Session, d *decision, fast *Pipe) {
-	s.mp.owdFloorValid = false
-	d.fastest = fast
+	d.g.base = s.owdBase()
 	s.gateQuality(d.g)
 	for i, p := range d.g.pipes {
 		eta := 0.054
@@ -242,10 +251,10 @@ func TestSpreadETAOrderedBudget(t *testing.T) {
 	s, g := mpBenchSession(2)
 	s.cfg.Policy = PolicySpreadETA
 	fast, slow := g.pipes[0], g.pipes[1]
-	fast.mp.rtt = rttEst{has: true, min: 100 * Millisecond, smoothed: 100 * Millisecond}
-	slow.mp.rtt = rttEst{has: true, min: 108 * Millisecond, smoothed: 108 * Millisecond}
+	fast.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, min: 100 * Millisecond, smoothed: 100 * Millisecond}
+	slow.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, min: 108 * Millisecond, smoothed: 108 * Millisecond}
 	measuredRate(fast, 1e6)
-	slow.out.snd.re.r, slow.out.snd.re.measured = 1e6, true
+	routingReading(s, slow, 1e6, slow.mp.rtt.min, 0)
 	s.conn.sendMax = 1 << 20
 	st := &Stream{urgency: 3, incr: true, hasS: true}
 	st.snd.maxData = 1 << 20
@@ -273,8 +282,8 @@ func TestSpreadETAOrderedBudget(t *testing.T) {
 	}
 	st.snd.maxData = 1 << 20
 	for round := uint64(1); round <= 20; round++ {
-		slow.out.snd.re.advance(round, round)
-		slow.out.snd.re.sample(12, true, true, 0, s.now, slow.mp.quality)
+		slow.path().re.advance(round, round)
+		slow.path().setRate(s.now, 12, true)
 	}
 	var d decision
 	s.newDecision(&d, slow, nil)
@@ -291,7 +300,7 @@ func TestSpreadETAAckStall(t *testing.T) {
 	fast := capacityExtra(s)
 	for i, p := range []*Pipe{impaired, fast} {
 		rtt := Duration(100+i) * Millisecond
-		p.mp.rtt = rttEst{has: true, min: rtt, smoothed: rtt}
+		p.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, min: rtt, smoothed: rtt}
 		measuredRate(p, 1e6)
 	}
 	s.refreshPathTopology()
@@ -316,8 +325,8 @@ func TestSpreadETASingleChunkUsesLevelBacklog(t *testing.T) {
 	s, g := mpBenchSession(2)
 	s.cfg.Policy = PolicySpreadETA
 	fast, slow := g.pipes[0], g.pipes[1]
-	observePath(s, fast, 100*Millisecond, 1e6)
-	observePath(s, slow, 108*Millisecond, 1e6)
+	routingReading(s, fast, 1e6, 100*Millisecond, 0)
+	routingReading(s, slow, 1e6, 108*Millisecond, 0)
 	s.conn.sendMax = 1 << 20
 	bulk := &Stream{hasS: true, urgency: 3, incr: false}
 	bulk.snd.q.end, bulk.snd.maxData = 256<<10, 1<<20
@@ -341,23 +350,24 @@ func TestSpreadETAQueuesAndACKDelayHaveOneAccountingEntry(t *testing.T) {
 	s.SetNow(Time(Second))
 	observePath(s, p, 100*Millisecond, 1e6)
 	p.mp.quality.rtt, p.mp.quality.hasRTT = 200*Millisecond, true
-	p.mp.quality.minRTT = 100 * Millisecond
-	pr, _ := p.mp.effPrio()
-	tops := s.fastestOf(pr)
-	got := s.estimate(p, &tops, 50_000)
+	p.path().baseD = 100 * Millisecond
+	p.mp.rtt.rttvar = 0
+
+	got := s.estimate(p, s.owdBase(), 50_000)
 	if got.arrival != .1 {
 		t.Fatalf("RTT and queue overlap counted twice: %.6f", got.arrival)
 	}
 	s.ack.peerDelay = 10 * Millisecond
-	if again := s.estimate(p, &tops, 50_000); again != got {
+	if again := s.estimate(p, s.owdBase(), 50_000); again != got {
 		t.Fatal("ETA subtracted ACK delay from an already adjusted observation")
 	}
 	s.SetNow(Time(5 * Second))
-	if idle := s.estimate(p, &tops, 50_000); idle.arrival != got.arrival {
+	routingReading(s, p, 1e6, 100*Millisecond, 0)
+	if idle := s.estimate(p, s.owdBase(), 50_000); idle.arrival != got.arrival {
 		t.Fatal("idle time counted as unacknowledged data")
 	}
 	p.out.lanes[0].log.seed(retained{end: 1, sent: Time(Second), d: frameDesc{kind: dStream, n: 1}})
-	if pending := s.estimate(p, &tops, 50_000); pending.arrival <= got.arrival {
+	if pending := s.estimate(p, s.owdBase(), 50_000); pending.arrival <= got.arrival {
 		t.Fatal("pending data with no ACK made no difference")
 	}
 }
@@ -369,8 +379,8 @@ func TestStreamSpreadETAUsesTierSnapshot(t *testing.T) {
 	s.SetNow(Time(Second))
 	s.pipes[2].mp.sendPrio = new(uint64(1))
 	for _, p := range s.pipes {
-		observePath(s, p, 100*Millisecond, 1000)
-		p.mp.quality.rate = 1e8 // host advice cannot override the scheduler maximum
+		routingReading(s, p, 1000, 100*Millisecond, 0)
+		p.mp.quality.advice = PathQualityLocalStall // advice does not set the service rate
 	}
 	s.conn.sendMax = 1 << 20
 	st := &Stream{hasS: true}
@@ -381,8 +391,7 @@ func TestStreamSpreadETAUsesTierSnapshot(t *testing.T) {
 	if g == nil {
 		t.Fatal("no gate for a multipath session")
 	}
-	q0, q1 := g.quality[0], g.quality[1]
-	if g.affinityOnly || g.tiers[0].r != q0.rate+q1.rate || g.last != 1 {
+	if g.tiers[0].r != s.serviceOf(s.pipes[0], s.now).rate+s.serviceOf(s.pipes[1], s.now).rate || g.last != 1 {
 		t.Fatalf("stream ETA override did not drive tier overflow: %+v", g.tiers)
 	}
 }
@@ -395,7 +404,7 @@ func TestSustainedRefill(t *testing.T) {
 	const size = 4 << 20
 	s.cfg.SendBuffer = size
 	for _, p := range g.pipes {
-		p.mp.rtt = rttEst{has: true, min: 70 * Millisecond, smoothed: 70 * Millisecond}
+		p.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, min: 70 * Millisecond, smoothed: 70 * Millisecond}
 		measuredRate(p, 125e6)
 	}
 	st := &Stream{hasS: true}
@@ -438,8 +447,8 @@ func TestSpreadETARefreshAfterRejection(t *testing.T) {
 		s.cfg.Policy = PolicySpreadETA
 		s.conn.sendMax = 8 << 20
 		s.workProbe = &workProbe{}
-		observePath(s, s.pipes[0], 70*Millisecond, 80e6)
-		observePath(s, slow, 90*Millisecond, 35e6)
+		routingReading(s, s.pipes[0], 80e6, 70*Millisecond, 0)
+		routingReading(s, slow, 35e6, 90*Millisecond, 0)
 		st := &Stream{urgency: 3, incr: true, hasS: true}
 		st.snd.maxData, st.snd.q.end = 4<<20, uint64(s.cfg.SpreadChunk)
 		s.sched.ensure(st)
@@ -475,14 +484,14 @@ func TestSpreadETARefreshAfterRejection(t *testing.T) {
 	}
 }
 
-func TestBLESTCommonResidual(t *testing.T) {
+func TestSpreadETACredit(t *testing.T) {
 	s, slow := statsMP()
 	s.cfg.Policy = PolicySpreadETA
 	s.workProbe = &workProbe{}
-	fast := s.pipes[0]
 	for i, minimum := range []Duration{2 * Millisecond, 5 * Millisecond} {
 		p := s.pipes[i]
-		p.mp.rtt = rttEst{has: true, min: minimum, smoothed: minimum + 14*Millisecond}
+		p.mp.rtt = rttEst{has: true, minV: validity{expires: Never}, min: minimum, smoothed: minimum + 14*Millisecond}
+		setBase(p, s.now, minimum)
 		measuredRate(p, 125e6)
 	}
 	const credit = 8 << 20
@@ -501,7 +510,7 @@ func TestBLESTCommonResidual(t *testing.T) {
 		}
 	}
 
-	// F is 2141384 B, but only 391384 B can overtake (budget 1516384 B).
+	// The fast pipe can send 2141384 B while the chunk travels.
 	check("common 14 ms", true)
 	st.snd.q.end = uint64(s.cfg.SpreadChunk)
 	check("absolute ETA for ECF at the tail", true)
@@ -511,25 +520,6 @@ func TestBLESTCommonResidual(t *testing.T) {
 	s.conn.sendMax, st.snd.maxData = credit, 2e6
 	check("stream credit", false)
 	st.snd.maxData = credit
-
-	slow.out.lanes[0].unsent = 250000
-	check("visible 2 ms leaves 12 ms common", false)
-	slow.out.lanes[0].unsent = 0
-	s.cfg.OverflowDelay = Second
-	third := capacityExtra(s)
-	third.mp.peerPrio = 1
-	third.mp.rtt = rttEst{has: true, min: 17 * Millisecond, smoothed: 17 * Millisecond}
-	check("zero residual in another tier", false)
-	third.mp.peerStandby = true
-	check("standby", true)
-	third.mp.peerStandby, third.mp.penalized = false, true
-	check("penalized", true)
-
-	fast.mp.rtt.smoothed, slow.mp.rtt.smoothed = 7*Millisecond, 7500*Microsecond
-	check("only 2.5 ms of the fast pipe's 5 ms cancels", false)
-	if budget, common := s.reorderBudget(&gate{}, credit); common != 0 || budget != float64(s.cfg.SpreadChunk) {
-		t.Fatalf("empty gate: budget %g, common %g", budget, common)
-	}
 }
 
 func TestSpreadETAResidual(t *testing.T) {
@@ -542,10 +532,10 @@ func TestSpreadETAResidual(t *testing.T) {
 		observePath(s, q, 277*Millisecond, 2e6)
 	}
 	p.mp.rtt.min, p.mp.rtt.smoothed = 295*Millisecond, 2770*Millisecond
-	tops := s.fastestOf(0)
+	p.path().baseD = p.mp.rtt.min
 	check := func(queue float64, arrival, delay Duration) {
 		t.Helper()
-		e := s.estimate(p, &tops, queue)
+		e := s.estimate(p, s.owdBase(), queue)
 		if Duration(e.arrival*1e9+.5) != arrival || Duration(e.delay*1e9+.5) != delay {
 			t.Fatalf("queue %g arrival %.9f T %.9f", queue, e.arrival, e.delay)
 		}
@@ -554,11 +544,8 @@ func TestSpreadETAResidual(t *testing.T) {
 	check(2e6, 2631500*Microsecond, 1631500*Microsecond)
 	check(6e6, 3156500*Microsecond, 156500*Microsecond)
 	p.mp.rtt = fast.mp.rtt
+	p.mp.baseD = fast.mp.baseD
 	s.conn.sendMax = 1 << 30
-	g := &gate{pipes: []*Pipe{fast, p}, quality: []pathEstimate{s.estimate(fast, &tops, 0), s.estimate(p, &tops, 2e6)}}
-	if n, _ := s.reorderBudget(g, s.conn.sendMax); n != float64(s.cfg.SpreadChunk) {
-		t.Fatal("queue inflated spread", n)
-	}
 	x := p.out.lanes[0]
 	y := &outLane{lane: 1}
 	p.out.lanes = append(p.out.lanes, y)
@@ -577,59 +564,6 @@ func TestSpreadETAResidual(t *testing.T) {
 	check(0, 138500*Microsecond, 138500*Microsecond)
 }
 
-func TestRateInflation(t *testing.T) {
-	s, p := statsMP()
-	s.now = Time(Second)
-	observePath(s, p, 100*Millisecond, 2e6)
-	e := &p.out.snd.re
-	q := p.mp.quality
-	x := &sample{stream: true, bubble: true}
-	feed := func(rate float64, onTime bool) {
-		t.Helper()
-		if e.delivery(s, p, x, s.now, rate, 600*Millisecond, true, onTime, q) != 0 {
-			t.Fatal("app-limited sample reached limiter")
-		}
-	}
-	feed(12, true)
-	if e.value() != 2e6 {
-		t.Fatal("healthy sample lowered rate")
-	}
-	p.mp.rtt.smoothed = 500 * Millisecond
-	fast := s.pipes[0]
-	tops := s.fastestOf(0)
-	if s.placementRate(fast, &tops) != initialRate {
-		t.Fatal("inflated lender")
-	}
-	x.stream = false
-	feed(3e6, true)
-	x.stream = true
-	feed(12, false)
-	x.ahead = 400000
-	feed(12, true)
-	if e.value() != 2e6 {
-		t.Fatal("probe, late or queued observation changed rate")
-	}
-	x.ahead, e.measured = 0, true
-	feed(12, true)
-	if e.measured {
-		t.Fatal("a lowered rate counts as a bottleneck sample")
-	}
-	const floor = 16384e9 / 600e6 // 16 KiB per delay
-	if e.value() != floor || len(e.samples) != 0 {
-		t.Fatal("stale samples retained", e)
-	}
-	measuredRate(fast, 10e6)
-	tops = s.fastestOf(0)
-	if s.placementRate(p, &tops) != floor {
-		t.Fatal("inflated borrower")
-	}
-	p.mp.rtt.smoothed = p.mp.rtt.min
-	feed(4e6, true)
-	if e.value() != 4e6 {
-		t.Fatal("recovery", e.value())
-	}
-}
-
 func TestRoundRobinLazyEstimate(t *testing.T) {
 	s, g := mpBenchSession(2)
 	s.cfg.Policy = PolicySpreadRoundRobin
@@ -642,7 +576,7 @@ func TestRoundRobinLazyEstimate(t *testing.T) {
 	}
 	s.cfg.Policy = PolicySpreadETA
 	s.onPipe(&d, st)
-	if d.fastest == nil || len(d.g.quality) != 2 {
+	if len(d.g.quality) != 2 {
 		t.Fatal("ETA placement did not populate the snapshot")
 	}
 }

@@ -37,7 +37,7 @@ func BenchmarkPipeAckAdvance(b *testing.B) {
 				sent := now
 				end += batch
 				ol.pos, ps.so = end, end
-				ps.samples.push(sample{end: end, lead: batch, sent: sent, delivered: ps.cum, deliveredAt: ps.deliveredAt, firstSentAt: sent})
+				ps.samples.push(sample{end: end, lead: batch, sent: sent})
 				now = now.Add(Millisecond)
 				s.now = now
 				ol.acked = end

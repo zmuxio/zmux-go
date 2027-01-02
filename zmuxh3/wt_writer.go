@@ -26,7 +26,10 @@ type wtWriter[S wtSendStream] struct {
 	end   sync.Once
 }
 
-func (w *wtWriter[S]) Write(p []byte) (int, error) { return w.send.Write(w.s, p) }
+func (w *wtWriter[S]) Write(p []byte) (int, error) {
+	n, err := w.send.Write(w.s, p)
+	return n, w.state.CarrierError(err)
+}
 
 func (w *wtWriter[S]) WriteBuffers(bufs [][]byte) (int, error) {
 	return carrier.WriteFlat(w, bufs)

@@ -82,7 +82,7 @@ func TestHandoffDatagramSameBackingAndReplica(t *testing.T) {
 	copy(original[47:], []byte{0, 2, 9}) // Sequence, Flow, Context
 	buf := &Buf{B: original}
 	buf.Ref()
-	if err := origin.onDatagram(nil, &wire.Frame{Data: original[47:75]}, buf, false); err != nil {
+	if err := origin.onDatagram(origin.pipes[0], &wire.Frame{Data: original[47:75]}, buf, false); err != nil {
 		t.Fatal(err)
 	}
 	item, ok := origin.TakeSpliceDatagram(in, len(original), SpliceReadBudget{Remaining: cap(original)})

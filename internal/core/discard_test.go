@@ -109,7 +109,7 @@ func TestDiscardPreservesAcknowledgedBytes(t *testing.T) {
 	st.snd.mpState().acked.add(0, st.snd.preLen+17)
 	st.snd.finWr = true
 	s.sendTerminal(st, sendDataRecvd)
-	if !st.discarded || s.StreamInfo(st).BytesAcknowledged != 17 {
+	if !st.discarded || s.StreamInfo(st).BytesAcked != 17 {
 		t.Fatalf("after ACK: %+v", s.StreamInfo(st))
 	}
 }

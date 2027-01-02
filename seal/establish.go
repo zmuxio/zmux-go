@@ -386,7 +386,7 @@ func shape(ctx context.Context, clk timeshim.Clock, s shaping.HandshakeShaper, l
 	var plan shaping.UnitPlan
 	// Each handshake family has its own name: a plan made for the lengths of one
 	// is never applied to another.
-	_, _ = shaping.Ask(s, &shaping.HandshakeView{Kind: kind, Handshake: proto.HandshakeEstablish, Message: msg,
+	_, _ = shaping.Ask(s, &shaping.HandshakeView{Kind: kind, Variant: p.Variant, Handshake: proto.HandshakeEstablish, Message: msg,
 		Charges: shaping.NewInstalled(budget)}, &plan)
 	inForce := l.InForce(budget)
 	shaping.ApplyLimits(&plan, &inForce)

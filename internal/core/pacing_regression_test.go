@@ -14,6 +14,7 @@ func TestPacingControl(t *testing.T) {
 	if l == nil {
 		t.Fatal("no limiter")
 	}
+	l.setRate(s.now, initialRate, true)
 	l.tokens, l.hasTokens = 100, true
 	send := func(data int) {
 		var b Batch
@@ -58,6 +59,7 @@ func TestPacingDatagram(t *testing.T) {
 	if l == nil {
 		t.Fatal("no limiter")
 	}
+	l.setRate(s.now, initialRate, true)
 	l.tokens, l.hasTokens = 1, true
 	var b Batch
 	defer b.Discard()
@@ -90,11 +92,8 @@ func TestPacingPrefix(t *testing.T) {
 		ol.acked = start + 1000
 		a.advanced(p, ol, wire.AckEntry{Position: ol.acked}, at.Add(Millisecond))
 		ps := &p.out.snd
-		if ps.firstSentAt != at || ps.deliveredAt != at.Add(Millisecond) {
-			t.Fatalf("prefix %d: send %v delivery %v", i, ps.firstSentAt, ps.deliveredAt)
-		}
-		if i > 1 && ps.re.value() != 2e6 {
-			t.Fatalf("rate %v", ps.re.value())
+		if ps.cum != ol.acked || ps.samples.n != 1 || ps.samples.at(0).sent != at || p.path().re.measured {
+			t.Fatalf("prefix %d: cum %d pending %d measured %v", i, ps.cum, ps.samples.n, p.path().re.measured)
 		}
 	}
 }
@@ -123,7 +122,7 @@ func TestPacingTail(t *testing.T) {
 			send(100, false, Time(19*Millisecond))
 		}
 		ack(6200, Time(20*Millisecond))
-		if p.out.snd.re.measured {
+		if p.path().re.measured {
 			t.Errorf("tail proved a queue (unknown=%t)", unknown)
 		}
 		want := 10 * Millisecond

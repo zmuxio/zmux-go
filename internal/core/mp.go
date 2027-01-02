@@ -53,7 +53,8 @@ type additionalPipes struct {
 }
 
 type multiPath struct {
-	keyW []*Signal // waits for the deferred PSK
+	backupAck *ackSnapshot
+	keyW      []*Signal // waits for the deferred PSK
 
 	suspendCause error // the pipe loss that suspended the session
 	*additionalPipes
@@ -71,12 +72,12 @@ type multiPath struct {
 	usableGroups      []uint64 // the Groups of both sets, ascending; holds Group 2
 	// exporter is the exporter value read at establishment, kept only
 	// while keysPending: the keys wait for the deferred PSK or the declaration.
-	exporter  []byte
-	joinW     []*Signal // local joins the cap or the backoff holds (JoinPrepare)
-	tierSince []tierMark
-	satRep    []satReport
-	copies    []*copyRec
-	pickQ     []*Stream // directions waiting for a custom decision
+	exporter               []byte
+	joinW                  []*Signal // local joins the cap or the backoff holds (JoinPrepare)
+	tierSince, tierScratch []tierMark
+	satRep, satScratch     []satReport
+	copyBytes              uint64
+	pickQ                  []*Stream // directions waiting for a custom decision
 
 	clock   pathClock
 	aff     affinityState
@@ -87,21 +88,24 @@ type multiPath struct {
 	// state of the epoch exchange.
 	ep            epochs
 	replicaBudget *replicaBudget
-	pingTimes     [8]Time // send times of the last 8 PIPE_PINGs
+	pings         [8]Time // when each PIPE_PING of the rate limit may be sent again
+	joinPings     [4]Time // the same for the first ones of joined pipes
 	rrFill        rrFill  // the session round-robin chunk being filled
 	tierAt        Time
-	owdFloor      Duration
+	trial         *pathTrial
+	trialed       trialPair // the last trial begun
 	candidateGen  uint64
 	reservedJoins int
 	// joinFailures counts own consecutive failed joins.
 	joinFailures     uint64
 	nextID           uint64 // next own pipe ID
-	cap              int    // unretired attachments of the peer we keep
-	ownCap           int    // unretired attachments we joined ourselves
-	replayW          uint64 // W
 	h                uint64 // highest verified peer pipe ID
+	floor            uint64 // peer pipe IDs below it are used; never decreases
+	backoffAt        Time   // when the latest refusal backoff began
 	backoffUntil     Time
 	backoffExp       int
+	backoffJoins     int    // own joins started since backoffAt that succeeded and the peer kept
+	lastJoinRefused  bool   // no own join succeeded since the latest refusal
 	ackSource        uint64 // pipe that sent the latest primary snapshot
 	redundantAt      Time   // when the redundant snapshot copy is due
 	busyUntil        Time   // traffic frames within the busy window
@@ -110,20 +114,18 @@ type multiPath struct {
 	gap              uint64 // acknowledged bytes pinned behind an earlier gap
 	preFlight        uint64
 	retained         uint64 // unacknowledged stream bytes
+	pickSerial       uint64
 	pickGen          uint64
 	inputEpoch       uint64
 	pickDeadline     Time
-	pingIdx          uint8 // next slot in pingTimes
-	pingCount        uint8 // occupied slots in pingTimes
 	redundantPending bool
-	owdFloorValid    bool
+
 	candidatesValid  bool
 	bootstrapRetired bool // pipe zero needs no replay table entry
 	keysPending      bool // the keys wait (exporter)
 	usePSK           bool // the P source is configured
-	hSet             bool // h is set
 	ackChanged       bool // snapshot changed since the last copy
-	pickWanted       bool
+	pickWaiting      bool // wake once on the next input
 	pickTimer        bool // a direction waits for an answer until pickDeadline
 }
 
@@ -157,14 +159,23 @@ func (s *Session) observePeer(p *Pipe, receiveRecord bool) {
 	s.wakePrefix()
 	s.commitPipeHealth(p, receiveRecord)
 	if a.joinerLocal && p.id != 0 {
+		// The peer has our Confirm, and its Reply came in here. A pipe that
+		// stalled before owes this one no further proof.
+		a.ackedSent = max(a.ackedSent, a.liveAt)
+		s.refreshPathTopology()
 		s.emit(Event{Kind: EvPipeAttached, Pipe: p.id})
 	}
+	// Neither a written Reply nor a received Confirm proves that the
+	// other endpoint installed the new attachment.
+	s.commitReplacement(p)
 }
 
 // attach is the per-attachment state of a multipath session.
 type attach struct {
+	replyAck                   *ackSnapshot
 	failCause                  error
 	physicalFault              *PhysicalFault
+	notified                   uint64      // p.id + 1 while the peer's PIPE_ABANDON fails the pipe
 	group                      *join.Group // the key exchange of the pipe's Join
 	reply                      *JoinReplyReader
 	sendPrio                   *uint64
@@ -172,64 +183,93 @@ type attach struct {
 	quality                    *pathQuality // optional placement and advice measurements
 	binding                    []byte
 	statusQ                    []statusReq // PIPE_STATUS owed
-	copyQ                      []*copyRec
-	selfCopyQ                  []*copyRec // copies for p's own copy lane (a single-pipe tier)
-	pingEnds                   []uint64   // outbound positions after unanswered PIPE_PINGs
+	copyQ                      copyQueue
+	pingEnds                   []uint64 // outbound positions after unanswered PIPE_PINGs
 	pingThrough, combinedPings uint64
+	ping                       pipePing           // the application's measurement
 	rttIndex, ptoIndex         Deadline[struct{}] // only the maximum durations are queried
 	deadlines                  [pathDeadlineCount]*Deadline[*Pipe]
 	health                     pipeHealth
-	rtt                        rttEst
-	prob                       probState
-	hist                       history      // fate group 0
-	live                       PipeLiveness // the pipe's own liveness settings
-	joinEpoch                  uint64       // the epoch of the authenticated Hello
+	pathState
+	tried     Time
+	unproven  Time     // since when trials found no gain
+	against   float64  // the least service of the source the last one compared with
+	occupied  Duration // how long the last one sent copies and waited for them
+	sharing   sharedLink
+	prob      probState
+	hist      history      // fate group 0
+	live      PipeLiveness // the pipe's own liveness settings
+	joinEpoch uint64       // the epoch of the authenticated Hello
 	// The SESSION_EPOCH frame repeated until the next phase: sent on this pipe
 	// (epochSent) at epochAt, again one probe interval later.
-	epochAt         Time
-	fate            uint64
-	attachedAt      Time
-	joinDeadline    Time
-	pingSince       Time
-	abandonCode     uint64
-	abandonRecvAt   Time
-	abandonCodeRecv uint64
-	lingerUntil     Time
-	ackedAbandonAt  Time
-	drainStart      Time
-	dataAt          Time // last arrival of peer data on the pipe
-	judged          judgedPipe
-	lastAdvance     Time
-	deliveryAt      Time     // last current-generation cumulative delivery proof
-	deliveryCost    Duration // provenCost after applying that ACK
-	deliveryGen     uint64
-	measuredGen     uint64
-	relativeDue     Time
-	writeDue        Time
-	liveAt          Time
-	oldestAt        Time // send time of the oldest unacknowledged ack-eliciting byte
-	lastElicit      Time // when an ack-eliciting byte was last sent
-	suspectAt       Time
-	service         service  // the time its bytes take
-	arrivedAt       Time     // when the peer had the last bytes acknowledged
-	noSampleAt      Time     // samples of bytes sent at or before this are discarded (E2)
-	suspFloor       Duration // the SuspectFloor in force when the pipe turned suspect
-	suspDead        Duration // the DeadTimeout in force then (0: derived, negative: off)
-	peerPrio        uint64
-	peerSeq         uint64
-	recvPrio        uint64
-	statusSeq       uint64
-	statusWritten   uint64
-	weight          uint64
-	probOpt         Duration // per-pipe Probation; <0: the session default
-	probeH          Duration // H_p of the current probe wait, taken when it started
-	probeCut        float64  // the current probe wait is k_eff x (1 - probeCut): in [0, j], or [0, 1] for the first wait of a bootstrap pipe
-	revalEnd        uint64
-	rrCur           float64
-	idleArm         uint64 // bytes of the idle copy left
+	epochAt            Time
+	fate               uint64
+	attachedAt         Time
+	joinDeadline       Time
+	replace            uint64 // target ID + 1 until replacement commits, zero for an ordinary slot
+	replacedBy         uint64 // ID of the pipe that took over the slot, zero for none
+	pingSince          Time
+	abandonCode        uint64
+	abandonRecvAt      Time
+	abandonCodeRecv    uint64
+	lingerUntil        Time
+	ackedAbandonAt     Time
+	drainStart         Time
+	dataAt             Time // last arrival of peer data on the pipe
+	judged             judgedPipe
+	lastAdvance        Time
+	ackedSent          Time // latest proven send time of an acknowledged eliciting record
+	stallStart         Time // stall that caused the current suspicion
+	stallCount         uint64
+	stallTime          Duration // spent beyond ackDueAt, settled until stallTo
+	stallTo            Time
+	stallOf            Time    // tref of the wait counted last
+	replaceSeen        Time    // the replaceableAt last announced
+	stallQuiet         bool    // input paused for T_suspect during that stall
+	unheard            bool    // nothing arrived since sending lost its proof of service
+	ackLags            ackLags // stalls that ended while input kept arriving
+	altSince           Time    // first evidence during continuous alternative service
+	hasAlternative     bool
+	heardAt            Time     // the last PIPE_ACK that advanced any lane
+	relievedAt         Time     // when a relief let the pipe go, 0 for never
+	awaitingProof      bool     // ACTIVE without proof of a post-stall send
+	returning          bool     // a proven pipe serves until all before returnEnd is acknowledged
+	returnEnd          uint64   // send position at the last return from suspicion
+	deliveryAt         Time     // last current-generation cumulative delivery proof
+	deliveryCost       Duration // provenCost after applying that ACK
+	deliveryGen        uint64
+	measuredGen        uint64
+	relativeDue        Time
+	writeDue           Time
+	liveAt             Time
+	oldestAt           Time // send time of the oldest unacknowledged ack-eliciting byte
+	lastElicit         Time // when an ack-eliciting byte was last sent
+	suspectAt          Time
+	ackTerm, writeTerm stallTerm
+	left               leftFlight
+	arrivedAt          Time     // when the peer had the last bytes acknowledged
+	passed             bool     // left data to another pipe since it last looked
+	busy               busySpan // the last deliveries without an idle moment
+	noSampleAt         Time     // samples of bytes sent at or before this are discarded (E2)
+	suspectEnd         uint64   // the send order behind them
+	suspFloor          Duration // the SuspectFloor in force when the pipe turned suspect
+	suspDead           Duration // the DeadTimeout in force then (0: derived, negative: off)
+	peerPrio           uint64
+	peerSeq            uint64
+	recvPrio           uint64
+	statusSeq          uint64
+	statusWritten      uint64
+	weight             uint64
+	probOpt            Duration // per-pipe Probation; <0: the session default
+	probeH             Duration // H_p of the current probe wait, taken when it started
+	probeCut           float64  // the current probe wait is k_eff x (1 - probeCut): in [0, j], or [0, 1] for the first wait of a bootstrap pipe
+	revalEnd           uint64
+	rrCur              float64
+	rrWeight           float64 // scratch for one round-robin decision
+	idleArm            uint64  // bytes of the idle copy left
 
 	// Reinjection hold: a new pipe reinjects one chunk until
-	// the first PIPE_ACK after it became live, or one smoothed RTT.
+	// its first acknowledgement or one smoothed RTT.
 	penaltyEnd uint64
 	holdUntil  Time
 	holdSent   uint64
@@ -239,7 +279,11 @@ type attach struct {
 	bytesLost                                                uint64 // unacknowledged outbound bytes at the failure
 
 	lastRecord Time
+	inAltSince Time // first eligible inbound record after the missed probe interval
 	maxGap     Duration
+	gapAt      Time
+	nextGap    Duration
+	sawRecord  bool
 
 	// The settling of the local hold (hold.go): keepaliveGen counts the
 	// times this end entered it, keepaliveStatusSeq is the PIPE_STATUS
@@ -263,6 +307,7 @@ type attach struct {
 	early                   bool // JoinPrepare found no usable pipe
 	held                    bool // a local join waits for room or the backoff
 	resLimited              bool // abandoned by the peer with ZMUX_PIPE_RESOURCE_LIMIT
+	endsBackoff             bool // counted in backoffJoins
 	firstRecord             bool // our first record on the outbound direction is still due
 	abandonSent             bool // own PIPE_ABANDON handed to a carrier
 	abandonAcked            bool
@@ -270,10 +315,11 @@ type attach struct {
 	unilateral              bool
 	draining                bool
 	drainSuspect            bool
-	measuring               bool
+	carrierEnded            bool
 	retired                 bool
 	unacked                 bool // unacknowledged ack-eliciting bytes exist
 	ackWatching             bool
+	placementWait           bool // a writer yielded for ACK credit
 	lingering               bool
 	noSample                bool
 	recoveryAcked           bool // cumulative ACK advanced during this suspicion
@@ -322,21 +368,18 @@ func (s *Session) prepareMultipath() {
 		m.nextID = 1
 	}
 	s.mp = m
-	envelope := s.envelope
-	m.cap = envelope
-	m.ownCap = m.cap
-	if s.cfg.tracePipeCap() > 0 {
-		m.cap = s.cfg.tracePipeCap()
-	}
-	m.replayW = uint64(max(64, 2*envelope))
-	if s.role == RoleResponder {
-		// The peer is the initiator: its bootstrap pair, pipe 0, is h.
-		m.h, m.hSet = 0, true
-	}
 	for _, pp := range s.pipes {
 		pp.mp = &attach{live: pp.out.lane(0).info.Liveness, joinEpochKnown: true, mode: s.firstPipeMode(),
 			joinerLocal: s.role == RoleInitiator, dir: 2, weight: 1, probOpt: -1,
-			rtt: s.initialRTT(pp.id), ownFail: pp.ownFailure()}
+			ownFail: pp.ownFailure()}
+		if pp.single != nil {
+			pp.mp.pathState = *pp.single
+			if l := pp.out.snd.lim; l != nil {
+				l.pathState = &pp.mp.pathState
+			}
+			pp.single = nil
+		}
+		pp.mp.rtt = s.initialRTT(pp.id)
 	}
 }
 
@@ -557,7 +600,7 @@ func (s *Session) UnwaitJoinKeys(sig *Signal) {
 
 // initialRTT starts with the RFC 9002 initial estimate.
 func (s *Session) initialRTT(pipe uint64) rttEst {
-	d := 333 * Millisecond
+	d := unobservedRTT
 	if s.cfg.traceRTT() > 0 {
 		d = s.cfg.traceRTT()
 	}
@@ -570,8 +613,8 @@ func (s *Session) initialRTT(pipe uint64) rttEst {
 // ownParity reports whether a pipe ID has the local endpoint's parity.
 func (s *Session) ownParity(id uint64) bool { return (id&1 == 1) == (s.role == RoleResponder) }
 
-// peerIDState classifies a peer-parity pipe ID without attachment state:
-// retired (bit set or stale), inWindow, or above.
+// idRetired reports whether a peer-parity pipe ID without attachment state
+// was used: its bit is set or it is stale.
 func (m *multiPath) idRetired(id uint64) bool {
 	if id == 0 && m.bootstrapRetired || m.additionalPipes != nil && m.bits[id] {
 		return true
@@ -579,27 +622,31 @@ func (m *multiPath) idRetired(id uint64) bool {
 	return m.stale(id)
 }
 
-func (m *multiPath) stale(id uint64) bool {
-	if !m.hSet {
-		return false
-	}
-	return id+2*m.replayW < m.h
+func (m *multiPath) stale(id uint64) bool { return id < m.floor }
+
+// replayReach is how far the replay window extends on each side of h:
+// twice its width, since the peer's IDs share one parity.
+func (s *Session) replayReach() uint64 {
+	return 2 * uint64(max(64, 2*s.policy.Limits.AttachmentLimit()))
 }
 
-// inWindow reports whether id is within the bitmap's span.
-func (m *multiPath) inWindow(id uint64) bool {
-	if !m.hSet {
-		return id < 2*m.replayW
-	}
-	return !m.stale(id) && id <= m.h+2*m.replayW
+// inReplayWindow reports whether id is within the bitmap's span.
+func (s *Session) inReplayWindow(id uint64) bool {
+	return !s.mp.stale(id) && id <= s.mp.h+s.replayReach()
 }
 
-// raise moves h after a verified join and drops what slides out.
-func (m *multiPath) raise(id uint64) {
-	if m.hSet && id <= m.h {
+// raiseReplay moves h after a verified join and drops what slides out. Only
+// here does the floor move: bits below it are gone, so a wider window must
+// not reach back over them.
+func (s *Session) raiseReplay(id uint64) {
+	m := s.mp
+	if id <= m.h {
 		return
 	}
-	m.h, m.hSet = id, true
+	m.h = id
+	if reach := s.replayReach(); id > reach {
+		m.floor = max(m.floor, id-reach)
+	}
 	if m.additionalPipes == nil {
 		return
 	}
@@ -621,17 +668,21 @@ func (s *Session) PipeState(id uint64) (out OutState, in InState, ok bool) {
 	if p == nil {
 		return OutNone, InNone, false
 	}
-	if !s.Established() {
-		return OutNone, InNone, true
-	}
-	if s.mp == nil || p.mp == nil {
-		return OutActive, InOpen, true
-	}
+	out, in = s.pipeState(p)
+	return out, in, true
+}
+
+func (s *Session) pipeState(p *Pipe) (OutState, InState) {
 	a := p.mp
-	if a.retired {
-		return OutRetired, InRetired, true
+	switch {
+	case !s.Established():
+		return OutNone, InNone
+	case s.mp == nil || a == nil:
+		return OutActive, InOpen
+	case a.retired:
+		return OutRetired, InRetired
 	}
-	return a.out, a.in, true
+	return a.out, a.in
 }
 
 // sampleOK reports whether bytes sent at sent may give estimator samples:

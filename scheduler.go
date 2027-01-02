@@ -5,6 +5,9 @@ import "github.com/zmuxio/zmux-go/internal/core"
 // Scheduler is a scheduling policy of a multipath session. The built-in
 // policies are returned by SchedulerAffinity, SchedulerSessionAffinity, SchedulerSpreadETA,
 // SchedulerSpreadRoundRobin and SchedulerSpreadRateWeighted.
+// Affinity, SpreadETA and SpreadRateWeighted adapt to measured service within
+// eligible tiers. Round robin follows configured weights and custom policies
+// follow the caller's choices. All policies retain gap repair and recovery.
 type Scheduler interface {
 	policy() core.Policy
 }
@@ -26,7 +29,9 @@ func (b builtin) policy() core.Policy { return core.Policy(b) }
 // SchedulerAffinity binds each stream direction to one pipe (the default).
 func SchedulerAffinity() Scheduler { return builtin(core.PolicyAffinity) }
 
-// SchedulerSessionAffinity uses one active pipe per tier.
+// SchedulerSessionAffinity keeps one active pipe per tier until failure,
+// removal by either endpoint or a switch requested by the application.
+// Use pipe rate observations to decide when to request a switch.
 func SchedulerSessionAffinity() Scheduler { return builtin(core.PolicySessionAffinity) }
 
 // SchedulerSpreadETA estimates arrival per chunk. It spreads to a later

@@ -109,8 +109,7 @@ func (h *ExchangeHandler) Close() error {
 }
 
 // ServeHTTP answers one exchange request. Every request holds a slot of
-// its source and of the listener (zmux.ListenerConfig.Limits.MaxPendingPerSource,
-// MaxPending) from its arrival until its authentication header has been
+// the listener (zmux.ListenerConfig.Limits.MaxPending) from its arrival until its authentication header has been
 // authenticated (one that creates a carrier keeps them until the carrier
 // enters a session); a request without a free slot is answered 503. The
 // server reads the 66-byte authentication header within the listener's
@@ -381,8 +380,8 @@ func (h *ExchangeHandler) authenticate(q *exReq, fields []byte) (c *exServer, ke
 // create creates the carrier of an authenticated request for an unknown
 // Carrier ID. Without a carrier, flags is the answer: GONE when the
 // handler or its listener is closed, BUSY under memory pressure or when the
-// listener refuses the carrier (its source holds its share of pending
-// carriers, zmux.ListenerConfig.Limits.MaxPendingPerSource), processed
+// listener refuses the carrier (no pending slot,
+// zmux.ListenerConfig.Limits.MaxPending), processed
 // for a CLOSE (which creates none and remembers the carrier as gone).
 //
 // The request that creates a carrier keeps the slots of its arrival a and
@@ -653,11 +652,12 @@ type exServer struct {
 // buf (nil: an empty piece); every response written from it holds its own,
 // and whoever drops the last returns the piece's memory charge.
 type exAssign struct {
-	buf    *exBuf
-	data   []byte
-	sentAt time.Time
-	fin    bool
-	sent   bool // a response took it at least once
+	buf     *exBuf
+	data    []byte
+	sentAt  time.Time
+	fin     bool
+	partial bool
+	sent    bool // a response took it at least once
 }
 
 func newExServer(h *ExchangeHandler, cid [exCIDLen]byte, key *exKey) *exServer {
@@ -794,19 +794,29 @@ func (c *exServer) serveRequest(w http.ResponseWriter, r *http.Request, q *exReq
 		h.respond(w, c.key, q, exFlagGone, nil)
 		return
 	}
+	if q.ack > c.ack && q.ack > c.asgEnd {
+		c.endLocked(errExchangeProtocol)
+		c.mu.Unlock()
+		c.forget()
+		buf.unref()
+		h.respond(w, c.key, q, exFlagGone, nil)
+		return
+	}
+	// Slide the observed DOWN request span with the cumulative ack.
+	ack := max(c.ack, q.ack)
+	c.slots -= int(min(ack-c.ack, uint64(c.slots)))
+	if q.kind == exKindDown && q.seq >= ack && q.seq-ack < uint64(h.p.window) {
+		c.slots = max(c.slots, int(q.seq-ack)+1)
+	}
 	if q.ack > c.ack {
-		if q.ack > c.asgEnd {
-			c.endLocked(errExchangeProtocol)
-			c.mu.Unlock()
-			c.forget()
-			buf.unref()
-			h.respond(w, c.key, q, exFlagGone, nil)
-			return
-		}
 		for n := c.ack; n < q.ack; n++ {
 			if a := c.pieces[n]; a != nil {
 				if !a.sentAt.IsZero() {
-					c.sizing.delivered(len(a.data), max(1, c.slots), h.p.downPiece, a.sentAt, c.last)
+					if a.partial {
+						c.sizing.partial(a.sentAt, c.last)
+					} else {
+						c.sizing.delivered(len(a.data), max(1, c.slots), h.p.downPiece, a.sentAt, c.last)
+					}
 				}
 				c.releaseLocked(a)
 				delete(c.pieces, n)
@@ -928,9 +938,6 @@ func (c *exServer) upLocked(q *exReq, buf *exBuf) byte {
 func (c *exServer) down(w http.ResponseWriter, r *http.Request, q *exReq, expired bool) {
 	h := c.h
 	n := q.seq
-	if n >= c.ack && n-c.ack < uint64(h.p.window) {
-		c.slots = max(c.slots, int(n-c.ack)+1)
-	}
 	var hold *time.Timer
 	defer func() {
 		if hold != nil {
@@ -1041,7 +1048,9 @@ func (c *exServer) assignLocked(n uint64, buf *exBuf, l int, fin bool) *exAssign
 func (c *exServer) assignCurLocked() *exAssign {
 	buf, l := c.cur, c.curLen
 	c.cur, c.curLen = nil, 0
-	return c.assignLocked(c.fill, buf, l, c.wclosed)
+	a := c.assignLocked(c.fill, buf, l, c.wclosed)
+	a.partial = l < c.curLimit
+	return a
 }
 
 // An idle direction with multiple slots can send a partial piece now.
@@ -1057,7 +1066,7 @@ func (c *exServer) coalesceLocked(now time.Time) {
 		return
 	}
 	due := c.curAt.Add(c.h.p.coalesce)
-	if c.slots > 1 && len(c.pieces) == 0 || !now.Before(due) {
+	if max(c.slots, c.nheld) > 1 && len(c.pieces) == 0 || !now.Before(due) {
 		c.assignCurLocked()
 		return
 	}
@@ -1131,7 +1140,7 @@ func (*exServerWriter) BoundsUnsent() bool { return true }
 func (w *exServerWriter) Write(p []byte) (int, error) {
 	c := w.c
 	c.mu.Lock()
-	c.sizing.largestWrite = max(c.sizing.largestWrite, len(p))
+	c.sizing.offered(len(p))
 	defer c.mu.Unlock()
 	total := 0
 	for len(p) > 0 {

@@ -78,9 +78,11 @@ func (s *Session) overflow(st *Stream) {
 	s.dropRecv(1)
 }
 
-func (s *Session) trimRecvBytes(arrival *recvRank) {
+// trimRecvBytes evicts from the largest destination until receive_bytes
+// holds. An arrival that is alone stays: its payload fits by itself.
+func (s *Session) trimRecvBytes(arrival *recvRank, cost uint64) {
 	d := s.dg
-	for d.recvSize > s.cfg.DgramRecvSize {
+	for d.recvSize > max(s.cfg.DgramRecvSize, cost) {
 		q := d.largest[0]
 		if arrival.size == q.size {
 			q = arrival
@@ -110,7 +112,7 @@ func (d *dgramState) readyEntries(q *recvRank) []receivedDgram {
 	return nil
 }
 
-func (s *Session) trimDestination(q *recvRank) {
+func (s *Session) trimDestination(q *recvRank, cost uint64) {
 	limit, bytes := s.cfg.DgramStreamQ, s.cfg.DgramStreamSize
 	d := s.dg
 	if q == nil || d == nil {
@@ -123,12 +125,12 @@ func (s *Session) trimDestination(q *recvRank) {
 	if pending := q.pending; pending != nil {
 		n += pending.items.Len()
 	}
-	for n > 1 && (limit >= 0 && n > limit || bytes > 0 && q.size > bytes) {
+	for n > 1 && (limit > 0 && n > limit || bytes > 0 && q.size > bytes) {
 		s.evictReceive(q)
 		s.overflow(q.st)
 		n--
 	}
-	s.trimRecvBytes(q)
+	s.trimRecvBytes(q, cost)
 }
 
 // Held and limiter queues have two orders: per destination for admission,
@@ -170,10 +172,13 @@ func (p *PendingDatagram) Len() int { return p.n }
 const receiveEntryCost = int64(unsafe.Sizeof(pendingItem{}) + 2*unsafe.Sizeof(list.Element{}) +
 	unsafe.Sizeof(pendingFlow{}) + unsafe.Sizeof(receivedDgram{}) + unsafe.Sizeof(Time(0)))
 
-func (s *Session) descriptorCapacity() uint64 {
-	// Allow a payload budget worth of metadata, with the FIFO length as a floor.
-	return max(uint64(s.cfg.DgramRecvQ), s.cfg.DgramRecvSize/uint64(receiveEntryCost))
-}
+// DatagramReceiveCost is the charge of n bytes waiting for the session,
+// the same as in its own receive queues.
+func DatagramReceiveCost(n int) uint64 { return uint64(n) + uint64(receiveEntryCost) }
+
+// cost is what the datagram takes of receive_bytes and of its stream's
+// share, so that empty payloads cannot pile up either.
+func (p receivedDgram) cost() uint64 { return DatagramReceiveCost(len(p.data)) }
 
 func (s *Session) stageReceive(st *Stream, id, seq uint64, e receivedDgram, until Time, ch bool) {
 	d := s.dg
@@ -227,8 +232,8 @@ func (s *Session) stageReceive(st *Stream, id, seq uint64, e receivedDgram, unti
 	} else {
 		item.global = d.requests.PushBack(item)
 	}
-	d.resize(f.recvRank, f.size+uint64(len(e.data)), headOrder(d.readyEntries(f.recvRank)))
-	s.trimDestination(f.recvRank)
+	d.resize(f.recvRank, f.size+e.cost(), headOrder(d.readyEntries(f.recvRank)))
+	s.trimDestination(f.recvRank, e.cost())
 }
 
 func (s *Session) removePending(p *pendingItem, drop bool) receivedDgram {
@@ -248,7 +253,7 @@ func (s *Session) removePending(p *pendingItem, drop bool) receivedDgram {
 			delete(d.limited, f.st)
 		}
 	}
-	d.resize(f.recvRank, f.size-uint64(len(e.data)), headOrder(d.readyEntries(f.recvRank)))
+	d.resize(f.recvRank, f.size-e.cost(), headOrder(d.readyEntries(f.recvRank)))
 	*p = pendingItem{}
 	if drop {
 		s.dropReceivedDatagram(e)
@@ -309,10 +314,10 @@ func (s *Session) dropHeld(p *pendingItem) {
 	s.dropRecv(1)
 }
 
-func (q *streamDgrams) shrink(d *dgramState, n int) {
+func (q *streamDgrams) shrink(d *dgramState, n uint64) {
 	if q.detached {
-		q.size -= uint64(n)
+		q.size -= n
 		return
 	}
-	d.resize(&q.recvRank, q.size-uint64(n), headOrder(q.q))
+	d.resize(&q.recvRank, q.size-n, headOrder(q.q))
 }

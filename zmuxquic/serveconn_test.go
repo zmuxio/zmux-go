@@ -53,7 +53,7 @@ func TestServeConnDialled(t *testing.T) {
 			qc, err := ln.Accept(ctx)
 			acc <- res{qc, err}
 		}()
-		qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
+		qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -98,7 +98,7 @@ func TestServeConnDialled(t *testing.T) {
 		t.Fatal(err)
 	}
 	echo(t, c, s, 1<<16)
-	if n := len(s.Observation().PipeStats()); n != 2 {
+	if n := len(allPipes(s)); n != 2 {
 		t.Fatalf("server: %d pipes, want 2", n)
 	}
 	// Stop only the listener while a further stream on q2 is in setup.
@@ -158,7 +158,7 @@ func TestServeConnRefused(t *testing.T) {
 	_ = lst.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
+	qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestQUICFirstReservationEndsWithServeScope(t *testing.T) {
 	defer cancel()
 	for _, end := range []string{"context", "listener", "deadline", "connection"} {
 		t.Run(end, func(t *testing.T) {
-			qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil), false)
+			qc, err := dialLoopback(ctx, ln.Addr().String(), cli, QUICConfig(nil))
 			if err != nil {
 				t.Fatal(err)
 			}

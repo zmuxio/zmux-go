@@ -151,8 +151,8 @@ func startRelayEnv(t *testing.T, ccfg, scfg *zmux.Config, viaRelay bool, e *rela
 // activePool returns the IDs of the client's active pipes other than 0.
 func attachedPool(c *zmux.Conn) []uint64 {
 	var ids []uint64
-	for _, st := range c.Observation().PipeStats() {
-		if st.PipeID != 0 && st.Outbound == zmux.OutboundActive && st.PeerAttached {
+	for _, st := range snapshotOf(c).Pipes {
+		if st.PipeID != 0 && st.Send.State == zmux.OutboundActive && st.PeerAttached {
 			ids = append(ids, uint64(st.PipeID))
 		}
 	}
@@ -297,9 +297,8 @@ func TestHTTPDuplexUsesOnePhysicalCarrier(t *testing.T) {
 		cfg := &zmux.Config{Multipath: zmux.MultipathConfig{LocalCarriers: 1}}
 		e := newHTTPRelayEnv(t, cfg, cfg.Clone(), false)
 		for _, c := range []*zmux.Conn{e.client, e.server} {
-			v, err := c.Membership().Capacity()
-			if err != nil || v.LocalCarriers != 1 {
-				t.Fatalf("one duplex request: %+v, %v", v, err)
+			if v := snapshotOf(c).Capacity; v.LocalCarriers != 1 {
+				t.Fatalf("one duplex request: %+v", v)
 			}
 		}
 	})
@@ -323,8 +322,14 @@ func TestRelaySplitDownlinkSilenced(t *testing.T) {
 				t.Fatal("missing bootstrap pipe")
 			}
 			e.relay.Blackhole(false, true)
-			waitRelaySignal(t, ctx, boot.Done(), "silent bootstrap retirement")
 			waitAttachedAfter(t, ctx, e.client, old)
+			// ACKs for the surviving uplink can travel on the new pair.
+			// Check downlink service before making the old pair fully silent.
+			if _, err := e.client.Observation().Ping(ctx); err != nil {
+				t.Fatalf("no round trip after downlink replacement: %v", err)
+			}
+			e.relay.Blackhole(true, true)
+			waitRelaySignal(t, ctx, boot.Done(), "silent bootstrap completion")
 		})
 	})
 	t.Run("split pair joins", func(t *testing.T) {
@@ -358,11 +363,11 @@ func TestRelaySplitDownlinkSilenced(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if st, ok := p.Stats(); !ok || st.Inbound != zmux.InboundOpen {
+			if st := p.Stats(); st.Receive.State != zmux.InboundOpen {
 				t.Fatalf("joined downlink is not open: %+v", st)
 			}
 			e.relay2.Blackhole(false, true)
-			waitRelaySignal(t, ctx, p.Done(), "silent downlink retirement")
+			waitRelaySignal(t, ctx, p.Done(), "silent downlink completion")
 			if err := e.client.Context().Err(); err != nil {
 				t.Fatalf("the healthy bootstrap did not keep the session alive: %v", err)
 			}
@@ -416,11 +421,11 @@ func TestRelaySplitDownlinkSilencedClose(t *testing.T) {
 		}
 		e.relay.Blackhole(false, true)
 		waitAttachedAfter(t, ctx, e.client, oldID)
-		waitRelaySignal(t, ctx, old.Done(), "old split pipe retirement")
+		waitRelaySignal(t, ctx, old.Done(), "old split pipe completion")
 		e.relay.Blackhole(false, false)
 		queried := make(chan struct{})
 		go func() {
-			_ = e.client.Observation().PipeStats()
+			_ = snapshotOf(e.client).Pipes
 			close(queried)
 		}()
 		_ = e.client.Close()

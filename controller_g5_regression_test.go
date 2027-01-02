@@ -21,7 +21,7 @@ func TestHostChangeSurvivesBindingCut(t *testing.T) {
 				cleanupFakeMPEnv(t, env, clk)
 				old := installTestController(t, "manual-predecessor", env, nil)
 				candidate := old.ctl.candidates().list[0]
-				capacity, err := env.client.Membership().Capacity()
+				capacity, err := capacityOf(env.client)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -77,8 +77,8 @@ func TestControllerSuppressionFollowsActualCandidateStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := CarrierCacheKey{Key: "first", Kind: CarrierRaw}
-	other := CarrierCacheKey{Key: "second", Kind: CarrierRaw}
+	key := CarrierCacheKey{Key: "first", Kind: CarrierByteStream}
+	other := CarrierCacheKey{Key: "second", Kind: CarrierByteStream}
 	starts := dueStarts{}
 	block := func() {
 		cache.suppressStart(key, starts.opportunity(), BlockDialAfter, nil, time.Time{}, time.Time{})
@@ -97,7 +97,7 @@ func TestControllerSuppressionFollowsActualCandidateStart(t *testing.T) {
 }
 
 func TestControllerLossReferenceDoesNotReviveAfterWithdrawal(t *testing.T) {
-	ref := QualityReference{counterGeneration: 1, version: 3}
+	ref := QualityReference{binding: new(evidenceBinding), detail: 1, version: 3}
 	measurement := carrierstats.Observation{Generation: 1, LossVersion: 3, Interval: time.Second, Known: true}
 	if !ref.matchesLoss(measurement) {
 		t.Fatal("new sample in the same field version superseded the old sample")
@@ -116,9 +116,9 @@ func TestControllerLossReferenceDoesNotReviveAfterWithdrawal(t *testing.T) {
 func TestControllerOpenSkipsIncompatibleBootstrapLayout(t *testing.T) {
 	opener := func(context.Context, OpenRequest) ([]PipeIO, error) { panic("test orders candidates without dialing") }
 	ctl, err := NewSessionController(ControllerOptions{Domain: t.Name(), Candidates: []Candidate{
-		{ID: "split", CacheKey: "split", Kind: CarrierRaw, CanStart: true, Opener: opener,
+		{ID: "split", CacheKey: "split", Kind: CarrierByteStream, CanStart: true, Opener: opener,
 			Layout: []AttachmentSpec{{Directions: Send}, {Directions: Receive}}},
-		{ID: "duplex", CacheKey: "duplex", Kind: CarrierRaw, CanStart: true, Opener: opener},
+		{ID: "duplex", CacheKey: "duplex", Kind: CarrierByteStream, CanStart: true, Opener: opener},
 	}})
 	if err != nil {
 		t.Fatal(err)

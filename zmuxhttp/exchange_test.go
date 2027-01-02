@@ -792,13 +792,13 @@ func TestHTTPExchangeOutOfOrderCost(t *testing.T) {
 }
 
 // TestHTTPExchangePendingShare checks the slots of exchange requests: a
-// request without a free slot of its source is answered 503 before
+// request without a free slot is answered 503 before
 // anything is read and leaves no state, a request that creates a carrier
 // keeps its slot, and the slot is free again once that carrier ends.
 func TestHTTPExchangePendingShare(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		leakcheck.Check(t)
-		lst := mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), Limits: zmux.ListenerLimits{MaxPendingPerSource: 2, FirstRecordTimeout: 10 * time.Second}})
+		lst := mustNewListener(&zmux.ListenerConfig{Config: mpConfig(), Limits: zmux.ListenerLimits{MaxPending: 2, FirstRecordTimeout: 10 * time.Second}})
 		defer func() { _ = lst.Close() }()
 		h := newExHandler(t, lst, nil, &exCfg{PSK: []byte("k")})
 		defer func() { _ = h.Close() }()

@@ -272,9 +272,16 @@ func (r *runner) api(st map[string]any) error {
 		s.SetRedundant(r.streams[args["stream"].(string)], on)
 	case "revalidate_pipes":
 		if v, ok := args["pipe"]; ok && v != nil {
-			err = s.RevalidatePipes(num(v), false, r.now)
+			err = s.RevalidatePipe(num(v), r.now)
 		} else {
-			err = s.RevalidatePipes(0, true, r.now)
+			for _, id := range s.PipeIDs(nil) {
+				if out, _, _ := s.PipeState(id); out == core.OutNone {
+					continue
+				}
+				if err = s.RevalidatePipe(id, r.now); err != nil {
+					break
+				}
+			}
 		}
 	case "remove_pipe":
 		err = s.RemovePipe(getU(args, "pipe"), getB(args, "graceful"))
