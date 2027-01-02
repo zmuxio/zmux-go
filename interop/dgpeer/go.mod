@@ -12,7 +12,7 @@ require (
 )
 
 require (
-	github.com/djylb/netx v0.0.0-20261231005208-27d7d9654939 // indirect
+	github.com/djylb/netx v0.0.0-20270102171850-eac7cae8b701 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
