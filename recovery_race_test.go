@@ -10,6 +10,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/zmuxio/zmux-go/internal/israce"
 )
 
 // A session without pipes dials its equal paths at once, so the time without
@@ -93,6 +95,9 @@ func TestRecoveryRaceYieldsPaths(t *testing.T) {
 // Hosts that lose the same peer at once dial it again at different times,
 // also with two paths each.
 func TestRecoverySpreadsFleet(t *testing.T) {
+	if israce.On {
+		t.Skip("statistics over many hosts: runs without the race detector")
+	}
 	const fleet, outage = 500, 20 * time.Second
 	synctest.Test(t, func(t *testing.T) {
 		domain := bubbleMPConfig().Runtime.ClockDomain

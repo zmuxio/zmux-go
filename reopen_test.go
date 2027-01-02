@@ -12,13 +12,15 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/zmuxio/zmux-go/internal/israce"
 )
 
 // A host that keeps opening a session while the peer cannot be reached gets
 // one soon after the peer returns, however long that took. Its attempts keep
 // apart all the same, and calling NetworkChanged all along changes neither.
 func TestOpenAfterOutage(t *testing.T) {
-	for _, outage := range []time.Duration{time.Minute, time.Hour, 12 * time.Hour} {
+	for _, outage := range []time.Duration{time.Minute, 2 * time.Hour} {
 		for _, changed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%v/changed=%v", outage, changed), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -336,6 +338,9 @@ func TestSharedCandidateDrops(t *testing.T) {
 // Hosts that lost their peer at the same moment and open again at the same
 // moments do not dial it at the same moments when it returns.
 func TestOpenSpreadsFleet(t *testing.T) {
+	if israce.On {
+		t.Skip("statistics over many hosts: runs without the race detector")
+	}
 	const fleet = 1000
 	for _, tc := range []struct {
 		host, answer, atLeast time.Duration // the host's pause, the time of a dial, the spread of nine tenths

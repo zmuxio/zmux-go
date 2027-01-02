@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/djylb/netx"
+	"github.com/zmuxio/zmux-go/internal/israce"
 )
 
 // lagPath is a path whose round trip changes. What is under way keeps its
@@ -314,6 +315,9 @@ const lagSeeds = 1
 // A path whose round trip jumps or wanders still delivers: no session suspends
 // over it or ends, all data arrives, and its last pipe is not given up.
 func TestPathLag(t *testing.T) {
+	if israce.On {
+		t.Skip("a long simulation: runs without the race detector")
+	}
 	for _, c := range []struct {
 		name   string
 		length time.Duration

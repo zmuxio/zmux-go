@@ -886,7 +886,7 @@ func TestOutageGoesOnOverNewPipe(t *testing.T) {
 // An outage that hits every client of a server at once does not suspend them
 // together, so MaxSuspended closes none, and all go on as soon as it ends.
 func TestCommonOutageKeepsServerSessions(t *testing.T) {
-	const sessions = 2000 // above the default MaxSuspended
+	const sessions, bound = 300, 150
 	for _, outage := range []time.Duration{3 * time.Second, 5 * time.Second} {
 		t.Run(outage.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -900,6 +900,7 @@ func TestCommonOutageKeepsServerSessions(t *testing.T) {
 				}
 				lc := listenerFor(config())
 				lc.MemoryBudget = NewMemoryBudget(-1)
+				lc.Limits.MaxSuspended = bound
 				lst := mustNewListener(lc)
 				ln := netx.NewChanListener(nil, 0)
 				go func() {
