@@ -27,7 +27,7 @@ func (s *Session) ackStallDeadline(p *Pipe) Time {
 
 func (s *Session) writeStallDeadline(p *Pipe) Time {
 	if start, n, waiting := s.writeStall(p); waiting {
-		return start.Add(max(s.tSuspect(p), 2*s.confirmCost(s.pto(p.mp), n, s.shownService(p, &p.mp.writeTerm, start))))
+		return start.Add(max(s.tSuspect(p), 2*s.confirmCost(p, s.pto(p.mp), n, s.shownService(p, &p.mp.writeTerm, start))))
 	}
 	return Never
 }

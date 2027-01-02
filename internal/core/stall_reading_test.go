@@ -224,6 +224,25 @@ func TestOwnQueueIsNotWorseQuality(t *testing.T) {
 	}
 }
 
+// A few small frames just over a packet, such as credit for the other
+// direction, wait little longer than a packet on a path without a rate.
+func TestUnprovenWaitGrowsWithBytes(t *testing.T) {
+	x := newSlowSim(t, 20*Millisecond, PolicyAffinity, steadyRate(1<<20))
+	x.send(100, 60*Second)
+	s, p := x.end[0], x.pipes[0]
+	pto := s.pto(p.mp)
+	cost := func(n uint64) Duration { return s.confirmCost(p, pto, n, stallTerm{}) }
+	if got := cost(packetBytes); got != pto {
+		t.Errorf("a packet waits %v, want %v", got, pto)
+	}
+	if got := cost(packetBytes * 5 / 4); got != pto*5/4 {
+		t.Errorf("5/4 of a packet wait %v, want %v", got, pto*5/4)
+	}
+	if got := cost(1 << 20); got != s.initialPTO() {
+		t.Errorf("a large write waits %v, want %v", got, s.initialPTO())
+	}
+}
+
 // A small delivery after an idle time leaves the rate a transfer showed: a
 // dead pipe is found as soon as without it, and a slow one is not suspected.
 func TestSmallDeliveryKeepsService(t *testing.T) {

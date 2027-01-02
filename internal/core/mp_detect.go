@@ -92,13 +92,15 @@ func (x *pathState) deliveredLate(now Time, stall, n uint64, rate float64) {
 	l.stall, l.rate = stall, rate
 }
 
-// confirmCost is how long the acknowledgement of n bytes may take by the
-// service t. Until the path has proven a rate, that of more than a packet
-// may take as long as the initial estimate allows.
-func (s *Session) confirmCost(pto Duration, n uint64, t stallTerm) Duration {
+// confirmCost is how long p may take to acknowledge n bytes by the service
+// t. Until the path has proven a rate, the acknowledgement of more than a
+// packet may wait for all that is under way: for each packet of it as long
+// as the PTO allows one, and in all as long as the initial estimate.
+func (s *Session) confirmCost(p *Pipe, pto Duration, n uint64, t stallTerm) Duration {
 	d := pto + t.time(n)
 	if n > packetBytes && (t.most || t.rate <= 0) {
-		d = max(d, s.initialPTO())
+		load := max(n, p.out.snd.so-p.out.snd.cum)
+		d = max(d, min(s.initialPTO(), Duration(float64(pto)*float64(load)/packetBytes)))
 	}
 	return d
 }
@@ -180,7 +182,7 @@ func (s *Session) ackService(p *Pipe) stallTerm {
 // stallCost is the longest healthy ack stall of p.
 func (s *Session) stallCost(p *Pipe) Duration {
 	pto, t := s.ackBasis(p)
-	return s.confirmCost(pto, nextAckBytes(p), t)
+	return s.confirmCost(p, pto, nextAckBytes(p), t)
 }
 
 // provenTime is the transmission time p has shown for the bytes its next

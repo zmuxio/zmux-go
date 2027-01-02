@@ -94,13 +94,17 @@ func TestUnreadStreamLeavesWorkspace(t *testing.T) {
 			}
 		}
 	}
+	every := 1
+	if israce.On {
+		every = 5 // a sample; all run without the race detector
+	}
 	for i, c := range cases {
 		for j, w := range unreadWriters {
 			if c.streams == 1 && (i+j)%2 != 0 {
 				continue
 			}
-			if israce.On && (i+j)%5 != 0 {
-				continue // a sample; all run without the race detector
+			if (i+j)%every != 0 {
+				continue
 			}
 			synctest.Test(t, func(t *testing.T) {
 				b := NewMemoryBudget(-1)

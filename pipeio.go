@@ -293,6 +293,7 @@ type halfCloser struct {
 	owner   atomic.Pointer[carrierio.Closer]
 	same    bool
 	rOnce   sync.Once
+	rTaken  atomic.Bool // a close of R is under way or done
 	wOnce   sync.Once   // the write side's graceful end
 	wClose  sync.Once   // W.Close: once, whichever end calls it (each half is closed exactly once)
 	wDone   atomic.Bool // the write side's graceful end has returned
@@ -341,7 +342,8 @@ func (h *halfCloser) recordCloseCode(code ApplicationErrorCode, reason string) {
 	}
 }
 
-// closeRead closes the receiving half (after its end, or at CLOSED).
+// closeRead closes the receiving half (after its end, or at CLOSED). It does
+// not wait for a close already under way.
 func (h *halfCloser) closeRead() {
 	if h.io.R == nil {
 		return
@@ -349,6 +351,14 @@ func (h *halfCloser) closeRead() {
 	if h.same || h.setupClose() {
 		return // closed with the write half or by closeAll
 	}
+	if !h.rTaken.Swap(true) {
+		h.closeR()
+	}
+}
+
+// closeR closes the receiving half once, and waits for a close under way.
+func (h *halfCloser) closeR() {
+	h.rTaken.Store(true)
 	h.rOnce.Do(func() { carrierio.CloseHalf(h.io.R) })
 }
 
@@ -394,7 +404,7 @@ func (h *halfCloser) closeAll(abort bool, cause error) {
 			h.closeW()
 		}
 		if h.io.R != nil && !h.same {
-			h.rOnce.Do(func() { carrierio.CloseHalf(h.io.R) })
+			h.closeR()
 		}
 	})
 }
