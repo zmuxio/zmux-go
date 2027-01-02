@@ -858,6 +858,7 @@ func (c netCase) report(r, b netResult) (string, string) {
 }
 
 func TestNetworkChange(t *testing.T) {
+	skipUnderRace(t)
 	mode := os.Getenv("ZMUX_NETWORK_CHANGE")
 	full := mode != ""
 	var cases []netCase

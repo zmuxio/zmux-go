@@ -1011,6 +1011,7 @@ func (x *laneStorm) settle() {
 // Whatever the order of the events, shaping alone holds no lane longer than
 // its limit, and the timers alone let all data go at last.
 func TestShapingGateStorm(t *testing.T) {
+	skipUnderRace(t)
 	for seed := range uint64(1000) {
 		ok := t.Run(strconv.FormatUint(seed, 10), func(t *testing.T) {
 			x := &laneStorm{laneWait: newGateWait(t, seed%2 == 1, stormLimit), limit: stormLimit,

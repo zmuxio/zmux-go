@@ -300,6 +300,7 @@ func TestLimitChangeDuringOutage(t *testing.T) {
 // every used ID: none is ever admitted again, and an unused one is refused
 // only below the highest floor the window ever had.
 func TestReplayFloorUnderLimitChanges(t *testing.T) {
+	skipUnderRace(t)
 	suite, _ := join.LookupSuite(join.SuiteAES)
 	for _, role := range []Role{RoleInitiator, RoleResponder} {
 		for seed := range uint64(8) {

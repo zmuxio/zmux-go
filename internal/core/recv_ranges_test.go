@@ -360,6 +360,7 @@ func TestReceiptRunsPromoteAndRefund(t *testing.T) {
 // Cross a bitmap word and a slab class on many streams before filling
 // any hole. Each direction has to fit its span even with no free grant.
 func TestPackedWordBoundaries(t *testing.T) {
+	skipUnderRace(t)
 	for _, width := range []int{33, 65, 128, 257, 1024, 1025, 2049, 4097} {
 		n := min(2048, (2<<20)/width)
 		cfg := DefaultConfig()

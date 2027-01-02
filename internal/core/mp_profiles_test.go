@@ -10,6 +10,7 @@ import (
 // Keep the packet sequence ordered on each carrier. The two directions
 // and different carriers see independent tails and burst interruptions.
 func TestRoutingProfiles(t *testing.T) {
+	skipUnderRace(t)
 	for _, cohort := range []string{"uniform", "equal", "change", "queue"} {
 		pure := cohort == "uniform"
 		var delays, extra []float64

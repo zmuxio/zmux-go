@@ -16,6 +16,7 @@ func unmeasuredCost(control, delay Duration, slow float64) Duration {
 
 // Pair each heterogeneous link with its fast-only control on the same clock.
 func TestRoutingHeterogeneous(t *testing.T) {
+	skipUnderRace(t)
 	for seed := range uint64(12) {
 		r := rand.New(rand.NewPCG(seed+0xa836578d, 0xad193c1b))
 		delay := Duration(float64(Millisecond) * math.Pow(200, r.Float64()) / 2)
@@ -97,6 +98,7 @@ func TestRoutingHeterogeneous(t *testing.T) {
 // The single-pipe control has the same propagation and fastest service.
 // Running both orders exposes accidental dependence on pipe IDs.
 func TestRoutingPermutations(t *testing.T) {
+	skipUnderRace(t)
 	counts := rand.New(rand.NewPCG(0xb34771, 0xae28)).Perm(16)
 	for seed := range uint64(24) {
 		flows := 1 + counts[int(seed)%len(counts)]

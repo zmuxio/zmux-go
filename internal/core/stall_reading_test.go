@@ -380,6 +380,7 @@ func TestLastPipeKeepsThroughChanges(t *testing.T) {
 // pipe for suspect until the first late answer. That costs at most what it had
 // under way once, no pipe fails, and it does not go on.
 func TestRoundTripJump(t *testing.T) {
+	skipUnderRace(t)
 	const jump, settled, end = 20 * Second, 35 * Second, 60 * Second
 	for _, policy := range []Policy{PolicyAffinity, PolicySpreadETA} {
 		for _, load := range []int{20e3, 512 << 10, 4 << 20} {

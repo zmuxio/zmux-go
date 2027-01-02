@@ -304,3 +304,12 @@ func TestSendIndexReplacementAndLoan(t *testing.T) {
 		t.Fatal("index leak")
 	}
 }
+
+// skipUnderRace is for long tests on one goroutine, where the race detector
+// finds nothing and takes many times as long.
+func skipUnderRace(t *testing.T) {
+	t.Helper()
+	if israce.On {
+		t.Skip("one goroutine: runs without the race detector")
+	}
+}

@@ -298,6 +298,7 @@ var testWindows = []struct {
 var policyNames = map[Policy]string{PolicyAffinity: "affinity", PolicySpreadETA: "eta", PolicySpreadRoundRobin: "rr"}
 
 func TestSlowPipeNotSuspect(t *testing.T) {
+	skipUnderRace(t)
 	const kib = 1 << 10
 	slow, fast := steadyRate(64*kib), steadyRate(8<<20)
 	isolated := func(size int) func(*slowSim) {

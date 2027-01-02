@@ -249,6 +249,7 @@ func saturate(t *testing.T, rate float64, every Duration, shared bool) (moves []
 }
 
 func TestSaturatedDownlinkSettles(t *testing.T) {
+	skipUnderRace(t)
 	for _, rate := range []float64{20e3, 60e3, 200e3} {
 		for _, every := range []Duration{100 * Millisecond, Second, 5 * Second} {
 			for _, shared := range []bool{false, true} {

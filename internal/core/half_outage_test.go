@@ -221,6 +221,7 @@ func splitPair(t *testing.T, resume bool, rtt Duration) (*cwSim, uint64) {
 // Two pipes that each delivered one way come back together. Each end then
 // hears the pipe it can spare the other for, and both must not act on it.
 func TestSplitPipesReturnTogether(t *testing.T) {
+	skipUnderRace(t)
 	for _, resume := range []bool{false, true} {
 		for _, rtt := range []Duration{Millisecond, 50 * Millisecond, 600 * Millisecond} {
 			for _, half := range []Duration{-2, -1, 0, 1, 2} { // in halves of a one-way delay
@@ -354,6 +355,7 @@ func (c *chatter) talk() {
 // Whatever two pipes do, two ways that each worked on some pipe for T_dead and
 // a PTO keep the session from ending for want of pipes.
 func TestRandomHalfOutages(t *testing.T) {
+	skipUnderRace(t)
 	const held = 17 * Second // T_dead and more than any PTO here
 	for seed := range uint64(60) {
 		lanes := []uint64{1, 2, 4}[seed/3%3]
@@ -453,6 +455,7 @@ func TestRandomHalfOutages(t *testing.T) {
 // pipe suspect although the peer hears it again. Neither end may then give up
 // its pipe for the other.
 func TestSplitPipesReturnInPart(t *testing.T) {
+	skipUnderRace(t)
 	for _, c := range []struct {
 		name  string
 		lanes uint64

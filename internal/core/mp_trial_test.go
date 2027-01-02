@@ -8,6 +8,7 @@ import (
 // Trials of an equal pipe hold up the urgent data that uses both pipes, yet
 // without them a direction would stay on a pipe much slower than the other.
 func TestTrialsBesideUrgentData(t *testing.T) {
+	skipUnderRace(t)
 	const ms, mbit = Millisecond, 1e6 / 8
 	for _, c := range []struct {
 		name  string

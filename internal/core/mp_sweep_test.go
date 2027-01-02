@@ -184,6 +184,7 @@ func (x *slowSim) play(limit Duration, changes []pipeChange, flows ...flow) []fl
 // do. The settings may leave only a slow pipe to use, so that a run without
 // them must end within a time the rates allow.
 func TestSweep(t *testing.T) {
+	skipUnderRace(t)
 	const kib, mib = 1 << 10, 1 << 20
 	pick := func(r *rand.Rand, v ...int) int { return v[r.IntN(len(v))] }
 	for seed := range uint64(160) {
@@ -317,6 +318,7 @@ func TestBindingScenarios(t *testing.T) {
 // also when its own pipe moves to a lower tier. It leaves a pipe that becomes
 // standby at once.
 func TestReturnToFirstTier(t *testing.T) {
+	skipUnderRace(t)
 	const mib, ms = 1 << 20, Millisecond
 	slowPhase := func(at Duration) float64 {
 		if at >= Second && at < 4*Second {
@@ -353,6 +355,7 @@ func TestReturnToFirstTier(t *testing.T) {
 // A direction that spreads and has used up its credit does not wait for the
 // few bytes it gave a pipe that then got slow.
 func TestSpreadLeavesSlowPipe(t *testing.T) {
+	skipUnderRace(t)
 	const kib, mib, ms = 1 << 10, 1 << 20, Millisecond
 	for _, policy := range []Policy{PolicySpreadETA, PolicySpreadRoundRobin, PolicySpreadRateWeighted} {
 		for _, to := range []float64{16 * kib, 128 * kib} {

@@ -113,13 +113,8 @@ func TestBacklogBoundKeepsWriting(t *testing.T) {
 
 type recheckReporter struct {
 	net.Conn
-	queries, writes   atomic.Int64
+	queries           atomic.Int64
 	high, unavailable atomic.Bool
-}
-
-func (w *recheckReporter) Write(b []byte) (int, error) {
-	w.writes.Add(1)
-	return w.Conn.Write(b)
 }
 
 func (w *recheckReporter) Unsent() (uint64, bool) {
@@ -159,13 +154,13 @@ func TestBacklogReporterRecheck(t *testing.T) {
 					t.Fatal("missing initial backlog query")
 				}
 				first := w.queries.Load()
-				sent := w.writes.Load()
 				for i := range tc.rechecks {
 					before := w.queries.Load()
 					synctest.Sleep(20 * time.Millisecond)
 					synctest.Wait()
-					if w.queries.Load() == before || w.writes.Load() != sent {
-						t.Fatalf("recheck %d: queries %d to %d, writes %d to %d", i+1, before, w.queries.Load(), sent, w.writes.Load())
+					// Control such as an acknowledgement passes the backlog.
+					if passed := st.Stats().Send.BytesSent; w.queries.Load() == before || passed != 0 {
+						t.Fatalf("recheck %d: queries %d to %d, %d bytes sent", i+1, before, w.queries.Load(), passed)
 					}
 				}
 				reads := w.queries.Load() - first

@@ -129,13 +129,20 @@ func TestSharedDialDeadlines(t *testing.T) {
 			synctest.Wait()
 			return result
 		}
+		state := func() (waiters, dials int) {
+			tr.mu.Lock()
+			defer tr.mu.Unlock()
+			return d.waiters, len(tr.conn)
+		}
 		short, long := wait(time.Second), wait(2*time.Second)
 		synctest.Sleep(time.Second)
-		if !errors.Is(<-short, context.DeadlineExceeded) || shared.Err() != nil || d.waiters != 1 {
+		err := <-short
+		if waiters, _ := state(); !errors.Is(err, context.DeadlineExceeded) || shared.Err() != nil || waiters != 1 {
 			t.Fatal("first deadline cancelled another waiter")
 		}
 		synctest.Sleep(time.Second)
-		if !errors.Is(<-long, context.DeadlineExceeded) || shared.Err() == nil || len(tr.conn) != 0 {
+		err = <-long
+		if _, dials := state(); !errors.Is(err, context.DeadlineExceeded) || shared.Err() == nil || dials != 0 {
 			t.Fatal("last deadline left shared dial running")
 		}
 	})
