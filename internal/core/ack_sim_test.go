@@ -869,6 +869,7 @@ func TestAckSimRateDropIsBoundedWithinAProbe(t *testing.T) {
 // Use enough flow-control credit to isolate the carrier limiter.
 // Read goodput from five seconds after the path change.
 func TestAckSimBaseRise(t *testing.T) {
+	skipUnderRace(t)
 	for _, tc := range []struct {
 		name                        string
 		echo, bidi, oldPeer, nested bool

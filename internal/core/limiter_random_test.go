@@ -70,6 +70,7 @@ func (c *randomCarrier) step(now Time) {
 // Each trace uses a separate channel RNG, independent of the sender.
 // These distributions are test inputs, never inputs to the controller.
 func TestLimiterRandomCarrier(t *testing.T) {
+	skipUnderRace(t)
 	const cases = 64
 	var util, queue []float64
 	for k := range cases {

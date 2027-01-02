@@ -419,6 +419,7 @@ func TestReplayFloorUnderLimitChanges(t *testing.T) {
 // Joins, lost handshake messages and limit changes in any order never let
 // a count grow past the limit in force, and the session keeps serving.
 func TestLimitChurn(t *testing.T) {
+	skipUnderRace(t)
 	for seed := range uint64(12) {
 		t.Run(strconv.FormatUint(seed, 10), func(t *testing.T) {
 			r := rand.New(rand.NewPCG(seed, 7))

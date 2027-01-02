@@ -116,6 +116,7 @@ func TestLimiterEarlyUnsentReport(t *testing.T) {
 // Our own queue fills the time that a base from a longer path leaves, so every
 // round trip seems to confirm it. Two spans find the shorter path.
 func TestLimiterBaseIsNotHeldUp(t *testing.T) {
+	skipUnderRace(t)
 	for _, timed := range []bool{false, true} {
 		for hold := Duration(5); hold < 25; hold++ {
 			p := newPathSim(25e6, 5*Millisecond)
@@ -135,6 +136,7 @@ func TestLimiterBaseIsNotHeldUp(t *testing.T) {
 // A base that is right costs half a round trip a span: 1.5 % at 300 ms. Whole
 // chunks on a slow path add to that.
 func TestLimiterBaseCheckCost(t *testing.T) {
+	skipUnderRace(t)
 	for _, rate := range []float64{1.25e6, 25e6, 125e6} {
 		for _, ms := range []Duration{5, 30, 150, 300} {
 			p := newPathSim(rate, ms*Millisecond)

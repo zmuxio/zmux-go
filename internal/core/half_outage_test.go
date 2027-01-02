@@ -61,6 +61,7 @@ func TestHalfDeadPipesRetire(t *testing.T) {
 // Two pipes that each deliver one way make one session together: both stay,
 // whenever each of them broke.
 func TestSplitPipesStay(t *testing.T) {
+	skipUnderRace(t)
 	for _, later := range []Duration{0, 300 * Millisecond, Second, 3 * Second, 10 * Second} {
 		for first := range 2 {
 			t.Run(fmt.Sprintf("%dms/end%d", later/Millisecond, first), func(t *testing.T) {
@@ -81,6 +82,7 @@ func TestSplitPipesStay(t *testing.T) {
 
 // An outage of one way that ends, and ACKs that take long, retire no pipe.
 func TestHalfOutageKeepsPipes(t *testing.T) {
+	skipUnderRace(t)
 	for _, c := range []struct {
 		name     string
 		outage   Duration
@@ -137,6 +139,7 @@ func TestHalfOutageKeepsPipes(t *testing.T) {
 // A path whose round trip grows to several seconds still works, whether the
 // other pipe stays fast or not: no pipe goes.
 func TestLengtheningPathKeepsPipes(t *testing.T) {
+	skipUnderRace(t)
 	for _, rtt := range []Duration{6 * Second, 9 * Second} {
 		for _, over := range []Duration{30 * Second, 120 * Second} {
 			for _, both := range []bool{false, true} {

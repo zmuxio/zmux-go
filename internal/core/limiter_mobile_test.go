@@ -109,6 +109,7 @@ func mobileRun(t *testing.T, name string, seed int64, jitter Duration, rates, de
 // few late reports in a row decide it. There the mean of the seeds keeps 90 %,
 // and each of them 80 %.
 func TestLimiterMobile(t *testing.T) {
+	skipUnderRace(t)
 	ms := Millisecond
 	for _, oracle := range []string{"oracle", "trueBucket", "causal", "inject", ""} {
 		var sum float64

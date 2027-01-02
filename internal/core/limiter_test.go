@@ -301,6 +301,7 @@ func (p *pathSim) recovers(limit Duration) bool {
 // short exchange supplied only a delay, with no service rate. Give
 // each direction independent jitter in [-1,1) ms, preserving order.
 func TestLimiterBaseRise(t *testing.T) {
+	skipUnderRace(t)
 	ms := Millisecond
 	for _, rate := range []float64{1.25e6, 5e6, 25e6, 125e6} {
 		for _, d := range [][2]Duration{{ms / 10, 5 * ms}, {ms / 10, 15 * ms}, {ms / 10, 30 * ms}, {ms / 10, 50 * ms}, {ms / 10, 150 * ms},
@@ -489,6 +490,7 @@ func TestLimiterIdleChange(t *testing.T) {
 // Neither the time of our own bytes nor that of the outage may widen the window
 // after the probe, whatever was under way when the outage began.
 func TestLimiterChangedAfterOutage(t *testing.T) {
+	skipUnderRace(t)
 	for _, after := range []struct {
 		rate  float64
 		delay Duration

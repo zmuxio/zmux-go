@@ -395,6 +395,7 @@ func TestAllowanceNotSuspect(t *testing.T) {
 }
 
 func TestDeadPipeDetection(t *testing.T) {
+	skipUnderRace(t)
 	const kib = 1 << 10
 	slow, fast, mid := steadyRate(64*kib), steadyRate(12.5e6), steadyRate(2.5e6)
 	for _, c := range []struct {

@@ -648,6 +648,7 @@ func (r *cutReplay) runScript(script string) {
 }
 
 func TestEveryCarrierStep(t *testing.T) {
+	skipUnderRace(t)
 	for _, script := range []string{"traffic", "peer", "together", "abort", "multi", "resume"} {
 		t.Run(script, func(t *testing.T) {
 			var current interruption

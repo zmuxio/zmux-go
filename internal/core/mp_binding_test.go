@@ -19,6 +19,7 @@ func noisyRate(seed uint64, base, spread float64) func(Duration) float64 {
 
 // Bulk directions leave a slow pipe: 16 MiB take 2 s on the fast one.
 func TestBindingLeavesSlowPipe(t *testing.T) {
+	skipUnderRace(t)
 	const kib, total = 1 << 10, 16 << 20
 	const fast = 8 << 20
 	for _, c := range []struct {
@@ -203,6 +204,7 @@ func linkTime(rate func(Duration) float64, delay Duration, n float64) Duration {
 
 // Similar pipes share the streams, which do not wander between them.
 func TestBindingBalance(t *testing.T) {
+	skipUnderRace(t)
 	const mib = 1 << 20
 	for _, c := range []struct {
 		name  string
