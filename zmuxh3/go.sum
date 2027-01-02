@@ -12,10 +12,10 @@ github.com/quic-go/quic-go v0.67.0 h1:Hkbp3hI0oyGE3yAo/+HlqLNnxhoxwdW397waplyrXC
 github.com/quic-go/quic-go v0.67.0/go.mod h1:EsGfq90HtWYx4/Spn8YTmFdqUXf0XeyR9nsm+Yz4/LU=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/zmuxio/zmux-go v1.7.0 h1:KWxJ5XiztVjwxl32PdfVmYEnpnOnuIUg0oo4BoCVF9I=
-github.com/zmuxio/zmux-go v1.7.0/go.mod h1:N/nI6ZklmsUbbB9nC5QisL02n8BTR4kVB4soS9nuuC4=
-github.com/zmuxio/zmux-go/zmuxquic v1.7.0 h1:YgtYWqJOrUPDeXx8ReD/U0f1FkmHZolgfrCZEMLhWn8=
-github.com/zmuxio/zmux-go/zmuxquic v1.7.0/go.mod h1:DyXhk4jY8D07FCuNhrzi1P+wYUpy4JJ0S1VDWcc4MSk=
+github.com/zmuxio/zmux-go v1.7.1 h1:sV8wJNrg+cGzK+p0Tu6LbctyP9xmBPjeoOb8bChPVMY=
+github.com/zmuxio/zmux-go v1.7.1/go.mod h1:N/nI6ZklmsUbbB9nC5QisL02n8BTR4kVB4soS9nuuC4=
+github.com/zmuxio/zmux-go/zmuxquic v1.7.1 h1:rcgVReaqXhYu1ZA6IAk/5ahRth/02G79PsA1vC+lfSs=
+github.com/zmuxio/zmux-go/zmuxquic v1.7.1/go.mod h1:B9fo36yiFP9Yb/48pxg9dNxlvt5DqtoV53nGh4cwtG0=
 go.uber.org/mock v0.6.0 h1:hyF9dfmbgIX5EfOdasqLsWD6xqpNZlXblLB/Dbnwv3Y=
 go.uber.org/mock v0.6.0/go.mod h1:KiVJ4BqZJaMj4svdfmHM0AUx4NJYO8ZNpPnZn1Z+BBU=
 go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
